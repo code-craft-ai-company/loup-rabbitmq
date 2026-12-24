@@ -1,0 +1,232 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# The log's files: one directory, `0000000001.log` and so on, and a lock against a second broker on the same data.
+
+from io.buffer import (Buffer, BufferView);
+from io.fs import (DirHandle, DirRights, FileHandle, OpenMode, createDir, directory, exists, isDir, remove);
+from sync.channel import (Receiver, Sender);
+from system.text import (parseInt);
+from rabbit.rabbit_store import (Portion, Store, StoreError, StoreWaiter);
+
+const FLOCK: int = 73;
+const FSYNC: int = 74;
+const FDATASYNC: int = 75;
+const FTRUNCATE: int = 77;
+const FCHMOD: int = 91;
+const OPENAT: int = 257;
+const DIRECTORY_CLOEXEC: int = 589824;
+const LOCK_AT_ONCE: int = 6;
+# A buffer that grew larger than this is not kept.
+const KEPT: int = 4194304;
+
+func systemCall(nr: int, a: int, b: int): int {
+    var r = 0;
+    asm {
+        "syscall"
+        out: r = "=rax"
+        in: "rax" = nr, "rdi" = a, "rsi" = b
+        clobbers: ["rcx", "r11", "memory"]
+    }
+    return r;
+}
+
+# A directory handle of `io.fs` only names its directory; to sync it, it must be opened for reading: openat(dir, ".").
+# (The name is built on the stack, below what the compiler may use there.)
+func openForSync(dir: int): int {
+    var r = 0;
+    asm {
+        "sub rsp, 256"
+        "mov qword ptr [rsp], 46"
+        "mov rsi, rsp"
+        "syscall"
+        "add rsp, 256"
+        out: r = "=rax"
+        in: "rax" = OPENAT, "rdi" = dir, "rdx" = DIRECTORY_CLOEXEC, "r10" = 0
+        clobbers: ["rcx", "r11", "rsi", "memory", "cc"]
+    }
+    return r;
+}
+
+func fileName(number: int): string {
+    var digits = number.to_string();
+    while (digits.length() < 10) { digits = "0" + digits; }
+    return digits + ".log";
+}
+
+# The segments there are, ascending.
+func segmentNumbers(dir: DirHandle): list[int] {
+    var names: list[string] = [];
+    for (e in dir.list(".")) { if (e.name.length() == 14 and e.name.endsWith(".log")) { names.push(e.name); } }
+    var out: list[int] = [];
+    for (n in names) {
+        match parseInt(n.substring(0, 10)) {
+            Ok(k) => { out.push(k); }
+            Err(e) => {}
+        }
+    }
+    # there are few of them
+    for (var i = 1; i < out.length(); i = i + 1) {
+        for (var j = i; j > 0 and out[j - 1] > out[j]; j = j - 1) {
+            let x = out[j];
+            out[j] = out[j - 1];
+            out[j - 1] = x;
+        }
+    }
+    return out;
+}
+
+func checked(what: string, r: int): void {
+    if (r < 0) { throw StoreError(what + " failed: error " + (0 - r).to_string()); }
+}
+
+pub class StoreFiles {
+    let path: string;
+    let dir: DirHandle;
+    let syncable: int;
+    let lock: FileHandle;
+    var file: FileHandle?;
+    var number: int;
+
+    pub func constructor(path: string) {
+        let fresh = not exists(path);
+        if (fresh) { createDir(path); }
+        if (not isDir(path)) { throw StoreError("the data directory " + path + " is not a directory"); }
+        self.path = path;
+        self.dir = directory(path, DirRights.ReadWrite);
+        let fd = openForSync(self.dir.osHandle());
+        checked("opening the directory", fd);
+        self.syncable = fd;
+        # for this user only
+        if (fresh) { checked("fchmod", systemCall(FCHMOD, fd, 448)); }
+        self.lock = self.dir.open("lock", OpenMode.Append);
+        self.file = None;
+        self.number = 0;
+        if (systemCall(FLOCK, self.lock.osHandle(), LOCK_AT_ONCE) < 0) {
+            throw StoreError("another broker is using the data directory " + path);
+        }
+    }
+
+    ## The segments there are, ascending.
+    pub func numbers(): list[int] { return segmentNumbers(self.dir); }
+    pub func reading(number: int): FileHandle { return self.dir.open(fileName(number), OpenMode.Read); }
+
+    ## The segment has only `good` bytes that are. Drops the rest of the last one; what to log.
+    pub func damaged(number: int, good: int, of: int, last: bool): string {
+        let name = fileName(number);
+        let damage = name + " is damaged at byte " + good.to_string() + " of " + of.to_string();
+        if (not last) {
+            throw StoreError(damage + ", and what comes after it depends on it. Not starting: this is not what a "
+                + "crash leaves behind");
+        }
+        # the broker or the machine stopped in the middle of writing; nobody was promised any of it
+        let f = self.dir.open(name, OpenMode.Append);
+        checked("ftruncate", systemCall(FTRUNCATE, f.osHandle(), good));
+        checked("fsync", systemCall(FSYNC, f.osHandle(), 0));
+        f.close();
+        return damage + ": the rest was never completely written and is dropped";
+    }
+
+    ## The file of a segment, made if need be.
+    pub safe modifier func fileOf(number: int): FileHandle {
+        match self.file {
+            Some(f) => {
+                if (self.number == number) { return f; }
+                f.close();
+            }
+            None => {}
+        }
+        let f = self.dir.open(fileName(number), OpenMode.Append);
+        # so that the file itself is there after a crash
+        checked("fsync", systemCall(FSYNC, self.syncable, 0));
+        self.file = Some(f);
+        self.number = number;
+        return f;
+    }
+
+    ## Segments that are not needed any more. They must go in this order, whatever happens in between.
+    pub func delete(numbers: list[int]): void {
+        for (n in numbers) {
+            remove(self.path + "/" + fileName(n));
+            checked("fsync", systemCall(FSYNC, self.syncable, 0));
+        }
+    }
+}
+
+safe func replayInto(store: Store, number: int, data: BufferView): int {
+    let s = store;
+    return s.replay(number, data);
+}
+
+## Reads what there is into `store`; what was wrong with it, if anything ("" otherwise).
+# (Not with `readBytes`: `bytes` take fourteen times their length in natively compiled Loup 1.36.1.)
+pub async func readFiles(files: StoreFiles, store: Store): Task[string] {
+    let s = store;
+    var warning = "";
+    let numbers = files.numbers();
+    for (var i = 0; i < numbers.length(); i = i + 1) {
+        let f = files.reading(numbers[i]);
+        let size = f.info().size;
+        let data = Buffer.allocate(size + 1);
+        var n = 1;
+        while (n > 0 and data.length() < size) { n = await f.readAt(data, data.length()); }
+        f.close();
+        let good = replayInto(s, numbers[i], data.filled());
+        if (good < size) { warning = files.damaged(numbers[i], good, size, i == numbers.length() - 1); }
+    }
+    safe { s.start(); }
+    return warning;
+}
+
+# Appends and syncs. Other tasks go on meanwhile.
+async func writePortion(f: FileHandle, p: Portion): Task[void] {
+    let v = p.data.filled();
+    let n = v.length();
+    var at = 0;
+    while (at < n) { at = at + await f.append(v.slice(at, n)); }
+    let fd = f.osHandle();
+    let r = await spawnBlocking(func(): int { return systemCall(FDATASYNC, fd, 0); });
+    checked("fdatasync", r);
+}
+
+safe func fileFor(files: StoreFiles, p: Portion): FileHandle {
+    let f = files;
+    return f.fileOf(p.segment);
+}
+
+class StoreWaker implements StoreWaiter {
+    pub let tx: Sender[int];
+    pub func constructor(tx: Sender[int]) { self.tx = tx; }
+    pub func storeCalls(): void { let sent = self.tx.trySend(1); }
+}
+
+safe func portionOf(store: Store, spare: Buffer): Portion {
+    let s = store;
+    return s.take(spare);
+}
+
+## Keeps the files up with the store for as long as the broker runs.
+pub async func keepWriting(store: Store, files: StoreFiles, ends: (Sender[int], Receiver[int])): Task[void] {
+    let s = store;
+    let f = files;
+    let rx = ends.1;
+    var spare = Buffer.allocate(65536);
+    try {
+        safe { s.setWriter(StoreWaker(ends.0)); }
+        while (true) {
+            while (s.hasWork()) {
+                let p = portionOf(s, spare);
+                if (p.data.length() > 0) { await writePortion(fileFor(f, p), p); }
+                safe { f.delete(s.wrote(p)); }
+                if (p.data.capacity() > KEPT) { spare = Buffer.allocate(65536); } else { spare = p.data; }
+            }
+            let woken = await rx.recvAsync();
+        }
+    } catch (Exception as e) {
+        # what is in memory and what is on the disk have parted: nothing more may be promised to anyone
+        println("[critical] cannot write to the data directory, stopping: " + e.message);
+        exit(1);
+    }
+}

@@ -14,6 +14,8 @@ from system.text import (parseInt);
 from system.time import (monotonicNs, realtimeNs);
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_store import (Store);
+from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
 from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.rabbit_writer import (ConnOutput, Waker);
 
@@ -92,13 +94,13 @@ async func sendAll(s: Stream, of: Connection, rx: Receiver[int]): Task[void] {
             let woken = await rx.recvAsync();
             if (woken == None) { on = false; }
             let o = c.out;
-            while (o.length() > 0) {
+            while (o.ready() > 0) {
                 let full = takeFrom(o, spare);
                 await s.writeAll([full.filled()]);
                 if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
                 safe { c.drained(); }
             }
-            if (c.done) { on = false; }
+            if (c.done and o.length() == 0) { on = false; }
         }
     } catch (IoError as e) {}
     # the reader sees the end of the stream and finishes
@@ -127,7 +129,7 @@ async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int): Task[v
     safe { open.add(c.id, s); }
     await group {
         spawn sendAll(s, c, ends.1);
-        spawn receiveAll(s, c, waker);
+        spawn receiveAll(s, c, waker, broker);
     }
     safe {
         open.drop(c.id);
@@ -136,7 +138,7 @@ async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int): Task[v
     try { s.close(); } catch (IoError as e) {}
 }
 
-async func receiveAll(s: Stream, of: Connection, waker: TaskWaker): Task[void] {
+async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broker): Task[void] {
     let c = of;
     var room = Buffer.allocate(FIRST_ROOM);
     var on = true;
@@ -148,6 +150,7 @@ async func receiveAll(s: Stream, of: Connection, waker: TaskWaker): Task[void] {
                 larger.append(room.filled());
                 room = larger;
             }
+            while (broker.isBehind()) { await sleep(Duration.milliseconds(5)); }
             let n = await s.read(room);
             if (n == 0) {
                 on = false;
@@ -183,27 +186,75 @@ async func tickAll(broker: Broker, sockets: Sockets): Task[void] {
     }
 }
 
-async func main(): Task[void] {
-    var port = 5672;
-    let given = args();
-    if (given.length() > 0) {
-        match parseInt(given[given.length() - 1]) {
-            Ok(n) => { port = n; }
-            Err(e) => {
-                println("usage: loup-rabbitmq [port]");
-                return;
+const SEGMENT_BYTES: int = 16777216;
+# With less than this, the log is not tidied.
+const LOG_FLOOR: int = 67108864;
+const USAGE: string = "usage: loup-rabbitmq [--port N] [--data DIRECTORY]";
+
+class Options {
+    pub var port: int;
+    pub var data: string;
+    ## What is wrong with them; "" if nothing is.
+    pub var problem: string;
+    pub func constructor(given: list[string]) {
+        self.port = 5672;
+        self.data = "rabbitmq-data";
+        self.problem = "";
+        # (the first may be the program's own name)
+        var i = 0;
+        if (given.length() % 2 == 1) { i = 1; }
+        while (i + 1 < given.length()) {
+            let value = given[i + 1];
+            if (given[i] == "--port") {
+                match parseInt(value) {
+                    Ok(n) => { self.port = n; }
+                    Err(e) => { self.problem = "not a port: " + value; }
+                }
+            } else if (given[i] == "--data") {
+                self.data = value;
+            } else {
+                self.problem = "unknown option " + given[i];
             }
+            i = i + 2;
         }
     }
-    let broker = Broker(Machine(), "rabbit@localhost");
+}
+
+async func main(): Task[void] {
+    let o = Options(args());
+    if (o.problem != "") {
+        println(o.problem);
+        println(USAGE);
+        exit(2);
+    }
+    var opened: StoreFiles? = None;
+    var filled: Store? = None;
+    var made: Broker? = None;
+    try {
+        let f = StoreFiles(o.data);
+        let s = Store(SEGMENT_BYTES, LOG_FLOOR);
+        let warning = await readFiles(f, s);
+        if (warning != "") { println("[warning] " + warning); }
+        opened = Some(f);
+        filled = Some(s);
+        made = Some(Broker(Machine(), "rabbit@localhost", s));
+    } catch (Exception as e) {
+        println("[critical] cannot start with the data directory " + o.data + ": " + e.message);
+        exit(1);
+    }
+    let files: StoreFiles = opened!;
+    let store: Store = filled!;
+    let broker: Broker = made!;
     let sockets = Sockets();
-    let l = listenAt(Endpoint.Tcp(SocketAddr(IpAddr.v4(0, 0, 0, 0), port)), ListenOptions());
-    println("[info] started TCP listener on 0.0.0.0:" + port.to_string());
+    let l = listenAt(Endpoint.Tcp(SocketAddr(IpAddr.v4(0, 0, 0, 0), o.port)), ListenOptions());
+    println("[info] started TCP listener on 0.0.0.0:" + o.port.to_string());
+    let calls: (Sender[int], Receiver[int]) = channel(1);
     await group {
+        spawn keepWriting(store, files, calls);
         spawn tickAll(broker, sockets);
         while (true) {
             let s = await l.accept();
-            spawn serve(s, broker, sockets, port);
+            spawn serve(s, broker, sockets, o.port);
         }
     }
 }

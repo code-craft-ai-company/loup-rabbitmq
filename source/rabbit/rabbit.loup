@@ -8,21 +8,30 @@
 # The broker: its virtual hosts, users and connections.
 
 from rabbit.rabbit_access_control import (AccessControl);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit.rabbit_db import (BINDING_KEY, EXCHANGE_KEY, QUEUE_KEY);
+from rabbit.rabbit_exchange import (Binding);
 from rabbit.rabbit_reader import (Connection, ConnectionHome);
+from rabbit.rabbit_store import (Store);
 from rabbit.rabbit_vhost import (BrokerHost, VHost);
 from rabbit.rabbit_writer import (ConnOutput, Waker);
+
+# This much may wait to be written to the disk before clients are held up.
+const MOST_PENDING: int = 33554432;
 
 pub class Broker implements ConnectionHome {
     let host: BrokerHost;
     let nodeName: string;
+    let store: Store;
     let access: AccessControl;
     var vhosts: dict[string, VHost];
     var connections: dict[int, Connection];
     var lastId: int;
 
-    pub safe func constructor(host: BrokerHost, nodeName: string) {
+    pub safe func constructor(host: BrokerHost, nodeName: string, store: Store) {
         self.host = host;
         self.nodeName = nodeName;
+        self.store = store;
         self.vhosts = {};
         self.connections = {};
         self.lastId = 0;
@@ -30,8 +39,54 @@ pub class Broker implements ConnectionHome {
         let guest = access.addUser("guest", "guest", ["administrator"], host.randomBytes(4));
         guest.setPermission("/", ".*", ".*", ".*");
         self.access = access;
-        self.vhosts["/"] = VHost("/", host);
+        self.vhosts["/"] = VHost("/", host, store);
+        self._restore();
     }
+
+    # What the log has.
+    safe modifier func _restore(): void {
+        let s = self.store;
+        let keys = s.keys();
+        for (k in keys) {
+            if (k.startsWith(EXCHANGE_KEY)) {
+                let r = WireReader(s.value(k)!);
+                let v = self.vhosts[r.longstr()];
+                let name = r.longstr();
+                let kind = r.longstr();
+                let autoDelete = r.u8() == 1;
+                let internal = r.u8() == 1;
+                v.restoreExchange(name, kind, autoDelete, internal, r.table());
+            }
+        }
+        for (k in keys) {
+            if (k.startsWith(QUEUE_KEY)) {
+                let r = WireReader(s.value(k)!);
+                let v = self.vhosts[r.longstr()];
+                let name = r.longstr();
+                let id = r.u64();
+                let autoDelete = r.u8() == 1;
+                v.restoreQueue(id, name, autoDelete, r.table());
+            }
+        }
+        for (k in keys) {
+            if (k.startsWith(BINDING_KEY)) {
+                let r = WireReader(s.value(k)!);
+                let v = self.vhosts[r.longstr()];
+                let source = r.longstr();
+                let toQueue = r.u8() == 1;
+                let destination = r.longstr();
+                let key = r.longstr();
+                v.restoreBinding(Binding(source, toQueue, destination, key, r.table()));
+            }
+        }
+        var queues: list[int] = [];
+        for (v in self.vhosts.values()) { for (id in v.restoreMessages()) { queues.push(id); } }
+        s.recovered(queues);
+        for (v in self.vhosts.values()) { v.settle(); }
+    }
+
+    ## The disk is far behind: clients should wait with what they have to say.
+    pub func isBehind(): bool { return self.store.pendingBytes() > MOST_PENDING; }
 
     pub func vhostNamed(name: string): VHost? { return self.vhosts.get(name); }
     pub func accessControl(): AccessControl { return self.access; }
@@ -40,7 +95,7 @@ pub class Broker implements ConnectionHome {
 
     pub safe modifier func connect(name: string, loopback: bool, waker: Waker): Connection {
         self.lastId = self.lastId + 1;
-        let c = Connection(self.lastId, name, loopback, self, self.host, ConnOutput(waker));
+        let c = Connection(self.lastId, name, loopback, self, self.host, ConnOutput(waker, self.store));
         self.connections[c.id] = c;
         return c;
     }

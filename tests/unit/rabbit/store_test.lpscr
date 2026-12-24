@@ -1,0 +1,142 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# The log, with a disk that can lose what was not synced.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit.mc import (Message, Properties, newMessage, decodeProperties);
+from rabbit.rabbit_store import (Place, Store, Stored);
+
+func viewOf(s: string): BufferView {
+    let b = Buffer.allocate(s.byteLength() + 1);
+    b.appendText(s);
+    return b.filled();
+}
+func message(body: string): Message {
+    let props = BufferView.of(bytesFromInts([0, 0]));
+    return newMessage("x", "k", props, viewOf(body), decodeProperties(props));
+}
+
+class Disk {
+    pub var files: dict[int, Buffer];
+    pub func constructor() { self.files = {}; }
+    pub modifier func append(n: int, v: BufferView): void {
+        let b = Buffer.allocate(v.length() + self.length(n) + 1);
+        match self.files.get(n) {
+            Some(old) => { b.append(old.filled()); }
+            None => {}
+        }
+        b.append(v);
+        self.files[n] = b;
+    }
+    pub func length(n: int): int {
+        match self.files.get(n) {
+            Some(b) => { return b.length(); }
+            None => { return 0; }
+        }
+    }
+    pub modifier func delete(n: int): void { let gone = self.files.remove(n); }
+}
+
+safe func sync(s0: Store, d0: Disk): void {
+    let s = s0;
+    let d = d0;
+    let p = s.take(Buffer.allocate(64));
+    d.append(p.segment, p.data.filled());
+    for (n in s.wrote(p)) { d.delete(n); }
+}
+safe func open(d: Disk, segment: int, floor: int): Store {
+    let s = Store(segment, floor);
+    var numbers = d.files.keys();
+    for (n in numbers) {
+        let b = d.files[n];
+        let good = s.replay(n, b.filled());
+    }
+    s.start();
+    return s;
+}
+safe func told(s0: Store, queue: int): string {
+    let s = s0;
+    var out = "";
+    for (p in s.messagesOf(queue)) {
+        let of: Stored = p.of!;
+        let m: Message = of.message!;
+        out = out + p.seq.to_string() + m.body.toText() + " ";
+    }
+    return out;
+}
+func valueOf(s: Store, key: string): string {
+    match s.value(key) {
+        Some(v) => { return v.toText(); }
+        None => { return "-"; }
+    }
+}
+
+safe func test_definitions_and_messages_come_back(): void {
+    let d = Disk();
+    let s = open(d, 1000000, 1000000);
+    s.put("a", viewOf("1"));
+    s.put("b", viewOf("2"));
+    s.put("a", viewOf("3"));
+    s.drop("b");
+    let m = Stored(message("one"));
+    let p1 = m.add(1, 1, -1);
+    let p2 = m.add(2, 7, 99);
+    s.add(m);
+    let n = Stored(message("two"));
+    let p3 = n.add(1, 2, -1);
+    s.add(n);
+    s.settle(p1);
+    sync(s, d);
+    let t = open(d, 1000000, 1000000);
+    expectEq(valueOf(t, "a"), "3", "the last value");
+    expectEq(valueOf(t, "b"), "-", "dropped");
+    expectEq(told(t, 1), "2two ", "one is settled");
+    expectEq(told(t, 2), "7one ", "but not here");
+    expectEq(t.messagesOf(2)[0].expiry, 99, "expiry");
+    expectEq(t.newQueue(), 3, "queues");
+    expectEq(t.highestSeq(1), 2, "seqs");
+    expectEq(t.liveBytes(), s.liveBytes(), "the same count of live bytes");
+}
+
+safe func test_settled_before_written_is_not_written(): void {
+    let d = Disk();
+    let s = open(d, 1000000, 1000000);
+    let m = Stored(message("one"));
+    let p = m.add(1, 1, -1);
+    s.settle(p);
+    s.add(m);
+    expect(not s.hasWork(), "nothing to write");
+}
+
+safe func test_damage_is_seen(): void {
+    let d = Disk();
+    let s = open(d, 1000000, 1000000);
+    s.put("a", viewOf("11111111"));
+    let first = s.lsn;
+    s.put("a", viewOf("22222222"));
+    sync(s, d);
+    let v = d.files[1].filled();
+    let b = Buffer.allocate(v.length() + 1);
+    b.append(v.slice(0, v.length() - 1));
+    b.appendText("3");
+    let t = Store(1000000, 1000000);
+    expectEq(t.replay(1, b.filled()), first, "the second record is bad");
+    expectEq(valueOf(t, "a"), "11111111", "the first counts");
+}
+
+safe func test_lost_queue_is_forgotten(): void {
+    let d = Disk();
+    let s = open(d, 1000000, 1000000);
+    let m = Stored(message("one"));
+    let a = m.add(1, 1, -1);
+    s.add(m);
+    sync(s, d);
+    let t = open(d, 1000000, 1000000);
+    expect(t.liveBytes() > 0, "live");
+    t.recovered([2]);
+    expectEq(t.liveBytes(), 0, "not any more");
+}

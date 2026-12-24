@@ -11,6 +11,7 @@ from rabbit_common.rabbit_binary_generator import (WireWriter, FRAME_METHOD, FRA
     writeHeartbeatFrame);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (MethodRecord);
 from rabbit.mc import (Message);
+from rabbit.rabbit_store import (Store, StoreWaiter);
 
 # With this much unsent, a connection's consumers get no more messages.
 const FULL: int = 262144;
@@ -22,19 +23,35 @@ pub interface Waker {
     func wake(): void;
 }
 
-pub class ConnOutput {
+# What is written from `at` on may be sent when the log is safe up to `lsn`.
+class Hold {
+    pub var at: int;
+    pub var lsn: int;
+    pub func constructor(at: int, lsn: int) {
+        self.at = at;
+        self.lsn = lsn;
+    }
+    pub modifier func moved(by: int): void { self.at = self.at - by; }
+}
+
+pub class ConnOutput implements StoreWaiter {
     var w: WireWriter;
     var scratch: WireWriter;
     let waker: Waker;
+    let store: Store;
+    # In ascending order, both ways.
+    var holds: list[Hold];
     pub var frameMax: int;
     ## Someone was told to wait since the last `drained`.
     pub var stalled: bool;
     ## Something was written since the last time this was cleared (for heartbeats).
     pub var active: bool;
-    pub func constructor(waker: Waker) {
+    pub func constructor(waker: Waker, store: Store) {
         self.w = WireWriter(4096);
         self.scratch = WireWriter(512);
         self.waker = waker;
+        self.store = store;
+        self.holds = [];
         self.frameMax = 8192;
         self.stalled = false;
         self.active = false;
@@ -47,10 +64,47 @@ pub class ConnOutput {
     pub modifier func clearActive(): void { self.active = false; }
     pub modifier func clearStalled(): void { self.stalled = false; }
 
-    ## What there is to send, taken; `spare` holds what comes next.
+    ## Holds back what is written after this until the log is safe up to `lsn`: it tells the client that something is
+    ## done which must not be undone by a crash.
+    pub safe modifier func hold(lsn: int): void {
+        let s = self.store;
+        if (lsn <= s.synced) { return; }
+        let n = self.holds.length();
+        if (n > 0 and self.holds[n - 1].lsn >= lsn) { return; }
+        if (n == 0) { s.callWhenSynced(self); }
+        self.holds.push(Hold(self.length(), lsn));
+    }
+
+    ## The log is safe further than it was.
+    pub safe modifier func storeCalls(): void {
+        let s = self.store;
+        var left: list[Hold] = [];
+        for (h in self.holds) { if (h.lsn > s.synced) { left.push(h); } }
+        self.holds = left;
+        if (left.length() > 0) { s.callWhenSynced(self); }
+        let k = self.waker;
+        k.wake();
+    }
+
+    ## How much of it may be sent now.
+    pub func ready(): int {
+        if (self.holds.length() > 0) { return self.holds[0].at; }
+        return self.length();
+    }
+
+    ## What may be sent now, taken; `spare` is used for what comes next.
     pub safe modifier func take(spare: Buffer): Buffer {
         let w = self.w;
-        return w.exchange(spare);
+        let n = self.ready();
+        if (n == w.length()) {
+            for (h in self.holds) { h.moved(n); }
+            return w.exchange(spare);
+        }
+        let out = spare;
+        out.clear();
+        w.moveFront(edits: out, n);
+        for (h in self.holds) { h.moved(n); }
+        return out;
     }
 
     pub safe modifier func isFull(): bool {

@@ -6,11 +6,12 @@
 # Ports: deps/rabbit/src/rabbit_queue_consumers.erl (partial)
 # Ports: deps/rabbit/src/rabbit_priority_queue.erl (partial)
 
-# A classic queue in memory: its messages, its consumers, and who gets the next message.
+# A classic queue: its messages, its consumers, and who gets the next message.
 
 from rabbit_common.rabbit_binary_parser import (TableEntry);
 from rabbit_common.rabbit_misc import (AmqpError, rsQueue, assertBoolEquivalence, assertArgsEquivalence);
 from rabbit.mc import (Message);
+from rabbit.rabbit_store import (Place, Stored);
 from rabbit.rabbit_amqqueue import (QueueSettings, classicQueueArgs, OVERFLOW_DROP_HEAD, OVERFLOW_REJECT_DLX);
 
 ## Messages that go somewhere together (adding to a list inside a dict would copy it each time).
@@ -30,7 +31,9 @@ pub class QueuedMessage {
     pub var redelivered: bool;
     pub var holder: Consumer?;
     pub var next: QueuedMessage?;
-    pub func constructor(seq: int, message: Message, lane: int, expiry: int) {
+    ## Where the log has it; none for a message that need not survive a restart.
+    pub var place: Place?;
+    pub func constructor(seq: int, message: Message, lane: int, expiry: int, place: Place?) {
         self.seq = seq;
         self.message = message;
         self.lane = lane;
@@ -38,6 +41,7 @@ pub class QueuedMessage {
         self.redelivered = false;
         self.holder = None;
         self.next = None;
+        self.place = place;
     }
 }
 
@@ -53,9 +57,12 @@ pub interface QueueClient {
 ## What a queue needs from the virtual host it is in.
 pub interface QueueHost {
     func nowMs(): int;
-    ## A number no other queue has had.
-    func newQueueId(): int;
+    ## Milliseconds since 1970.
+    func wallMs(): int;
     func hasExchange(name: string): bool;
+    ## The log need not keep the message for this queue: the queue is done with it, or the queue itself goes.
+    func settlePlace(place: Place): void;
+    func forgetPlace(place: Place): void;
     func deadLetter(q: ClassicQueue, m: Message, reason: string): void;
 }
 
@@ -170,10 +177,6 @@ class Lane {
         all.head = None;
         all.tail = None;
     }
-    # One by one: a long chain released at once would recurse as deep as it is long.
-    pub safe modifier func drain(): void {
-        while (self.count > 0) { let gone = self.pop(); }
-    }
 }
 
 pub class ClassicQueue {
@@ -184,7 +187,7 @@ pub class ClassicQueue {
     ## The connection an exclusive queue belongs to, 0 for none.
     pub let owner: int;
     pub let args: list[TableEntry];
-    pub let settings: QueueSettings;
+    pub var settings: QueueSettings;
     pub let id: int;
     let host: QueueHost;
     pub var closed: bool;
@@ -206,17 +209,18 @@ pub class ClassicQueue {
     # Whether any message here may expire.
     var expiring: bool;
 
-    pub func constructor(host: QueueHost, vhost: string, name: string, durable: bool, autoDelete: bool, owner: int,
+    pub func constructor(host: QueueHost, id: int, vhost: string, name: string, durable: bool, autoDelete: bool, owner: int,
             args: list[TableEntry]) {
         self.host = host;
-        self.id = host.newQueueId();
+        self.id = id;
         self.vhost = vhost;
         self.name = name;
         self.durable = durable;
         self.autoDelete = autoDelete;
         self.owner = owner;
         self.args = args;
-        let settings = QueueSettings(args);
+        let noPolicy: list[TableEntry] = [];
+        let settings = QueueSettings(args, noPolicy);
         self.settings = settings;
         self.closed = false;
         self.sources = {};
@@ -281,8 +285,59 @@ pub class ClassicQueue {
         return self.host.nowMs() + ttl;
     }
 
-    ## Takes a message; false when the queue is full and refuses it.
-    pub safe modifier func publish(m: Message): bool {
+    ## What policies say of the queue has changed.
+    pub safe modifier func applyPolicy(policy: list[TableEntry]): void {
+        let settings = QueueSettings(self.args, policy);
+        self.settings = settings;
+        self.touch();
+        # (what is here already keeps its time to live, as upstream's messages do)
+        self._dropHead();
+        self.dropExpired();
+    }
+
+    # The queue is done with a message.
+    safe modifier func _release(what: QueuedMessage): void {
+        let q = what;
+        match q.place {
+            Some(p) => {
+                q.place = None;
+                let h = self.host;
+                if (self.closed) { h.forgetPlace(p); } else { h.settlePlace(p); }
+            }
+            None => {}
+        }
+    }
+
+    ## The messages the log had for this queue; the highest place it ever gave out was `last`.
+    pub safe modifier func restore(places: list[Place], last: int): void {
+        let now = self.host.nowMs();
+        let wall = self.host.wallMs();
+        for (p in places) {
+            match p.of {
+                Some(s) => {
+                    let m: Message = s.message!;
+                    var expiry = -1;
+                    if (p.expiry >= 0) {
+                        expiry = now + p.expiry - wall;
+                        if (expiry < 0) { expiry = 0; }
+                        self.expiring = true;
+                    }
+                    let q = QueuedMessage(p.seq, m, self._laneOf(m), expiry, Some(p));
+                    # nobody knows whether a client had it
+                    q.redelivered = true;
+                    self._enqueue(q);
+                }
+                None => {}
+            }
+        }
+        self.nextSeq = last + 1;
+        self._dropHead();
+    }
+
+    pub safe modifier func publish(m: Message): bool { return self.take(m, None); }
+
+    ## Takes a message; false when the queue is full and refuses it. A durable queue adds its place to `stored`.
+    pub safe modifier func take(m: Message, stored: Stored?): bool {
         if (self.closed) { return true; }
         let s = self.settings;
         if (s.overflow != OVERFLOW_DROP_HEAD) {
@@ -295,7 +350,19 @@ pub class ClassicQueue {
         }
         let seq = self.nextSeq;
         self.nextSeq = seq + 1;
-        let q = QueuedMessage(seq, m, self._laneOf(m), self._expiryOf(m));
+        let expiry = self._expiryOf(m);
+        var place: Place? = None;
+        if (self.durable) {
+            match stored {
+                Some(s) => {
+                    var wall = -1;
+                    if (expiry >= 0) { wall = expiry - self.host.nowMs() + self.host.wallMs(); }
+                    place = Some(s.add(self.id, seq, wall));
+                }
+                None => {}
+            }
+        }
+        let q = QueuedMessage(seq, m, self._laneOf(m), expiry, place);
         if (self.ready == 0 and self._deliverOne(q)) { return true; }
         if (q.expiry >= 0) { self.expiring = true; }
         self._enqueue(q);
@@ -345,7 +412,10 @@ pub class ClassicQueue {
         while (self.ready > 0 and ((s.maxLength >= 0 and self.ready > s.maxLength)
                 or (s.maxBytes >= 0 and self.readyBytes > s.maxBytes))) {
             match self._pop() {
-                Some(q) => { self._deadLetter(q.message, "maxlen"); }
+                Some(q) => {
+                    self._deadLetter(q.message, "maxlen");
+                    self._release(q);
+                }
                 None => {}
             }
         }
@@ -372,6 +442,7 @@ pub class ClassicQueue {
                         self.ready = self.ready - 1;
                         self.readyBytes = self.readyBytes - q.message.size();
                         self._deadLetter(q.message, "expired");
+                        self._release(q);
                         on = true;
                     }
                     None => {}
@@ -455,6 +526,8 @@ pub class ClassicQueue {
             q.holder = Some(c);
             self.unacked = self.unacked + 1;
             if (c.prefetch > 0) { c.credit = c.credit - 1; }
+        } else {
+            self._release(q);
         }
         self._wait(c);
         let client = c.client;
@@ -494,7 +567,7 @@ pub class ClassicQueue {
         self.dropExpired();
         match self._pop() {
             Some(q) => {
-                if (ackRequired) { self.unacked = self.unacked + 1; }
+                if (ackRequired) { self.unacked = self.unacked + 1; } else { self._release(q); }
                 return Some(q);
             }
             None => { return None; }
@@ -518,16 +591,24 @@ pub class ClassicQueue {
     }
 
     ## What a client had comes back, each message once. After `ack`, `discard` and `requeue` the caller calls `run`.
-    pub safe modifier func ack(m: QueuedMessage): void { if (not self.closed) { self._settled(m); } }
+    pub safe modifier func ack(m: QueuedMessage): void {
+        if (not self.closed) { self._settled(m); }
+        self._release(m);
+    }
 
     pub safe modifier func discard(m: QueuedMessage): void {
-        if (self.closed) { return; }
-        self._settled(m);
-        self._deadLetter(m.message, "rejected");
+        if (not self.closed) {
+            self._settled(m);
+            self._deadLetter(m.message, "rejected");
+        }
+        self._release(m);
     }
 
     pub safe modifier func requeue(back: list[QueuedMessage]): void {
-        if (self.closed) { return; }
+        if (self.closed) {
+            for (m in back) { self._release(m); }
+            return;
+        }
         var perLane: dict[int, Batch] = {};
         for (m in sortedBySeq(back)) {
             let q = m;
@@ -548,9 +629,17 @@ pub class ClassicQueue {
         self._dropHead();
     }
 
+    # (one by one: a long chain released at once would recurse as deep as it is long)
     pub safe modifier func purge(): int {
         let n = self.ready;
-        for (lane in self.lanes) { lane.drain(); }
+        for (lane in self.lanes) {
+            while (lane.length() > 0) {
+                match lane.pop() {
+                    Some(q) => { self._release(q); }
+                    None => {}
+                }
+            }
+        }
         self.ready = 0;
         self.readyBytes = 0;
         return n;

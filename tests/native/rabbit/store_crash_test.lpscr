@@ -1,0 +1,142 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# The log, with a disk that can lose what was not synced.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit.mc import (Message, Properties, newMessage, decodeProperties);
+from rabbit.rabbit_store import (Place, Store, Stored);
+
+func viewOf(s: string): BufferView {
+    let b = Buffer.allocate(s.byteLength() + 1);
+    b.appendText(s);
+    return b.filled();
+}
+func message(body: string): Message {
+    let props = BufferView.of(bytesFromInts([0, 0]));
+    return newMessage("x", "k", props, viewOf(body), decodeProperties(props));
+}
+
+class Disk {
+    pub var files: dict[int, Buffer];
+    pub func constructor() { self.files = {}; }
+    pub modifier func append(n: int, v: BufferView): void {
+        let b = Buffer.allocate(v.length() + self.length(n) + 1);
+        match self.files.get(n) {
+            Some(old) => { b.append(old.filled()); }
+            None => {}
+        }
+        b.append(v);
+        self.files[n] = b;
+    }
+    pub func length(n: int): int {
+        match self.files.get(n) {
+            Some(b) => { return b.length(); }
+            None => { return 0; }
+        }
+    }
+    pub modifier func delete(n: int): void { let gone = self.files.remove(n); }
+}
+
+safe func sync(s0: Store, d0: Disk): void {
+    let s = s0;
+    let d = d0;
+    let p = s.take(Buffer.allocate(64));
+    d.append(p.segment, p.data.filled());
+    for (n in s.wrote(p)) { d.delete(n); }
+}
+safe func open(d: Disk, segment: int, floor: int): Store {
+    let s = Store(segment, floor);
+    var numbers = d.files.keys();
+    for (n in numbers) {
+        let b = d.files[n];
+        let good = s.replay(n, b.filled());
+    }
+    s.start();
+    return s;
+}
+safe func told(s0: Store, queue: int): string {
+    let s = s0;
+    var out = "";
+    for (p in s.messagesOf(queue)) {
+        let of: Stored = p.of!;
+        let m: Message = of.message!;
+        out = out + p.seq.to_string() + m.body.toText() + " ";
+    }
+    return out;
+}
+func valueOf(s: Store, key: string): string {
+    match s.value(key) {
+        Some(v) => { return v.toText(); }
+        None => { return "-"; }
+    }
+}
+
+# Cut the file at every byte: what comes back is always a beginning of what was done.
+safe func test_cut_anywhere(): void {
+    let d = Disk();
+    let s = open(d, 1000000, 1000000);
+    var states = ["-"];
+    var ends = [0];
+    var places: list[Place] = [];
+    for (var i = 1; i <= 6; i = i + 1) {
+        let m = Stored(message("m" + i.to_string()));
+        places.push(m.add(1, i, -1));
+        s.add(m);
+        ends.push(s.lsn);
+        s.put("n", viewOf(i.to_string()));
+        ends.push(s.lsn);
+    }
+    sync(s, d);
+    let whole = d.files[1].filled();
+    for (var cut = 0; cut <= whole.length(); cut = cut + 1) {
+        let t = Store(1000000, 1000000);
+        let good = t.replay(1, whole.slice(0, cut));
+        t.start();
+        var records = 0;
+        for (e in ends) { if (e <= cut and e > 0) { records = records + 1; } }
+        expectEq(good, ends[records], "whole records at " + cut.to_string());
+        expectEq(t.messagesOf(1).length(), (records + 1) / 2, "messages at " + cut.to_string());
+        var n = "-";
+        if (records >= 2) { n = (records / 2).to_string(); }
+        expectEq(valueOf(t, "n"), n, "value at " + cut.to_string());
+    }
+}
+
+# Small segments, and a crash after every sync: nothing that was synced is ever lost and nothing settled comes back.
+safe func test_room_is_won_back(): void {
+    let d = Disk();
+    var s = open(d, 600, 1500);
+    s.put("old", viewOf("stays"));
+    let keep = Stored(message("keep"));
+    let kept = keep.add(9, 5, -1);
+    s.add(keep);
+    var most = 0;
+    var before: Place? = None;
+    for (var i = 1; i <= 2000; i = i + 1) {
+        let m = Stored(message("m" + i.to_string()));
+        let p = m.add(1, i, -1);
+        s.add(m);
+        match before {
+            Some(b) => { s.settle(b); }
+            None => {}
+        }
+        before = Some(p);
+        s.put("count", viewOf(i.to_string()));
+        sync(s, d);
+        var bytes = 0;
+        for (n in d.files.keys()) { bytes = bytes + d.length(n); }
+        if (bytes > most) { most = bytes; }
+        let t = open(d, 600, 1500);
+        expectEq(told(t, 1), i.to_string() + "m" + i.to_string() + " ", "the one message there is");
+        expectEq(told(t, 9), "5keep ", "the old message");
+        expectEq(valueOf(t, "old"), "stays", "the old value");
+        expectEq(valueOf(t, "count"), i.to_string(), "the count");
+        expectEq(bytes, t.totalBytes(), "all of the log is good");
+    }
+    expect(s.segmentCount() < 9, "old segments go");
+    expect(most < 3500, "the log stays small: " + most.to_string());
+}

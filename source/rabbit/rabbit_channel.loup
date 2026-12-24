@@ -234,6 +234,8 @@ pub class Channel implements QueueClient, ReplyClient {
     var publishSeq: int;
     var confirmed: list[int];
     var rejected: list[int];
+    # How far the log must be safe before `confirmed` may be sent.
+    var confirmAt: int;
     var inTx: bool;
     var txPublishes: list[TxPublish];
     var txAcks: list[TxAcks];
@@ -260,6 +262,7 @@ pub class Channel implements QueueClient, ReplyClient {
         self.publishSeq = 1;
         self.confirmed = [];
         self.rejected = [];
+        self.confirmAt = 0;
         self.inTx = false;
         self.txPublishes = [];
         self.txAcks = [];
@@ -317,6 +320,16 @@ pub class Channel implements QueueClient, ReplyClient {
     }
     safe func _reply(nowait: bool, m: MethodRecord): void { if (not nowait) { self._send(m); } }
 
+    # An answer that says a definition is changed (or was found as someone else has just changed it).
+    safe func _replyLasting(nowait: bool, m: MethodRecord): void {
+        if (nowait) { return; }
+        let v = self.vhost;
+        let s = v.store;
+        let o = self.out;
+        o.hold(s.definedAt);
+        self._send(m);
+    }
+
     ## Sends the confirms that gathered.
     pub safe modifier func flushConfirms(): void {
         if (self.confirmed.length() == 0 and self.rejected.length() == 0) { return; }
@@ -325,6 +338,9 @@ pub class Channel implements QueueClient, ReplyClient {
         self.confirmed = [];
         self.rejected = [];
         if (self.state != CHANNEL_RUNNING) { return; }
+        let o = self.out;
+        o.hold(self.confirmAt);
+        self.confirmAt = 0;
         # both come in ascending order
         if (yes.length() == 1) {
             self._send(BasicAck(yes[0], false));
@@ -415,30 +431,30 @@ pub class Channel implements QueueClient, ReplyClient {
             AmqpMethod.BasicRecoverAsync(x) => { self._recover(x.requeue); }
             AmqpMethod.ExchangeDeclare(x) => {
                 self._declareExchange(x);
-                self._reply(x.nowait, ExchangeDeclareOk());
+                self._replyLasting(x.nowait, ExchangeDeclareOk());
             }
             AmqpMethod.ExchangeDelete(x) => {
                 self._deleteExchange(x);
-                self._reply(x.nowait, ExchangeDeleteOk());
+                self._replyLasting(x.nowait, ExchangeDeleteOk());
             }
             AmqpMethod.ExchangeBind(x) => {
                 self._binding(true, x.source, false, x.destination, x.routingKey, x.arguments);
-                self._reply(x.nowait, ExchangeBindOk());
+                self._replyLasting(x.nowait, ExchangeBindOk());
             }
             AmqpMethod.ExchangeUnbind(x) => {
                 self._binding(false, x.source, false, x.destination, x.routingKey, x.arguments);
-                self._reply(x.nowait, ExchangeUnbindOk());
+                self._replyLasting(x.nowait, ExchangeUnbindOk());
             }
             AmqpMethod.QueueDeclare(x) => { self._declareQueue(x); }
             AmqpMethod.QueueBind(x) => {
                 self._binding(true, x.exchange, true, self._queueName(x.queue), self._keyFor(x.queue, x.routingKey),
                     x.arguments);
-                self._reply(x.nowait, QueueBindOk());
+                self._replyLasting(x.nowait, QueueBindOk());
             }
             AmqpMethod.QueueUnbind(x) => {
                 self._binding(false, x.exchange, true, self._queueName(x.queue), self._keyFor(x.queue, x.routingKey),
                     x.arguments);
-                self._send(QueueUnbindOk());
+                self._replyLasting(false, QueueUnbindOk());
             }
             AmqpMethod.QueuePurge(x) => {
                 let name = self._queueName(x.queue);
@@ -539,6 +555,7 @@ pub class Channel implements QueueClient, ReplyClient {
         }
         let taken = self._deliverTo(m, to, x.mandatory);
         if (self.confirming) {
+            if (v.deliveredAt > self.confirmAt) { self.confirmAt = v.deliveredAt; }
             if (taken) { self.confirmed.push(self.publishSeq); } else { self.rejected.push(self.publishSeq); }
             self.publishSeq = self.publishSeq + 1;
         }
@@ -551,6 +568,8 @@ pub class Channel implements QueueClient, ReplyClient {
                 let r = BasicReturn(amqpErrorCode("no_route"), amqpErrorText("no_route"), m.exchange, m.routingKey());
                 o.content(self.number, r, m);
             }
+            let v = self.vhost;
+            v.deliveredNowhere();
             return true;
         }
         let v = self.vhost;
@@ -567,6 +586,9 @@ pub class Channel implements QueueClient, ReplyClient {
         for (p in publishes) { if (not self._deliverTo(p.message, p.route, p.mandatory)) { all = false; } }
         for (t in acks) { self._perform(t.op, t.acks); }
         if (not all) { throw refused("partial tx completion"); }
+        let o = self.out;
+        let log = self.vhost.store;
+        o.hold(log.lsn);
         self._send(TxCommitOk());
     }
 
@@ -633,7 +655,6 @@ pub class Channel implements QueueClient, ReplyClient {
 
     safe modifier func _performOn(queue: ClassicQueue, op: int, items: list[QueuedMessage]): void {
         let q = queue;
-        if (q.closed) { return; }
         if (op == OP_REQUEUE) {
             q.requeue(items);
         } else {
@@ -744,7 +765,7 @@ pub class Channel implements QueueClient, ReplyClient {
 
     safe modifier func _queueStands(name: string, nowait: bool, messages: int, consumers: int): void {
         self.lastQueue = name;
-        self._reply(nowait, QueueDeclareOk(name, messages, consumers));
+        self._replyLasting(nowait, QueueDeclareOk(name, messages, consumers));
     }
 
     safe modifier func _declareQueue(x: QueueDeclare): void {
@@ -843,7 +864,7 @@ pub class Channel implements QueueClient, ReplyClient {
             }
             None => {}
         }
-        self._reply(x.nowait, QueueDeleteOk(n));
+        self._replyLasting(x.nowait, QueueDeleteOk(n));
     }
 
     # ---- exchanges and bindings
