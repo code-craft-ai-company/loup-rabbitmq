@@ -1,0 +1,386 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management_agent/src/rabbit_mgmt_data.erl
+
+# What this node knows for the management of any node of the cluster: answers to `local_mgmt` questions.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (atomOf, ListOf, MapOf, boolOf, fieldNamed, isOn, numberAt, textAt, textList, textOf);
+from system.text import (parseInt);
+from rabbit.amqqueue import (AmqQueue);
+from rabbit.desk import (NodeFacts, Statistics);
+from rabbit.info import (localChannels, localConnections, localConsumers, localQueue);
+from rabbit.rabbit import (Broker);
+from rabbit_common.rabbit_misc import (SERVER_VERSION);
+from rabbitmq_management_agent.exometer_slide import (Span, noSpan);
+from rabbitmq_management_agent.rabbit_mgmt_metrics_collector import (Collector, Spans);
+
+# (there is no Erlang here)
+pub const ERLANG_VERSION: string = "none";
+
+func spanFrom(text: string): Span {
+    let parts = text.split(",");
+    if (parts.length() != 3) { return noSpan(); }
+    var ns: list[int] = [];
+    for (p in parts) {
+        match parseInt(p) {
+            Ok(n) => { ns.push(n); }
+            Err(e) => { return noSpan(); }
+        }
+    }
+    if (ns[2] <= 0) { return noSpan(); }
+    return Span(ns[0], ns[1], ns[2]);
+}
+func spansOf(r: FieldValue): Spans {
+    var out = [noSpan(), noSpan(), noSpan(), noSpan()];
+    match fieldNamed(r, "spans") {
+        Some(l) => { for ((i, e) in l.items.enumerate()) { if (i < 4) { out[i] = spanFrom(e.value.text); } } }
+        None => {}
+    }
+    return Spans(out[0], out[1], out[2], out[3]);
+}
+
+pub class MgmtData implements Statistics {
+    let broker: Broker;
+    let facts: NodeFacts;
+    let collector: Collector;
+    let prefix: string;
+    pub func constructor(broker: Broker, facts: NodeFacts, collector: Collector) {
+        self.broker = broker;
+        self.facts = facts;
+        self.collector = collector;
+        self.prefix = broker.settings.management.pathPrefix;
+    }
+
+    pub safe func answer(r: FieldValue): FieldValue {
+        let kind = textAt(r, "kind");
+        let s = spansOf(r);
+        if (kind == "reset") {
+            let only = textAt(r, "node");
+            let c = self.collector;
+            if (only == "" or only == self.broker.nodeName) { c.reset(); }
+            return atomOf("ok");
+        }
+        if (kind == "overview") { return self._overview(r, s); }
+        if (kind == "vhosts") { return self.collector.vhostRows(s); }
+        if (kind == "nodes") { return self._node(r, s); }
+        if (kind == "queues") { return self._queues(r, s); }
+        if (kind == "exchanges") {
+            return self.collector.exchangeRows(textAt(r, "vhost"), textAt(r, "name"), isOn(r, "whole"), s);
+        }
+        if (kind == "connections") { return self._connections(r, s); }
+        if (kind == "channels") { return self._channels(r, s); }
+        if (kind == "consumers") { return self._consumers(r); }
+        if (kind == "pids") { return self._pids(r); }
+        return ListOf().value();
+    }
+
+    safe func _overview(r: FieldValue, s: Spans): FieldValue {
+        let b = self.broker;
+        let m = MapOf();
+        m.add("vhosts", self.collector.vhostRows(s));
+        m.text("churn", self.collector.churnText(s.lengths));
+        let user = textAt(r, "user");
+        var connections = 0;
+        var channels = 0;
+        for (c in b.allConnections()) {
+            if (user == "" or c.isOf(user, "")) {
+                connections = connections + 1;
+                channels = channels + c.channelCount();
+            }
+        }
+        m.number("connections", connections);
+        m.number("channels", channels);
+        var consumers = 0;
+        if (user == "") {
+            for (v in b.realm.allVhosts()) {
+                for (q in v.allQueues()) { consumers = consumers + self._consumerCount(q); }
+            }
+        }
+        m.number("consumers", consumers);
+        m.add("contexts", self.contexts());
+        m.add("listeners", self.facts.listeners());
+        return m.value();
+    }
+    func _consumerCount(q: AmqQueue): int {
+        match q.classic {
+            Some(c) => { return c.consumerCount(); }
+            None => {
+                match self.broker.member(q.id) {
+                    Some(m) => { if (m.leading_) { return m.fifo.consumerCount(); } }
+                    None => {}
+                }
+            }
+        }
+        return 0;
+    }
+    safe func contexts(): FieldValue {
+        let l = ListOf();
+        let all = self.facts.listeners();
+        for (e in all.items) {
+            if (textAt(e.value, "protocol") == "http") {
+                let c = MapOf();
+                let none = ListOf();
+                c.add("ssl_opts", none.value());
+                c.atom("node", self.broker.nodeName);
+                c.text("description", "RabbitMQ Management");
+                var path = self.prefix;
+                if (path == "") { path = "/"; }
+                c.text("path", path);
+                c.text("cowboy_opts", "[{sendfile,false}]");
+                c.text("port", numberAt(e.value, "port", 0).to_string());
+                l.add(c.value());
+            }
+        }
+        return l.value();
+    }
+
+    safe func _node(r: FieldValue, s: Spans): FieldValue {
+        let b = self.broker;
+        let f = self.facts.facts();
+        let m = MapOf();
+        m.add("stats", self.collector.nodeRow(s.nodes));
+        let x = MapOf();
+        let nothing = ListOf();
+        x.add("partitions", nothing.value());
+        x.text("os_pid", numberAt(f, "pid", 0).to_string());
+        x.number("fd_total", self.facts.fileLimit());
+        x.number("sockets_total", 0);
+        x.number("mem_limit", b.monitor.memoryWatermark());
+        x.flag("mem_alarm", self._alarm("memory"));
+        x.atom("mem_calculation_strategy", "rss");
+        x.number("disk_free_limit", b.monitor.diskWatermark());
+        x.flag("disk_free_alarm", self._alarm("disk"));
+        x.number("proc_total", 1048576);
+        x.atom("rates_mode", b.settings.management.ratesMode);
+        x.number("uptime", numberAt(f, "uptime", 0) * 1000);
+        x.number("run_queue", 0);
+        x.number("processors", numberAt(f, "cpu_cores", 1));
+        x.add("exchange_types", exchangeTypes());
+        x.add("auth_mechanisms", mechanisms(b.settings.mechanisms));
+        x.add("applications", applications(b.settings.management.plugins));
+        x.add("contexts", self.contexts());
+        x.add("log_files", textList(["<stdout>"]));
+        x.text("db_dir", textAt(f, "data_directory"));
+        match fieldNamed(f, "config_files") {
+            Some(c) => { x.add("config_files", c); }
+            None => {}
+        }
+        x.number("net_ticktime", 60);
+        x.add("enabled_plugins", textList(b.settings.management.plugins));
+        let ra = MapOf();
+        ra.number("ra_log_wal", 0);
+        ra.number("ra_log_segment_writer", 0);
+        x.add("ra_open_file_metrics", ra.value());
+        x.text("rabbitmq_version", SERVER_VERSION);
+        x.text("erlang_version", ERLANG_VERSION);
+        x.text("erlang_full_version", ERLANG_VERSION);
+        x.text("crypto_lib_version", "none");
+        m.add("facts", x.value());
+        if (isOn(r, "memory")) {
+            let used = self.facts.memory();
+            let q = b.queueMemory();
+            let y = MapOf();
+            y.number("connection_readers", 0);
+            y.number("connection_writers", 0);
+            y.number("connection_channels", 0);
+            y.number("connection_other", 0);
+            y.number("queue_procs", q[0]);
+            y.number("quorum_queue_procs", q[1]);
+            for (n in ["quorum_queue_dlx_procs", "stream_queue_procs", "stream_queue_replica_reader_procs",
+                    "stream_queue_coordinator_procs", "plugins", "metadata_store", "other_proc", "metrics", "mgmt_db", "mnesia",
+                    "quorum_ets", "metadata_store_ets", "other_ets", "binary", "msg_index", "code", "atom"]) { y.number(n, 0); }
+            y.number("other_system", used - q[0] - q[1]);
+            y.number("allocated_unused", 0);
+            y.number("reserved_unallocated", 0);
+            y.text("strategy", "rss");
+            let total = MapOf();
+            total.number("erlang", used);
+            total.number("rss", used);
+            total.number("allocated", used);
+            y.add("total", total.value());
+            m.add("memory", y.value());
+        }
+        return m.value();
+    }
+    func _alarm(name: string): bool {
+        let rows = self.broker.alarmRows(self.broker.nodeName);
+        for (e in rows.items) { if (textAt(e.value, "resource") == name) { return true; } }
+        return false;
+    }
+
+    # Which queues: those with these numbers, or all of the virtual host, or all.
+    safe func _queues(r: FieldValue, s: Spans): FieldValue {
+        let b = self.broker;
+        let vhost = textAt(r, "vhost");
+        var some: dict[int, bool] = {};
+        var isSome = false;
+        match fieldNamed(r, "ids") {
+            Some(l) => {
+                isSome = true;
+                for (e in l.items) { some[e.value.num] = true; }
+            }
+            None => {}
+        }
+        let live = ListOf();
+        var ids: list[int] = [];
+        for (v in b.realm.allVhosts()) {
+            if (vhost == "" or v.name == vhost) {
+                for (q in v.allQueues()) {
+                    if (not isSome or some.contains(q.id)) {
+                        ids.push(q.id);
+                        match localQueue(b, q) {
+                            Some(x) => { live.add(x); }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        let m = MapOf();
+        m.add("live", live.value());
+        if (isOn(r, "stats")) { m.add("stats", self.collector.queueRows(ids, s, isOn(r, "whole"))); }
+        return m.value();
+    }
+
+    safe func _connections(r: FieldValue, s: Spans): FieldValue {
+        let out = ListOf();
+        let p = self.collector.pickBasic(s.data);
+        let name = textAt(r, "name");
+        for (c in self.broker.allConnections()) {
+            let info = c.info();
+            if (name == "" or textAt(info, "name") == name) {
+                let m = MapOf();
+                for (e in info.items) { m.add(e.key, e.value); }
+                m.atom("node", self.broker.nodeName);
+                m.text("stats", self.collector.connectionText(c.id, p));
+                out.add(m.value());
+            }
+        }
+        return out.value();
+    }
+    # By the connections' pids: what channels say of their connection.
+    safe func _peers(): dict[string, FieldValue] {
+        var out: dict[string, FieldValue] = {};
+        let all = localConnections(self.broker);
+        for (e in all.items) {
+            let m = MapOf();
+            for (k in ["name", "peer_port", "peer_host"]) {
+                match fieldNamed(e.value, k) {
+                    Some(x) => { m.add(k, x); }
+                    None => {}
+                }
+            }
+            out[textAt(e.value, "pid")] = m.value();
+        }
+        return out;
+    }
+    safe func _channels(r: FieldValue, s: Spans): FieldValue {
+        let out = ListOf();
+        let whole = isOn(r, "whole");
+        let rates = self.collector.pickBasic(s.rates);
+        let details = self.collector.pickDetailed(s.rates);
+        let name = textAt(r, "name");
+        let peers = self._peers();
+        let rows = localChannels(self.broker);
+        for (e in rows.items) {
+            if (name == "" or textAt(e.value, "name") == name) {
+                let m = MapOf();
+                for (f in e.value.items) { m.add(f.key, f.value); }
+                m.atom("node", self.broker.nodeName);
+                match peers.get(textAt(e.value, "connection")) {
+                    Some(p) => { m.add("connection_details", p); }
+                    None => {}
+                }
+                self.collector.addChannel(m, textAt(e.value, "pid"), rates, details, whole);
+                out.add(m.value());
+            }
+        }
+        return out.value();
+    }
+    safe func _consumers(r: FieldValue): FieldValue {
+        let rows = localConsumers(self.broker, textAt(r, "vhost"));
+        let queue = textAt(r, "queue");
+        let channel = textAt(r, "channel");
+        if (queue == "" and channel == "") { return rows; }
+        let out = ListOf();
+        for (e in rows.items) {
+            if ((queue == "" or textAt(e.value, "queue_name") == queue) and (channel == "" or textAt(e.value, "channel_pid") == channel)) {
+                out.add(e.value);
+            }
+        }
+        return out.value();
+    }
+    # What others say of channels and connections: by pid.
+    safe func _pids(r: FieldValue): FieldValue {
+        let out = MapOf();
+        var wanted: dict[string, bool] = {};
+        match fieldNamed(r, "pids") {
+            Some(l) => { for (e in l.items) { wanted[e.value.text] = true; } }
+            None => {}
+        }
+        let peers = self._peers();
+        for (p in peers.keys()) { if (wanted.contains(p)) { out.add(p, peers[p]); } }
+        let rows = localChannels(self.broker);
+        for (e in rows.items) {
+            let pid = textAt(e.value, "pid");
+            if (wanted.contains(pid)) {
+                let m = MapOf();
+                for (k in ["name", "pid", "number", "user"]) {
+                    match fieldNamed(e.value, k) {
+                        Some(x) => { m.add(k, x); }
+                        None => {}
+                    }
+                }
+                match peers.get(textAt(e.value, "connection")) {
+                    Some(p) => {
+                        for (f in p.items) { if (f.key == "name") { m.add("connection_name", f.value); } else { m.add(f.key, f.value); } }
+                    }
+                    None => {}
+                }
+                out.add(pid, m.value());
+            }
+        }
+        return out.value();
+    }
+}
+
+const EXCHANGE_TYPES: list[list[string]] = [["direct", "AMQP direct exchange, as per the AMQP specification"],
+    ["fanout", "AMQP fanout exchange, as per the AMQP specification"],
+    ["headers", "AMQP headers exchange, as per the AMQP specification"],
+    ["topic", "AMQP topic exchange, as per the AMQP specification"]];
+
+safe func named(name: string, about: string, last: string, x: FieldValue): FieldValue {
+    let m = MapOf();
+    m.text("name", name);
+    m.text("description", about);
+    m.add(last, x);
+    return m.value();
+}
+pub safe func exchangeTypes(): FieldValue {
+    let l = ListOf();
+    for (t in EXCHANGE_TYPES) { l.add(named(t[0], t[1], "enabled", boolOf(true))); }
+    return l.value();
+}
+safe func mechanisms(used: list[string]): FieldValue {
+    let l = ListOf();
+    l.add(named("ANONYMOUS", "SASL ANONYMOUS authentication mechanism", "enabled", boolOf(used.contains("ANONYMOUS"))));
+    l.add(named("AMQPLAIN", "QPid AMQPLAIN mechanism", "enabled", boolOf(used.contains("AMQPLAIN"))));
+    l.add(named("PLAIN", "SASL PLAIN authentication mechanism", "enabled", boolOf(used.contains("PLAIN"))));
+    return l.value();
+}
+const ABOUT: list[list[string]] = [["rabbitmq_management", "RabbitMQ Management Console"],
+    ["rabbitmq_management_agent", "RabbitMQ Management Agent"], ["rabbitmq_web_dispatch", "RabbitMQ Web Dispatcher"]];
+safe func applications(plugins: list[string]): FieldValue {
+    let l = ListOf();
+    l.add(named("rabbit", "RabbitMQ", "version", textOf(SERVER_VERSION)));
+    l.add(named("rabbit_common", "Modules shared by rabbitmq-server and rabbitmq-erlang-client", "version", textOf(SERVER_VERSION)));
+    for (p in plugins) {
+        var about = p;
+        for (a in ABOUT) { if (a[0] == p) { about = a[1]; } }
+        l.add(named(p, about, "version", textOf(SERVER_VERSION)));
+    }
+    return l.value();
+}

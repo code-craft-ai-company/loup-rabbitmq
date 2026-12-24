@@ -1,0 +1,729 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_util.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_cors.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_csp.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_hsts.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_headers.erl
+# Ports: deps/rabbitmq_web_dispatch/src/rabbit_web_dispatch_access_control.erl
+
+# One request to the HTTP API, on its way to its answer: who asks, what the path names, what is in the body; and the
+# answer, with the columns, order and page that were asked for.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY, TAG_BINARY, TAG_BOOL, TAG_DOUBLE, TAG_LONGSTR, TAG_TABLE,
+    TAG_VOID, TableEntry);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.rabbit_misc import (AdminError, base64Decode, textLess);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, isMap, isText, textAt, textOf);
+from system.regex import (Regex);
+from system.text import (parseInt);
+from rabbit.desk import (Asker, Desk, NodeFacts);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_access_control import (User);
+from rabbit.rabbit_direct import (Directs);
+from rabbit.rabbit_vhost import (VHost);
+from rabbitmq_management.management_settings import (ManagementSettings);
+from rabbitmq_management_agent.rabbit_mgmt_format import (cleaned);
+from rabbitmq_management.rabbit_mgmt_stats import (floatFrom);
+from rabbitmq_management_agent.exometer_slide import (Span, noSpan);
+from rabbitmq_management_agent.rabbit_mgmt_metrics_collector import (Spans);
+from rabbitmq_web_dispatch.http import (HttpField, HttpReply, HttpRequest, fieldIn);
+from rabbitmq_web_dispatch.http_connection import (HttpAnswer);
+
+pub const JSON: string = "application/json";
+pub const NO_CACHE: string = "no-cache, no-store, max-age=0, must-revalidate";
+const MOST_SAMPLES: int = 500;
+const DEFAULT_PAGE_SIZE: int = 100;
+const MOST_PAGE_SIZE: int = 500;
+const LONGEST_FILTER: int = 1024;
+
+## An answer that ends the request at once: what is wrong with it, or anything else.
+pub class Halt : Exception {
+    pub let status: int;
+    pub let kind: string;
+    pub let reason: FieldValue;
+    pub func constructor(status: int, kind: string, reason: FieldValue) {
+        super(kind);
+        self.status = status;
+        self.kind = kind;
+        self.reason = reason;
+    }
+}
+pub func halt(status: int, kind: string, reason: string): Halt { return Halt(status, kind, textOf(reason)); }
+pub func badRequest(reason: string): Halt { return halt(400, "bad_request", reason); }
+pub func notFound(reason: string = "Not Found"): Halt { return halt(404, "not_found", reason); }
+pub func notAuthorised(reason: string): Halt { return halt(401, "not_authorised", reason); }
+## `{tag, about}`, a list in JSON.
+pub safe func badPair(tag: string, about: string): Halt {
+    let l = ListOf();
+    l.text(tag);
+    l.text(about);
+    return Halt(400, "bad_request", l.value());
+}
+pub safe func badValue(tag: string, about: FieldValue): Halt {
+    let l = ListOf();
+    l.text(tag);
+    l.add(about);
+    return Halt(400, "bad_request", l.value());
+}
+
+## What the API works on.
+pub class Backstage {
+    pub let broker: Broker;
+    pub let desk: Desk;
+    pub let facts: NodeFacts;
+    pub let settings: ManagementSettings;
+    pub let directs: Directs;
+    pub func constructor(broker: Broker, desk: Desk, facts: NodeFacts, directs: Directs) {
+        self.directs = directs;
+        self.broker = broker;
+        self.desk = desk;
+        self.facts = facts;
+        self.settings = broker.settings.management;
+    }
+}
+
+pub const ADMINISTRATORS: list[string] = ["administrator"];
+pub const POLICYMAKERS: list[string] = ["administrator", "policymaker"];
+pub const MONITORS: list[string] = ["administrator", "monitoring"];
+pub const MANAGERS: list[string] = ["administrator", "monitoring", "policymaker", "management"];
+
+pub func hasTagOf(u: User, tags: list[string]): bool {
+    for (t in tags) { if (u.tags.contains(t)) { return true; } }
+    return false;
+}
+
+# Which page of a list, and what names on it have to be like.
+# The pattern for text in small letters: `\\W` and the like stay what they are.
+func anyCase(pattern: string): string {
+    var out = "";
+    for ((i, part) in pattern.split("\\").enumerate()) {
+        if (i == 0) {
+            out = part.to_lowercase();
+        } else {
+            out = out + "\\";
+            if (part != "") { out = out + part.substring(0, 1) + part.substring(1, part.length()).to_lowercase(); }
+        }
+    }
+    return out;
+}
+
+class Page {
+    pub let number: int;
+    pub let size: int;
+    let name: string;
+    let regex: Regex?;
+    pub func constructor(number: int, size: int, name: string, regex: Regex?) {
+        self.number = number;
+        self.size = size;
+        self.name = name;
+        self.regex = regex;
+    }
+    pub func covers(row: FieldValue): bool {
+        if (self.name == "") { return true; }
+        let its = textAt(row, "name");
+        match self.regex {
+            Some(r) => { return r.isMatch(its.to_lowercase()); }
+            None => { return its.to_lowercase().indexOf(self.name) >= 0; }
+        }
+    }
+}
+
+pub class Call {
+    pub let stage: Backstage;
+    pub let request: HttpRequest;
+    let by: HttpAnswer;
+    ## The handler, and what is variable in the path.
+    pub let route: string;
+    pub let bindings: list[HttpField];
+    pub let methods: string;
+    pub var user: User?;
+    ## The body, if it was read.
+    pub var body: FieldValue?;
+    # Fields for the head of the answer.
+    var fields: list[HttpField];
+    pub func constructor(stage: Backstage, request: HttpRequest, by: HttpAnswer, route: string, bindings: list[HttpField],
+            methods: string) {
+        self.stage = stage;
+        self.request = request;
+        self.by = by;
+        self.route = route;
+        self.bindings = bindings;
+        self.methods = methods;
+        self.user = None;
+        self.body = None;
+        self.fields = [];
+    }
+
+    # ---- what was asked
+
+    pub func is_(method: string): bool { return self.request.method == method; }
+    pub func isRead(): bool { return self.request.method == "GET" or self.request.method == "HEAD"; }
+    ## "" if the path does not have it.
+    pub func id(name: string): string {
+        match fieldIn(self.bindings, name) {
+            Some(v) => {
+                if (v == "amq.default" and (name == "exchange" or name == "source" or name == "destination")) { return ""; }
+                return v;
+            }
+            None => { return ""; }
+        }
+    }
+    pub func has(name: string): bool { return fieldIn(self.bindings, name) != None; }
+    pub func param(name: string): string {
+        match self.request.param(name) {
+            Some(v) => { return v; }
+            None => { return ""; }
+        }
+    }
+    pub func on(name: string): bool { return self.param(name) == "true"; }
+    ## Of the path or the head, "" for none.
+    pub func vhostName(): string {
+        if (self.has("vhost")) { return self.id("vhost"); }
+        return self.request.header("x-vhost");
+    }
+    pub func namesVhost(): bool { return self.has("vhost") or self.request.header("x-vhost") != ""; }
+    pub func vhostOf(): VHost? {
+        if (not self.namesVhost()) { return None; }
+        return self.stage.broker.realm.vhostNamed(self.vhostName());
+    }
+    ## Which must exist.
+    pub func vhost(): VHost {
+        match self.vhostOf() {
+            Some(v) => { return v; }
+            None => { throw notFound(); }
+        }
+    }
+    ## The one that is named, which must exist, or all.
+    pub func vhosts(): list[VHost] {
+        if (not self.namesVhost()) { return self.stage.broker.realm.allVhosts(); }
+        return [self.vhost()];
+    }
+    pub func who(): User { return self.user!; }
+    pub func isMonitor(): bool { return hasTagOf(self.who(), MONITORS); }
+    pub func isAdministrator(): bool { return hasTagOf(self.who(), ADMINISTRATORS); }
+    ## A monitor sees all, others what they may enter.
+    pub func sees(vhost: string): bool { return self.isMonitor() or self.who().mayEnter(vhost); }
+    ## Lists of what is in virtual hosts have what is in these; a monitor who is no administrator does not see all of it.
+    pub func lists(vhost: string): bool { return self.isAdministrator() or self.who().mayEnter(vhost); }
+    pub func statsOff(): bool { return self.on("disable_stats") or not self.stage.broker.settings.collectsMetrics(); }
+    pub func totalsOn(): bool { return self.on("enable_queue_totals") or self.stage.settings.queueTotals; }
+
+    # A number, -1 if there is none.
+    func _wanted(name: string): int {
+        match self.request.param(name) {
+            Some(t) => {
+                match parseInt(t) {
+                    Ok(n) => { return n; }
+                    Err(e) => { return -1; }
+                }
+            }
+            None => { return -1; }
+        }
+    }
+    func _isNumber(name: string): bool {
+        match self.request.param(name) {
+            Some(t) => {
+                match parseInt(t) {
+                    Ok(n) => { return true; }
+                    Err(e) => { return false; }
+                }
+            }
+            None => { return false; }
+        }
+    }
+    func _span(of: string, up: bool): Span {
+        if (not self._isNumber(of + "_age") or not self._isNumber(of + "_incr")) { return noSpan(); }
+        let age = self._wanted(of + "_age");
+        let incr = self._wanted(of + "_incr");
+        if (age <= 0 or incr <= 0 or age / incr > MOST_SAMPLES) {
+            throw badRequest("Invalid range parameters: age " + age.to_string() + ", incr " + incr.to_string());
+        }
+        let step = incr * 1000;
+        let now = self.stage.broker.wallMs();
+        var last = now / step * step;
+        if (up and last != now) { last = last + step; }
+        return Span(last, last - age * 1000, step);
+    }
+    ## `up`: the last sample of lengths is what will be, not what was.
+    pub func spans(up: bool): Spans {
+        return Spans(self._span("lengths", up), self._span("msg_rates", false), self._span("data_rates", false),
+            self._span("node_stats", false));
+    }
+
+    ## The body, a map.
+    pub safe modifier func decoded(): FieldValue {
+        match self.body {
+            Some(b) => { return b; }
+            None => {}
+        }
+        if (self.request.isTooLarge) { throw badRequest("Exceeded HTTP request body size limit"); }
+        let b = bodyOf(self.request.body);
+        self.body = Some(b);
+        return b;
+    }
+    ## A map in JSON that did not come as the body itself.
+    pub func decodedFrom(text: string): FieldValue { return mapFrom(text); }
+    ## With these keys.
+    pub safe modifier func decodedWith(keys: list[string]): FieldValue {
+        let b = self.decoded();
+        let missing = ListOf();
+        for (k in keys) {
+            var isThere = false;
+            match fieldNamed(b, k) {
+                Some(v) => { isThere = v.tag != TAG_VOID; }
+                None => {}
+            }
+            if (not isThere) {
+                let pair = ListOf();
+                pair.text("key_missing");
+                pair.text(k);
+                missing.add(pair.value());
+            }
+        }
+        if (missing.length() > 0) { throw Halt(400, "bad_request", missing.value()); }
+        return b;
+    }
+
+    # ---- who asks
+
+    pub safe modifier func login(name: string, password: string): void {
+        let b = self.stage.broker;
+        if (self.stage.settings.basicAuthOff) {
+            b.log("warning", "HTTP access denied: basic auth disabled");
+            throw notAuthorised("HTTP access denied: basic auth disabled");
+        }
+        let access = b.accessControl();
+        let o = access.checkLogin(name, password);
+        match o.user {
+            Some(u) => {
+                self.user = Some(u);
+                if (not access.mayComeFrom(u.name, self.request.isLoopback)) { self.counted(name, false); throw self.denied("User can only log in via localhost"); }
+                if (not hasTagOf(u, MANAGERS)) { self.counted(name, false); throw self.denied("Not management user"); }
+            }
+            None => {
+                b.log("warning", "HTTP access denied: " + o.refusal);
+                self.counted(name, false);
+                throw halt(401, "not_authorized", "Not_Authorized");
+            }
+        }
+    }
+    ## Counts that somebody tried to log in.
+    pub safe func counted(name: string, isIn: bool): void {
+        let metrics = self.stage.broker.coreMetrics();
+        let a = metrics.attempts;
+        let peer = self.request.peer;
+        a.add(peer.substring(0, peer.lastIndexOf(":")), name, "http", isIn);
+    }
+    pub func denied(why: string): Halt {
+        self.stage.broker.log("warning", "HTTP access denied: user '" + self.who().name + "' - " + why);
+        return notAuthorised(why);
+    }
+
+    # ---- answers
+
+    pub modifier func setField(name: string, value: string): void { self.fields.push(HttpField(name, value)); }
+    pub modifier func noCache(): void {
+        self.setField("cache-control", NO_CACHE);
+        self.setField("pragma", "no-cache");
+        self.setField("expires", "0");
+    }
+    func _hasField(name: string): bool { return fieldIn(self.fields, name) != None; }
+    pub safe func send(what: HttpReply): void {
+        let r = what;
+        let s = self.stage.settings;
+        r.setHeader("cache-control", "public, max-age=0, must-revalidate");
+        if (self.route == "") { r.setHeader("vary", "origin"); } else { r.setHeader("vary", "accept, accept-encoding, origin"); }
+        self._cors(r);
+        if (s.csp != "") { r.setHeader("content-security-policy", s.csp); }
+        if (s.hsts != "") { r.setHeader("strict-transport-security", s.hsts); }
+        if (s.contentTypeOptions != "") { r.setHeader("x-content-type-options", s.contentTypeOptions); }
+        if (s.xssProtection != "") { r.setHeader("x-xss-protection", s.xssProtection); }
+        if (s.frameOptions != "") { r.setHeader("x-frame-options", s.frameOptions); }
+        if (s.referrerPolicy != "") { r.setHeader("referrer-policy", s.referrerPolicy); }
+        for (f in self.fields) { r.setHeader(f.name, f.value); }
+        match self.user {
+            Some(u) => { r.by(u.name); }
+            None => {}
+        }
+        let by = self.by;
+        by.reply(r);
+    }
+    safe func _cors(of: HttpReply): void {
+        let r = of;
+        let s = self.stage.settings;
+        let origin = self.request.header("origin");
+        let allowed = originAllowed(s, origin);
+        if (allowed == "") { return; }
+        if (self.is_("OPTIONS")) {
+            let wanted = self.request.header("access-control-request-headers");
+            if (wanted != "") {
+                r.setHeader("access-control-allow-headers", wanted);
+            } else if (s.corsMaxAge >= 0) {
+                r.setHeader("access-control-max-age", s.corsMaxAge.to_string());
+            }
+            r.setHeader("access-control-allow-methods", self.methods.replace(",", ", "));
+        }
+        r.setHeader("access-control-allow-origin", allowed);
+        if (allowed != "*") { r.setHeader("access-control-allow-credentials", "true"); }
+    }
+    ## Done, and nothing to say about it.
+    pub safe func done(): void { self.send(HttpReply(204, "", "")); }
+    pub safe func created(isNew: bool): void { if (isNew) { self.send(HttpReply(201, "", "")); } else { self.done(); } }
+    ## JSON as it is.
+    pub safe modifier func sendJson(status: int, text: string): void {
+        let r = HttpReply(status, JSON, text);
+        if (not self._hasField("cache-control")) { self.setField("cache-control", "no-cache"); }
+        self.send(r);
+    }
+    pub safe modifier func reply(facts: FieldValue, status: int = 200): void {
+        self.sendJson(status, jsonOf(cleaned(pickColumns(facts, self._columns()))));
+    }
+    pub safe func fail(h: Halt): void {
+        let m = MapOf();
+        m.text("error", h.kind);
+        m.add("reason", h.reason);
+        self.send(HttpReply(h.status, JSON, jsonOf(m.value())));
+    }
+
+    # ---- lists
+
+    # None for all.
+    func _columns(): list[string]? {
+        match self.request.param("columns") {
+            Some(t) => {
+                var out: list[string] = [];
+                for (c in t.split(",")) { if (c != "") { out.push(c); } }
+                return Some(out);
+            }
+            None => { return None; }
+        }
+    }
+    pub func hasColumns(): bool { return self.request.param("columns") != None; }
+    # None without paging.
+    func _page(): Page? {
+        for (n in ["page", "page_size"]) {
+            if (self.request.param(n) != None and not self._isNumber(n)) { throw badRequest("Pagination parameters are invalid"); }
+        }
+        let isRegex = self.on("use_regex");
+        let name = self.param("name");
+        if (isRegex and name.length() > LONGEST_FILTER) {
+            throw halt(400, "invalid_pagination_parameters", "name filter regex is too long");
+        }
+        if (self.request.param("page") == None) { return None; }
+        let number = self._wanted("page");
+        var size = DEFAULT_PAGE_SIZE;
+        var said = "undefined";
+        if (self.request.param("page_size") != None) {
+            size = self._wanted("page_size");
+            said = size.to_string();
+        }
+        if (number <= 0 or size <= 0 or size > MOST_PAGE_SIZE) {
+            throw halt(400, "invalid_pagination_parameters", "Invalid pagination parameters: page number " + number.to_string()
+                + ", page size " + said);
+        }
+        if (not isRegex or name == "") { return Some(Page(number, size, name.to_lowercase(), None)); }
+        match Regex.compile(anyCase(name)) {
+            Ok(r) => { return Some(Page(number, size, name, Some(r))); }
+            # (which nothing is like)
+            Err(e) => { return Some(Page(number, size, "\n", None)); }
+        }
+    }
+    func _sorts(otherwise: list[string]): list[string] {
+        let s = self.param("sort");
+        if (s == "") { return otherwise; }
+        var out = [s];
+        for (o in otherwise) { if (o != s) { out.push(o); } }
+        return out;
+    }
+    ## Nobody asked for an order, or for one by one of these, which are known without asking other nodes.
+    func _isBasic(basic: list[string]): bool { return self.param("sort") == "" or basic.contains(self.param("sort")); }
+    func _wantsBasic(basic: list[string]): bool {
+        match self._columns() {
+            Some(all) => {
+                for (c in all) { if (not basic.contains(c.split(".")[0])) { return false; } }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    ## What has to be known of the rows before they are put in order and on pages (`ALL_FIRST`), after that (`PAGE_FIRST`,
+    ## and then only of those on the page), or not at all.
+    pub func plan(basic: list[string]): int {
+        let paged = self._page() != None;
+        if (self._isBasic(basic)) {
+            if (self._wantsBasic(basic)) { return NOTHING_MORE; }
+            if (paged) { return PAGE_FIRST; }
+        }
+        return ALL_FIRST;
+    }
+    ## Those rows that belong on the page, in order.
+    pub safe func arranged(rows: list[FieldValue], sorts: list[string]): Arranged {
+        let sorted = sortedRows(rows, self._sorts(sorts), self.on("sort_reverse"));
+        match self._page() {
+            None => { return Arranged(sorted, 0, 0, 0, 0); }
+            Some(p) => {
+                var some: list[FieldValue] = [];
+                for (r in sorted) { if (p.covers(r)) { some.push(r); } }
+                let from_ = (p.number - 1) * p.size;
+                if (from_ > some.length()) {
+                    throw halt(400, "page_out_of_range", "Page out of range, page: " + p.number.to_string() + " page size: "
+                        + p.size.to_string() + ", len: " + some.length().to_string());
+                }
+                var out: list[FieldValue] = [];
+                for (var i = from_; i < some.length() and i < from_ + p.size; i = i + 1) { out.push(some[i]); }
+                return Arranged(out, p.number, p.size, sorted.length(), some.length());
+            }
+        }
+    }
+    pub safe modifier func replyArranged(a: Arranged): void {
+        let l = ListOf();
+        let columns = self._columns();
+        for (r in a.rows) { l.add(pickColumns(r, columns)); }
+        if (a.page == 0) {
+            self.sendJson(200, jsonOf(cleaned(l.value())));
+            return;
+        }
+        let m = MapOf();
+        m.number("total_count", a.total);
+        m.number("item_count", a.rows.length());
+        m.number("filtered_count", a.filtered);
+        m.number("page", a.page);
+        m.number("page_size", a.size);
+        m.number("page_count", (a.filtered + a.size - 1) / a.size);
+        m.add("items", l.value());
+        self.sendJson(200, jsonOf(cleaned(m.value())));
+    }
+    ## In order and on pages, if that was asked for.
+    pub safe modifier func replyRows(rows: list[FieldValue], sorts: list[string]): void { self.replyArranged(self.arranged(rows, sorts)); }
+    ## In order; there are no pages of these.
+    pub safe modifier func replyList(rows: list[FieldValue], sorts: list[string]): void {
+        self.replyArranged(Arranged(sortedRows(rows, self._sorts(sorts), self.on("sort_reverse")), 0, 0, 0, 0));
+    }
+
+    # ---- asking the broker
+
+    pub safe func ask(command: string, request: FieldValue, by: Asker): void {
+        let d = self.stage.desk;
+        d.ask(command, request, by);
+    }
+}
+pub const ALL_FIRST: int = 0;
+pub const PAGE_FIRST: int = 1;
+pub const NOTHING_MORE: int = 2;
+
+## Rows in order; with a page of them, how many there are.
+pub class Arranged {
+    pub var rows: list[FieldValue];
+    ## 0: no pages.
+    pub let page: int;
+    pub let size: int;
+    pub let total: int;
+    pub let filtered: int;
+    pub func constructor(rows: list[FieldValue], page: int, size: int, total: int, filtered: int) {
+        self.rows = rows;
+        self.page = page;
+        self.size = size;
+        self.total = total;
+        self.filtered = filtered;
+    }
+    pub modifier func become(rows: list[FieldValue]): void { self.rows = rows; }
+}
+
+## What `access-control-allow-origin` says to it, "" for nothing.
+pub func originAllowed(s: ManagementSettings, origin: string): string {
+    if (origin == "" or origin == "null" or origin == "*") { return ""; }
+    if (s.corsOrigins.contains(origin)) { return origin; }
+    if (s.corsOrigins.contains("*")) { return "*"; }
+    return "";
+}
+
+func bodyOf(v: BufferView): FieldValue {
+    var text = "";
+    try { text = v.toText(); } catch (ValueError as e) { throw badRequest("not_json"); }
+    if (text == "" or text == "null" or text == "undefined") {
+        let none: list[TableEntry] = [];
+        return FieldValue.table(none);
+    }
+    return mapFrom(text);
+}
+func mapFrom(text: string): FieldValue {
+    var got = atomOf("");
+    try { got = parseJson(text); } catch (AdminError as e) { throw badRequest("not_json"); }
+    if (isMap(got)) { return got; }
+    if (isText(got)) {
+        throw badRequest("invalid payload: the request body JSON-decoded to a string. Is the input doubly-JSON-encoded?");
+    }
+    throw badRequest("not_json");
+}
+
+## Only the columns that are wanted, like `name` or `message_stats.publish`.
+pub safe func pickColumns(v: FieldValue, columns: list[string]?): FieldValue {
+    match columns {
+        Some(all) => { return picked(v, all); }
+        None => { return v; }
+    }
+}
+safe func picked(v: FieldValue, columns: list[string]): FieldValue {
+    if (v.tag == TAG_ARRAY) {
+        let l = ListOf();
+        for (e in v.items) { l.add(picked(e.value, columns)); }
+        return l.value();
+    }
+    if (v.tag != TAG_TABLE) { return v; }
+    let m = MapOf();
+    for (e in v.items) {
+        var whole = false;
+        var deeper: list[string] = [];
+        for (c in columns) {
+            if (c == e.key) { whole = true; }
+            if (c.startsWith(e.key + ".")) { deeper.push(c.substring(e.key.length() + 1, c.length())); }
+        }
+        if (whole) { m.add(e.key, e.value); } else if (deeper.length() > 0) { m.add(e.key, picked(e.value, deeper)); }
+    }
+    return m.value();
+}
+
+# ---- order
+
+# As Erlang has it: numbers, atoms, maps, lists, texts.
+func rankOf(v: FieldValue): int {
+    if (v.tag == TAG_BINARY or v.tag == TAG_BOOL or v.tag == TAG_VOID) { return 1; }
+    if (v.tag == TAG_TABLE) { return 2; }
+    if (v.tag == TAG_ARRAY) { return 3; }
+    if (v.tag == TAG_LONGSTR) { return 4; }
+    return 0;
+}
+func atomText(v: FieldValue): string {
+    if (v.tag == TAG_BOOL) {
+        if (v.num != 0) { return "true"; }
+        return "false";
+    }
+    if (v.tag == TAG_VOID) { return "undefined"; }
+    return v.text;
+}
+# Below 0 if `a` is before `b`.
+func compared(a: FieldValue, b: FieldValue): int {
+    let r = rankOf(a);
+    let s = rankOf(b);
+    if (r != s) { return r - s; }
+    if (r == 0) {
+        if (a.tag != TAG_DOUBLE and b.tag != TAG_DOUBLE) {
+            if (a.num < b.num) { return -1; }
+            if (a.num > b.num) { return 1; }
+            return 0;
+        }
+        let x = floatFrom(a);
+        let y = floatFrom(b);
+        if (x < y) { return -1; }
+        if (x > y) { return 1; }
+        return 0;
+    }
+    if (r == 1 or r == 4) {
+        let x = atomText(a);
+        let y = atomText(b);
+        if (x == y) { return 0; }
+        if (textLess(x, y)) { return -1; }
+        return 1;
+    }
+    if (r == 2 and a.items.length() != b.items.length()) { return a.items.length() - b.items.length(); }
+    for ((i, e) in a.items.enumerate()) {
+        if (i >= b.items.length()) { return 1; }
+        let c = compared(e.value, b.items[i].value);
+        if (c != 0) { return c; }
+    }
+    return a.items.length() - b.items.length();
+}
+# A dotted key; 0 without it.
+func sortValue(row: FieldValue, key: string, nothing: FieldValue): FieldValue {
+    let dot = key.indexOf(".");
+    if (dot < 0) {
+        match fieldNamed(row, key) {
+            Some(v) => { return v; }
+            None => { return nothing; }
+        }
+    }
+    match fieldNamed(row, key.substring(0, dot)) {
+        Some(v) => { return sortValue(v, key.substring(dot + 1, key.length()), nothing); }
+        None => { return nothing; }
+    }
+}
+class Keyed {
+    pub let row: FieldValue;
+    pub let keys: list[FieldValue];
+    pub func constructor(row: FieldValue, sorts: list[string], nothing: FieldValue) {
+        self.row = row;
+        self.keys = [];
+        for (s in sorts) { self.keys.push(sortValue(row, s, nothing)); }
+    }
+    pub func isAfter(o: Keyed): bool {
+        for ((i, k) in self.keys.enumerate()) {
+            let c = compared(k, o.keys[i]);
+            if (c != 0) { return c > 0; }
+        }
+        return false;
+    }
+}
+pub func sortedRows(rows: list[FieldValue], sorts: list[string], isReverse: bool): list[FieldValue] {
+    var out: list[FieldValue] = [];
+    if (sorts.length() == 0) {
+        for (r in rows) { out.push(r); }
+        return out;
+    }
+    let nothing = FieldValue.number(108, 0);
+    var all: list[Keyed] = [];
+    for (r in rows) { all.push(Keyed(r, sorts, nothing)); }
+    var width = 1;
+    while (width < all.length()) {
+        var next: list[Keyed] = [];
+        var at = 0;
+        while (at < all.length()) {
+            var i = at;
+            var middle = at + width;
+            if (middle > all.length()) { middle = all.length(); }
+            var j = middle;
+            var end = middle + width;
+            if (end > all.length()) { end = all.length(); }
+            while (i < middle or j < end) {
+                if (j >= end or (i < middle and not all[i].isAfter(all[j]))) {
+                    next.push(all[i]);
+                    i = i + 1;
+                } else {
+                    next.push(all[j]);
+                    j = j + 1;
+                }
+            }
+            at = end;
+        }
+        all = next;
+        width = width * 2;
+    }
+    for ((i, k) in all.enumerate()) { if (isReverse) { out.push(all[all.length() - 1 - i].row); } else { out.push(k.row); } }
+    return out;
+}
+
+# ---- asking in steps
+
+## Work on a request that goes on when answers come.
+pub interface Worker {
+    func heard(step: int, v: FieldValue): void;
+}
+## Brings an answer to a worker, as that to its question `number`.
+pub class CallStep implements Asker {
+    let call: Call;
+    let worker: Worker;
+    let number: int;
+    pub func constructor(call: Call, worker: Worker, number: int) {
+        self.call = call;
+        self.worker = worker;
+        self.number = number;
+    }
+    pub safe modifier func answer(v: FieldValue): void {
+        let w = self.worker;
+        let c = self.call;
+        try { w.heard(self.number, v); } catch (Halt as h) { c.fail(h); }
+    }
+}

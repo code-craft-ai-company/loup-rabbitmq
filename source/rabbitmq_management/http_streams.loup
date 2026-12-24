@@ -1,0 +1,280 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_web_dispatch/src/rabbit_web_dispatch_access_log.erl (partial)
+
+# The connections of browsers and of what else speaks HTTP: moves bytes between sockets and a site.
+
+from core.time import (Duration, sleep);
+from io.buffer import (Buffer);
+from io.fs import (DirRights, OpenMode, appendText, directory, exists, isDir);
+from net.addressing import (SocketAddr);
+from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
+from rabbit.client_streams import (Door, addressOf, shut);
+from rabbit.node_facts import (Machinery, programDirectory);
+from rabbit.node_streams import (KEPT, TaskWaker);
+from rabbit.rabbit_settings import (ListenAddress);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.signal import (Signal, nextCall);
+from rabbit.socket_options import (addressText, sendAtOnce);
+from rabbitmq_management.management_settings import (HttpListener, ManagementSettings);
+from rabbitmq_management.rabbit_mgmt_dispatcher import (AccessLog, WebFiles);
+from rabbitmq_web_dispatch.http_connection import (HttpConnection, HttpLimits, HttpSite);
+
+const FIRST_ROOM: int = 8192;
+const TICK_MS: int = 500;
+const LOOK_MS: int = 20;
+
+# ---- files
+
+async func readInto(files: WebFiles, base: string, under: string): Task[void] {
+    let to = files;
+    let d = directory(base + "/" + under, DirRights.Read);
+    var folders: list[string] = [];
+    for (e in d.list(".")) {
+        if (e.name != "." and e.name != "..") {
+            if (isDir(base + "/" + under + e.name)) {
+                folders.push(under + e.name + "/");
+            } else {
+                let f = d.open(e.name, OpenMode.Read);
+                let size = f.info().size;
+                let data = Buffer.allocate(size + 1);
+                var n = 1;
+                while (n > 0 and data.length() < size) { n = await f.readAt(data, data.length()); }
+                f.close();
+                safe { to.add(under + e.name, data); }
+            }
+        }
+    }
+    for (f in folders) { await readInto(to, base, f); }
+}
+## The user interface, which is in `www/rabbitmq_management` beside the program.
+pub async func readUserInterface(files: WebFiles, host: BrokerHost): Task[void] {
+    let base = programDirectory() + "/www/rabbitmq_management";
+    try { await readInto(files, base, ""); } catch (Exception as e) {
+        host.log("warning", "the management interface has no web pages, only the HTTP API: cannot read " + base + ": " + e.message);
+    }
+}
+
+pub class AccessLogFile implements AccessLog {
+    let path: string;
+    let host: BrokerHost;
+    var isBroken: bool;
+    pub func constructor(folder: string, host: BrokerHost) {
+        if (folder == "") { self.path = ""; } else { self.path = folder + "/access.log"; }
+        self.host = host;
+        self.isBroken = false;
+    }
+    pub safe modifier func line(text: string): void {
+        if (self.path == "" or self.isBroken) { return; }
+        try { appendText(self.path, text + "\n"); } catch (Exception as e) {
+            self.isBroken = true;
+            self.host.log("error", "cannot write the access log " + self.path + ": " + e.message);
+        }
+    }
+}
+
+# ---- connections
+
+class Visit {
+    pub let connection: HttpConnection;
+    pub let stream: Stream;
+    pub func constructor(connection: HttpConnection, stream: Stream) {
+        self.connection = connection;
+        self.stream = stream;
+    }
+}
+class Visits {
+    var all: dict[int, Visit];
+    var last: int;
+    pub var isOver: bool;
+    pub func constructor() {
+        self.all = {};
+        self.last = 0;
+        self.isOver = false;
+    }
+    pub func count(): int { return self.all.length(); }
+    pub modifier func add(c: HttpConnection, s: Stream): int {
+        self.last = self.last + 1;
+        self.all[self.last] = Visit(c, s);
+        return self.last;
+    }
+    pub modifier func drop(id: int): void { let gone = self.all.remove(id); }
+    ## Ends those that take too long.
+    pub safe func tick(): void {
+        for (v in self.all.values()) {
+            let c = v.connection;
+            c.tick();
+            if (c.done and c.unsent() == 0) { shut(v.stream); }
+        }
+    }
+    pub modifier func end(): void {
+        self.isOver = true;
+        for (v in self.all.values()) { shut(v.stream); }
+    }
+}
+
+safe func takePages(of: HttpConnection, spare: Buffer): Buffer {
+    let c = of;
+    return c.take(spare);
+}
+async func sendPages(s: Stream, of: HttpConnection, signal: Signal): Task[void] {
+    let c = of;
+    var spare = Buffer.allocate(4096);
+    var on = true;
+    try {
+        while (on) {
+            on = await nextCall(signal);
+            while (c.unsent() > 0) {
+                let full = takePages(c, spare);
+                let whole = full.filled();
+                let parts = [whole];
+                await s.writeAll(parts);
+                if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
+            }
+            if (c.done) { on = false; }
+        }
+        s.shutdownWrite();
+    } catch (IoError as e) {}
+}
+async func receiveRequests(s: Stream, of: HttpConnection, waker: TaskWaker): Task[void] {
+    let c = of;
+    var room = Buffer.allocate(FIRST_ROOM);
+    var on = true;
+    try {
+        while (on) {
+            if (room._freeLength() == 0) {
+                let larger = Buffer.allocate(room.capacity() * 2);
+                larger.append(room.filled());
+                room = larger;
+            }
+            let n = await s.read(room);
+            if (n == 0) {
+                on = false;
+                safe { c.ended(); }
+            } else {
+                var again = true;
+                while (again) {
+                    var used = 0;
+                    safe { used = c.feed(room.filled()); }
+                    room.discard(used);
+                    # (what comes after a request waits for the answer to it)
+                    again = c.isAnswering();
+                    while (c.isAnswering()) { await sleep(Duration.milliseconds(2)); }
+                }
+            }
+            if (c.done) { waker.wake(); }
+        }
+    } catch (IoError as e) {}
+    safe { c.lost(); }
+    waker.close();
+}
+async func serveBrowser(s: Stream, site: HttpSite, limits: HttpLimits, among: Visits): Task[void] {
+    let visits = among;
+    let signal = Signal();
+    let waker = TaskWaker(signal);
+    var peer = "?:0";
+    var isLoopback = false;
+    try {
+        match s.peerEndpoint() {
+            Endpoint.Tcp(a) => {
+                peer = addressText(a.ip, a.port);
+                isLoopback = a.ip.isLoopback() or a.ip.toString() == "::ffff:7f00:1";
+            }
+            _ => {}
+        }
+    } catch (IoError as e) {}
+    let c = HttpConnection(site, limits, waker, peer, isLoopback);
+    var id = 0;
+    safe { id = visits.add(c, s); }
+    await group {
+        spawn sendPages(s, c, signal);
+        spawn receiveRequests(s, c, waker);
+    }
+    safe { visits.drop(id); }
+    try { s.close(); } catch (IoError as e) {}
+}
+
+async func acceptBrowsers(l: Listener, site: HttpSite, of: HttpListener, limits: HttpLimits, visits: Visits): Task[void] {
+    await group {
+        try {
+            while (true) {
+                let s = await l.accept();
+                sendAtOnce(s);
+                spawn serveBrowser(s, site, limits, visits);
+                while (of.maxConnections >= 0 and visits.count() >= of.maxConnections and not visits.isOver) {
+                    await sleep(Duration.milliseconds(LOOK_MS));
+                }
+            }
+        } catch (IoError as e) {}
+    }
+}
+async func tickVisits(visits: Visits): Task[void] {
+    while (not visits.isOver) {
+        await sleep(Duration.milliseconds(TICK_MS));
+        safe { visits.tick(); }
+    }
+}
+async func closeAfter(listeners: list[Listener], door: Door, all: list[Visits], of: Machinery, host: BrokerHost): Task[void] {
+    let facts = of;
+    while (door.isOpen() and not door.isOver()) { await sleep(Duration.milliseconds(LOOK_MS)); }
+    for (l in listeners) { l.close(); }
+    for (v in all) { safe { v.end(); } }
+    safe { facts.listensNoMore("http"); }
+    host.log("info", "Management plugin: HTTP listeners closed");
+}
+safe func httpLimits(l: HttpListener, settings: ManagementSettings): HttpLimits {
+    let m = HttpLimits();
+    m.body = settings.bodyMax;
+    m.head = l.requestTimeout;
+    m.idle = l.idleTimeout;
+    m.requests = l.maxKeepalive;
+    m.hidesAllow = settings.hidesAllow;
+    return m;
+}
+
+safe func allLimits(wanted: list[HttpListener], settings: ManagementSettings): list[HttpLimits] {
+    var out: list[HttpLimits] = [];
+    for (w in wanted) { out.push(httpLimits(w, settings)); }
+    return out;
+}
+
+## Listens for HTTP whenever the door is open; what is wrong if that cannot be, "" when it is over.
+pub async func letBrowsersIn(door: Door, site: HttpSite, settings: ManagementSettings, host: BrokerHost, of: Machinery): Task[string] {
+    let facts = of;
+    while (not door.isOver()) {
+        if (door.isOpen()) {
+            var listeners: list[Listener] = [];
+            var visits: list[Visits] = [];
+            let wanted = settings.listeners();
+            let all = allLimits(wanted, settings);
+            for (w in wanted) {
+                try {
+                    let at = addressOf(ListenAddress(w.host, w.port));
+                    listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
+                    let v = Visits();
+                    visits.push(v);
+                    var where_ = at.ip.toString();
+                    if (where_.indexOf(":") >= 0) { where_ = "[" + where_ + "]"; }
+                    safe { facts.listens(where_, w.port, "http"); }
+                    host.log("info", "Management plugin: HTTP (non-TLS) listener started on port " + w.port.to_string());
+                } catch (Exception as e) {
+                    for (l in listeners) { l.close(); }
+                    safe { facts.listensNoMore("http"); }
+                    return "cannot listen for HTTP on " + w.host + ":" + w.port.to_string() + ": " + e.message;
+                }
+            }
+            await group {
+                for ((i, l) in listeners.enumerate()) {
+                    let limits = all[i];
+                    spawn acceptBrowsers(l, site, wanted[i], limits, visits[i]);
+                    spawn tickVisits(visits[i]);
+                }
+                spawn closeAfter(listeners, door, visits, facts, host);
+            }
+        }
+        await sleep(Duration.milliseconds(LOOK_MS));
+    }
+    return "";
+}

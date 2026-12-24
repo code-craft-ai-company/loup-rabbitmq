@@ -18,7 +18,7 @@ from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, intOf, isLis
     sayValue, sayWrong, textAt, textOf, textList);
 from system.text import (parseInt);
 from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM);
-from rabbit.desk import (Asker, Desk, NodeFacts);
+from rabbit.desk import (Asker, Desk, NodeFacts, Statistics);
 from rabbit.feature_flags import (FEATURE_FLAGS);
 from rabbit.info import (LiveQueues, bindingRows, exchangeRow, localChannels, localConnections, localConsumers, localMetadata,
     localQueues, queueRow);
@@ -26,6 +26,7 @@ from rabbit.rabbit import (Broker);
 from rabbit.rabbit_alarm import (Limit, informationUnit, shareOf);
 from rabbit.rabbit_ctl import (CHANGES, Change, LISTS, Lister, Request);
 from rabbit.rabbit_definitions import (exportDefinitions);
+from rabbit.rabbit_direct import (Directs, OneMethod, directOutcome);
 from rabbit.rabbit_fifo_msg import (PURGE, plainCommand);
 from rabbit.rabbit_khepri import (OpWaiter, queueDeleteOp);
 from rabbit.rabbit_policy import (patternOf);
@@ -36,12 +37,13 @@ from rabbit.rabbit_vhost import (VHost);
 
 const GATHER_MS: int = 10000;
 # What is asked of every node for what a command wants.
+const DIRECT_MS: int = 20000;
 const GATHERED: list[string] = ["list_queues local_queues", "delete_queue local_queues", "purge_queue local_purge",
     "list_connections local_connections", "close_all_connections local_connections", "close_connection local_close",
     "close_all_user_connections local_close", "list_channels local_channels", "list_consumers local_consumers",
     "cluster_status local_status", "metadata_store_status local_metadata", "check_for_quorum_queues_without_an_elected_leader local_queues",
     "quorum_status local_raft", "peek local_peek", "force_checkpoint local_checkpoint", "transfer_leadership local_transfer",
-    "rebalance local_queues", "check_if_node_is_quorum_critical local_replicas"];
+    "mgmt local_mgmt", "rebalance local_queues", "check_if_node_is_quorum_critical local_replicas"];
 # What is about one queue, which must be a quorum queue.
 const OF_QUORUM_QUEUE: list[string] = ["quorum_status", "peek", "reclaim_quorum_memory", "add_member", "delete_member",
     "transfer_leadership"];
@@ -63,6 +65,11 @@ pub safe func arguments(args: list[string]): FieldValue {
 class AtWork {
     pub let job: Job;
     pub func constructor(job: Job) { self.job = job; }
+}
+
+class AtStatistics {
+    pub let them: Statistics;
+    pub func constructor(them: Statistics) { self.them = them; }
 }
 
 # A question to all nodes.
@@ -132,18 +139,26 @@ class Here implements Asker {
 pub class ControlDesk implements Desk {
     let broker: Broker;
     let facts: NodeFacts;
+    var statistics: AtStatistics?;
     var gathers: dict[int, Gather];
     var jobs: list[AtWork];
+    ## Clients within the broker.
+    pub let directs: Directs;
     var isRebalancing: bool;
     var last: int;
     pub func constructor(broker: Broker, facts: NodeFacts) {
         self.broker = broker;
         self.facts = facts;
+        self.statistics = None;
         self.gathers = {};
         self.jobs = [];
+        self.directs = Directs(broker);
         self.isRebalancing = false;
         self.last = 0;
     }
+
+    ## From now on it answers `local_mgmt`.
+    pub modifier func knows(them: Statistics): void { self.statistics = Some(AtStatistics(them)); }
 
     pub safe modifier func ask(command: string, request: FieldValue, by: Asker): void {
         let to = by;
@@ -166,6 +181,15 @@ pub class ControlDesk implements Desk {
         }
         if (command == "ping") { return Some(sayOk()); }
         let r = Request(request);
+        if (command == "auth_attempts" or command == "reset_auth_attempts" or command == "track_auth_attempt_source") {
+            var node = r.option("node");
+            if (node == "") { node = b.nodeName; }
+            self._askOne(command, "local_" + command, node, r, by);
+            return None;
+        }
+        if (command.startsWith("local_") and command.indexOf("auth_attempt") > 0) { return Some(self._attempts(command, r)); }
+        if (command == "direct_request") { self._askDirect(r, by); return None; }
+        if (command == "local_direct") { self._direct(r, by); return None; }
         if (command == "status") { return Some(sayValue(self._status())); }
         if (command == "alarms") { return Some(sayValue(b.alarmRows(""))); }
         if (command == "listeners") { return Some(sayValue(self.facts.listeners())); }
@@ -426,6 +450,12 @@ pub class ControlDesk implements Desk {
 
     safe modifier func _local(command: string, r: Request): FieldValue {
         let b = self.broker;
+        if (command == "local_mgmt") {
+            match self.statistics {
+                Some(a) => { return a.them.answer(r.all); }
+                None => { return ListOf().value(); }
+            }
+        }
         if (command == "local_queues") { return localQueues(b, r.arg(0)); }
         if (command == "local_connections") { return localConnections(b); }
         if (command == "local_channels") { return localChannels(b); }
@@ -534,9 +564,8 @@ pub class ControlDesk implements Desk {
         m.text("raft_data_directory", textAt(facts, "data_directory"));
         let logs = ["<stdout>"];
         m.add("log_files", textList(logs));
-        m.text("enabled_plugin_file", "");
-        let plugins: list[string] = [];
-        m.add("active_plugins", textList(plugins));
+        m.text("enabled_plugin_file", b.settings.pluginsFile);
+        m.add("active_plugins", textList(b.settings.management.plugins));
         let used = numberAt(facts, "memory", 0);
         let total = MapOf();
         total.number("rss", used);
@@ -584,7 +613,7 @@ pub class ControlDesk implements Desk {
         if (command == "close_connection") { args = [r.arg(1), "", r.arg(0)]; }
         if (command == "close_all_user_connections") { args = [r.arg(1), r.arg(0)]; }
         var request = arguments(args);
-        if (what == "local_checkpoint") { request = r.all; }
+        if (what == "local_checkpoint" or what == "local_mgmt") { request = r.all; }
         let alone = r.on("local") or (command == "close_all_connections" and r.on("global"));
         g.wait(b.nodeName);
         if (not alone) {
@@ -619,8 +648,65 @@ pub class ControlDesk implements Desk {
         let gone = self.gathers.remove(number);
         self._finish(g);
     }
+    pub safe modifier func work(): void {
+        let d = self.directs;
+        d.work();
+    }
+    # A change to exchanges, queues or bindings as a user would make it, on the node it names.
+    safe modifier func _askDirect(r: Request, by: Asker): void {
+        let b = self.broker;
+        var node = r.option("node");
+        if (node == "") { node = b.nodeName; }
+        self._askOne("direct_request", "local_direct", node, r, by);
+    }
+    # Of one node only; the value is a map with its answer, empty if there was none.
+    safe modifier func _askOne(command: string, what: string, node: string, r: Request, by: Asker): void {
+        let b = self.broker;
+        self.last = self.last + 1;
+        let number = self.last;
+        let g = Gather(command, r, by, b.nowMs() + DIRECT_MS);
+        g.wait(node);
+        self.gathers[number] = g;
+        if (node == b.nodeName) {
+            self.ask(what, r.all, Here(self, number));
+        } else if (b.links.isUp(node)) {
+            b.askPeer(node, number, what, r.all);
+        }
+    }
+    safe modifier func _attempts(command: string, r: Request): FieldValue {
+        let m = self.broker.coreMetrics();
+        let a = m.attempts;
+        if (command == "local_reset_auth_attempts") {
+            a.reset();
+        } else if (command == "local_track_auth_attempt_source") {
+            a.tracksSources = r.arg(0) == "true";
+        } else {
+            return sayValue(a.rows(r.on("by_source")));
+        }
+        return sayValue(atomOf("ok"));
+    }
+    safe modifier func _direct(r: Request, by: Asker): void {
+        let b = self.broker;
+        let to = by;
+        match b.realm.vhostNamed(r.vhost()) {
+            Some(v) => {
+                match b.accessControl().user(r.option("user")) {
+                    Some(u) => {
+                        let d = self.directs;
+                        d.begin(u, v, OneMethod(r.option("method"), fieldNamed(r.options, "fields")!, by), DIRECT_MS);
+                        return;
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        to.answer(sayValue(directOutcome("access_refused", "")));
+    }
     pub safe modifier func tick(): void {
         self._work();
+        let d = self.directs;
+        d.tick();
         if (self.gathers.length() == 0) { return; }
         let b = self.broker;
         let now = b.nowMs();
@@ -661,6 +747,7 @@ pub class ControlDesk implements Desk {
     safe modifier func _joined(g: Gather): FieldValue? {
         let c = g.command;
         let r = g.r;
+        if (c == "mgmt" or c == "direct_request" or c.indexOf("auth_attempt") >= 0) { return Some(sayValue(g.answers.value())); }
         if (c == "list_queues") { return Some(self._queues(g)); }
         if (c == "check_for_quorum_queues_without_an_elected_leader") { return Some(self._leaderless(g)); }
         if (c == "delete_queue") { return self._deleteQueue(g); }

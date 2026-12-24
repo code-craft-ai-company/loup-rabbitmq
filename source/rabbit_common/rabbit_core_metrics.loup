@@ -7,6 +7,9 @@
 # What a node counts as it works: messages by channel, exchange and queue, and how connections, channels and queues come and
 # go. Who wants rates (the management agent) looks at the counts from time to time and has the difference to the last time.
 
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (ListOf, MapOf);
+
 ## Of one channel, what it published to one exchange.
 pub class ExchangeCounts {
     pub let exchange: string;
@@ -180,24 +183,106 @@ pub const QUEUE_CREATED: int = 5;
 pub const QUEUE_DELETED: int = 6;
 
 ## Of the whole node.
+# How often users of one kind tried to log in: all, those that could, those that could not.
+class Attempts {
+    pub let address: string;
+    pub let user: string;
+    pub let protocol: string;
+    pub var succeeded: int;
+    pub var failed: int;
+    pub func constructor(address: string, user: string, protocol: string) {
+        self.address = address;
+        self.user = user;
+        self.protocol = protocol;
+        self.succeeded = 0;
+        self.failed = 0;
+    }
+    pub modifier func add(isIn: bool): void { if (isIn) { self.succeeded = self.succeeded + 1; } else { self.failed = self.failed + 1; } }
+    pub safe func row(isOfSource: bool): FieldValue {
+        let m = MapOf();
+        if (isOfSource) {
+            m.text("remote_address", self.address);
+            m.text("username", self.user);
+        }
+        m.text("protocol", self.protocol);
+        m.number("auth_attempts", self.succeeded + self.failed);
+        m.number("auth_attempts_failed", self.failed);
+        m.number("auth_attempts_succeeded", self.succeeded);
+        return m.value();
+    }
+}
+pub class AuthAttempts {
+    ## Whether it is kept who tried and from where.
+    pub var tracksSources: bool;
+    var all: list[Attempts];
+    var sources: dict[string, Attempts];
+    pub func constructor(tracksSources: bool) {
+        self.tracksSources = tracksSources;
+        self.all = [];
+        self.sources = {};
+    }
+    pub safe modifier func add(address: string, user: string, protocol: string, isIn: bool): void {
+        if (self.tracksSources) {
+            let key = address + "\n" + protocol + "\n" + user;
+            match self.sources.get(key) {
+                Some(a) => { a.add(isIn); }
+                None => {
+                    let a = Attempts(address, user, protocol);
+                    a.add(isIn);
+                    self.sources[key] = a;
+                }
+            }
+        }
+        for (a in self.all) {
+            if (a.protocol == protocol) {
+                a.add(isIn);
+                return;
+            }
+        }
+        let a = Attempts("", "", protocol);
+        a.add(isIn);
+        self.all.push(a);
+    }
+    pub modifier func reset(): void {
+        self.all = [];
+        self.sources = {};
+    }
+    pub safe func rows(ofSources: bool): FieldValue {
+        let l = ListOf();
+        if (ofSources) {
+            for (a in self.sources.values()) { l.add(a.row(true)); }
+        } else {
+            for (a in self.all) { l.add(a.row(false)); }
+        }
+        return l.value();
+    }
+}
+
 pub class CoreMetrics {
+    pub let attempts: AuthAttempts;
     ## By the channels' names (`pid`).
     pub var channels: dict[string, ChannelCounts];
     pub var gone: list[LastBytes];
     pub var churn: list[int];
-    # Without it the counts of what is gone are not kept.
-    var isLookedAt: bool;
-    pub func constructor(isLookedAt: bool) {
+    ## Without it the counts of what is gone are not kept.
+    pub var isLookedAt: bool;
+    pub func constructor(isLookedAt: bool, tracksSources: bool) {
+        self.attempts = AuthAttempts(tracksSources);
         self.isLookedAt = isLookedAt;
         self.channels = {};
         self.gone = [];
         self.churn = [0, 0, 0, 0, 0, 0, 0];
     }
+    ## Whether somebody takes the counts of what is gone, from now on.
+    pub modifier func look(on: bool): void {
+        self.isLookedAt = on;
+        if (not on) { self.gone = []; }
+    }
     pub modifier func count(what: int): void { self.churn[what] = self.churn[what] + 1; }
     pub safe modifier func channelOpened(pid: string, vhost: string): ChannelCounts {
         self.count(CHANNEL_CREATED);
         let c = ChannelCounts(pid, vhost);
-        if (self.isLookedAt) { self.channels[pid] = c; }
+        self.channels[pid] = c;
         return c;
     }
     pub safe modifier func channelClosed(c0: ChannelCounts): void {
@@ -205,6 +290,7 @@ pub class CoreMetrics {
         if (c.isClosed) { return; }
         c.close();
         self.count(CHANNEL_CLOSED);
+        if (not self.isLookedAt) { self.channelForgotten(c.pid); }
     }
     pub modifier func channelForgotten(pid: string): void { let gone = self.channels.remove(pid); }
     pub modifier func connectionClosed(id: int, vhost: string, received: int, sent: int): void {

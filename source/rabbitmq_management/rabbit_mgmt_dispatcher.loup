@@ -1,0 +1,702 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_dispatcher.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_static.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_redirect.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_login.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_oauth_bootstrap.erl (partial)
+# Ports: deps/rabbitmq_web_dispatch/src/rabbit_web_dispatch_access_control.erl (partial)
+# Ports: deps/rabbitmq_web_dispatch/src/rabbit_cowboy_stream_h.erl
+
+# Which path of the HTTP API means what, who may ask for it, and the files of the user interface.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_misc import (base64Decode, codesOf);
+from rabbit.rabbit_store import (crc32c);
+from rabbitmq_management.rabbit_mgmt_util import (Backstage, Call, Halt, POLICYMAKERS, halt,
+    hasTagOf, notFound, originAllowed);
+from rabbitmq_management.rabbit_mgmt_wm_definitions import (bulkDeleteApi, clusterNameApi, definitionsApi,
+    globalParameterApi, globalParametersApi, hashPasswordApi, loginApi, parameterApi, parametersApi, permissionApi,
+    permissionsApi, policiesApi, policyApi, protectionApi, userApi, userLimitApi, userLimitsApi, usersApi, vhostChangeApi,
+    vhostLimitApi, vhostLimitsApi, whoamiApi);
+from rabbitmq_management.rabbit_mgmt_wm_health import (alivenessApi, authAttemptsApi, deprecatedApi, enableFlagApi,
+    environmentApi, featureFlagsApi, healthApi, leadersApi, nodeHealthApi, quorumStatusApi, rebalanceApi, replicasApi,
+    resetApi, startVhostApi, versionApi);
+from rabbitmq_management.rabbit_mgmt_wm_objects import (bindApi, bindingApi, exchangeChangeApi, getApi, publishApi,
+    queueActionsApi, queueChangeApi);
+from rabbitmq_management.rabbit_mgmt_wm_stats import (bindingsApi, channelsApi, connectionsApi, consumersApi,
+    exchangeApi, exchangesApi, extensionsApi, initApi, nodesApi, overviewApi, queueApi, queuesApi, vhostsApi);
+from rabbitmq_web_dispatch.http import (HttpField, HttpReply, HttpRequest, fieldIn, formFields, percentDecoded);
+from rabbitmq_web_dispatch.http_connection import (HttpAnswer, HttpSite);
+
+const REALM: string = "Basic realm=\"RabbitMQ Management\"";
+const OTHERS_OBJECT: string = "User not authorised to access object";
+
+# Under `/api`, in upstream's order, the first that fits: the path, the name of what is done, the methods, who may (see
+# `checkRight`) and whether a body must be JSON.
+const API: list[string] = [
+    "overview|overview|read|any|",
+    "cluster-name|cluster_name|HEAD,GET,PUT,OPTIONS|adminput|",
+    "nodes|nodes|read|monitor|",
+    "nodes/:node|node|read|monitor|",
+    "nodes/:node/memory|node_memory|read|monitor|",
+    "nodes/:node/memory/relative|node_memory_relative|read|monitor|",
+    "nodes/:node/memory/ets|node_ets|read|monitor|",
+    "nodes/:node/memory/ets/relative|node_ets|read|monitor|",
+    "nodes/:node/memory/ets/:filter|node_ets|read|monitor|",
+    "nodes/:node/memory/ets/:filter/relative|node_ets|read|monitor|",
+    "extensions|extensions|read|any|",
+    "all-configuration|definitions|HEAD,GET,POST,OPTIONS|admin|any",
+    "definitions|definitions|HEAD,GET,POST,OPTIONS|admin|any",
+    "definitions/:vhost|definitions|HEAD,GET,POST,OPTIONS|admin|any",
+    "parameters|parameters|read|policies|",
+    "parameters/:component|parameters|read|policies|",
+    "parameters/:component/:vhost|parameters|read|policies|",
+    "parameters/:component/:vhost/:name|parameter|HEAD,GET,PUT,DELETE,OPTIONS|parameter|",
+    "global-parameters|global_parameters|read|policymaker|",
+    "global-parameters/:name|global_parameter|HEAD,GET,PUT,DELETE,OPTIONS|policymaker|",
+    "policies|policies|read|vhost|",
+    "policies/:vhost|policies|read|vhost|",
+    "policies/:vhost/:name|policy|HEAD,GET,PUT,DELETE,OPTIONS|policies|",
+    "operator-policies|operator_policies|read|vhost|",
+    "operator-policies/:vhost|operator_policies|read|vhost|",
+    "operator-policies/:vhost/:name|operator_policy|HEAD,GET,PUT,DELETE,OPTIONS|operator|json",
+    "vhost-limits/:vhost/:name|limit|PUT,DELETE,OPTIONS|admin|json",
+    "vhost-limits|limits|GET,OPTIONS|visible|",
+    "vhost-limits/:vhost|limits|GET,OPTIONS|visible|",
+    "connections|connections|read|any|",
+    "connections/:connection|connection|HEAD,GET,DELETE,OPTIONS|any|",
+    "connections/username/:username|connections_user|HEAD,GET,DELETE,OPTIONS|any|",
+    "connections/:connection/channels|connection_channels|read|any|",
+    "connections/:connection/sessions|connection_sessions|read|any|",
+    "channels|channels|read|any|",
+    "channels/:channel|channel|read|any|",
+    "consumers|consumers|read|visible|",
+    "consumers/:vhost|consumers|read|visible|",
+    "exchanges|exchanges|read|vhost|",
+    "exchanges/:vhost|exchanges|read|vhost|",
+    "exchanges/:vhost/:exchange|exchange|HEAD,GET,PUT,DELETE,OPTIONS|vhost|",
+    "exchanges/:vhost/:exchange/publish|exchange_publish|POST,OPTIONS|vhost|json",
+    "exchanges/:vhost/:exchange/bindings/source|exchange_source|read|vhost|",
+    "exchanges/:vhost/:exchange/bindings/destination|exchange_destination|read|vhost|",
+    "queues|queues|read|vhost|",
+    "queues/detailed|queues_detailed|read|vhost|",
+    "queues/:vhost|queues|read|vhost|",
+    "queues/:vhost/:queue|queue|HEAD,GET,PUT,DELETE,OPTIONS|vhost|",
+    "queues/:vhost/:destination/bindings|queue_bindings|read|vhost|",
+    "queues/:vhost/:queue/contents|queue_contents|DELETE,OPTIONS|vhost|",
+    "queues/:vhost/:queue/get|queue_get|POST,OPTIONS|vhost|json",
+    "queues/:vhost/:queue/actions|queue_actions|POST,OPTIONS|admin|json",
+    "queues/quorum/:vhost/:queue/replicas/add|replicas_add|POST,OPTIONS|replicas|json",
+    "queues/quorum/:vhost/:queue/replicas/delete|replicas_delete|DELETE,OPTIONS|replicas|",
+    "queues/quorum/replicas/on/:node/grow|replicas_grow|POST,OPTIONS|replicas|json",
+    "queues/quorum/replicas/on/:node/shrink|replicas_shrink|DELETE,OPTIONS|replicas|",
+    "queues/quorum/:vhost/:queue/status|quorum_status|GET,OPTIONS|vhost|",
+    "bindings|bindings|read|vhost|",
+    "bindings/:vhost|bindings|read|vhost|",
+    "bindings/:vhost/e/:source/:dtype/:destination|bindings_between|HEAD,GET,POST,OPTIONS|vhost|json",
+    "bindings/:vhost/e/:source/:dtype/:destination/:props|binding|HEAD,GET,DELETE,OPTIONS|vhost|",
+    "vhosts|vhosts|read|any|",
+    "vhosts/:vhost|vhost|HEAD,GET,PUT,DELETE,OPTIONS|admin|",
+    "vhosts/:vhost/deletion/protection|vhost_deletion_protection|GET,POST,DELETE,OPTIONS|admin|",
+    "vhosts/:vhost/start/:node|vhost_restart|POST,OPTIONS|admin|",
+    "vhosts/:vhost/permissions|permissions_vhost|read|admin|",
+    "vhosts/:vhost/topic-permissions|topic_permissions_vhost|read|admin|",
+    "vhosts/:vhost/connections|connections_vhost|read|vhost|",
+    "vhosts/:vhost/channels|channels_vhost|read|vhost|",
+    "users/bulk-delete|users_bulk_delete|POST,OPTIONS|admin|json",
+    "users/without-permissions|users_without_permissions|read|admin|",
+    "users|users|read|admin|",
+    "users/:user|user|HEAD,GET,PUT,DELETE,OPTIONS|admin|",
+    "users/:user/permissions|permissions_user|read|admin|",
+    "users/:user/topic-permissions|topic_permissions_user|read|admin|",
+    "users/:user/queues|user_queues|read|vhost|",
+    "user-limits/:user/:name|user_limit|PUT,DELETE,OPTIONS|admin|json",
+    "user-limits|user_limits|GET,OPTIONS|userlimits|",
+    "user-limits/:user|user_limits|GET,OPTIONS|userlimits|",
+    "feature-flags|feature_flags|read|any|",
+    "feature-flags/:name/enable|flag_enable|PUT,OPTIONS|admin|json",
+    "deprecated-features|deprecated|read|any|",
+    "deprecated-features/used|deprecated_used|read|any|",
+    "whoami|whoami|read|any|",
+    "permissions|permissions|read|admin|",
+    "permissions/:vhost/:user|permission|HEAD,GET,PUT,DELETE,OPTIONS|admin|",
+    "topic-permissions|topic_permissions|read|admin|",
+    "topic-permissions/:vhost/:user|topic_permission|HEAD,GET,PUT,DELETE,OPTIONS|admin|",
+    "topic-permissions/:vhost/:user/:exchange|topic_permission|HEAD,GET,PUT,DELETE,OPTIONS|admin|",
+    "aliveness-test/:vhost|aliveness_test|read|vhost|",
+    "healthchecks/node|healthchecks|read|any|",
+    "healthchecks/node/:node|healthchecks|read|any|",
+    "health/checks/alarms|health_alarms|read|any|",
+    "health/checks/local-alarms|health_local_alarms|read|any|",
+    "health/checks/metadata-store/initialized|health_metadata|read|any|",
+    "health/checks/metadata-store/initialized/with-data|health_metadata_data|read|any|",
+    "health/checks/certificate-expiration/:within/:unit|health_certificates|read|any|",
+    "health/checks/port-listener/:port|health_port|read|any|",
+    "health/checks/protocol-listener/:protocols|health_protocol|read|any|",
+    "health/checks/virtual-hosts|health_vhosts|read|any|",
+    "health/checks/quorum-queues-without-elected-leaders/all-vhosts|health_leaders_all|read|any|",
+    "health/checks/quorum-queues-without-elected-leaders/vhost/:vhost|health_leaders|read|visible|",
+    "health/checks/quorum-queues-without-elected-leaders/all-vhosts/pattern/:pattern|health_leaders_all|read|any|",
+    "health/checks/quorum-queues-without-elected-leaders/vhost/:vhost/pattern/:pattern|health_leaders|read|visible|",
+    "health/checks/node-is-quorum-critical|health_critical|read|any|",
+    "health/checks/is-in-service|health_in_service|read|none|",
+    "health/checks/below-node-connection-limit|health_connections|read|none|",
+    "health/checks/ready-to-serve-clients|health_ready|read|none|",
+    "health/checks/reached-target-cluster-size|health_size|read|none|",
+    "reset|reset|DELETE,OPTIONS|admin|",
+    "reset/:node|reset|DELETE,OPTIONS|admin|",
+    "rebalance/queues|rebalance_queues|POST,OPTIONS|admin|",
+    "auth/attempts/:node|auth_attempts|HEAD,GET,DELETE,OPTIONS|attempts|",
+    "auth/attempts/:node/source|auth_attempts_source|HEAD,GET,DELETE,OPTIONS|attempts|",
+    "login|login|POST,DELETE,OPTIONS|none|",
+    "init|init|read|any|",
+    "config/effective|environment|read|admin|",
+    "auth/hash_password/:password|hash_password|GET,POST,OPTIONS|admin|json",
+    "auth/hash_password|hash_password|GET,POST,OPTIONS|admin|json",
+    "version|version|read|none|"];
+
+func isOneOf(name: string, all: string): bool { return (" " + all + " ").indexOf(" " + name + " ") >= 0; }
+safe func handle(call: Call): void {
+    let c = call;
+    let r = c.route;
+    if (r == "overview") {
+        overviewApi(c);
+    } else if (r == "cluster_name") {
+        clusterNameApi(c);
+    } else if (isOneOf(r, "nodes node node_memory node_memory_relative node_ets")) {
+        nodesApi(c);
+    } else if (r == "extensions") {
+        extensionsApi(c);
+    } else if (r == "definitions") {
+        definitionsApi(c);
+    } else if (r == "parameters") {
+        parametersApi(c);
+    } else if (r == "parameter") {
+        parameterApi(c);
+    } else if (r == "global_parameters") {
+        globalParametersApi(c);
+    } else if (r == "global_parameter") {
+        globalParameterApi(c);
+    } else if (isOneOf(r, "policies operator_policies")) {
+        policiesApi(c);
+    } else if (isOneOf(r, "policy operator_policy")) {
+        policyApi(c);
+    } else if (r == "limit") {
+        vhostLimitApi(c);
+    } else if (r == "limits") {
+        vhostLimitsApi(c);
+    } else if (isOneOf(r, "connections connection connections_user connection_sessions connections_vhost")) {
+        connectionsApi(c);
+    } else if (isOneOf(r, "connection_channels channels channel channels_vhost")) {
+        channelsApi(c);
+    } else if (r == "consumers") {
+        consumersApi(c);
+    } else if (r == "exchanges") {
+        exchangesApi(c);
+    } else if (r == "exchange") {
+        if (c.isRead()) { exchangeApi(c); } else { exchangeChangeApi(c); }
+    } else if (r == "exchange_publish") {
+        publishApi(c);
+    } else if (c.route == "bindings_between" and c.is_("POST")) {
+        bindApi(c);
+    } else if (isOneOf(r, "exchange_source exchange_destination queue_bindings bindings bindings_between")) {
+        bindingsApi(c);
+    } else if (isOneOf(r, "queues queues_detailed user_queues")) {
+        queuesApi(c);
+    } else if (r == "queue") {
+        if (c.isRead()) { queueApi(c); } else { queueChangeApi(c); }
+    } else if (r == "queue_contents") {
+        queueChangeApi(c);
+    } else if (r == "queue_get") {
+        getApi(c);
+    } else if (r == "queue_actions") {
+        queueActionsApi(c);
+    } else if (isOneOf(r, "replicas_add replicas_delete replicas_grow replicas_shrink")) {
+        replicasApi(c);
+    } else if (r == "quorum_status") {
+        quorumStatusApi(c);
+    } else if (r == "binding") {
+        bindingApi(c);
+    } else if (r == "vhosts") {
+        vhostsApi(c);
+    } else if (r == "vhost") {
+        if (c.isRead()) { vhostsApi(c); } else { vhostChangeApi(c); }
+    } else if (r == "vhost_deletion_protection") {
+        protectionApi(c);
+    } else if (r == "vhost_restart") {
+        startVhostApi(c);
+    } else if (isOneOf(r, "permissions_vhost topic_permissions_vhost permissions_user topic_permissions_user "
+            + "permissions topic_permissions")) {
+        permissionsApi(c);
+    } else if (r == "users_bulk_delete") {
+        bulkDeleteApi(c);
+    } else if (isOneOf(r, "users_without_permissions users")) {
+        usersApi(c);
+    } else if (r == "user") {
+        userApi(c);
+    } else if (r == "user_limit") {
+        userLimitApi(c);
+    } else if (r == "user_limits") {
+        userLimitsApi(c);
+    } else if (r == "feature_flags") {
+        featureFlagsApi(c);
+    } else if (r == "flag_enable") {
+        enableFlagApi(c);
+    } else if (isOneOf(r, "deprecated deprecated_used")) {
+        deprecatedApi(c);
+    } else if (r == "whoami") {
+        whoamiApi(c);
+    } else if (isOneOf(r, "permission topic_permission")) {
+        permissionApi(c);
+    } else if (r == "aliveness_test") {
+        alivenessApi(c);
+    } else if (r == "healthchecks") {
+        nodeHealthApi(c);
+    } else if (isOneOf(r, "health_alarms health_local_alarms health_metadata health_metadata_data health_certificates "
+            + "health_port health_protocol health_vhosts health_in_service health_connections health_ready health_size")) {
+        healthApi(c);
+    } else if (isOneOf(r, "health_leaders_all health_leaders health_critical")) {
+        leadersApi(c);
+    } else if (r == "reset") {
+        resetApi(c);
+    } else if (r == "rebalance_queues") {
+        rebalanceApi(c);
+    } else if (isOneOf(r, "auth_attempts auth_attempts_source")) {
+        authAttemptsApi(c);
+    } else if (r == "login") {
+        loginApi(c);
+    } else if (r == "init") {
+        initApi(c);
+    } else if (r == "environment") {
+        environmentApi(c);
+    } else if (r == "hash_password") {
+        hashPasswordApi(c);
+    } else if (r == "version") {
+        versionApi(c);
+    } else {
+        throw notFound();
+    }
+}
+
+class ApiRoute {
+    pub let parts: list[string];
+    pub let name: string;
+    pub let methods: string;
+    pub let who: string;
+    pub let isJson: bool;
+    pub func constructor(line: string) {
+        let w = line.split("|");
+        self.parts = w[0].split("/");
+        self.name = w[1];
+        if (w[2] == "read") { self.methods = "HEAD,GET,OPTIONS"; } else { self.methods = w[2]; }
+        self.who = w[3];
+        self.isJson = w[4] == "json";
+    }
+    ## What is variable in the path, if it is one of these.
+    pub func bindings(path: list[string], from_: int): list[HttpField]? {
+        if (path.length() - from_ != self.parts.length()) { return None; }
+        var out: list[HttpField] = [];
+        for ((i, p) in self.parts.enumerate()) {
+            let is_ = path[from_ + i];
+            if (p.startsWith(":")) {
+                out.push(HttpField(p.substring(1, p.length()), is_));
+            } else if (p != is_) {
+                return None;
+            }
+        }
+        return Some(out);
+    }
+}
+
+## A file of the user interface.
+pub class WebFile {
+    pub let contentType: string;
+    pub let etag: string;
+    pub let data: Buffer;
+    pub func constructor(path: string, data: Buffer) {
+        self.contentType = typeOfFile(path);
+        self.data = data;
+        self.etag = "\"" + data.length().to_string() + "-" + crc32c(data.filled()).to_string() + "\"";
+    }
+}
+const TYPES: list[string] = ["html text/html", "css text/css", "js application/javascript", "png image/png", "ico image/x-icon",
+    "svg image/svg+xml", "gif image/gif", "json application/json"];
+func typeOfFile(path: string): string {
+    let end = path.substring(path.lastIndexOf(".") + 1, path.length()).to_lowercase();
+    for (t in TYPES) { if (t.startsWith(end + " ")) { return t.substring(end.length() + 1, t.length()); } }
+    return "application/octet-stream";
+}
+## All of them, by path without a slash at the front.
+pub class WebFiles {
+    pub var all: dict[string, WebFile];
+    pub func constructor() { self.all = {}; }
+    pub modifier func add(path: string, data: Buffer): void { self.all[path] = WebFile(path, data); }
+}
+
+# ---- who may
+
+safe func signIn(call: Call): void {
+    let c = call;
+    let said = c.request.header("authorization");
+    let kind = said.to_lowercase();
+    if (kind.startsWith("basic ")) {
+        let text = said.substring(6, said.length()).trim();
+        match base64Decode(text) {
+            Some(codes) => {
+                var plain = "";
+                var isText_ = true;
+                try { plain = textFrom(codes); } catch (ValueError as e) { isText_ = false; }
+                let at = plain.indexOf(":");
+                if (isText_ and at >= 0) {
+                    c.login(plain.substring(0, at), plain.substring(at + 1, plain.length()));
+                    return;
+                }
+            }
+            None => {}
+        }
+        throw halt(400, "bad_request", "Malformed authorization header");
+    }
+    # (tokens are of OAuth 2, which is not there: nobody is called "")
+    if (kind.startsWith("bearer ")) { c.login("", said.substring(7, said.length())); return; }
+    let why = "HTTP access denied: no credentials";
+    c.stage.broker.log("warning", why);
+    if (c.stage.settings.basicAuthOff) { throw halt(401, "not_authorised", why); }
+    c.setField("www-authenticate", REALM);
+    throw NoCredentials();
+}
+func textFrom(codes: list[int]): string {
+    let b = bytesFromInts(codes);
+    let v = BufferView.of(b);
+    return v.toText();
+}
+class NoCredentials : Exception {
+    pub func constructor() { super("no credentials"); }
+}
+
+func isCrossSite(c: Call): bool {
+    if (c.isRead()) { return false; }
+    let site = c.request.header("sec-fetch-site");
+    if (site != "cross-site" and site != "same-site") { return false; }
+    return originAllowed(c.stage.settings, c.request.header("origin")) == "";
+}
+func checkVhost(c: Call, isEnough: bool): void {
+    if (isEnough or c.isAdministrator()) { return; }
+    match c.vhostOf() {
+        Some(v) => { if (not c.who().mayEnter(v.name)) { throw notFound(); } }
+        None => {}
+    }
+}
+func isWrite(c: Call): bool { return c.is_("PUT") or c.is_("DELETE"); }
+func checkRight(c: Call, who: string): void {
+    var needs = who;
+    if (who == "adminput") { if (c.is_("PUT")) { needs = "admin"; } else { needs = "any"; } }
+    if (who == "attempts") { if (c.is_("DELETE")) { needs = "admin"; } else { needs = "monitor"; } }
+    if (who == "parameter") {
+        needs = "policies";
+        if (isWrite(c) and (c.id("component") == "operator_policy" or c.id("component") == "vhost-limits")) { needs = "admin"; }
+    }
+    if (who == "operator" or who == "replicas") { needs = "admin"; }
+    if (who == "userlimits") {
+        needs = "admin";
+        if (c.has("user")) {
+            if (not c.isMonitor() and c.who().name != c.id("user")) { throw c.denied(OTHERS_OBJECT); }
+            return;
+        }
+    }
+    if (needs == "admin") {
+        if (not c.isAdministrator()) { throw c.denied("Not administrator user"); }
+    } else if (needs == "monitor") {
+        if (not c.isMonitor()) { throw c.denied("Not monitor user"); }
+    } else if (needs == "policies" or needs == "policymaker") {
+        if (not hasTagOf(c.who(), POLICYMAKERS)) { throw c.denied(OTHERS_OBJECT); }
+        if (needs == "policies") { checkVhost(c, false); }
+    } else if (needs == "vhost") {
+        checkVhost(c, false);
+    } else if (needs == "visible") {
+        checkVhost(c, c.isMonitor());
+    }
+}
+# What settings forbid to everybody.
+func checkFeature(c: Call, who: string): void {
+    let s = c.stage.settings;
+    let isOperator = who == "operator" or (who == "parameter" and isWrite(c) and c.id("component") == "operator_policy");
+    if (isOperator and s.operatorPoliciesFixed) {
+        throw halt(405, "method_not_allowed", "Broker settings disallow editing of operator policies.");
+    }
+    if (who == "replicas" and s.replicasFixed) {
+        throw halt(405, "method_not_allowed", "Broker settings disallow quorum queue replica operations.");
+    }
+}
+# Whether an answer of this type will do.
+func accepts(c: Call, kind: string): bool {
+    let said = c.request.header("accept").to_lowercase();
+    if (said == "") { return true; }
+    for (one in said.split(",")) {
+        let t = one.split(";")[0].trim();
+        if (t == "*/*" or t == kind or t == kind.split("/")[0] + "/*") { return true; }
+    }
+    return false;
+}
+
+# ---- the site
+
+func pathParts(path: string): list[string]? {
+    var out: list[string] = [];
+    let raw = path.split("/");
+    for ((i, p) in raw.enumerate()) {
+        if (i > 0 and (p != "" or i < raw.length() - 1)) {
+            match percentDecoded(p, false) {
+                Some(t) => { if (t == "..") { if (out.length() > 0) { let gone = out.pop(); } } else if (t != ".") { out.push(t); } }
+                None => { return None; }
+            }
+        }
+    }
+    return Some(out);
+}
+
+pub interface AccessLog {
+    func line(text: string): void;
+}
+pub class ManagementSite implements HttpSite {
+    let stage: Backstage;
+    let files: WebFiles;
+    let access: AccessLog;
+    let routes: list[ApiRoute];
+    # What comes first in every path.
+    let prefix: string;
+    let before: list[string];
+    pub func constructor(stage: Backstage, files: WebFiles, access: AccessLog) {
+        self.stage = stage;
+        self.files = files;
+        self.access = access;
+        self.routes = [];
+        for (a in API) {
+            let r = ApiRoute(a);
+            self.routes.push(r);
+        }
+        var p = stage.settings.pathPrefix;
+        if (p != "" and not p.startsWith("/")) { p = "/" + p; }
+        while (p.endsWith("/")) { p = p.substring(0, p.length() - 1); }
+        self.prefix = p;
+        if (p == "") { self.before = []; } else { self.before = p.substring(1, p.length()).split("/"); }
+    }
+    pub func nowMs(): int { return self.stage.broker.nowMs(); }
+    pub func wallMs(): int { return self.stage.broker.wallMs(); }
+    pub func served(line: string): void {
+        let a = self.access;
+        a.line(line);
+    }
+    pub safe modifier func serve(request: HttpRequest, by: HttpAnswer): void {
+        match pathParts(request.path) {
+            Some(p) => { self._route(request, by, p); }
+            None => { self._plain(request, by).send(HttpReply(400, "", "")); }
+        }
+    }
+    func _plain(request: HttpRequest, by: HttpAnswer): Call { return Call(self.stage, request, by, "", [], "HEAD,GET,OPTIONS"); }
+    safe modifier func _route(request: HttpRequest, by: HttpAnswer, path: list[string]): void {
+        let c = self._plain(request, by);
+        let skip = self.before.length();
+        if (skip > 0 and path.length() == 0) { self._redirect(c, self.prefix + "/"); return; }
+        if (skip > 0 and path.join("/") == "js/oidc-oauth/bootstrap.js") {
+            self._redirect(c, self.prefix + "/js/oidc-oauth/bootstrap.js");
+            return;
+        }
+        for ((i, b) in self.before.enumerate()) { if (i >= path.length() or path[i] != b) { nothingThere(c); return; } }
+        if (path.length() - skip > 1 and path[skip] == "api") {
+            for (r in self.routes) {
+                match r.bindings(path, skip + 1) {
+                    Some(b) => {
+                        self._api(Call(self.stage, request, by, r.name, b, r.methods), r);
+                        return;
+                    }
+                    None => {}
+                }
+            }
+        }
+        var rest: list[string] = [];
+        for ((i, p) in path.enumerate()) { if (i >= skip) { rest.push(p); } }
+        let name = rest.join("/");
+        if (name == "login") {
+            self._login(c);
+        } else if (name == "js/oidc-oauth/bootstrap.js") {
+            self._bootstrap(c);
+        } else if (name == "api" or name == "stats" or name == "doc/stats.html") {
+            self._redirect(c, self.prefix + "/api/index.html");
+        } else if (name == "cli") {
+            self._redirect(c, self.prefix + "/cli/index.html");
+        } else if (name == "mgmt") {
+            self._redirect(c, "/");
+        } else {
+            for (p in rest) { if (p.indexOf("/") >= 0) { nothingThere(c); return; } }
+            self._file(c, name);
+        }
+    }
+
+    safe func _api(call: Call, r: ApiRoute): void {
+        let c = call;
+        if (("," + r.methods + ",").indexOf("," + c.request.method + ",") < 0) { wrongMethod(c); return; }
+        try {
+            if (c.is_("OPTIONS")) { options(c); return; }
+            checkFeature(c, r.who);
+            if (r.who != "none") {
+                if (isCrossSite(c)) {
+                    let why = "HTTP access denied: cross-site request";
+                    self.stage.broker.log("warning", why);
+                    throw halt(403, "forbidden", why);
+                }
+                signIn(c);
+                try { checkRight(c, r.who); } catch (Halt as h) {
+                    c.counted(c.who().name, false);
+                    throw h;
+                }
+                c.counted(c.who().name, true);
+            }
+            var kind = "application/json";
+            if (c.route == "environment") { kind = "text/plain"; }
+            if (not accepts(c, kind)) { c.send(HttpReply(406, "", "")); return; }
+            if (r.isJson and (c.is_("PUT") or c.is_("POST"))) {
+                let sent = c.request.header("content-type").to_lowercase().split(";")[0].trim();
+                if (sent != "application/json") { c.send(HttpReply(415, "", "")); return; }
+            }
+            handle(c);
+        } catch (Halt as h) {
+            c.fail(h);
+        } catch (NoCredentials as e) {
+            c.send(HttpReply(401, "", ""));
+        } catch (Exception as e) {
+            self.stage.broker.log("error", "HTTP request " + c.request.method + " " + c.request.path + " failed: " + e.message);
+            c.fail(halt(500, "internal_server_error", "Internal Server Error"));
+        }
+    }
+
+    # ---- what is not the API
+
+    safe func _redirect(c: Call, to: string): void {
+        let r = HttpReply(301, "", "");
+        r.setHeader("location", to);
+        c.send(r);
+    }
+    safe func _file(call: Call, path: string): void {
+        let c = call;
+        if (c.is_("OPTIONS")) { options(c); return; }
+        if (not c.isRead()) { wrongMethod(c); return; }
+        var name = path;
+        if (name == "") { name = "index.html"; }
+        if (self.stage.settings.referenceNeedsAuth and (name == "api/index.html" or name == "cli/index.html")) {
+            try { signIn(c); } catch (Halt as h) {
+                c.fail(h);
+                return;
+            } catch (NoCredentials as e) {
+                c.send(HttpReply(401, "", ""));
+                return;
+            }
+        }
+        match self.files.all.get(name) {
+            Some(f) => {
+                if (c.request.header("if-none-match") == f.etag) {
+                    let r = HttpReply(304, "", "");
+                    r.setHeader("etag", f.etag);
+                    c.send(r);
+                    return;
+                }
+                let r = HttpReply(200, f.contentType, "");
+                r.setHeader("etag", f.etag);
+                r.sends(f.data);
+                c.send(r);
+            }
+            None => { nothingThere(c); }
+        }
+    }
+    func _home(c: Call, query: string): string {
+        let at = "http://" + c.request.header("host") + self.prefix + "/";
+        if (query == "") { return at; }
+        return at + "?" + query;
+    }
+    safe func _goHome(c: Call, query: string, cookie: string): void {
+        let r = HttpReply(302, "", "");
+        r.setHeader("location", self._home(c, query));
+        if (cookie != "") { r.setHeader("set-cookie", cookie); }
+        c.send(r);
+    }
+    func _cookie(name: string, value: string, seconds: int): string {
+        return name + "=" + value + "; Max-Age=" + seconds.to_string() + "; Path=" + self.prefix
+            + "/js/oidc-oauth/bootstrap.js; HttpOnly; SameSite=Strict";
+    }
+    # How the user interface is told in which way to log in.
+    safe func _login(call: Call): void {
+        let c = call;
+        var form: list[HttpField] = [];
+        if (c.is_("POST")) {
+            var text = "";
+            var isFine = true;
+            try { text = c.request.body.toText(); } catch (ValueError as e) { isFine = false; }
+            match formFields(text) {
+                Some(f) => { form = f; }
+                None => { isFine = false; }
+            }
+            if (not isFine) { c.send(HttpReply(400, "", "")); return; }
+            # (a token is of OAuth 2)
+            if (fieldIn(form, "access_token") != None) { self._goHome(c, "error=Not_Authorized", ""); return; }
+        } else if (not c.is_("GET")) {
+            wrongMethod(c);
+            return;
+        }
+        for (name in ["strict_auth_mechanism", "preferred_auth_mechanism"]) {
+            var value = c.param(name);
+            match fieldIn(form, name) {
+                Some(v) => { value = v; }
+                None => { if (value == "" and c.is_("POST")) { value = c.request.header("x-" + name); } }
+            }
+            if (value != "") {
+                if (isMechanism(value)) { self._goHome(c, "", self._cookie(name, value, 30)); } else { self._goHome(c, "", ""); }
+                return;
+            }
+        }
+        if (c.is_("GET") and c.request.param("access_token") != None) { wrongMethod(c); return; }
+        self._goHome(c, "", "");
+    }
+    safe func _bootstrap(call: Call): void {
+        let c = call;
+        var settings = "{\"oauth_enabled\":false}";
+        let r = HttpReply(200, "text/javascript; charset=utf-8", "");
+        for (name in ["preferred_auth_mechanism", "strict_auth_mechanism"]) {
+            var value = c.request.header("x-" + name);
+            match c.request.cookie(name) {
+                Some(v) => {
+                    value = v;
+                    r.setHeader("set-cookie", self._cookie(name, "", 0));
+                }
+                None => {}
+            }
+            if (value == "basic") { settings = "{\"" + name + "\":{\"type\":\"basic\"},\"oauth_enabled\":false}"; }
+        }
+        var text = "import {" + HELPERS.join(",") + "} from './helper.js';set_oauth_settings(" + settings + ");";
+        for (h in HELPERS) { text = text + "window." + h + " = " + h + ";"; }
+        r.setText(text);
+        c.noCache();
+        c.send(r);
+    }
+}
+const HELPERS: list[string] = ["oauth_initialize_if_required", "hasAnyResourceServerReady", "oauth_initialize", "oauth_initiate",
+    "oauth_initiateLogin", "oauth_initiateLogout", "oauth_completeLogin", "oauth_completeLogout", "set_oauth_settings"];
+
+func isMechanism(value: string): bool {
+    if (value == "basic") { return true; }
+    if (not value.startsWith("oauth2:")) { return false; }
+    for (k in codesOf(value)) { if (k <= 32 or k > 126 or k == 34 or k == 44 or k == 59 or k == 92) { return false; } }
+    return true;
+}
+safe func options(c: Call): void {
+    let r = HttpReply(200, "", "");
+    r.setHeader("allow", c.methods.replace(",", ", "));
+    c.send(r);
+}
+safe func wrongMethod(c: Call): void {
+    let r = HttpReply(405, "", "");
+    r.setHeader("allow", c.methods.replace(",", ", "));
+    c.send(r);
+}
+safe func nothingThere(call: Call): void { call.fail(notFound()); }

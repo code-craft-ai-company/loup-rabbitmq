@@ -1,0 +1,533 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_exchange.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_exchange_publish.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_queue.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_queue_actions.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_queue_get.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_queue_purge.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_binding.erl
+
+# Exchanges, queues, bindings and messages over HTTP: what a client could do as well, and with the rights of the user who asks.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY, TAG_BOOL, TAG_DOUBLE, TAG_LONG, TAG_LONGSTR, TAG_TABLE,
+    TAG_VOID, TableEntry);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, BasicGet, BasicNack, BasicPublish, BasicReject, ConfirmSelect,
+    PROP_COUNT, basicPropertyKind);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbit_common.rabbit_misc import (base64, base64Decode, sortedTexts);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isMap, isText, textAt, textOf);
+from system.text import (parseInt);
+from rabbit.mc import (PROPERTIES, propertyList);
+from rabbit.rabbit_direct import (DirectClient, Performer, Saying);
+from rabbitmq_management.rabbit_mgmt_util import (Call, Halt, CallStep, Worker, badPair, badRequest, badValue, halt, notAuthorised,
+    notFound);
+from rabbitmq_management.rabbit_mgmt_wm_definitions import (boolIn);
+from rabbitmq_management.rabbit_mgmt_wm_stats import (bindingRowsOf, kindOfPath);
+from rabbitmq_management_agent.rabbit_mgmt_format import (propertiesKey);
+from rabbitmq_web_dispatch.http import (percentDecoded, percentEncoded);
+
+const TALK_MS: int = 30000;
+const LONGEST_KEY: int = 255;
+const MOST_CC: int = 16384;
+const MOST_OF_BINDING: int = 5000;
+
+# ---- one method of the protocol
+
+# With what the body says; `more` comes first.
+safe func requestFor(call: Call, method: string, more: MapOf, body: FieldValue, isNew: bool, prefix: string): void {
+    let c = call;
+    let b = c.stage.broker;
+    let fields = more;
+    for (e in body.items) {
+        if (fieldNamed(fields.value(), e.key) == None) {
+            if (e.key == "durable" or e.key == "auto_delete" or e.key == "internal") {
+                fields.flag(e.key, boolIn(e.value));
+            } else if (e.key == "arguments") {
+                fields.add(e.key, tableIn(e.value));
+            } else {
+                fields.add(e.key, e.value);
+            }
+        }
+    }
+    let m = MapOf();
+    m.text("vhost", c.vhost().name);
+    m.text("user", c.who().name);
+    m.text("method", method);
+    m.add("fields", fields.value());
+    var node = b.nodeName;
+    match fieldNamed(body, "node") {
+        Some(n) => {
+            if (not isText(n)) { throw badRequest("Invalid node name"); }
+            node = n.text;
+            var isMember = node == b.nodeName;
+            for (x in b.realm.clusterNodes()) { if (x.host == node) { isMember = true; } }
+            if (not isMember) {
+                let why = "Node " + node + " is not a cluster member";
+                b.log("warning", prefix + why);
+                throw badRequest(why);
+            }
+            m.text("node", node);
+        }
+        None => {}
+    }
+    c.ask("direct_request", m.value(), CallStep(c, Requested(c, node, prefix, isNew), 0));
+}
+safe func tableIn(v: FieldValue): FieldValue {
+    if (isMap(v)) { return v; }
+    if (v.tag == TAG_ARRAY and v.items.length() == 0) {
+        let none: list[TableEntry] = [];
+        return FieldValue.table(none);
+    }
+    throw badPair("not_table", "arguments");
+}
+class Requested implements Worker {
+    let call: Call;
+    let node: string;
+    let prefix: string;
+    let isNew: bool;
+    pub func constructor(call: Call, node: string, prefix: string, isNew: bool) {
+        self.call = call;
+        self.node = node;
+        self.prefix = prefix;
+        self.isNew = isNew;
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        let b = c.stage.broker;
+        let said = fieldNamed(v, "value");
+        var outcome: FieldValue? = None;
+        match said {
+            Some(all) => { outcome = fieldNamed(all, self.node); }
+            None => {}
+        }
+        match outcome {
+            Some(o) => {
+                let name = textAt(o, "name");
+                if (name == "") { c.created(self.isNew); return; }
+                let why = textAt(o, "explanation");
+                b.log("warning", self.prefix + why);
+                if (name == "not_found") { throw notFound(why); }
+                if (name == "access_refused" or name == "not_allowed") { throw notAuthorised("Access refused."); }
+                throw badRequest(why);
+            }
+            None => {
+                let why = "Node " + self.node + " could not be contacted";
+                b.log("warning", self.prefix + why);
+                throw badRequest(why);
+            }
+        }
+    }
+}
+func mustBeName(c: Call, name: string): void {
+    # (what is not UTF-8 in a path does not get this far as such)
+    if (name.indexOf("\u{FFFD}") >= 0) { throw badRequest("Bad name: not valid UTF-8"); }
+}
+
+pub safe func exchangeChangeApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    let name = c.id("exchange");
+    let more = MapOf();
+    more.text("exchange", name);
+    if (c.is_("PUT")) {
+        let body = c.decoded();
+        mustBeName(c, name);
+        requestFor(c, "exchange.declare", withType(more, body), body, not v.hasExchange(name), "Declare exchange error: ");
+        return;
+    }
+    if (not v.hasExchange(name)) { throw notFound(); }
+    more.flag("if_unused", c.on("if-unused"));
+    requestFor(c, "exchange.delete", more, bodyIfAny(c), false, "Delete exchange error: ");
+}
+# (`direct` is what an exchange is if nothing is said)
+safe func withType(more: MapOf, body: FieldValue): MapOf {
+    let m = more;
+    if (fieldNamed(body, "type") == None) { m.text("type", "direct"); }
+    return m;
+}
+safe func bodyIfAny(call: Call): FieldValue {
+    let c = call;
+    return c.decoded();
+}
+pub safe func queueChangeApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    let name = c.id("queue");
+    let more = MapOf();
+    more.text("queue", name);
+    let exists = v.queue(name) != None;
+    if (c.is_("PUT")) {
+        if (name.byteLength() > LONGEST_KEY) { throw badRequest("queue should be less than 255 bytes, actually was "
+            + name.byteLength().to_string() + "\n"); }
+        mustBeName(c, name);
+        requestFor(c, "queue.declare", more, c.decoded(), not exists, "Declare queue error: ");
+        return;
+    }
+    if (not exists) { throw notFound(); }
+    if (c.route == "queue_contents") {
+        requestFor(c, "queue.purge", more, bodyIfAny(c), false, "Error purging queue: ");
+        return;
+    }
+    more.flag("if_unused", c.on("if-unused"));
+    more.flag("if_empty", c.on("if-empty"));
+    requestFor(c, "queue.delete", more, bodyIfAny(c), false, "Delete queue error: ");
+}
+pub safe func queueActionsApi(call: Call): void {
+    let c = call;
+    if (c.vhost().queue(c.id("queue")) == None) { throw halt(404, "not_found", "queue_not_found"); }
+    let b = c.decodedWith(["action"]);
+    throw badValue("unknown", fieldNamed(b, "action")!);
+}
+
+# ---- bindings
+
+safe func ends(c: Call, kind: string): MapOf {
+    let m = MapOf();
+    if (kind == "queue") {
+        m.text("queue", c.id("destination"));
+        m.text("exchange", c.id("source"));
+    } else {
+        m.text("destination", c.id("destination"));
+        m.text("source", c.id("source"));
+    }
+    return m;
+}
+pub safe func bindApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    let kind = kindOfPath(c);
+    if (c.request.body.length() > MOST_OF_BINDING) {
+        c.stage.broker.log("warning", "HTTP API: binding creation request exceeded maximum allowed payload size (limit: "
+            + MOST_OF_BINDING.to_string() + " bytes)");
+        throw badRequest("Payload size limit exceeded");
+    }
+    let body = c.decoded();
+    let more = ends(c, kind);
+    let key = textAt(body, "routing_key");
+    more.text("routing_key", key);
+    var args: list[TableEntry] = [];
+    match fieldNamed(body, "arguments") {
+        Some(a) => {
+            let t = tableIn(a);
+            args = t.items;
+        }
+        None => {}
+    }
+    more.add("arguments", FieldValue.table(args));
+    # (where it is, seen from the path that was asked for)
+    let parts = c.request.path.split("/");
+    c.setField("location", parts[parts.length() - 1] + "/" + percentEncoded(propertiesKey(key, FieldValue.table(args))));
+    requestFor(c, kind + ".bind", more, body, true, "Binding error: ");
+}
+pub safe func bindingApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    let kind = kindOfPath(c);
+    match bindingNamed(c, bindingRowsOf(v), kind) {
+        Some(row) => {
+            if (c.isRead()) { c.reply(row); return; }
+            let more = ends(c, kind);
+            more.text("routing_key", textAt(row, "routing_key"));
+            more.add("arguments", fieldNamed(row, "arguments")!);
+            requestFor(c, kind + ".unbind", more, bodyIfAny(c), false, "Unbinding error: ");
+        }
+        None => { throw notFound(); }
+    }
+}
+func plainKey(s: string): string {
+    match percentDecoded(s, false) {
+        Some(t) => { return t; }
+        None => { return s; }
+    }
+}
+func bindingNamed(c: Call, rows: list[FieldValue], kind: string): FieldValue? {
+    let wanted = plainKey(c.id("props"));
+    for (r in rows) {
+        if (textAt(r, "source") == c.id("source") and textAt(r, "destination") == c.id("destination")
+                and textAt(r, "destination_type") == kind and plainKey(textAt(r, "properties_key")) == wanted) {
+            return Some(r);
+        }
+    }
+    return None;
+}
+
+# ---- messages
+
+## The content header's properties, from JSON.
+pub safe func propertiesFrom(v: FieldValue): BufferView {
+    if (not isMap(v)) { throw badPair("not_object", "properties"); }
+    var flags = 0;
+    let w = WireWriter(256);
+    for (var i = 0; i < PROP_COUNT; i = i + 1) {
+        let name = PROPERTIES[i];
+        match fieldNamed(v, name) {
+            Some(x) => {
+                flags = flags | (1 << (15 - i));
+                let kind = basicPropertyKind(i);
+                if (kind == 1) {
+                    if (not isMap(x) and not (x.tag == TAG_ARRAY and x.items.length() == 0)) { throw badPair("not_table", "headers"); }
+                    w.table(x.items);
+                } else if (kind == 0) {
+                    if (not isText(x)) { throw badPair("not_string", name); }
+                    if (x.text.byteLength() > LONGEST_KEY) { throw badPair("string_too_long", name); }
+                    w.shortstr(x.text);
+                } else {
+                    if (x.tag != TAG_LONG) { throw badPair("not_int", name); }
+                    if (kind == 2) { w.u8(x.num & 255); } else { w.u64(x.num); }
+                }
+            }
+            None => {}
+        }
+    }
+    let all = WireWriter(w.length() + 2);
+    all.u16(flags);
+    all.bytesOf(w.view());
+    return all.view();
+}
+func routingSize(props: FieldValue): int {
+    var n = 0;
+    match fieldNamed(props, "headers") {
+        Some(h) => {
+            for (k in ["CC", "BCC"]) {
+                match fieldNamed(h, k) {
+                    Some(x) => {
+                        if (isText(x)) { n = n + x.text.byteLength(); }
+                        if (x.tag == TAG_ARRAY) { for (e in x.items) { if (isText(e.value)) { n = n + e.value.text.byteLength(); } } }
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    return n;
+}
+safe func payloadFrom(text: string, encoding: FieldValue): BufferView {
+    let w = WireWriter(text.byteLength() + 1);
+    if (isText(encoding) and encoding.text == "string") {
+        w.text(text);
+    } else if (isText(encoding) and encoding.text == "base64") {
+        match base64Decode(text) {
+            Some(all) => { for (n in all) { w.u8(n); } }
+            None => { throw badPair("not_base64", text); }
+        }
+    } else {
+        throw badValue("unsupported_encoding", encoding);
+    }
+    return w.view();
+}
+
+pub safe func publishApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    let b = c.stage.broker;
+    let name = c.id("exchange");
+    if (not v.hasExchange(name)) { throw halt(404, "not_found", "exchange_not_found"); }
+    let alarms = b.alarmRows("");
+    if (alarms.items.length() > 0) {
+        var kinds: list[string] = [];
+        for (a in alarms.items) { if (not kinds.contains(textAt(a.value, "resource"))) { kinds.push(textAt(a.value, "resource")); } }
+        throw halt(503, "service_unavailable", "Publishing is blocked by a resource alarm: " + sortedTexts(kinds).join(", "));
+    }
+    let body = c.decodedWith(["routing_key", "properties", "payload", "payload_encoding"]);
+    let key = fieldNamed(body, "routing_key")!;
+    let payload = fieldNamed(body, "payload")!;
+    let props = fieldNamed(body, "properties")!;
+    if (not isText(payload)) { throw badRequest("payload_not_string"); }
+    if (not isText(key)) { throw badRequest("routing_key_not_string"); }
+    if (key.text.byteLength() > LONGEST_KEY) { throw badRequest("routing_key_too_long"); }
+    if (routingSize(props) > MOST_CC) { throw badRequest("cc_bcc_too_long"); }
+    let p = Publishing(c, BasicPublish(0, name, key.text, true, false), propertiesFrom(props),
+        payloadFrom(payload.text, fieldNamed(body, "payload_encoding")!));
+    let d = c.stage.directs;
+    d.begin(c.who(), v, p, TALK_MS);
+}
+func closedBy(code: int, text: string): Halt {
+    if (code == 404) { return notFound(text); }
+    if (code == 403) { return notAuthorised(text); }
+    return badRequest(code.to_string() + " " + text);
+}
+class Publishing implements Performer {
+    let call: Call;
+    let method: BasicPublish;
+    let props: BufferView;
+    let body: BufferView;
+    var routed: bool;
+    pub func constructor(call: Call, method: BasicPublish, props: BufferView, body: BufferView) {
+        self.call = call;
+        self.method = method;
+        self.props = props;
+        self.body = body;
+        self.routed = true;
+    }
+    pub safe modifier func start(d: DirectClient): void {
+        let to = d;
+        to.call(ConfirmSelect(false));
+    }
+    pub safe modifier func said(d: DirectClient, s: Saying): bool {
+        let c = self.call;
+        let to = d;
+        match s.method {
+            AmqpMethod.ConfirmSelectOk(m) => {
+                to.publish(self.method, self.props, self.body);
+                return false;
+            }
+            AmqpMethod.BasicReturn(m) => {
+                self.routed = false;
+                return false;
+            }
+            AmqpMethod.BasicAck(m) => {
+                let r = MapOf();
+                r.flag("routed", self.routed);
+                c.reply(r.value());
+            }
+            AmqpMethod.BasicNack(m) => { c.fail(badRequest("rejected Unable to publish message. Check queue limits.")); }
+            _ => { return false; }
+        }
+        return true;
+    }
+    pub safe modifier func refused(code: int, text: string): void {
+        let c = self.call;
+        c.fail(closedBy(code, text));
+    }
+    pub safe modifier func late(): void {
+        let c = self.call;
+        c.fail(badRequest("confirm_timeout Timed out waiting for a publisher confirm. The message may still have been enqueued. "
+            + "Check the health of the queues bound to this exchange."));
+    }
+}
+
+safe func wholeIn(v: FieldValue): int {
+    if (v.tag == TAG_LONG) { return v.num; }
+    if (isText(v)) {
+        match parseInt(v.text) {
+            Ok(n) => { return n; }
+            Err(e) => {}
+        }
+    }
+    throw badValue("not_integer", v);
+}
+const ACK_MODES: list[string] = ["ack_requeue_true", "ack_requeue_false", "reject_requeue_true", "reject_requeue_false"];
+pub safe func getApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    let s = c.stage.settings;
+    let name = c.id("queue");
+    if (v.queue(name) == None) { throw halt(404, "not_found", "queue_not_found"); }
+    let body = c.decodedWith(["ackmode", "count", "encoding"]);
+    let mode = textAt(body, "ackmode");
+    if (not ACK_MODES.contains(mode)) {
+        throw badRequest("Invalid ackmode value: " + mode + ". Valid values are: " + ACK_MODES.join(", "));
+    }
+    let countSaid = fieldNamed(body, "count")!;
+    let count = wholeIn(countSaid);
+    if (count < 1 or count > s.getMaxMessages) {
+        throw badRequest("Invalid count value: " + count.to_string() + ". It must be an integer between 1 and "
+            + s.getMaxMessages.to_string());
+    }
+    let encoding = textAt(body, "encoding");
+    if (encoding != "auto" and encoding != "base64") { throw badRequest("Unsupported encoding. Please use auto or base64."); }
+    var most = -1;
+    match fieldNamed(body, "truncate") {
+        Some(t) => {
+            most = wholeIn(t);
+            if (most < 0) { throw badRequest("truncate must be a non-negative integer"); }
+        }
+        None => {}
+    }
+    let d = c.stage.directs;
+    d.begin(c.who(), v, Getting(c, name, mode, count, encoding == "auto", most, s.getMaxBytes), TALK_MS);
+}
+class Getting implements Performer {
+    let call: Call;
+    let queue: string;
+    let mode: string;
+    var left: int;
+    let isAuto: bool;
+    let most: int;
+    let room: int;
+    var size: int;
+    var tags: list[int];
+    let out: ListOf;
+    pub func constructor(call: Call, queue: string, mode: string, left: int, isAuto: bool, most: int, room: int) {
+        self.call = call;
+        self.queue = queue;
+        self.mode = mode;
+        self.left = left;
+        self.isAuto = isAuto;
+        self.most = most;
+        self.room = room;
+        self.size = 0;
+        self.tags = [];
+        self.out = ListOf();
+    }
+    pub safe modifier func start(d: DirectClient): void {
+        let to = d;
+        to.call(BasicGet(0, self.queue, self.mode == "ack_requeue_false"));
+    }
+    pub safe modifier func said(d: DirectClient, s: Saying): bool {
+        let c = self.call;
+        let to = d;
+        match s.method {
+            AmqpMethod.BasicGetOk(m) => {
+                let one = MapOf();
+                one.number("payload_bytes", s.body.length());
+                one.flag("redelivered", m.redelivered);
+                one.text("exchange", m.exchange);
+                one.text("routing_key", m.routingKey);
+                one.number("message_count", m.messageCount);
+                one.add("properties", FieldValue.table(propertyList(s.props)));
+                self._payload(one, s.body);
+                self.out.add(one.value());
+                self.tags.push(m.deliveryTag);
+                self.size = self.size + s.body.length();
+                self.left = self.left - 1;
+                if (self.left > 0 and (self.room < 0 or self.size < self.room)) {
+                    self.start(d);
+                    return false;
+                }
+            }
+            AmqpMethod.BasicGetEmpty(m) => {}
+            _ => { return false; }
+        }
+        if (self.mode != "ack_requeue_false") {
+            for (t in self.tags) {
+                if (self.mode == "ack_requeue_true") {
+                    to.call(BasicNack(t, false, true));
+                } else {
+                    to.call(BasicReject(t, self.mode == "reject_requeue_true"));
+                }
+            }
+        }
+        c.reply(self.out.value());
+        return true;
+    }
+    safe func _payload(of: MapOf, whole: BufferView): void {
+        let m = of;
+        var v = whole;
+        if (self.most >= 0 and whole.length() > self.most) { v = whole.slice(0, self.most); }
+        if (self.isAuto) {
+            try {
+                let text = v.toText();
+                m.text("payload", text);
+                m.text("payload_encoding", "string");
+                return;
+            } catch (ValueError as e) {}
+        }
+        m.text("payload", base64(v.toBytes()));
+        m.text("payload_encoding", "base64");
+    }
+    pub safe modifier func refused(code: int, text: string): void {
+        let c = self.call;
+        c.fail(closedBy(code, text));
+    }
+    pub safe modifier func late(): void {
+        let c = self.call;
+        c.fail(halt(500, "internal_server_error", "Internal Server Error"));
+    }
+}

@@ -5,7 +5,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 
 class Broker:
-    def __init__(self, log=None, options=()):
+    def __init__(self, log=None, options=(), plugins=(), config=""):
         with socket.socket() as s, socket.socket() as t:
             s.bind(("127.0.0.1", 0))
             t.bind(("127.0.0.1", 0))
@@ -14,6 +14,18 @@ class Broker:
         self.data = os.path.join(self.home, "data")
         self.log = open(log or os.devnull, "w")
         self.options = list(options)
+        self.plugins_file = os.path.join(self.home, "enabled_plugins")
+        if plugins:
+            with open(self.plugins_file, "w") as f:
+                f.write("[" + ",".join(plugins) + "].\n")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.management_port = s.getsockname()[1]
+        if plugins or config:
+            path = os.path.join(self.home, "rabbitmq.conf")
+            with open(path, "w") as f:
+                f.write("management.tcp.port = %d\nmanagement.tcp.ip = 127.0.0.1\n%s" % (self.management_port, config))
+            self.options += ["--config", path]
         try:
             self.start()
         except Exception:
@@ -25,7 +37,8 @@ class Broker:
 
     def environment(self):
         e = {k: v for k, v in os.environ.items() if not k.startswith("RABBITMQ_")}
-        e.update(HOME=self.home, RABBITMQ_DIST_PORT=str(self.node_port))
+        e.update(HOME=self.home, RABBITMQ_DIST_PORT=str(self.node_port),
+                 RABBITMQ_ENABLED_PLUGINS_FILE=self.plugins_file)
         return e
 
     def tool(self, *args, script="rabbitmqctl", input=None, timeout=20):

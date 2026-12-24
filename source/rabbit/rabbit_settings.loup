@@ -3,13 +3,18 @@
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
 # Ports: deps/rabbit/src/rabbit_config.erl (partial)
+# Ports: deps/rabbit/src/rabbit_credential_validation.erl
+# Ports: deps/rabbit/src/rabbit_credential_validator.erl
+# Ports: deps/rabbit/src/rabbit_credential_validator_accept_everything.erl
+# Ports: deps/rabbit/src/rabbit_credential_validator_min_password_length.erl
+# Ports: deps/rabbit/src/rabbit_credential_validator_password_regexp.erl
 
 # What the broker is told by its configuration, and what it does when it is told nothing.
 
 from system.regex import (Regex);
 from system.text import (parseInt);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG);
-from rabbit_common.rabbit_misc import (AdminError, lookupField);
+from rabbit_common.rabbit_misc import (AdminError, codesOf, lookupField);
 from rabbit.rabbit_alarm import (Limit, informationUnit, shareOf);
 from rabbit.rabbit_amqqueue import (isLocator);
 from rabbit.rabbit_cuttlefish import (Setting, bytesOf, durationOf, flagOf, integerOf, limitOf);
@@ -17,6 +22,9 @@ from rabbit.rabbit_password import (MD5, SHA256, SHA512, isHashingAlgorithm);
 from rabbitmq_management.management_settings import (ManagementSettings);
 from rabbit.rabbit_schema import (coreKeys, pluginKeys);
 
+const ACCEPT_EVERYTHING: string = "rabbit_credential_validator_accept_everything";
+const MIN_LENGTH: string = "rabbit_credential_validator_min_password_length";
+const PASSWORD_REGEXP: string = "rabbit_credential_validator_password_regexp";
 const LARGEST_MESSAGE: int = 536870912;
 const LEVELS: list[string] = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency", "none"];
 
@@ -44,6 +52,45 @@ pub class ListenAddress {
     pub func constructor(host: string, port: int) {
         self.host = host;
         self.port = port;
+    }
+}
+
+## What a password must be like.
+pub class CredentialValidator {
+    pub var kind: string;
+    pub var least: int;
+    pub var pattern: string;
+    pub func constructor() {
+        self.kind = ACCEPT_EVERYTHING;
+        self.least = 5;
+        self.pattern = "";
+    }
+    ## What is wrong with this password, "" if nothing is.
+    pub func complaint(password: string): string {
+        if (self.kind == MIN_LENGTH and codesOf(password).length() < self.least) {
+            return "minimum required password length is " + self.least.to_string();
+        }
+        if (self.kind == PASSWORD_REGEXP) {
+            if (self.pattern == "") { return "rabbit.credential_validator.regexp config key is undefined"; }
+            match Regex.compile(self.pattern) {
+                Ok(r) => { if (r.isMatch(password)) { return ""; } }
+                Err(e) => {}
+            }
+            return "provided password does not match the validator regular expression";
+        }
+        return "";
+    }
+    pub modifier func set(s: Setting): void {
+        if (s.key == "credential_validator.min_length") {
+            self.least = integerOf(s);
+            if (self.least < 0) { throw AdminError(s.key + " must not be negative"); }
+        } else if (s.key == "credential_validator.regexp") {
+            self.pattern = checkedPattern(s);
+        } else if (s.value == ACCEPT_EVERYTHING or s.value == MIN_LENGTH or s.value == PASSWORD_REGEXP) {
+            self.kind = s.value;
+        } else {
+            throw AdminError(s.key + ": there is no " + s.value);
+        }
     }
 }
 
@@ -140,6 +187,9 @@ pub class Settings {
     pub var hashing: string;
     pub var defaultVhost: string;
     pub var defaultUser: string;
+    pub var credentials: CredentialValidator;
+    pub var clusterTags: list[TableEntry];
+    pub var nodeTags: list[TableEntry];
     pub var defaultPassword: string;
     pub var defaultTags: list[string];
     pub var defaultConfigure: string;
@@ -151,7 +201,11 @@ pub class Settings {
     pub let vhostPolicies: Groups;
     pub let vhostLimits: Groups;
     pub var clusterName: string;
+    ## The file that says which plugins are on.
+    pub var pluginsFile: string;
     pub var transientQueues: bool;
+    ## Whether it is kept who tried to log in and from where.
+    pub var tracksLogins: bool;
     ## In milliseconds, for consumers of quorum queues: to acknowledge a message, and to come back when their node cannot
     ## be reached.
     pub var consumerTimeout: int;
@@ -206,6 +260,9 @@ pub class Settings {
         self.hashing = SHA256;
         self.defaultVhost = "/";
         self.defaultUser = "guest";
+        self.credentials = CredentialValidator();
+        self.clusterTags = [];
+        self.nodeTags = [];
         self.defaultPassword = "guest";
         self.defaultTags = ["administrator"];
         self.defaultConfigure = ".*";
@@ -216,6 +273,8 @@ pub class Settings {
         self.vhostPolicies = Groups();
         self.vhostLimits = Groups();
         self.clusterName = "";
+        self.tracksLogins = false;
+        self.pluginsFile = "";
         self.transientQueues = false;
         self.consumerTimeout = 1800000;
         self.disconnectedTimeout = 60000;
@@ -252,6 +311,7 @@ pub class Settings {
     }
 
     ## Somebody looks at what the broker counts.
+    pub modifier func pluginsIn(file: string): void { self.pluginsFile = file; }
     pub func collectsMetrics(): bool {
         let m = self.management;
         return m.isOn("rabbitmq_management") and not m.collectorOff;
@@ -346,7 +406,11 @@ pub class Settings {
         } else if (k == "proxy_protocol" and flagOf(s)) {
             throw AdminError(k + ": the PROXY protocol is not ported to loup-rabbitmq yet");
         } else if (first == "credential_validator") {
-            throw AdminError(k + ": credential validation is not ported to loup-rabbitmq yet");
+            self.credentials.set(s);
+        } else if (first == "cluster_tags" and w.length() == 2) {
+            self.clusterTags.push(TableEntry(w[1], FieldValue.longstr(s.value)));
+        } else if (first == "node_tags" and w.length() == 2) {
+            self.nodeTags.push(TableEntry(w[1], FieldValue.longstr(s.value)));
         } else if (first == "auth_mechanisms" and w.length() == 2) {
             if (s.value != "PLAIN" and s.value != "AMQPLAIN" and s.value != "ANONYMOUS") {
                 throw AdminError(k + ": the mechanism " + s.value + " is not ported to loup-rabbitmq yet");
@@ -437,6 +501,8 @@ pub class Settings {
             self.clusterName = s.value;
         } else if (k == "deprecated_features.permit.transient_nonexcl_queues") {
             self.transientQueues = flagOf(s);
+        } else if (k == "track_auth_attempt_source") {
+            self.tracksLogins = flagOf(s);
         } else if (k == "consumer_timeout") {
             self.consumerTimeout = positiveOf(s);
         } else if (k == "consumer_disconnected_timeout") {
@@ -519,6 +585,11 @@ func plainSecret(s: Setting): string {
     return s.value;
 }
 
+## Tags as a parameter has them.
+pub func tagsValue(tags: list[TableEntry]): FieldValue {
+    if (tags.length() == 0) { return FieldValue.array(tags); }
+    return FieldValue.table(tags);
+}
 func checkedPattern(s: Setting): string {
     match Regex.compile(s.value) {
         Ok(r) => { return s.value; }

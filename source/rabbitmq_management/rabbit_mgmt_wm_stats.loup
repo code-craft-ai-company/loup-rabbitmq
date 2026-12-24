@@ -1,0 +1,998 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_overview.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_nodes.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_node.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_node_memory.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_node_memory_ets.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_extensions.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_connections.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_connection.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_connection_channels.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_connection_sessions.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_connection_user_name.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_connections_vhost.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_channels.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_channel.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_channels_vhost.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_consumers.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_exchanges.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_queues.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_bindings.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_vhosts.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_init.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_features.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_nodes.erl
+
+# What the HTTP API shows of the broker while it works, put together from what each node knows.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (SERVER_VERSION, sortedTexts);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, intOf, isMap, isOn, numberAt, textAt, textList, textOf);
+from rabbit.amqqueue import (AmqQueue, kindName);
+
+from rabbit.rabbit_settings import (tagsValue);
+from rabbit.info import (bindingRows, exchangeRow);
+from rabbit.rabbit_ctl import (vhostRow);
+from rabbit.rabbit_vhost import (VHost);
+from rabbitmq_management.management_settings import (Retention);
+from rabbitmq_management.rabbit_mgmt_db import (ByName, Detail, QueueFacts, addSums, allRows, byKeys, channelStats,
+    connectionStats, consumerFormat, detailRows, exchangeStats, keysIn, knownPids, pidFacts, questionFor, saidByNodes);
+from rabbitmq_management.rabbit_mgmt_stats import (CHURN_NAMES, DELIVER_NAMES, DISK_NAMES, FINE_NAMES, IN_NAMES, LINK_NAMES,
+    MESSAGE_NAMES, NODE_NAMES, OUT_NAMES, PERSISTER_NAMES, PUBLISH_NAMES, TRAFFIC_NAMES);
+from rabbitmq_management.rabbit_mgmt_util import (Arranged, Call, NOTHING_MORE, PAGE_FIRST, CallStep, Worker, badRequest, halt,
+    notFound, sortedRows);
+from rabbitmq_management_agent.rabbit_mgmt_data import (ERLANG_VERSION, exchangeTypes);
+from rabbitmq_management_agent.rabbit_mgmt_format import (BASIC_STATS, PLAIN, WHOLE_STATS, bindingFormat, propertiesKey,
+    stripPids);
+from rabbitmq_management_agent.rabbit_mgmt_metrics_collector import (Spans, exchangeKeyOf);
+
+const NO_STATS: string = "Stats in management UI are disabled on this node";
+const BY_NAME: list[string] = ["vhost", "name"];
+
+safe func askNodes(c: Call, w: Worker, step: int, question: MapOf): void { c.ask("mgmt", question.value(), CallStep(c, w, step)); }
+
+# ---- overview
+
+func retentionSaid(seconds: int): int {
+    if (seconds >= 0 and seconds <= 66) { return 60; }
+    if (seconds >= 540 and seconds <= 660) { return 600; }
+    if (seconds >= 3240 and seconds <= 3960) { return 3600; }
+    if (seconds >= 25920 and seconds <= 31681) { return 28800; }
+    if (seconds >= 77760 and seconds <= 95041) { return 86400; }
+    return 0;
+}
+safe func retentions(all: list[Retention]): FieldValue {
+    let l = ListOf();
+    for (n in [0, 60, 600, 3600, 28800, 86400]) { for (r in all) { if (retentionSaid(r.seconds) == n) { l.add(intOf(n)); } } }
+    return l.value();
+}
+safe func productInfo(): MapOf {
+    let m = MapOf();
+    m.text("product_name", "RabbitMQ");
+    m.text("product_version", SERVER_VERSION);
+    m.text("rabbitmq_version", SERVER_VERSION);
+    m.text("management_version", SERVER_VERSION);
+    m.text("erlang_version", ERLANG_VERSION);
+    m.text("erlang_full_version", ERLANG_VERSION);
+    return m;
+}
+safe func addSettings(to: MapOf, c: Call): void {
+    let m = to;
+    let b = c.stage.broker;
+    let s = c.stage.settings;
+    m.text("cluster_name", b.clusterName());
+    m.atom("rates_mode", s.ratesMode);
+    let kept = MapOf();
+    for (k in ["global", "basic", "detailed"]) { kept.add(k, retentions(s.retention(k))); }
+    m.add("sample_retention_policies", kept.value());
+    m.add("exchange_types", exchangeTypes());
+    m.add("cluster_tags", tagsFrom(b.realm.globalParameter("cluster_tags")));
+    m.add("node_tags", tagsFrom(Some(tagsValue(b.settings.nodeTags))));
+    m.flag("disable_stats", c.statsOff());
+    m.text("default_queue_type", b.settings.defaultQueueType);
+    m.flag("is_op_policy_updating_enabled", not s.operatorPoliciesFixed);
+    m.flag("enable_queue_totals", c.totalsOn());
+    let d = MapOf();
+    d.flag("require_definition_json_extension", s.definitionsNeedJson);
+    m.add("definitions", d.value());
+}
+safe func tagsFrom(v: FieldValue?): FieldValue {
+    match v {
+        Some(x) => { if (isMap(x)) { return x; } }
+        None => {}
+    }
+    let none = MapOf();
+    return none.value();
+}
+safe func listenerRows(said: FieldValue): FieldValue {
+    var rows: list[FieldValue] = [];
+    for (n in said.items) {
+        match fieldNamed(n.value, "listeners") {
+            Some(all) => {
+                for (e in all.items) {
+                    let m = MapOf();
+                    let none = MapOf();
+                    m.atom("node", n.key);
+                    m.text("protocol", textAt(e.value, "protocol"));
+                    m.text("ip_address", textAt(e.value, "interface"));
+                    m.number("port", numberAt(e.value, "port", 0));
+                    m.add("socket_opts", none.value());
+                    m.flag("tls", false);
+                    rows.push(m.value());
+                }
+            }
+            None => {}
+        }
+    }
+    let l = ListOf();
+    for (r in sortedRows(rows, ["protocol", "port", "node"], false)) { l.add(r); }
+    return l.value();
+}
+safe func contextRows(said: FieldValue): FieldValue {
+    var rows: list[FieldValue] = [];
+    for (n in said.items) {
+        match fieldNamed(n.value, "contexts") {
+            Some(all) => { for (e in all.items) { rows.push(e.value); } }
+            None => {}
+        }
+    }
+    let l = ListOf();
+    for (r in sortedRows(rows, ["description", "port", "node"], false)) { l.add(r); }
+    return l.value();
+}
+func totalOf(said: FieldValue, key: string): int {
+    var sum = 0;
+    for (n in said.items) { sum = sum + numberAt(n.value, key, 0); }
+    return sum;
+}
+
+pub safe func overviewApi(call: Call): void {
+    let c = call;
+    let s = c.spans(false);
+    let q = questionFor("overview", s);
+    if (not c.isMonitor()) { q.text("user", c.who().name); }
+    askNodes(c, Overview(c, s), 0, q);
+}
+class Overview implements Worker {
+    let call: Call;
+    let spans: Spans;
+    pub func constructor(call: Call, spans: Spans) {
+        self.call = call;
+        self.spans = spans;
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        let b = c.stage.broker;
+        let said = saidByNodes(v);
+        let m = MapOf();
+        m.text("crypto_lib_version", "none");
+        let product = productInfo();
+        for (e in product.items) { m.add(e.key, e.value); }
+        addSettings(m, c);
+        m.flag("require_definition_json_extension", c.stage.settings.definitionsNeedJson);
+        var queues = 0;
+        var exchanges = 0;
+        var seen: list[string] = [];
+        for (h in b.realm.allVhosts()) {
+            if (c.sees(h.name)) {
+                seen.push(h.name);
+                queues = queues + h.queueCount();
+                exchanges = exchanges + h.exchangeCount();
+            }
+        }
+        let totals = MapOf();
+        totals.number("queues", queues);
+        totals.number("exchanges", exchanges);
+        if (c.statsOff()) {
+            if (c.isMonitor()) { totals.number("connections", totalOf(said, "connections")); }
+            m.atom("node", b.nodeName);
+            m.add("object_totals", totals.value());
+            c.reply(m.value());
+            return;
+        }
+        if (c.isMonitor()) { totals.number("consumers", totalOf(said, "consumers")); }
+        totals.number("connections", totalOf(said, "connections"));
+        totals.number("channels", totalOf(said, "channels"));
+        m.add("object_totals", totals.value());
+        let vhosts = byKeys(said, "vhosts");
+        let s = self.spans;
+        let messages = MapOf();
+        addSums(messages, FINE_NAMES, ofAll(vhosts, seen, "fine"), s.rates, false);
+        addSums(messages, DISK_NAMES, ofAll(vhosts, seen, "disk"), s.rates, false);
+        addSums(messages, DELIVER_NAMES, ofAll(vhosts, seen, "deliver"), s.rates, false);
+        m.add("message_stats", messages.value());
+        var churns: list[string] = [];
+        for (n in said.items) { churns.push(textAt(n.value, "churn")); }
+        let churn = MapOf();
+        addSums(churn, CHURN_NAMES, churns, s.lengths, false);
+        m.add("churn_rates", churn.value());
+        let lengths = MapOf();
+        addSums(lengths, MESSAGE_NAMES, ofAll(vhosts, seen, "lengths"), s.lengths, false);
+        m.add("queue_totals", lengths.value());
+        m.number("statistics_db_event_queue", 0);
+        if (c.isMonitor()) {
+            m.atom("node", b.nodeName);
+            m.add("listeners", listenerRows(said));
+            m.add("contexts", contextRows(said));
+        }
+        c.reply(m.value());
+    }
+}
+func ofAll(rows: ByName, names: list[string], key: string): list[string] {
+    var out: list[string] = [];
+    for (n in names) { for (r in rows.of(n)) { out.push(textAt(r, key)); } }
+    return out;
+}
+pub safe func extensionsApi(call: Call): void {
+    let c = call;
+    let m = MapOf();
+    m.text("javascript", "dispatcher.js");
+    let l = ListOf();
+    l.add(m.value());
+    c.reply(l.value());
+}
+
+# ---- virtual hosts
+
+pub safe func vhostsApi(call: Call): void {
+    let c = call;
+    let b = c.stage.broker;
+    let s = c.spans(false);
+    let all: list[VHost] = [];
+    if (c.has("vhost")) {
+        all.push(c.vhost());
+    } else {
+        for (v in b.realm.allVhosts()) { if (c.sees(v.name)) { all.push(v); } }
+    }
+    let w = Vhosts(c, all, s);
+    if (c.statsOff()) { w.show(ByName()); } else { askNodes(c, w, 0, questionFor("vhosts", s)); }
+}
+class Vhosts implements Worker {
+    let call: Call;
+    let all: list[VHost];
+    let spans: Spans;
+    pub func constructor(call: Call, all: list[VHost], spans: Spans) {
+        self.call = call;
+        self.all = all;
+        self.spans = spans;
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void { self.show(byKeys(saidByNodes(v), "")); }
+    pub safe func show(stats: ByName): void {
+        let c = self.call;
+        var rows: list[FieldValue] = [];
+        for (v in self.all) { rows.push(vhostStats(c, v, stats, self.spans)); }
+        if (c.has("vhost")) { c.reply(rows[0]); } else { c.replyRows(rows, ["name"]); }
+    }
+}
+safe func vhostStats(c: Call, v: VHost, stats: ByName, s: Spans): FieldValue {
+    let b = c.stage.broker;
+    let m = MapOf();
+    let row = vhostRow(v, b.nodeName, b.settings.defaultQueueType);
+    for (e in row.items) { if (e.key != "cluster_state") { m.add(e.key, e.value); } }
+    let states = MapOf();
+    for (n in upNodes(c)) { states.atom(n, "running"); }
+    m.add("cluster_state", states.value());
+    if (c.statsOff()) { return m.value(); }
+    let one = [v.name];
+    addSums(m, TRAFFIC_NAMES, ofAll(stats, one, "bytes"), s.data, false);
+    addSums(m, MESSAGE_NAMES, ofAll(stats, one, "messages"), s.rates, false);
+    let messages = MapOf();
+    addSums(messages, FINE_NAMES, ofAll(stats, one, "fine"), s.rates, false);
+    addSums(messages, DELIVER_NAMES, ofAll(stats, one, "deliver"), s.rates, false);
+    if (messages.items.length() > 0) { m.add("message_stats", messages.value()); }
+    return m.value();
+}
+pub func upNodes(c: Call): list[string] {
+    let b = c.stage.broker;
+    var up = [b.nodeName];
+    for (n in b.links.upNodes()) { up.push(n); }
+    return sortedTexts(up);
+}
+
+# ---- nodes
+
+pub func clusterHosts(c: Call): list[string] {
+    var out: list[string] = [];
+    for (n in c.stage.broker.realm.clusterNodes()) { out.push(n.host); }
+    if (not out.contains(c.stage.broker.nodeName)) { out.push(c.stage.broker.nodeName); }
+    return sortedTexts(out);
+}
+pub func theNode(c: Call): string {
+    let n = c.id("node");
+    if (not clusterHosts(c).contains(n)) { throw notFound(); }
+    return n;
+}
+pub safe func nodesApi(call: Call): void {
+    let c = call;
+    var hosts = clusterHosts(c);
+    if (c.has("node")) { hosts = [theNode(c)]; }
+    let s = c.spans(true);
+    let w = Nodes(c, hosts, s);
+    if (c.route == "node_ets") {
+        let m = MapOf();
+        m.atom("ets_tables_memory", "no_tables");
+        c.reply(m.value());
+        return;
+    }
+    let q = questionFor("nodes", s);
+    if (c.route.startsWith("node_memory") or c.on("memory")) { q.flag("memory", true); }
+    askNodes(c, w, 0, q);
+}
+func percentage(part: int, total: int): int {
+    if (part == 0 or total == 0) { return 0; }
+    let n = (part * 200 + total) / (total * 2);
+    if (n == 0) { return 1; }
+    return n;
+}
+class Nodes implements Worker {
+    let call: Call;
+    let hosts: list[string];
+    let spans: Spans;
+    pub func constructor(call: Call, hosts: list[string], spans: Spans) {
+        self.call = call;
+        self.hosts = hosts;
+        self.spans = spans;
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        let said = saidByNodes(v);
+        if (c.route.startsWith("node_memory")) {
+            let m = MapOf();
+            m.add("memory", self._memory(fieldNamed(said, self.hosts[0]), c.route == "node_memory_relative"));
+            c.reply(m.value());
+            return;
+        }
+        var rows: list[FieldValue] = [];
+        for (h in self.hosts) { rows.push(self._row(h, fieldNamed(said, h))); }
+        if (c.has("node")) { c.reply(rows[0]); } else { c.replyList(rows, BY_NAME); }
+    }
+    safe func _memory(said: FieldValue?, isRelative: bool): FieldValue {
+        match said {
+            Some(x) => {
+                match fieldNamed(x, "memory") {
+                    Some(all) => {
+                        if (not isRelative) { return all; }
+                        let total = numberAt(fieldNamed(all, "total")!, "rss", 0);
+                        let m = MapOf();
+                        m.number("total", 100);
+                        for (e in all.items) {
+                            if (e.key != "total" and e.key != "strategy") { m.number(e.key, percentage(e.value.num, total)); }
+                        }
+                        return m.value();
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return atomOf("not_available");
+    }
+    safe func _row(host: string, said: FieldValue?): FieldValue {
+        let c = self.call;
+        let b = c.stage.broker;
+        let m = MapOf();
+        m.atom("name", host);
+        m.atom("type", "disc");
+        m.flag("running", said != None);
+        m.flag("being_drained", b.realm.isDrained(host));
+        if (c.has("node") and c.on("memory")) { m.add("memory", self._memory(said, false)); }
+        if (c.has("node") and c.on("binary")) {
+            let none = MapOf();
+            m.add("binary", none.value());
+        }
+        if (c.statsOff()) { return m.value(); }
+        match said {
+            Some(x) => {
+                let facts = fieldNamed(x, "facts")!;
+                for (e in facts.items) { m.add(e.key, e.value); }
+                let stats = fieldNamed(x, "stats")!;
+                let span = self.spans.nodes;
+                addSums(m, NODE_NAMES, [textAt(stats, "node")], span, false);
+                addSums(m, PERSISTER_NAMES, [textAt(stats, "persister")], span, false);
+                addSums(m, CHURN_NAMES, [textAt(stats, "churn")], span, false);
+                let links = ListOf();
+                let all = fieldNamed(stats, "links")!;
+                for (e in all.items) {
+                    let l = MapOf();
+                    let traffic = MapOf();
+                    addSums(traffic, LINK_NAMES, [e.value.text], span, false);
+                    l.add("stats", traffic.value());
+                    l.text("name", e.key);
+                    l.text("peer_addr", "");
+                    l.number("peer_port", 0);
+                    l.text("sock_addr", "");
+                    l.number("sock_port", 0);
+                    links.add(l.value());
+                }
+                m.add("cluster_links", links.value());
+                m.number("metrics_gc_queue_length", 0);
+            }
+            None => {}
+        }
+        return m.value();
+    }
+}
+
+# ---- connections and channels
+
+const OF_OTHERS: string = "User not authorised to access object";
+
+pub safe func connectionsApi(call: Call): void {
+    let c = call;
+    let s = c.spans(true);
+    if (c.route == "connections_vhost") { let v = c.vhost(); }
+    if (c.route == "connections_user") { checkOwner(c, c.id("username")); }
+    let q = questionFor("connections", s);
+    if (c.has("connection")) { q.text("name", c.id("connection")); }
+    askNodes(c, Connections(c, s), 0, q);
+}
+# Who may see or (to delete it) an object of this user.
+func checkOwner(c: Call, owner: string): void {
+    var may = c.isMonitor();
+    if (c.is_("DELETE")) { may = c.isAdministrator(); }
+    if (not may and owner != c.who().name) { throw c.denied(OF_OTHERS); }
+}
+func closeReason(c: Call): string {
+    let r = c.request.header("x-reason");
+    if (r == "") { return "Closed via management plugin"; }
+    if (r.length() > 255) { return r.substring(0, 255); }
+    return r;
+}
+func isWanted(c: Call, row: FieldValue): bool {
+    if (c.namesVhost() and textAt(row, "vhost") != c.vhostName()) { return false; }
+    return c.isMonitor() or textAt(row, "user") == c.who().name;
+}
+class Connections implements Worker {
+    let call: Call;
+    let spans: Spans;
+    pub func constructor(call: Call, spans: Spans) {
+        self.call = call;
+        self.spans = spans;
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        # (after the closing of connections)
+        if (step == 1) { c.done(); return; }
+        let rows = allRows(v);
+        if (c.has("connection")) { self._one(rows); return; }
+        if (c.route == "connections_user") { self._ofUser(rows); return; }
+        var out: list[FieldValue] = [];
+        for (r in rows) { if (isWanted(c, r)) { out.push(stripPids(connectionStats(r, self.spans, c.statsOff()))); } }
+        if (c.route == "connections_vhost") { c.replyList(out, BY_NAME); } else { c.replyRows(out, BY_NAME); }
+    }
+    safe func _one(rows: list[FieldValue]): void {
+        let c = self.call;
+        if (rows.length() == 0) { checkOwner(c, ""); throw notFound(); }
+        let row = rows[0];
+        checkOwner(c, textAt(row, "user"));
+        if (c.is_("DELETE")) { self._close("close_connection", textAt(row, "pid")); return; }
+        if (c.route == "connection_sessions") { throw badRequest("connection does not use AMQP 1.0"); }
+        c.reply(stripPids(connectionStats(row, self.spans, c.statsOff())));
+    }
+    safe func _close(command: string, who: string): void {
+        let c = self.call;
+        let m = MapOf();
+        m.add("args", textList([who, closeReason(c)]));
+        c.ask(command, m.value(), CallStep(c, self, 1));
+    }
+    safe func _ofUser(rows: list[FieldValue]): void {
+        let c = self.call;
+        let user = c.id("username");
+        if (c.is_("DELETE")) { self._close("close_all_user_connections", user); return; }
+        var out: list[FieldValue] = [];
+        for (r in rows) {
+            if (textAt(r, "user") == user and isWanted(c, r)) {
+                let m = MapOf();
+                for (k in ["name", "vhost", "user"]) { m.text(k, textAt(r, k)); }
+                m.atom("node", textAt(r, "node"));
+                out.push(m.value());
+            }
+        }
+        c.replyRows(out, BY_NAME);
+    }
+}
+
+pub safe func channelsApi(call: Call): void {
+    let c = call;
+    let s = c.spans(false);
+    if (c.route == "channels_vhost") {
+        let v = c.vhost();
+        if (c.statsOff()) { throw badRequest(NO_STATS); }
+    }
+    let q = questionFor("channels", s);
+    if (c.has("channel")) {
+        q.text("name", c.id("channel"));
+        q.flag("whole", true);
+    }
+    askNodes(c, Channels(c, s), 0, q);
+}
+class Channels implements Worker {
+    let call: Call;
+    let spans: Spans;
+    var row: FieldValue;
+    var rows: list[FieldValue];
+    var consumers: list[FieldValue];
+    pub func constructor(call: Call, spans: Spans) {
+        self.call = call;
+        self.spans = spans;
+        self.row = atomOf("");
+        self.rows = [];
+        self.consumers = [];
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        if (step == 0) {
+            let rows = allRows(v);
+            if (c.has("channel")) { self._one(rows); return; }
+            if (c.has("connection")) {
+                self.rows = rows;
+                let q = questionFor("connections", self.spans);
+                q.text("name", c.id("connection"));
+                askNodes(c, self, 3, q);
+                return;
+            }
+            self._list(rows, "");
+        } else if (step == 1) {
+            self.consumers = allRows(v);
+            let q = questionFor("pids", self.spans);
+            q.add("pids", textList([textAt(self.row, "pid")]));
+            askNodes(c, self, 2, q);
+        } else if (step == 2) {
+            self._whole(knownPids(saidByNodes(v)));
+        } else {
+            let found = allRows(v);
+            if (found.length() == 0) { checkOwner(c, ""); throw notFound(); }
+            checkOwner(c, textAt(found[0], "user"));
+            self._list(self.rows, c.id("connection"));
+        }
+    }
+    safe func _list(rows: list[FieldValue], connection: string): void {
+        let c = self.call;
+        var out: list[FieldValue] = [];
+        for (r in rows) {
+            var isIn = isWanted(c, r);
+            if (connection != "" and textAt(pidFacts(r, "connection_details"), "name") != connection) { isIn = false; }
+            if (isIn) {
+                let m = channelStats(r, self.spans, c.statsOff());
+                out.push(stripPids(m.value()));
+            }
+        }
+        if (c.route == "channels") { c.replyRows(out, BY_NAME); } else { c.replyList(out, BY_NAME); }
+    }
+    safe modifier func _one(rows: list[FieldValue]): void {
+        let c = self.call;
+        if (rows.length() == 0) { checkOwner(c, ""); throw notFound(); }
+        self.row = rows[0];
+        checkOwner(c, textAt(self.row, "user"));
+        if (c.statsOff()) {
+            let m = channelStats(self.row, self.spans, true);
+            c.reply(stripPids(m.value()));
+            return;
+        }
+        let q = questionFor("consumers", self.spans);
+        q.text("channel", textAt(self.row, "pid"));
+        askNodes(c, self, 1, q);
+    }
+    safe func _whole(known: FieldValue): void {
+        let c = self.call;
+        let vhost = textAt(self.row, "vhost");
+        let m = channelStats(self.row, self.spans, false);
+        let l = ListOf();
+        for (r in self.consumers) { l.add(consumerFormat(r, known)); }
+        m.add("consumer_details", l.value());
+        m.add("publishes", detailRows([self.row], "publishes", FINE_NAMES, self.spans.rates, Detail("exchange", vhost, known)));
+        m.add("deliveries", detailRows([self.row], "deliveries", DELIVER_NAMES, self.spans.rates, Detail("queue", vhost, known)));
+        c.reply(stripPids(m.value()));
+    }
+}
+
+pub safe func consumersApi(call: Call): void {
+    let c = call;
+    if (c.statsOff()) { throw badRequest(NO_STATS); }
+    let s = c.spans(false);
+    let q = questionFor("consumers", s);
+    if (c.namesVhost()) { q.text("vhost", c.vhost().name); }
+    askNodes(c, Consumers(c, s), 0, q);
+}
+class Consumers implements Worker {
+    let call: Call;
+    let spans: Spans;
+    var rows: list[FieldValue];
+    pub func constructor(call: Call, spans: Spans) {
+        self.call = call;
+        self.spans = spans;
+        self.rows = [];
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        if (step == 0) {
+            self.rows = allRows(v);
+            let q = questionFor("pids", self.spans);
+            q.add("pids", textList(channelsOf(self.rows)));
+            askNodes(c, self, 1, q);
+            return;
+        }
+        let known = knownPids(saidByNodes(v));
+        var out: list[FieldValue] = [];
+        for (r in self.rows) {
+            let row = consumerFormat(r, known);
+            let user = textAt(fieldNamed(row, "channel_details")!, "user");
+            if (c.isMonitor() or user == c.who().name) { out.push(stripPids(row)); }
+        }
+        c.replyList(out, BY_NAME);
+    }
+}
+func channelsOf(consumers: list[FieldValue]): list[string] {
+    var seen: dict[string, bool] = {};
+    for (r in consumers) { seen[textAt(r, "channel_pid")] = true; }
+    return seen.keys();
+}
+
+# ---- exchanges
+
+pub safe func exchangesApi(call: Call): void {
+    let c = call;
+    var rows: list[FieldValue] = [];
+    for (v in c.vhosts()) {
+        if (c.lists(v.name)) { for (x in v.allExchanges()) { rows.push(exchangeAs(v, exchangeRow(v, x))); } }
+    }
+    let s = c.spans(false);
+    if (c.statsOff() or c.plan(["vhost", "name", "type", "durable", "auto_delete", "internal", "arguments", "pid"]) == NOTHING_MORE) {
+        c.replyRows(rows, BY_NAME);
+        return;
+    }
+    let q = questionFor("exchanges", s);
+    if (c.namesVhost()) { q.text("vhost", c.vhostName()); }
+    askNodes(c, Exchanges(c, s, rows), 0, q);
+}
+safe func exchangeAs(v: VHost, row: FieldValue): FieldValue {
+    let m = MapOf();
+    for (e in row.items) { if (e.key != "policy" or e.value.text != "") { m.add(e.key, e.value); } }
+    m.text("user_who_performed_action", "none");
+    return m.value();
+}
+pub safe func exchangeApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    match v.exchange(c.id("exchange")) {
+        Some(x) => {
+            let row = exchangeAs(v, exchangeRow(v, x));
+            if (c.statsOff()) { c.reply(row); return; }
+            let s = c.spans(false);
+            let q = questionFor("exchanges", s);
+            q.text("vhost", v.name);
+            q.text("name", x.name);
+            q.flag("whole", true);
+            askNodes(c, Exchanges(c, s, [row]), 1, q);
+        }
+        None => { throw notFound(); }
+    }
+}
+class Exchanges implements Worker {
+    let call: Call;
+    let spans: Spans;
+    let rows: list[FieldValue];
+    var stats: list[FieldValue];
+    pub func constructor(call: Call, spans: Spans, rows: list[FieldValue]) {
+        self.call = call;
+        self.spans = spans;
+        self.rows = rows;
+        self.stats = [];
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        if (step == 0) { self._list(allRows(v)); return; }
+        if (step == 1) {
+            self.stats = allRows(v);
+            let q = questionFor("pids", self.spans);
+            q.add("pids", textList(keysIn(self.stats, "incoming")));
+            askNodes(c, self, 2, q);
+            return;
+        }
+        let known = knownPids(saidByNodes(v));
+        let vhost = c.vhostName();
+        let m = exchangeStats(self.rows[0], self.stats, self.spans);
+        m.add("incoming", detailRows(self.stats, "incoming", FINE_NAMES, self.spans.rates, Detail("channel_details", vhost, known)));
+        m.add("outgoing", detailRows(self.stats, "outgoing", PUBLISH_NAMES, self.spans.rates, Detail("queue", vhost, known)));
+        c.reply(stripPids(m.value()));
+    }
+    safe func _list(stats: list[FieldValue]): void {
+        let c = self.call;
+        let by = ByName();
+        for (r in stats) { by.add(exchangeKeyOf(textAt(r, "vhost"), textAt(r, "name")), r); }
+        var out: list[FieldValue] = [];
+        for (r in self.rows) {
+            let m = exchangeStats(r, by.of(exchangeKeyOf(textAt(r, "vhost"), textAt(r, "name"))), self.spans);
+            out.push(m.value());
+        }
+        c.replyRows(out, BY_NAME);
+    }
+}
+
+# ---- queues
+
+# (`node` and `state` are of what is known without asking for upstream, but not here)
+const KNOWN_OF_QUEUES: list[string] = ["vhost", "name", "durable", "auto_delete", "exclusive", "arguments", "type"];
+
+class NamedQueue {
+    pub let vhost: VHost;
+    pub let queue: AmqQueue;
+    pub func constructor(vhost: VHost, queue: AmqQueue) {
+        self.vhost = vhost;
+        self.queue = queue;
+    }
+}
+pub safe func queuesApi(call: Call): void {
+    let c = call;
+    var all: list[NamedQueue] = [];
+    for (v in c.vhosts()) { if (c.lists(v.name)) { for (q in v.allQueues()) { if (not c.has("user") or q.creator == c.id("user")) { all.push(NamedQueue(v, q)); } } } }
+    let s = c.spans(true);
+    let w = Queues(c, s, all);
+    let plan = c.plan(KNOWN_OF_QUEUES);
+    if (plan == NOTHING_MORE) { w.replyKnown(); return; }
+    let q = questionFor("queues", s);
+    if (c.namesVhost()) { q.text("vhost", c.vhostName()); }
+    if (not c.statsOff()) { q.flag("stats", true); }
+    if (plan == PAGE_FIRST) { q.add("ids", w.choosePage()); }
+    askNodes(c, w, 0, q);
+}
+class Queues implements Worker {
+    let call: Call;
+    let spans: Spans;
+    var all: list[NamedQueue];
+    var page: Arranged?;
+    pub func constructor(call: Call, spans: Spans, all: list[NamedQueue]) {
+        self.call = call;
+        self.spans = spans;
+        self.all = all;
+        self.page = None;
+    }
+    safe func _known(): list[FieldValue] {
+        var rows: list[FieldValue] = [];
+        for ((i, x) in self.all.enumerate()) {
+            let q = x.queue;
+            let m = MapOf();
+            m.text("vhost", q.vhost);
+            m.text("name", q.name);
+            m.flag("durable", q.durable);
+            m.flag("auto_delete", q.autoDelete);
+            m.flag("exclusive", q.owner != "");
+            m.add("arguments", FieldValue.table(q.args));
+            m.text("type", kindText(q));
+            m.number("at", i);
+            rows.push(m.value());
+        }
+        return rows;
+    }
+    pub safe func replyKnown(): void {
+        let c = self.call;
+        c.replyRows(self._known(), BY_NAME);
+    }
+    # Leaves those on the page that is wanted, and returns their numbers.
+    pub safe modifier func choosePage(): FieldValue {
+        let c = self.call;
+        let page = c.arranged(self._known(), BY_NAME);
+        var some: list[NamedQueue] = [];
+        let ids = ListOf();
+        for (r in page.rows) {
+            let x = self.all[numberAt(r, "at", 0)];
+            some.push(x);
+            ids.add(intOf(x.queue.id));
+        }
+        self.all = some;
+        self.page = Some(page);
+        return ids.value();
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        var how = BASIC_STATS;
+        if (c.route == "queues_detailed" or c.hasColumns()) { how = WHOLE_STATS; }
+        if (c.statsOff()) { how = PLAIN; }
+        let facts = QueueFacts(saidByNodes(v), self.spans);
+        var rows: list[FieldValue] = [];
+        for (x in self.all) {
+            let m = facts.row(x.vhost, x.queue, how);
+            if (c.statsOff() and c.totalsOn()) { facts.addTotals(m, x.queue); }
+            rows.push(stripPids(m.value()));
+        }
+        match self.page {
+            Some(p) => {
+                p.become(rows);
+                c.replyArranged(p);
+            }
+            None => { c.replyRows(rows, BY_NAME); }
+        }
+    }
+}
+func kindText(q: AmqQueue): string { return kindName(q.kind); }
+
+pub safe func queueApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    match v.queue(c.id("queue")) {
+        Some(x) => {
+            let s = c.spans(true);
+            let q = questionFor("queues", s);
+            let ids = ListOf();
+            ids.add(intOf(x.id));
+            q.add("ids", ids.value());
+            if (not c.statsOff()) {
+                q.flag("stats", true);
+                q.flag("whole", true);
+            }
+            askNodes(c, OneQueue(c, s, NamedQueue(v, x)), 0, q);
+        }
+        None => { throw notFound(); }
+    }
+}
+class OneQueue implements Worker {
+    let call: Call;
+    let spans: Spans;
+    let queue: NamedQueue;
+    var said: FieldValue;
+    var consumers: list[FieldValue];
+    pub func constructor(call: Call, spans: Spans, queue: NamedQueue) {
+        self.call = call;
+        self.spans = spans;
+        self.queue = queue;
+        self.said = atomOf("");
+        self.consumers = [];
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        let x = self.queue;
+        if (step == 0) {
+            self.said = saidByNodes(v);
+            if (c.statsOff()) {
+                let facts = QueueFacts(self.said, self.spans);
+                let m = facts.row(x.vhost, x.queue, PLAIN);
+                if (c.totalsOn()) { facts.addTotals(m, x.queue); }
+                c.reply(stripPids(m.value()));
+                return;
+            }
+            let q = questionFor("consumers", self.spans);
+            q.text("vhost", x.vhost.name);
+            q.text("queue", x.queue.name);
+            askNodes(c, self, 1, q);
+            return;
+        }
+        let facts = QueueFacts(self.said, self.spans);
+        let m = facts.row(x.vhost, x.queue, WHOLE_STATS);
+        let stats = facts.statsOf(x.queue);
+        let owner = textAt(m.value(), "owner_pid");
+        if (step == 1) {
+            self.consumers = allRows(v);
+            var pids = channelsOf(self.consumers);
+            for (p in keysIn(stats, "deliveries")) { pids.push(p); }
+            if (owner != "") { pids.push(owner); }
+            let q = questionFor("pids", self.spans);
+            q.add("pids", textList(pids));
+            askNodes(c, self, 2, q);
+            return;
+        }
+        let known = knownPids(saidByNodes(v));
+        let l = ListOf();
+        for (r in self.consumers) { l.add(consumerFormat(r, known)); }
+        m.add("consumer_details", l.value());
+        m.add("incoming", detailRows(stats, "incoming", PUBLISH_NAMES, self.spans.rates, Detail("exchange", x.vhost.name, known)));
+        m.add("deliveries", detailRows(stats, "deliveries", DELIVER_NAMES, self.spans.rates,
+            Detail("channel_details", x.vhost.name, known)));
+        m.add("owner_pid_details", pidFacts(known, owner));
+        if (fieldNamed(m.value(), "garbage_collection") == None) {
+            let g = MapOf();
+            for (k in ["max_heap_size", "min_bin_vheap_size", "min_heap_size", "fullsweep_after", "minor_gcs"]) { g.number(k, -1); }
+            m.add("garbage_collection", g.value());
+        }
+        c.reply(stripPids(m.value()));
+    }
+}
+
+# ---- bindings
+
+pub safe func bindingRowsOf(v: VHost): list[FieldValue] {
+    var out: list[FieldValue] = [];
+    let all = bindingRows(v);
+    for (e in all.items) { out.push(bindingFormat(v.name, e.value)); }
+    return out;
+}
+## What a path like `.../e/:source/:dtype/:destination` says; None is for a type that does not exist.
+pub func kindOfPath(c: Call): string {
+    if (c.id("dtype") == "e") { return "exchange"; }
+    if (c.id("dtype") == "q") { return "queue"; }
+    throw notFound();
+}
+func mustHave(v: VHost, kind: string, name: string): void {
+    if (kind == "exchange" and v.exchange(name) == None) { throw notFound(); }
+    if (kind == "queue" and v.queue(name) == None) { throw notFound(); }
+}
+pub safe func bindingsApi(call: Call): void {
+    let c = call;
+    var rows: list[FieldValue] = [];
+    if (c.route == "bindings") {
+        for (v in c.vhosts()) { if (c.lists(v.name)) { for (r in bindingRowsOf(v)) { rows.push(r); } } }
+    } else {
+        let v = c.vhost();
+        var source: string? = None;
+        var kind = "";
+        var destination = "";
+        if (c.route == "exchange_source") {
+            mustHave(v, "exchange", c.id("exchange"));
+            source = Some(c.id("exchange"));
+        } else if (c.route == "exchange_destination") {
+            mustHave(v, "exchange", c.id("exchange"));
+            kind = "exchange";
+            destination = c.id("exchange");
+        } else if (c.route == "queue_bindings") {
+            kind = "queue";
+            destination = c.id("destination");
+            mustHave(v, "queue", destination);
+        } else {
+            source = Some(c.id("source"));
+            kind = kindOfPath(c);
+            destination = c.id("destination");
+            mustHave(v, "exchange", c.id("source"));
+            mustHave(v, kind, destination);
+        }
+        for (r in bindingRowsOf(v)) {
+            var isIn = kind == "" or (textAt(r, "destination_type") == kind and textAt(r, "destination") == destination);
+            match source {
+                Some(x) => { if (textAt(r, "source") != x) { isIn = false; } }
+                None => {}
+            }
+            if (isIn) { rows.push(r); }
+        }
+    }
+    c.replyList(rows, ["vhost", "source", "type", "destination", "routing_key", "properties_key"]);
+}
+
+# ---- what the web pages start with
+
+pub safe func initApi(call: Call): void {
+    let c = call;
+    c.noCache();
+    let s = c.spans(true);
+    askNodes(c, Beginning(c, s), 0, questionFor("vhosts", s));
+}
+class Beginning implements Worker {
+    let call: Call;
+    let spans: Spans;
+    pub func constructor(call: Call, spans: Spans) {
+        self.call = call;
+        self.spans = spans;
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        let b = c.stage.broker;
+        let m = MapOf();
+        let settings = MapOf();
+        let product = productInfo();
+        settings.add("product_info", product.value());
+        addSettings(settings, c);
+        m.add("settings", settings.value());
+        let vhosts = ListOf();
+        let stats = byKeys(saidByNodes(v), "");
+        for (n in sortedTexts(b.realm.vhostNames())) {
+            if (c.sees(n)) { vhosts.add(vhostStats(c, b.realm.vhostNamed(n)!, stats, self.spans)); }
+        }
+        m.add("vhosts", vhosts.value());
+        if (c.isMonitor()) {
+            let nodes = ListOf();
+            let said = saidByNodes(v);
+            for (h in clusterHosts(c)) {
+                let one = MapOf();
+                one.atom("name", h);
+                one.atom("type", "disc");
+                one.flag("running", fieldNamed(said, h) != None);
+                one.flag("being_drained", b.realm.isDrained(h));
+                nodes.add(one.value());
+            }
+            m.add("nodes", nodes.value());
+        } else {
+            m.add("nodes", atomOf(""));
+        }
+        c.reply(m.value());
+    }
+}

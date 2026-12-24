@@ -10,9 +10,12 @@
 
 from io.buffer import (Buffer, BufferView);
 from rabbit_common.rabbit_binary_generator import (WireWriter, writeContentFrames);
-from rabbit_common.rabbit_binary_parser import (WireReader);
-from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, ChannelOpen, MethodRecord, amqpMethodHasContent,
-    decodeAmqpMethod);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, ChannelOpen, ExchangeBind, ExchangeDeclare, ExchangeDelete,
+    ExchangeUnbind, MethodRecord, QueueBind, QueueDeclare, QueueDelete, QueuePurge, QueueUnbind,
+    amqpMethodHasContent, decodeAmqpMethod);
+from rabbit_common.terms import (MapOf, fieldNamed, isOn, sayValue, textAt);
+from rabbit.desk import (Asker);
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_access_control import (User);
 from rabbit.rabbit_reader import (Connection);
@@ -132,4 +135,183 @@ pub class DirectClient {
         let c = self.connection;
         c.lost();
     }
+}
+
+# ---- conversations
+
+## What a client within the broker is there to do.
+pub interface Performer {
+    ## The channel is open.
+    func start(d: DirectClient): void;
+    ## Whether that was all.
+    func said(d: DirectClient, s: Saying): bool;
+    ## The broker closed the channel or the connection.
+    func refused(code: int, text: string): void;
+    func late(): void;
+}
+class Talk {
+    pub let client: DirectClient;
+    pub let performer: Performer;
+    pub let until: int;
+    pub func constructor(client: DirectClient, performer: Performer, until: int) {
+        self.client = client;
+        self.performer = performer;
+        self.until = until;
+    }
+}
+# (it knows the conversation by its number only: objects that hold each other are never freed)
+class Bell implements Waker {
+    let of: Directs;
+    let number: int;
+    pub func constructor(of: Directs, number: int) {
+        self.of = of;
+        self.number = number;
+    }
+    pub safe modifier func wake(): void {
+        let d = self.of;
+        d.ring(self.number);
+    }
+}
+
+pub class Directs {
+    let broker: Broker;
+    var talks: dict[int, Talk];
+    var ringing: list[int];
+    var last: int;
+    pub func constructor(broker: Broker) {
+        self.broker = broker;
+        self.talks = {};
+        self.ringing = [];
+        self.last = 0;
+    }
+    pub safe modifier func begin(user: User, vhost: VHost, performer: Performer, ms: int): void {
+        self.last = self.last + 1;
+        let number = self.last;
+        let client = DirectClient(self.broker, user, vhost, Bell(self, number));
+        self.talks[number] = Talk(client, performer, self.broker.nowMs() + ms);
+        self.ring(number);
+    }
+    pub safe modifier func ring(number: int): void {
+        if (self.ringing.contains(number)) { return; }
+        self.ringing.push(number);
+        let b = self.broker;
+        b.wake();
+    }
+    pub safe modifier func work(): void {
+        while (self.ringing.length() > 0) {
+            let some = self.ringing;
+            self.ringing = [];
+            for (n in some) {
+                match self.talks.get(n) {
+                    Some(t) => { if (converse(t)) { self._end(n, t); } }
+                    None => {}
+                }
+            }
+        }
+    }
+    safe modifier func _end(n: int, t: Talk): void {
+        let gone = self.talks.remove(n);
+        let c = t.client;
+        c.close();
+    }
+    pub safe modifier func tick(): void {
+        if (self.talks.length() == 0) { return; }
+        let now = self.broker.nowMs();
+        for (n in self.talks.keys()) {
+            match self.talks.get(n) {
+                Some(t) => {
+                    if (now >= t.until) {
+                        let p = t.performer;
+                        p.late();
+                        self._end(n, t);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+# Whether it is over.
+safe func converse(t: Talk): bool {
+    let c = t.client;
+    let p = t.performer;
+    for (s in c.hear()) {
+        match s.method {
+            AmqpMethod.ChannelOpenOk(m) => { p.start(c); }
+            AmqpMethod.ChannelClose(m) => { p.refused(m.replyCode, m.replyText); return true; }
+            AmqpMethod.ConnectionClose(m) => { p.refused(m.replyCode, m.replyText); return true; }
+            _ => { if (p.said(c, s)) { return true; } }
+        }
+    }
+    return false;
+}
+
+# ---- one method
+
+## `{name, explanation}`; the name is empty if all is well.
+pub safe func directOutcome(name: string, explanation: string): FieldValue {
+    let m = MapOf();
+    m.text("name", name);
+    m.text("explanation", explanation);
+    return m.value();
+}
+## Calls a method with these fields, and answers with its outcome.
+pub class OneMethod implements Performer {
+    let method: string;
+    let fields: FieldValue;
+    let by: Asker;
+    pub func constructor(method: string, fields: FieldValue, by: Asker) {
+        self.method = method;
+        self.fields = fields;
+        self.by = by;
+    }
+    safe func _answer(name: string, explanation: string): void {
+        let b = self.by;
+        b.answer(sayValue(directOutcome(name, explanation)));
+    }
+    func _on(key: string): bool { return isOn(self.fields, key); }
+    pub safe modifier func start(d: DirectClient): void {
+        let f = self.fields;
+        let c = d;
+        let queue = textAt(f, "queue");
+        let exchange = textAt(f, "exchange");
+        let key = textAt(f, "routing_key");
+        var args: list[TableEntry] = [];
+        match fieldNamed(f, "arguments") {
+            Some(a) => { args = a.items; }
+            None => {}
+        }
+        let what = self.method;
+        if (what == "queue.declare") {
+            c.call(QueueDeclare(0, queue, self._on("passive"), self._on("durable"), false, self._on("auto_delete"), false, args));
+        } else if (what == "queue.delete") {
+            c.call(QueueDelete(0, queue, self._on("if_unused"), self._on("if_empty"), false));
+        } else if (what == "queue.purge") {
+            c.call(QueuePurge(0, queue, false));
+        } else if (what == "queue.bind") {
+            c.call(QueueBind(0, queue, exchange, key, false, args));
+        } else if (what == "queue.unbind") {
+            c.call(QueueUnbind(0, queue, exchange, key, args));
+        } else if (what == "exchange.declare") {
+            c.call(ExchangeDeclare(0, exchange, textAt(f, "type"), self._on("passive"), self._on("durable"),
+                self._on("auto_delete"), self._on("internal"), false, args));
+        } else if (what == "exchange.delete") {
+            c.call(ExchangeDelete(0, exchange, self._on("if_unused"), false));
+        } else if (what == "exchange.bind") {
+            c.call(ExchangeBind(0, textAt(f, "destination"), textAt(f, "source"), key, false, args));
+        } else {
+            c.call(ExchangeUnbind(0, textAt(f, "destination"), textAt(f, "source"), key, false, args));
+        }
+    }
+    pub safe modifier func said(d: DirectClient, s: Saying): bool {
+        self._answer("", "");
+        return true;
+    }
+    pub safe modifier func refused(code: int, text: string): void {
+        # `NOT_FOUND - no queue …`
+        let at = text.indexOf(" - ");
+        if (at < 0) { self._answer("internal_error", text); return; }
+        self._answer(text.substring(0, at).to_lowercase(), text.substring(at + 3, text.length()));
+    }
+    pub safe modifier func late(): void { self._answer("timeout", "timed out"); }
 }

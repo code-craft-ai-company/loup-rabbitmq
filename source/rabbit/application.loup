@@ -16,23 +16,29 @@ from system.time import (monotonicNs, realtimeNs);
 from ra.ra_server import (isRaKey);
 from rabbit_common.rabbit_binary_parser import (FieldValue, WireReader);
 from rabbit_common.rabbit_misc import (AdminError, SERVER_VERSION);
-from rabbit_common.terms import (atomOf, fieldNamed, sayError, sayOk, sayResult, sayValue, sayWrong, textOf);
+from rabbit_common.terms import (atomOf, fieldNamed, sayError, sayOk, sayResult, sayValue, sayWrong, MapOf, textList, textOf);
 from rabbit.client_streams import (CONNECTION_TICK_MS, Door, Sockets, letClientsIn);
 from rabbit.control_desk import (ControlDesk, arguments);
 from rabbit.desk import (ASKS, Asker, Desk);
 from rabbit.node_facts import (Machinery, lookAtMemory);
 from rabbit.node_names import (KnownHosts, askedAddress);
 from rabbit.node_streams import (broke, linkWith);
-from rabbit.program_options import (Import, Options, settingsFor);
+from rabbit.program_options import (Import, Options, enabledPlugins, pluginsOf, settingsFor);
 from rabbit.rabbit import (Broker, Guest, isPlaceKey);
 from rabbit.rabbit_ctl import (Request);
 from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, GUEST, NodeHome, NodeLink, NodeLinks, NodePeer);
+from rabbit.rabbit_plugins import (checkPlugins, withDependencies);
 from rabbit.rabbit_settings import (ListenAddress, Settings, joinTarget);
 from rabbit.rabbit_store import (Store);
 from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
 from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.signal import (Signal, nextCall);
 from rabbit.tool import (Line, NodePlace, askFor, connect);
+from rabbitmq_management.http_streams import (AccessLogFile, letBrowsersIn, readUserInterface);
+from rabbitmq_management.rabbit_mgmt_dispatcher import (ManagementSite, WebFiles);
+from rabbitmq_management.rabbit_mgmt_util import (Backstage);
+from rabbitmq_management_agent.rabbit_mgmt_data import (MgmtData);
+from rabbitmq_management_agent.rabbit_mgmt_metrics_collector import (Collector);
 
 const QUEUE_TICK_MS: int = 20;
 const LOOK_MS: int = 20;
@@ -99,6 +105,12 @@ class FrontDesk implements Desk {
             to.answer(sayValue(fieldNamed(self.app.facts.facts(), "pid")!));
         } else if (command == "app_state") {
             to.answer(sayResult(textOf(self.app.state)));
+        } else if (command == "plugins") {
+            let a = self.app;
+            to.answer(a.pluginFacts());
+        } else if (command == "ensure_plugins") {
+            let a = self.app;
+            to.answer(a.ensurePlugins());
         } else if (ORDERS.contains(command)) {
             let a = self.app;
             a.want(Order(command, Request(request), by));
@@ -114,6 +126,10 @@ class FrontDesk implements Desk {
     pub safe modifier func tick(): void {
         let d = self.inner;
         d.tick();
+    }
+    pub safe modifier func work(): void {
+        let d = self.inner;
+        d.work();
     }
 }
 class NobodysDesk implements Desk {
@@ -136,6 +152,7 @@ class NobodysDesk implements Desk {
     }
     pub func peerAnswers(node: string, number: int, v: FieldValue): void {}
     pub func tick(): void {}
+    pub func work(): void {}
 }
 # Whom the links tell while no broker runs.
 class Nobody implements NodeHome {
@@ -173,6 +190,8 @@ pub class Application {
     pub let cookie: string;
     pub let facts: Machinery;
     pub let files: StoreFiles;
+    ## The user interface of the management plugin, once it was read.
+    pub let pages: WebFiles;
     ## "booting", "running", "stopping" or "stopped".
     pub var state: string;
     pub var links: NodeLinks?;
@@ -197,6 +216,7 @@ pub class Application {
         self.settings = settings;
         self.facts = facts;
         self.files = files;
+        self.pages = WebFiles();
         self.state = "booting";
         self.links = None;
         self.orders = [];
@@ -234,6 +254,39 @@ pub class Application {
         self.hasRun = true;
         for (w in self.settings.warnings) { self.log("warning", w); }
         return self.settings;
+    }
+
+    # ---- plugins
+
+    pub safe func pluginFacts(): FieldValue {
+        let m = MapOf();
+        m.text("file", self.options.pluginsFile);
+        m.add("active", textList(self.settings.management.plugins));
+        try { m.add("enabled", textList(enabledPlugins(self.options))); } catch (Exception as e) { return sayError(textOf(e.message)); }
+        return sayValue(m.value());
+    }
+    ## Starts and stops plugins as their file now has it.
+    pub safe modifier func ensurePlugins(): FieldValue {
+        if (self.state != "running") { return sayError(atomOf("rabbit_not_running")); }
+        let settings = self.settings.management;
+        var wanted: list[string] = [];
+        try {
+            let names = pluginsOf(self.options.pluginsFile);
+            checkPlugins(names);
+            wanted = withDependencies(names);
+        } catch (Exception as e) { return sayError(textOf(e.message)); }
+        var started: list[string] = [];
+        var stopped: list[string] = [];
+        for (n in wanted) { if (not settings.isOn(n)) { started.push(n); } }
+        for (n in settings.plugins) { if (not wanted.contains(n)) { stopped.push(n); } }
+        settings.enable(wanted);
+        if (started.length() > 0 or stopped.length() > 0) {
+            self.log("info", "Plugins changed; enabled [" + started.join(",") + "], disabled [" + stopped.join(",") + "]");
+        }
+        let m = MapOf();
+        m.add("started", textList(started));
+        m.add("stopped", textList(stopped));
+        return sayValue(m.value());
     }
 
     # ---- orders
@@ -289,6 +342,50 @@ class Life implements Door {
     pub modifier func end(): void { self.over = true; }
 }
 
+# The management plugins of one run: what they gather, and what they show.
+class Pages {
+    let broker: Broker;
+    let settings: Settings;
+    pub let collector: Collector;
+    pub let stage: Backstage;
+    pub func constructor(broker: Broker, front: Desk, desk: ControlDesk, facts: Machinery, settings: Settings) {
+        self.broker = broker;
+        self.settings = settings;
+        self.collector = Collector(broker, facts, settings.management);
+        self.stage = Backstage(broker, front, facts, desk.directs);
+    }
+    pub safe func tick(): void {
+        let metrics = self.broker.coreMetrics();
+        let isOn = self.settings.collectsMetrics();
+        if (metrics.isLookedAt != isOn) { metrics.look(isOn); }
+        let c = self.collector;
+        if (isOn) { c.tick(); }
+    }
+}
+# Browsers may come when clients may, and still while the node is under maintenance.
+class PagesDoor implements Door {
+    let life: Life;
+    let settings: Settings;
+    pub func constructor(life: Life, settings: Settings) {
+        self.life = life;
+        self.settings = settings;
+    }
+    pub func isOpen(): bool { return self.life.isServing and self.settings.management.isOn("rabbitmq_management"); }
+    pub func isOver(): bool { return self.life.isOver(); }
+}
+async func showPages(of: Application, pages: Pages, life: Life, settings: Settings, machine: Machine): Task[void] {
+    let app = of;
+    let l = life;
+    let door = PagesDoor(life, settings);
+    while (not door.isOpen() and not door.isOver()) { await sleep(Duration.milliseconds(LOOK_MS)); }
+    if (door.isOver()) { return; }
+    if (app.pages.all.length() == 0) { await readUserInterface(app.pages, machine); }
+    let log = AccessLogFile(settings.management.logDirectory, machine);
+    let site = ManagementSite(pages.stage, app.pages, log);
+    let why = await letBrowsersIn(door, site, settings.management, machine, app.facts);
+    if (why != "") { safe { l.fail(why); } }
+}
+
 async func runAll(broker: Broker, machine: Machine): Task[void] {
     let b = broker;
     var on = true;
@@ -298,7 +395,7 @@ async func runAll(broker: Broker, machine: Machine): Task[void] {
     }
 }
 
-async func tickAll(broker: Broker, sockets: Sockets, facts: Machinery, life: Life): Task[void] {
+async func tickAll(broker: Broker, sockets: Sockets, facts: Machinery, life: Life, pages: Pages): Task[void] {
     let b = broker;
     let open = sockets;
     var passed = CONNECTION_TICK_MS;
@@ -310,6 +407,7 @@ async func tickAll(broker: Broker, sockets: Sockets, facts: Machinery, life: Lif
             passed = 0;
             try { await lookAtMemory(facts); } catch (IoError as e) {}
             safe {
+                pages.tick();
                 b.measured(facts.memoryTotal(), facts.memory(), facts.diskFree());
                 for (c in b.tickConnections()) {
                     let o = c.out;
@@ -351,6 +449,10 @@ async func startUp(of: Application, broker: Broker, life: Life, settings: Settin
         app.started();
     }
     if (l.isDone) { return; }
+    # (plugins listen before the broker lets clients in, so that all is there once a client can connect)
+    while (settings.management.isOn("rabbitmq_management") and not app.facts.listensFor("http") and not l.isOver() and l.why == "") {
+        await sleep(Duration.milliseconds(1));
+    }
     let why = await letClientsIn(l, broker, sockets, settings, machine, app.facts);
     if (why != "") { safe { l.fail(why); } }
 }
@@ -457,11 +559,21 @@ async func runOnce(of: Application): Task[string] {
     let sockets = Sockets();
     let life = Life(broker);
     let written = Signal();
-    safe { broker.setDesk(FrontDesk(app, ControlDesk(broker, app.facts))); }
+    var shown: Pages? = None;
+    safe {
+        let desk = ControlDesk(broker, app.facts);
+        let front = FrontDesk(app, desk);
+        let made_ = Pages(broker, front, desk, app.facts, settings);
+        desk.knows(MgmtData(broker, app.facts, made_.collector));
+        shown = Some(made_);
+        broker.setDesk(front);
+    }
+    let pages: Pages = shown!;
     await group {
         spawn keepWriting(filled!, app.files, written);
         spawn runAll(broker, machine);
-        spawn tickAll(broker, sockets, app.facts, life);
+        spawn tickAll(broker, sockets, app.facts, life, pages);
+        spawn showPages(app, pages, life, settings, machine);
         spawn startUp(app, broker, life, settings, machine, sockets);
         spawn watch(app, broker, life, machine, sockets, written);
     }

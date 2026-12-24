@@ -1,0 +1,276 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_db.erl
+
+# Puts together what the nodes of the cluster know (see `MgmtData`): one row for each thing, with its statistics.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isOn, numberAt, textAt, textList, textOf);
+from rabbit_common.rabbit_misc import (sortedTexts);
+from rabbit.amqqueue import (AmqQueue);
+from rabbit.info import (LiveQueues);
+from rabbit.rabbit_vhost import (VHost);
+from rabbitmq_management.rabbit_mgmt_stats import (CONNECTION_NAMES, DELIVER_NAMES, FINE_NAMES, IN_NAMES, MESSAGE_NAMES,
+    OUT_NAMES, PUBLISH_NAMES, addStats);
+from rabbitmq_management.rabbit_mgmt_util import (Call, Halt, halt);
+from rabbitmq_management_agent.exometer_slide import (Span, Sum);
+from rabbitmq_management_agent.rabbit_mgmt_format import (BASIC_STATS, PLAIN, WHOLE_STATS, connectionFormat, queueFormat,
+    stripPids);
+from rabbitmq_management_agent.rabbit_mgmt_metrics_collector import (Spans);
+
+## A question to `mgmt`; more may be added to it.
+pub safe func questionFor(kind: string, s: Spans): MapOf {
+    let m = MapOf();
+    m.text("kind", kind);
+    m.add("spans", textList(s.texts()));
+    return m;
+}
+## What each node said: a map.
+pub func saidByNodes(answer: FieldValue): FieldValue {
+    match fieldNamed(answer, "value") {
+        Some(v) => { return v; }
+        None => {
+            match fieldNamed(answer, "error") {
+                Some(e) => { throw Halt(500, "internal_server_error", e); }
+                None => { throw halt(500, "internal_server_error", "Internal Server Error"); }
+            }
+        }
+    }
+}
+## The rows of all nodes.
+pub safe func allRows(answer: FieldValue): list[FieldValue] {
+    var out: list[FieldValue] = [];
+    let said = saidByNodes(answer);
+    for (n in said.items) { for (r in n.value.items) { out.push(r.value); } }
+    return out;
+}
+
+## Adds what the texts say together, if there is any; `isAlways`: else zeros.
+pub safe func addSums(to: MapOf, names: list[string], texts: list[string], span: Span, isAlways: bool): void {
+    let s = Sum(names.length(), span);
+    var isAny = isAlways;
+    for (t in texts) {
+        if (t != "") {
+            isAny = true;
+            s.add(t);
+        }
+    }
+    if (isAny) { addStats(to, names, s); }
+}
+func textsOfKey(rows: list[FieldValue], key: string): list[string] {
+    var out: list[string] = [];
+    for (r in rows) { out.push(textAt(r, key)); }
+    return out;
+}
+safe func addMessageStats(to: MapOf, stats: MapOf): void {
+    let m = to;
+    if (stats.items.length() > 0) { m.add("message_stats", stats.value()); }
+}
+safe func addReductions(to: MapOf, span: Span): void {
+    let nothing: list[string] = [];
+    # there are none here
+    addSums(to, ["reductions"], nothing, span, true);
+}
+
+## What several nodes said of the same thing, by its name.
+pub class ByName {
+    var rows: dict[string, list[FieldValue]];
+    pub func constructor() { self.rows = {}; }
+    pub modifier func add(name: string, row: FieldValue): void {
+        var all: list[FieldValue] = [];
+        match self.rows.get(name) {
+            Some(l) => { all = l; }
+            None => {}
+        }
+        all.push(row);
+        self.rows[name] = all;
+    }
+    pub func of(name: string): list[FieldValue] {
+        match self.rows.get(name) {
+            Some(l) => { return l; }
+            None => {
+                let none: list[FieldValue] = [];
+                return none;
+            }
+        }
+    }
+    pub func names(): list[string] { return sortedTexts(self.rows.keys()); }
+}
+## By the keys of maps: `of` names the map in what a node said, "" for all of it.
+pub safe func byKeys(said: FieldValue, of: string): ByName {
+    let out = ByName();
+    for (n in said.items) {
+        var all: FieldValue? = Some(n.value);
+        if (of != "") { all = fieldNamed(n.value, of); }
+        match all {
+            Some(m) => { for (e in m.items) { out.add(e.key, e.value); } }
+            None => {}
+        }
+    }
+    return out;
+}
+
+# ---- queues
+
+pub class QueueFacts {
+    let live: LiveQueues;
+    let stats: ByName;
+    let up: list[string];
+    let spans: Spans;
+    pub safe func constructor(said: FieldValue, spans: Spans) {
+        self.live = LiveQueues();
+        self.up = [];
+        self.spans = spans;
+        let live = self.live;
+        for (n in said.items) {
+            self.up.push(n.key);
+            match fieldNamed(n.value, "live") {
+                Some(l) => { live.add(l); }
+                None => {}
+            }
+        }
+        self.stats = byKeys(said, "stats");
+    }
+    pub safe func row(v: VHost, q: AmqQueue, how: int): MapOf {
+        let m = MapOf();
+        let row = queueFormat(v, q, self.live.of(q), self.up, how);
+        for (e in row.items) { m.add(e.key, e.value); }
+        if (how == PLAIN) { return m; }
+        let its = self.stats.of(q.id.to_string());
+        let stats = MapOf();
+        addSums(stats, PUBLISH_NAMES, textsOfKey(its, "publish"), self.spans.rates, false);
+        addSums(stats, DELIVER_NAMES, textsOfKey(its, "deliver"), self.spans.rates, false);
+        addMessageStats(m, stats);
+        addReductions(m, self.spans.data);
+        let counts = MapOf();
+        addSums(counts, MESSAGE_NAMES, textsOfKey(its, "messages"), self.spans.lengths, false);
+        let out = MapOf();
+        # (the counts of the series, as these have the rates that go with them)
+        for (e in counts.items) { out.add(e.key, e.value); }
+        for (e in m.items) { if (fieldNamed(counts.value(), e.key) == None) { out.add(e.key, e.value); } }
+        return out;
+    }
+    ## Messages, of what the queue itself says.
+    pub safe func addTotals(to: MapOf, q: AmqQueue): void {
+        let m = to;
+        match self.live.of(q) {
+            Some(x) => { for (k in MESSAGE_NAMES) { m.number(k, numberAt(x, k, 0)); } }
+            None => {}
+        }
+    }
+    pub func statsOf(q: AmqQueue): list[FieldValue] { return self.stats.of(q.id.to_string()); }
+}
+
+## Parts of what is known of one thing, by name: `[{stats: …, <key>: …}]`, with what `detail` makes of the name.
+pub safe func detailRows(rows: list[FieldValue], of: string, names: list[string], span: Span, detail: Detail): FieldValue {
+    let by = ByName();
+    for (r in rows) {
+        match fieldNamed(r, of) {
+            Some(m) => { for (e in m.items) { by.add(e.key, e.value); } }
+            None => {}
+        }
+    }
+    let l = ListOf();
+    for (n in by.names()) {
+        var texts: list[string] = [];
+        for (t in by.of(n)) { texts.push(t.text); }
+        let stats = MapOf();
+        addSums(stats, names, texts, span, false);
+        let m = MapOf();
+        m.add("stats", stats.value());
+        m.add(detail.key, detail.of(n));
+        l.add(m.value());
+    }
+    return l.value();
+}
+## An exchange or queue of the virtual host, or a channel that others have said something of.
+pub class Detail {
+    pub let key: string;
+    let vhost: string;
+    let known: FieldValue;
+    pub func constructor(key: string, vhost: string, known: FieldValue) {
+        self.key = key;
+        self.vhost = vhost;
+        self.known = known;
+    }
+    pub safe func of(name: string): FieldValue {
+        if (self.key == "channel_details") { return pidFacts(self.known, name); }
+        let m = MapOf();
+        m.text("name", name);
+        m.text("vhost", self.vhost);
+        return m.value();
+    }
+}
+## The names that `rows` have under `of`.
+pub safe func keysIn(rows: list[FieldValue], of: string): list[string] {
+    var out: list[string] = [];
+    for (r in rows) {
+        match fieldNamed(r, of) {
+            Some(m) => { for (e in m.items) { if (not out.contains(e.key)) { out.push(e.key); } } }
+            None => {}
+        }
+    }
+    return out;
+}
+## `said`: the answers to a question of the kind `pids`.
+pub safe func knownPids(said: FieldValue): FieldValue {
+    let m = MapOf();
+    for (n in said.items) { for (e in n.value.items) { m.add(e.key, e.value); } }
+    return m.value();
+}
+pub safe func pidFacts(known: FieldValue, pid: string): FieldValue {
+    match fieldNamed(known, pid) {
+        Some(f) => { return f; }
+        None => {
+            let none: list[TableEntry] = [];
+            return FieldValue.table(none);
+        }
+    }
+}
+
+# ---- the others
+
+pub safe func consumerFormat(row: FieldValue, known: FieldValue): FieldValue {
+    let m = MapOf();
+    let q = MapOf();
+    q.text("name", textAt(row, "queue_name"));
+    q.text("vhost", textAt(row, "vhost"));
+    m.add("queue", q.value());
+    m.add("channel_details", pidFacts(known, textAt(row, "channel_pid")));
+    for (e in row.items) {
+        if (e.key != "queue_name" and e.key != "vhost" and e.key != "channel_pid") { m.add(e.key, e.value); }
+    }
+    return m.value();
+}
+## Without statistics if `isPlain`.
+pub safe func connectionStats(row: FieldValue, s: Spans, isPlain: bool): FieldValue {
+    let m = MapOf();
+    if (not isPlain) { addSums(m, CONNECTION_NAMES, [textAt(row, "stats")], s.data, true); }
+    for (e in row.items) { if (e.key != "stats" and (isPlain or fieldNamed(m.value(), e.key) == None)) { m.add(e.key, e.value); } }
+    return connectionFormat(m.value());
+}
+pub safe func channelStats(row: FieldValue, s: Spans, isPlain: bool): MapOf {
+    let m = MapOf();
+    for (e in row.items) {
+        if (e.key != "fine" and e.key != "deliver" and e.key != "publishes" and e.key != "deliveries") { m.add(e.key, e.value); }
+    }
+    m.add("user_who_performed_action", textOf(textAt(row, "user")));
+    if (isPlain) { return m; }
+    let stats = MapOf();
+    addSums(stats, FINE_NAMES, [textAt(row, "fine")], s.rates, false);
+    addSums(stats, DELIVER_NAMES, [textAt(row, "deliver")], s.rates, false);
+    addMessageStats(m, stats);
+    addReductions(m, s.data);
+    return m;
+}
+pub safe func exchangeStats(row: FieldValue, rows: list[FieldValue], s: Spans): MapOf {
+    let m = MapOf();
+    for (e in row.items) { m.add(e.key, e.value); }
+    let stats = MapOf();
+    addSums(stats, OUT_NAMES, textsOfKey(rows, "out"), s.rates, false);
+    addSums(stats, IN_NAMES, textsOfKey(rows, "in"), s.rates, false);
+    addMessageStats(m, stats);
+    return m;
+}

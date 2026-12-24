@@ -1,0 +1,576 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_alarms.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_local_alarms.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_metadata_store_initialized.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_metadata_store_initialized_with_data.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_certificate_expiration.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_port_listener.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_protocol_listener.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_virtual_hosts.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_quorum_queues_without_elected_leaders.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_quorum_queues_without_elected_leaders_across_all_vhosts.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_node_is_quorum_critical.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_is_in_service.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_below_node_connection_limit.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_ready_to_serve_clients.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_health_check_reached_target_cluster_size.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_healthchecks.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_aliveness_test.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_feature_flags.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_feature_flag_enable.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_deprecated_features.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_version.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_environment.erl (partial)
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_reset.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_rebalance_queues.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_auth_attempts.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_user_queues.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_quorum_queue_replicas_add_member.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_quorum_queue_replicas_delete_member.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_quorum_queue_replicas_grow.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_quorum_queue_replicas_shrink.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_quorum_queue_status.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_vhost_restart.erl
+
+# Whether all is well, and the small rest of the HTTP API.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (SERVER_VERSION);
+from rabbit_common.rabbit_json import (jsonString);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, intOf, isText, numberAt, sayOk, textAt, textList, textOf);
+from system.text import (parseInt);
+from rabbit.amqqueue import (AmqQueue, QUORUM);
+from rabbit.desk import (Asker);
+from rabbit.feature_flags import (FEATURE_FLAGS);
+from rabbit.rabbit_direct import (DirectClient, Performer, Saying);
+from rabbitmq_management.rabbit_mgmt_util import (Call, Halt, CallStep, Worker, badRequest, halt, notFound);
+from rabbitmq_management.rabbit_mgmt_wm_stats import (theNode, upNodes);
+from rabbitmq_web_dispatch.http import (HttpReply);
+
+const FAILED: int = 503;
+const LONGEST_TIMEOUT: int = 4294967295;
+const DAY: int = 86400;
+
+safe func fine(call: Call): void {
+    let c = call;
+    let m = MapOf();
+    m.atom("status", "ok");
+    c.reply(m.value());
+}
+safe func unwell(reason: string): MapOf {
+    let m = MapOf();
+    m.atom("status", "failed");
+    m.text("reason", reason);
+    return m;
+}
+safe func fails(call: Call, reason: string): void {
+    let c = call;
+    let m = unwell(reason);
+    c.reply(m.value(), FAILED);
+}
+func checkTimeout(c: Call): void {
+    if (not c.request.hasHeader("timeout")) { return; }
+    match parseInt(c.request.header("timeout")) {
+        Ok(n) => { if (n >= 0 and n <= LONGEST_TIMEOUT) { return; } }
+        Err(e) => {}
+    }
+    throw badRequest("Invalid timeout parameter");
+}
+
+# ---- health checks
+
+const ALIASES: list[string] = [
+    "amqp091 amqp", "amqp0.9.1 amqp", "amqp0-9-1 amqp", "amqp0_9_1 amqp", "amqp10 amqp", "amqp1.0 amqp", "amqp1-0 amqp",
+    "amqp1_0 amqp", "amqps amqp/ssl", "mqtt3.1 mqtt", "mqtt3.1.1 mqtt", "mqtt31 mqtt", "mqtt311 mqtt", "mqtt3_1 mqtt",
+    "mqtt3_1_1 mqtt", "mqtts mqtt/ssl", "mqtt+tls mqtt/ssl", "mqtt+ssl mqtt/ssl", "stomp1.0 stomp", "stomp1.1 stomp",
+    "stomp1.2 stomp", "stomp10 stomp", "stomp11 stomp", "stomp12 stomp", "stomp1_0 stomp", "stomp1_1 stomp",
+    "stomp1_2 stomp", "stomps stomp/ssl", "stomp+tls stomp/ssl", "stomp+ssl stomp/ssl", "http1 http", "http1.1 http",
+    "http_api http", "management http", "management_ui http", "ui http", "cli clustering", "distribution clustering",
+    "cli/ssl clustering/ssl", "cli/tls clustering/ssl", "distribution/ssl clustering/ssl",
+    "distribution/tls clustering/ssl", "webmqtt http/web-mqtt", "web-mqtt http/web-mqtt", "web_mqtt http/web-mqtt",
+    "webmqtt/tls https/web-mqtt", "web-mqtt/tls https/web-mqtt", "webmqtt/ssl https/web-mqtt",
+    "web-mqtt/ssl https/web-mqtt", "webmqtt+tls https/web-mqtt", "web-mqtt+tls https/web-mqtt",
+    "webmqtt+ssl https/web-mqtt", "web-mqtt+ssl https/web-mqtt", "webstomp http/web-stomp", "web-stomp http/web-stomp",
+    "web_stomp http/web-stomp", "webstomp/tls https/web-stomp", "web-stomp/tls https/web-stomp",
+    "webstomp/ssl https/web-stomp", "web-stomp/ssl https/web-stomp", "webstomp+tls https/web-stomp",
+    "web-stomp+tls https/web-stomp", "webstomp+ssl https/web-stomp", "web-stomp+ssl https/web-stomp"];
+
+func protocolNamed(name: string): string {
+    let n = name.to_lowercase();
+    for (a in ALIASES) { if (a.startsWith(n + " ")) { return a.substring(n.length() + 1, a.length()); } }
+    return n;
+}
+func inSeconds(time: string, unit: string): int {
+    var n = 0;
+    match parseInt(time) {
+        Ok(k) => { n = k; }
+        Err(e) => { throw badRequest("Invalid expiration value."); }
+    }
+    let u = unit.to_lowercase();
+    if (u == "days") { return n * DAY; }
+    if (u == "weeks") { return n * DAY * 7; }
+    if (u == "months") { return n * DAY * 7 * 4; }
+    if (u == "years") { return n * DAY * 365; }
+    throw badRequest("Time unit not recognised. Supported units: days, weeks, months, years.");
+}
+func clientListeners(c: Call): int {
+    var n = 0;
+    let all = c.stage.facts.listeners();
+    for (e in all.items) { if (textAt(e.value, "protocol").startsWith("amqp")) { n = n + 1; } }
+    return n;
+}
+func isFull(c: Call): bool {
+    let b = c.stage.broker;
+    let most = b.settings.connectionMax;
+    if (most < 0 or b.connectionCount() < most) { return false; }
+    b.log("warning", "Node connection limit is reached. Active connections: " + b.connectionCount().to_string() + ", limit: "
+        + most.to_string());
+    return true;
+}
+func isServing(c: Call): bool { return c.stage.broker.isReady and not c.stage.broker.isDrained(); }
+
+## All of them, by the route.
+pub safe func healthApi(call: Call): void {
+    let c = call;
+    let b = c.stage.broker;
+    let what = c.route;
+    if (what == "health_alarms" or what == "health_local_alarms") {
+        checkTimeout(c);
+        var node = "";
+        var why = "There are alarms in effect in the cluster";
+        if (what == "health_local_alarms") {
+            node = b.nodeName;
+            why = "There are alarms in effect on the node";
+        }
+        let alarms = b.alarmRows(node);
+        if (alarms.items.length() == 0) { fine(c); return; }
+        let m = unwell(why);
+        m.add("alarms", alarms);
+        c.reply(m.value(), FAILED);
+    } else if (what == "health_metadata") {
+        if (b.isReady) { fine(c); } else { fails(c, "Metadata store has not yet reported as initialized"); }
+    } else if (what == "health_metadata_data") {
+        if (b.isReady and b.realm.vhostNames().length() > 0) {
+            fine(c);
+        } else {
+            fails(c, "Metadata store has not yet been initialized: it reports to have no virtual hosts");
+        }
+    } else if (what == "health_certificates") {
+        # (no listener has one)
+        let seconds = inSeconds(c.id("within"), c.id("unit"));
+        fine(c);
+    } else if (what == "health_port") {
+        listensOn(c);
+    } else if (what == "health_protocol") {
+        speaks(c);
+    } else if (what == "health_vhosts") {
+        fine(c);
+    } else if (what == "health_in_service") {
+        c.noCache();
+        if (isServing(c)) { fine(c); } else { fails(c, "this rabbit node is not currently available to serve"); }
+    } else if (what == "health_connections") {
+        c.noCache();
+        if (isFull(c)) { fails(c, "node connection limit is reached"); } else { fine(c); }
+    } else if (what == "health_ready") {
+        c.noCache();
+        if (not isServing(c)) { fails(c, "the rabbit node is not currently available to serve"); return; }
+        if (clientListeners(c) == 0) { fails(c, "no active listeners for AMQP/AMQPS"); return; }
+        if (isFull(c)) {
+            let m = unwell("node connection limit is reached");
+            m.number("connections", b.connectionCount());
+            c.reply(m.value(), FAILED);
+            return;
+        }
+        fine(c);
+    } else {
+        c.noCache();
+        let online = upNodes(c).length();
+        let target = b.settings.targetClusterSize;
+        if (online >= target) { fine(c); return; }
+        let m = unwell("target cluster size not reached: " + online.to_string() + " of " + target.to_string() + " nodes are online");
+        m.number("online", online);
+        m.number("target", target);
+        c.reply(m.value(), FAILED);
+    }
+}
+safe func listensOn(call: Call): void {
+    let c = call;
+    var port = 0;
+    match parseInt(c.id("port")) {
+        Ok(n) => { port = n; }
+        Err(e) => { throw badRequest("Invalid port"); }
+    }
+    let ports = ListOf();
+    var isThere = false;
+    let all = c.stage.facts.listeners();
+    for (e in all.items) {
+        let p = numberAt(e.value, "port", 0);
+        ports.add(intOf(p));
+        if (p == port) { isThere = true; }
+    }
+    if (isThere) {
+        let m = MapOf();
+        m.atom("status", "ok");
+        m.number("port", port);
+        c.reply(m.value());
+        return;
+    }
+    let m = unwell("No active listener");
+    m.number("missing", port);
+    m.add("ports", ports.value());
+    c.reply(m.value(), FAILED);
+}
+safe func speaks(call: Call): void {
+    let c = call;
+    var active: list[string] = [];
+    let all = c.stage.facts.listeners();
+    for (e in all.items) {
+        let p = textAt(e.value, "protocol");
+        if (not active.contains(p)) { active.push(p); }
+    }
+    var missing: list[string] = [];
+    for (n in c.id("protocols").split(",")) {
+        let p = protocolNamed(n);
+        if (not active.contains(p) and not missing.contains(p)) { missing.push(p); }
+    }
+    if (missing.length() == 0) {
+        let m = MapOf();
+        m.atom("status", "ok");
+        m.add("protocols", textList(active));
+        c.reply(m.value());
+        return;
+    }
+    let m = unwell("No active listener");
+    m.add("missing", textList(missing));
+    m.add("protocols", textList(active));
+    c.reply(m.value(), FAILED);
+}
+
+# ---- what has to be asked for
+
+safe func asked(vhost: string, args: list[string]): MapOf {
+    let o = MapOf();
+    if (vhost != "") { o.text("vhost", vhost); }
+    let m = MapOf();
+    m.add("args", textList(args));
+    m.add("options", o.value());
+    return m;
+}
+safe func askFor(c: Call, command: string, request: MapOf): void { c.ask(command, request.value(), CallStep(c, Told(c), 0)); }
+## Quorum queues without a leader, or that would have none without this node.
+pub safe func leadersApi(call: Call): void {
+    let c = call;
+    if (c.route == "health_critical") {
+        askFor(c, "check_if_node_is_quorum_critical", asked("", []));
+        return;
+    }
+    var pattern = ".*";
+    if (c.has("pattern")) { pattern = c.id("pattern"); }
+    let o = MapOf();
+    if (c.has("vhost")) { o.text("vhost", c.vhost().name); } else { o.flag("across_all_vhosts", true); }
+    let m = MapOf();
+    m.add("args", textList([pattern]));
+    m.add("options", o.value());
+    askFor(c, "check_for_quorum_queues_without_an_elected_leader", m);
+}
+pub safe func nodeHealthApi(call: Call): void {
+    let c = call;
+    checkTimeout(c);
+    let b = c.stage.broker;
+    var node = b.nodeName;
+    if (c.has("node")) { node = theNode(c); }
+    if (not upNodes(c).contains(node)) { fails(c, "nodedown"); return; }
+    let alarms = b.alarmRows(node);
+    if (alarms.items.length() == 0) { fine(c); return; }
+    let l = ListOf();
+    for (a in alarms.items) { l.text("{resource_limit," + textAt(a.value, "resource") + ",'" + node + "'}"); }
+    var texts: list[string] = [];
+    for (x in l.items) { texts.push(x.value.text); }
+    fails(c, "resource alarm(s) in effect:[" + texts.join(",") + "]");
+}
+## A client can connect.
+pub safe func alivenessApi(call: Call): void {
+    let c = call;
+    let d = c.stage.directs;
+    d.begin(c.who(), c.vhost(), Alive(c), 10000);
+}
+class Alive implements Performer {
+    let call: Call;
+    pub func constructor(call: Call) { self.call = call; }
+    pub safe modifier func start(d: DirectClient): void { fine(self.call); }
+    # (another connection is not needed for more)
+    pub safe modifier func said(d: DirectClient, s: Saying): bool { return true; }
+    pub safe modifier func refused(code: int, text: string): void { fails(self.call, text); }
+    pub safe modifier func late(): void {}
+}
+
+pub safe func authAttemptsApi(call: Call): void {
+    let c = call;
+    let o = MapOf();
+    o.text("node", theNode(c));
+    if (c.route == "auth_attempts_source") { o.flag("by_source", true); }
+    if (c.is_("DELETE")) { askFor(c, "reset_auth_attempts", o); } else { askFor(c, "auth_attempts", o); }
+}
+pub safe func resetApi(call: Call): void {
+    let c = call;
+    let m = MapOf();
+    m.text("kind", "reset");
+    if (c.has("node")) {
+        let node = theNode(c);
+        if (not upNodes(c).contains(node)) { throw notFound(); }
+        m.text("node", node);
+    }
+    askFor(c, "mgmt", m);
+}
+pub safe func rebalanceApi(call: Call): void {
+    let c = call;
+    c.stage.broker.log("info", "User '" + c.who().name + "' has initiated a queue rebalance");
+    let o = MapOf();
+    o.text("vhost_pattern", ".*");
+    o.text("queue_pattern", ".*");
+    let m = MapOf();
+    m.add("args", textList(["all"]));
+    m.add("options", o.value());
+    # (nobody waits for the end of it)
+    c.ask("rebalance", m.value(), Unheard());
+    c.done();
+}
+## There is nothing to start again: a virtual host runs on all nodes that run.
+pub safe func startVhostApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    if (not upNodes(c).contains(c.id("node"))) { throw badRequest("Unknown node: " + c.id("node")); }
+    c.done();
+}
+class Unheard implements Asker {
+    pub func constructor() {}
+    pub func answer(v: FieldValue): void {}
+}
+pub safe func enableFlagApi(call: Call): void {
+    let c = call;
+    askFor(c, "enable_feature_flag", asked("", [c.id("name")]));
+}
+
+# ---- members of quorum queues
+
+func memberIn(c: Call, name: FieldValue): string {
+    var isMember = false;
+    if (isText(name)) {
+        if (name.text == c.stage.broker.nodeName) { isMember = true; }
+        for (n in c.stage.broker.realm.clusterNodes()) { if (n.host == name.text) { isMember = true; } }
+    }
+    if (not isMember) { throw badRequest("Node is not a cluster member"); }
+    return name.text;
+}
+func atomIn(body: FieldValue, key: string, known: list[string], otherwise: string): string {
+    match fieldNamed(body, key) {
+        Some(v) => {
+            if (not isText(v) or not known.contains(v.text)) { throw badRequest("Invalid " + key + " value"); }
+            return v.text;
+        }
+        None => { return otherwise; }
+    }
+}
+const MEMBERSHIPS: list[string] = ["promotable", "voter", "non_voter"];
+pub safe func replicasApi(call: Call): void {
+    let c = call;
+    if (c.stage.settings.replicasFixed) {
+        throw halt(405, "method_not_allowed", "Broker settings disallow quorum queue replica operations.");
+    }
+    if (c.route == "replicas_grow" or c.route == "replicas_shrink") {
+        let node = theNode(c);
+        if (c.route == "replicas_shrink") {
+            askFor(c, "shrink", asked("", [node]));
+            return;
+        }
+        if (not upNodes(c).contains(node)) { throw notFound(); }
+        let body = c.decodedWith(["vhost_pattern", "queue_pattern", "strategy"]);
+        let o = MapOf();
+        o.text("vhost_pattern", textAt(body, "vhost_pattern"));
+        o.text("queue_pattern", textAt(body, "queue_pattern"));
+        o.text("membership", atomIn(body, "membership", MEMBERSHIPS, "promotable"));
+        let m = MapOf();
+        m.add("args", textList([node, atomIn(body, "strategy", ["all", "even"], "all")]));
+        m.add("options", o.value());
+        askFor(c, "grow", m);
+        return;
+    }
+    let v = c.vhost();
+    let name = c.id("queue");
+    if (v.queue(name) == None) { throw notFound(); }
+    let body = c.decodedWith(["node"]);
+    let node = memberIn(c, fieldNamed(body, "node")!);
+    let o = MapOf();
+    o.text("vhost", v.name);
+    var command = "delete_member";
+    if (c.route == "replicas_add") {
+        command = "add_member";
+        o.text("membership", atomIn(body, "membership", MEMBERSHIPS, "promotable"));
+    }
+    let m = MapOf();
+    m.add("args", textList([name, node]));
+    m.add("options", o.value());
+    askFor(c, command, m);
+}
+pub safe func quorumStatusApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    if (v.queue(c.id("queue")) == None) { throw notFound(); }
+    askFor(c, "quorum_status", asked(v.name, [c.id("queue")]));
+}
+
+class Told implements Worker {
+    let call: Call;
+    pub func constructor(call: Call) { self.call = call; }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        let what = c.route;
+        match fieldNamed(v, "error") {
+            Some(e) => {
+                if (what == "flag_enable") {
+                    throw badRequest("Failed to enable or disable the feature flag: it is unsupported by one or more nodes");
+                }
+                if (what == "quorum_status") {
+                    let m = MapOf();
+                    m.atom("status", "failed");
+                    m.add("reason", e);
+                    c.reply(m.value(), FAILED);
+                    return;
+                }
+                throw Halt(FAILED, "service_unavailable", e);
+            }
+            None => {}
+        }
+        if (what == "health_critical" or what == "health_leaders" or what == "health_leaders_all") {
+            self._queues(what, fieldNamed(v, "value")!);
+        } else if (what == "auth_attempts" or what == "auth_attempts_source") {
+            let all = fieldNamed(v, "value")!;
+            match fieldNamed(all, c.id("node")) {
+                Some(rows) => { if (c.is_("DELETE")) { c.done(); } else { c.reply(rows); } }
+                None => { if (c.is_("DELETE")) { throw halt(500, "internal_server_error", "Internal Server Error"); } c.reply(atomOf("not_available")); }
+            }
+        } else if (what == "quorum_status") {
+            c.reply(fieldNamed(v, "result")!);
+        } else if (what == "replicas_delete" or what == "replicas_shrink") {
+            # (deleted, but the files may still be there)
+            c.send(HttpReply(202, "", ""));
+        } else {
+            c.done();
+        }
+    }
+    safe func _queues(what: string, rows: FieldValue): void {
+        let c = self.call;
+        if (isText(rows)) {
+            # nothing to lose
+            let m = MapOf();
+            m.atom("status", "ok");
+            if (rows.text == "single_node_cluster") { m.text("reason", "single node cluster"); }
+            c.reply(m.value());
+            return;
+        }
+        let l = ListOf();
+        for (r in rows.items) {
+            if (what == "health_leaders" or textAt(r.value, "type") == "process" or c.lists(textAt(r.value, "virtual_host"))) { l.add(r.value); }
+        }
+        if (l.length() == 0) { fine(c); return; }
+        var why = "Detected quorum queues without an elected leader";
+        if (what == "health_critical") { why = "There are quorum queues that would lose their quorum if the target node is shut down"; }
+        let m = unwell(why);
+        m.add("queues", l.value());
+        c.reply(m.value(), FAILED);
+    }
+}
+
+# ---- what is what
+
+pub safe func featureFlagsApi(call: Call): void {
+    let c = call;
+    var rows: list[FieldValue] = [];
+    for (f in FEATURE_FLAGS) {
+        let m = MapOf();
+        let none = ListOf();
+        m.text("name", f[0]);
+        m.text("desc", f[2]);
+        m.text("doc_url", f[3]);
+        m.atom("state", "enabled");
+        m.atom("stability", f[1]);
+        var level = "none";
+        if (f[1] == "required") { level = "hard"; }
+        m.atom("require_level", level);
+        m.atom("experiment_level", "unsupported");
+        m.add("callbacks", none.value());
+        m.atom("provided_by", "rabbit");
+        rows.push(m.value());
+    }
+    c.replyList(rows, ["name"]);
+}
+# Name, phase, whose, where it is documented.
+const DEPRECATED: list[list[string]] = [
+    ["amqp_address_v1", "denied_by_default", "rabbit",
+        "https://www.rabbitmq.com/docs/amqp#addresses"],
+    ["amqp_filter_set_bug", "denied_by_default", "rabbit",
+        "https://docs.oasis-open.org/amqp/core/v1.0/os/amqp-core-messaging-v1.0-os.html#type-filter-set"],
+    ["classic_queue_mirroring", "removed", "rabbit",
+        "https://blog.rabbitmq.com/posts/2021/08/4.0-deprecation-announcements/#removal-of-classic-queue-mirroring"],
+    ["global_qos", "denied_by_default", "rabbit",
+        "https://blog.rabbitmq.com/posts/2021/08/4.0-deprecation-announcements/#removal-of-global-qos"],
+    ["management_metrics_collection", "permitted_by_default", "rabbitmq_management_agent",
+        "https://blog.rabbitmq.com/posts/2021/08/4.0-deprecation-announcements/#disable-metrics-delivery-via-the-management-api--ui"],
+    ["queue_master_locator", "denied_by_default", "rabbit",
+        ""],
+    ["ram_node_type", "removed", "rabbit",
+        "https://blog.rabbitmq.com/posts/2021/08/4.0-deprecation-announcements/#removal-of-ram-nodes"],
+    ["transient_nonexcl_queues", "denied_by_default", "rabbit",
+        "https://blog.rabbitmq.com/posts/2021/08/4.0-deprecation-announcements/#removal-of-transient-non-exclusive-queues"]];
+
+func hasTransient(c: Call): bool {
+    for (v in c.stage.broker.realm.allVhosts()) {
+        for (q in v.allQueues()) { if (not q.durable and q.owner == "") { return true; } }
+    }
+    return false;
+}
+pub safe func deprecatedApi(call: Call): void {
+    let c = call;
+    var rows: list[FieldValue] = [];
+    for (d in DEPRECATED) {
+        var isPermitted = d[1] == "permitted_by_default";
+        if (d[0] == "transient_nonexcl_queues" and c.stage.broker.settings.transientQueues) { isPermitted = true; }
+        if (c.route == "deprecated" or (d[0] == "transient_nonexcl_queues" and hasTransient(c))) {
+            let m = MapOf();
+            m.text("name", d[0]);
+            m.text("desc", "");
+            m.atom("deprecation_phase", d[1]);
+            m.text("doc_url", d[3]);
+            m.atom("provided_by", d[2]);
+            if (isPermitted) { m.atom("state", "permitted"); } else { m.atom("state", "denied"); }
+            rows.push(m.value());
+        }
+    }
+    c.replyList(rows, ["name"]);
+}
+pub safe func versionApi(call: Call): void {
+    let c = call;
+    c.sendJson(200, jsonString(SERVER_VERSION));
+}
+## What the settings are, as upstream has it: an Erlang term. (Only those of the broker itself.)
+pub safe func environmentApi(call: Call): void {
+    let c = call;
+    let s = c.stage.broker.settings;
+    var ports: list[string] = [];
+    for (a in s.listeners) { ports.push(a.port.to_string()); }
+    var lines: list[string] = [];
+    lines.push("{channel_max," + s.channelMax.to_string() + "}");
+    lines.push("{cluster_name,<<\"" + c.stage.broker.clusterName() + "\">>}");
+    lines.push("{consumer_timeout," + s.consumerTimeout.to_string() + "}");
+    lines.push("{default_queue_type," + s.defaultQueueType + "}");
+    lines.push("{default_vhost,<<\"" + s.defaultVhost + "\">>}");
+    lines.push("{frame_max," + s.frameMax.to_string() + "}");
+    lines.push("{handshake_timeout," + s.handshakeTimeout.to_string() + "}");
+    lines.push("{heartbeat," + s.heartbeat.to_string() + "}");
+    lines.push("{max_message_size," + s.maxMessageSize.to_string() + "}");
+    lines.push("{tcp_listeners,[" + ports.join(",") + "]}");
+    c.send(HttpReply(200, "text/plain", "[{rabbit,\n     [" + lines.join(",\n      ") + "]}]\n"));
+}

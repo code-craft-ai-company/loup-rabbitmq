@@ -1,0 +1,170 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management_agent/src/rabbit_mgmt_format.erl
+
+# Rows as the HTTP API has them.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY, TAG_BINARY, TAG_TABLE, TAG_VOID, TableEntry);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbit_common.rabbit_misc import (base64url, sortedTexts);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, isMap, numberAt, textAt, textList);
+from rabbit.amqqueue import (AmqQueue, QUORUM);
+from rabbit.info import (queueRow);
+from rabbit.rabbit_password_hashing_sha256 import (sha256Of);
+from rabbit.rabbit_vhost import (VHost);
+from rabbitmq_web_dispatch.http import (dateText, percentEncoded);
+
+## The node that a pid (`<rabbit@host.123.45.0>`) is of.
+pub func nodeOfPid(pid: string): string {
+    if (not pid.startsWith("<")) { return ""; }
+    var end = pid.length();
+    for (var dots = 0; dots < 3; dots = dots + 1) {
+        end = pid.substring(0, end).lastIndexOf(".");
+        if (end < 0) { return ""; }
+    }
+    return pid.substring(1, end);
+}
+
+func isNothing(v: FieldValue): bool { return v.tag == TAG_BINARY and v.text == ""; }
+
+## As JSON can have it: no key twice (the first one counts), and `null` for the empty atom.
+pub safe func cleaned(v: FieldValue): FieldValue {
+    if (isNothing(v)) { return FieldValue.number(TAG_VOID, 0); }
+    if (v.tag == TAG_ARRAY) {
+        let l = ListOf();
+        for (e in v.items) { l.add(cleaned(e.value)); }
+        return l.value();
+    }
+    if (v.tag != TAG_TABLE) { return v; }
+    let m = MapOf();
+    var seen: dict[string, bool] = {};
+    for (e in v.items) {
+        if (not seen.contains(e.key)) {
+            seen[e.key] = true;
+            m.add(e.key, cleaned(e.value));
+        }
+    }
+    return m.value();
+}
+
+const PIDS: list[string] = ["connection", "owner_pid", "channel", "channel_pid", "exclusive_consumer_pid"];
+# What users wrote stays as it is.
+const OF_USERS: list[string] = ["arguments", "client_properties", "effective_policy_definition", "definition"];
+
+## Without pids, but with the node of `pid`.
+pub safe func stripPids(v: FieldValue): FieldValue {
+    if (v.tag == TAG_ARRAY) {
+        let l = ListOf();
+        for (e in v.items) { l.add(stripPids(e.value)); }
+        return l.value();
+    }
+    if (v.tag != TAG_TABLE) { return v; }
+    var out: list[TableEntry] = [];
+    var node = "";
+    for (e in v.items) {
+        if (e.key == "pid") {
+            node = nodeOfPid(e.value.text);
+        } else if (not PIDS.contains(e.key) and not (e.value.tag == TAG_BINARY and e.value.text == "unknown")) {
+            var x = e.value;
+            if (not OF_USERS.contains(e.key)) { x = stripPids(e.value); }
+            out.push(TableEntry(e.key, x));
+        }
+    }
+    if (node != "" and fieldNamed(FieldValue.table(out), "node") == None) { out.push(TableEntry("node", atomOf(node))); }
+    return FieldValue.table(out);
+}
+
+func quoted(name: string): string { return percentEncoded(name); }
+## What a binding is called among those between the same two.
+pub func propertiesKey(key: string, args: FieldValue): string {
+    if (args.items.length() == 0) {
+        if (key == "") { return "~"; }
+        return quoted(key);
+    }
+    return quoted(key) + "~" + argsHash(args);
+}
+pub func argsHash(args: FieldValue): string {
+    let text = jsonOf(args);
+    var data: list[int] = [];
+    for (var i = 0; i < text.byteLength(); i = i + 1) { data.push(text.byteAt(i)); }
+    let h = sha256Of(data);
+    return base64url(bytesFromInts([h[0], h[1], h[2], h[3]]));
+}
+pub safe func bindingFormat(vhost: string, row: FieldValue): FieldValue {
+    let m = MapOf();
+    let key = textAt(row, "routing_key");
+    m.text("source", textAt(row, "source_name"));
+    m.text("vhost", vhost);
+    m.text("destination", textAt(row, "destination_name"));
+    m.atom("destination_type", textAt(row, "destination_kind"));
+    m.text("routing_key", key);
+    let args = fieldNamed(row, "arguments")!;
+    m.add("arguments", args);
+    m.text("properties_key", propertiesKey(key, args));
+    return m.value();
+}
+
+pub const PLAIN: int = 0;
+pub const BASIC_STATS: int = 1;
+pub const WHOLE_STATS: int = 2;
+const LEFT_OUT: list[string] = ["reductions", "exclusive_consumer_pid", "single_active_consumer_pid", "disk_reads", "disk_writes",
+    "leader", "members", "online", "backing_queue_status", "idle_since"];
+const OF_PLAIN: list[string] = ["name", "vhost", "durable", "auto_delete", "exclusive", "owner_pid", "arguments", "pid", "type",
+    "state", "node", "policy", "operator_policy", "effective_policy_definition", "delivery_limit"];
+
+## `how`: PLAIN without statistics.
+pub safe func queueFormat(v: VHost, q: AmqQueue, live: FieldValue?, up: list[string], how: int): FieldValue {
+    let row = queueRow(v, q, live, up);
+    let m = MapOf();
+    for (e in row.items) {
+        var isIn = not LEFT_OUT.contains(e.key);
+        if (how == PLAIN and not OF_PLAIN.contains(e.key)) { isIn = false; }
+        if (how == BASIC_STATS and (e.key == "garbage_collection" or isNothing(e.value))) { isIn = false; }
+        if (isIn) { m.add(e.key, e.value); }
+    }
+    m.flag("internal", false);
+    m.flag("internal_owner", false);
+    if (q.kind == QUORUM) {
+        m.atom("node", textAt(row, "leader"));
+        m.atom("leader", textAt(row, "leader"));
+        for (k in ["members", "online"]) {
+            var names: list[string] = [];
+            for (e in fieldNamed(row, k)!.items) { names.push(e.value.text); }
+            m.add(k, textList(sortedTexts(names)));
+        }
+    }
+    match fieldNamed(row, "idle_since") {
+        Some(t) => { if (how == WHOLE_STATS and t.num > 0) { m.text("idle_since", dateText(t.num)); } }
+        None => {}
+    }
+    return m.value();
+}
+
+pub func protocolText(v: FieldValue): FieldValue {
+    if (v.tag != TAG_ARRAY or v.items.length() < 2) { return atomOf(""); }
+    var text = "AMQP " + v.items[0].value.num.to_string() + "-" + v.items[1].value.num.to_string();
+    if (v.items.length() > 2 and v.items[2].value.num != 0) { text = text + "-" + v.items[2].value.num.to_string(); }
+    return FieldValue.longstr(text);
+}
+const NEVER_THERE: list[string] = ["ssl_cipher", "ssl_hash", "ssl_key_exchange", "ssl_protocol", "peer_cert_issuer",
+    "peer_cert_subject", "peer_cert_validity"];
+pub safe func connectionFormat(row: FieldValue): FieldValue {
+    let m = MapOf();
+    for (e in row.items) {
+        if (e.key == "protocol") { m.add("protocol", protocolText(e.value)); } else { m.add(e.key, e.value); }
+        if (e.key == "client_properties" and isMap(e.value)) {
+            match fieldNamed(e.value, "connection_name") {
+                Some(n) => { m.add("user_provided_name", n); }
+                None => {}
+            }
+        }
+    }
+    for (n in NEVER_THERE) { m.add(n, atomOf("")); }
+    m.text("type", "network");
+    m.add("user_who_performed_action", fieldNamed(row, "user")!);
+    return m.value();
+}
+pub func isEmptyRow(v: FieldValue): bool { return v.tag == TAG_VOID or v.items.length() == 0; }
+pub func portText(v: FieldValue): string { return numberAt(v, "port", 0).to_string(); }

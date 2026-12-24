@@ -1,0 +1,722 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_cluster_name.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_parameters.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_parameter.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_global_parameters.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_global_parameter.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_policies.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_policy.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_operator_policies.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_operator_policy.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_limits.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_limit.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_users.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_user.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_users_bulk_delete.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_user_limits.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_user_limit.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_user_queues.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_permissions.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_permission.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_permissions_user.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_permissions_vhost.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_topic_permissions.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_topic_permission.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_topic_permissions_user.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_topic_permissions_vhost.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_vhost.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_vhost_deletion_protection.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_definitions.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_hash_password.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_whoami.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_login.erl
+
+# What the HTTP API does with definitions: users, permissions, virtual hosts, policies, parameters and limits.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY, TAG_LONGSTR, TAG_TABLE, TAG_VOID, TableEntry);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbit_common.rabbit_misc import (AdminError, SERVER_VERSION, base64, codesOf, setField, withoutField);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, isAtom, isMap, isOn, isText, textAt, textList, textOf);
+from rabbit.desk import (Asker);
+from rabbit.rabbit_access_control import (User);
+from rabbit.rabbit_ctl import (Change, Request);
+from rabbit.rabbit_definitions import (exportDefinitions, exportedGlobals, exportedParameters, exportedPermissions,
+    exportedPolicies, exportedUsers, limitsValue, metadataValue);
+from rabbit.rabbit_password import (saltedHash);
+from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY, Policy);
+from rabbit.rabbit_settings import (queueTypeName);
+from rabbit.rabbit_store import (crc32c);
+from rabbit.rabbit_vhost import (LIMITS, VHost);
+from rabbitmq_management.multipart import (Part, partsOf);
+from rabbitmq_management.rabbit_mgmt_util import (Call, Halt, badRequest, badValue, halt, notFound);
+from rabbitmq_web_dispatch.http import (HttpReply, fieldIn, formFields);
+
+const MOST_USER_TAGS: int = 32;
+
+## Why a change was refused.
+pub func refusalOf(answer: FieldValue): Halt {
+    match fieldNamed(answer, "error") {
+        Some(e) => {
+            if (isAtom(e) and e.text == "timeout") {
+                return halt(500, "timeout", "Timed out waiting for the metadata store");
+            }
+            return Halt(400, "bad_request", e);
+        }
+        None => { return halt(500, "internal_server_error", "Internal Server Error"); }
+    }
+}
+# What becomes of a change.
+class ChangeReply implements Asker {
+    let call: Call;
+    let isNew: bool;
+    pub func constructor(call: Call, isNew: bool) {
+        self.call = call;
+        self.isNew = isNew;
+    }
+    pub safe modifier func answer(v: FieldValue): void {
+        let c = self.call;
+        if (isOn(v, "ok")) { c.created(self.isNew); } else { c.fail(refusalOf(v)); }
+    }
+}
+safe func change(call: Call, command: string, args: list[string], isNew: bool, vhost: string = ""): void {
+    let b = call.stage.broker;
+    let m = MapOf();
+    m.add("args", textList(args));
+    if (vhost != "") {
+        let o = MapOf();
+        o.text("vhost", vhost);
+        m.add("options", o.value());
+    }
+    b.administer(Change(command, Request(m.value()), ChangeReply(call, isNew), b));
+}
+
+# Those rows of a list where `key` has this text.
+safe func only(all: FieldValue, key: string, text: string): list[FieldValue] {
+    var out: list[FieldValue] = [];
+    for (e in all.items) { if (textAt(e.value, key) == text) { out.push(e.value); } }
+    return out;
+}
+safe func rowsIn(all: FieldValue): list[FieldValue] {
+    var out: list[FieldValue] = [];
+    for (e in all.items) { out.push(e.value); }
+    return out;
+}
+# The first row, which must be there.
+func theOne(rows: list[FieldValue]): FieldValue {
+    if (rows.length() == 0) { throw notFound(); }
+    return rows[0];
+}
+safe func inVisible(call: Call, all: list[FieldValue]): list[FieldValue] {
+    var out: list[FieldValue] = [];
+    for (r in all) { if (call.lists(textAt(r, "vhost"))) { out.push(r); } }
+    return out;
+}
+func theUser(call: Call, name: string): User {
+    match call.stage.broker.accessControl().user(name) {
+        Some(u) => { return u; }
+        None => { throw notFound(); }
+    }
+}
+func hasUser(call: Call, name: string): bool { return call.stage.broker.accessControl().user(name) != None; }
+
+# ---- users
+
+func isProtected(call: Call, name: string): bool {
+    match call.stage.broker.accessControl().user(name) {
+        Some(u) => { return u.tags.contains("protected"); }
+        None => { return false; }
+    }
+}
+safe func userRow(row: FieldValue): FieldValue {
+    let m = MapOf();
+    m.text("name", textAt(row, "name"));
+    m.text("hashing_algorithm", textAt(row, "hashing_algorithm"));
+    m.flag("has_password", textAt(row, "password_hash") != "");
+    m.add("tags", fieldNamed(row, "tags")!);
+    m.add("limits", fieldNamed(row, "limits")!);
+    return m.value();
+}
+pub safe func usersApi(call: Call): void {
+    let c = call;
+    let realm = c.stage.broker.realm;
+    let all = exportedUsers(realm);
+    var rows: list[FieldValue] = [];
+    for (e in all.items) {
+        let name = textAt(e.value, "name");
+        if (c.route == "users" or theUser(c, name).permissions.length() == 0) { rows.push(userRow(e.value)); }
+    }
+    c.replyRows(rows, ["name"]);
+}
+func checkTags(b: FieldValue): void {
+    match fieldNamed(b, "tags") {
+        Some(t) => {
+            var n = 0;
+            if (t.tag == TAG_ARRAY) {
+                n = t.items.length();
+            } else if (t.tag == TAG_LONGSTR) {
+                for (x in t.text.split(",")) { if (x != "") { n = n + 1; } }
+            } else {
+                throw badRequest("tags must be a string or an array");
+            }
+            if (n > MOST_USER_TAGS) {
+                throw badRequest("A user can have at most " + MOST_USER_TAGS.to_string() + " tags (received " + n.to_string() + ")");
+            }
+        }
+        None => {}
+    }
+}
+pub safe func userApi(call: Call): void {
+    let c = call;
+    let name = c.id("user");
+    let isThere = hasUser(c, name);
+    if (not c.isRead() and isProtected(c, name)) { throw badRequest("Protected users cannot be modified via the HTTP API"); }
+    if (c.is_("PUT")) {
+        let b = c.decoded();
+        checkTags(b);
+        if (fieldNamed(b, "tags") == None and fieldNamed(b, "administrator") == None) { throw badRequest("tags_not_present"); }
+        if (fieldNamed(b, "password") != None and fieldNamed(b, "password_hash") != None) {
+            throw badRequest("both_password_and_password_hash_are_provided");
+        }
+        var fields = setField(b.items, "name", textOf(name));
+        if (isThere) { fields = withoutField(fields, "permissions"); }
+        change(c, "put_user", [name, jsonOf(FieldValue.table(fields))], not isThere);
+        return;
+    }
+    if (not isThere) { throw notFound(); }
+    if (c.is_("DELETE")) { change(c, "delete_user", [name], false); return; }
+    c.reply(userRow(theOne(only(exportedUsers(c.stage.broker.realm), "name", name))));
+}
+pub safe func bulkDeleteApi(call: Call): void {
+    let c = call;
+    let b = c.decodedWith(["users"]);
+    var names: list[string] = [];
+    for (e in fieldNamed(b, "users")!.items) { if (not isProtected(c, e.value.text)) { names.push(e.value.text); } }
+    change(c, "delete_users", names, false);
+}
+pub safe func userLimitsApi(call: Call): void {
+    let c = call;
+    let name = c.id("user");
+    if (name != "" and not hasUser(c, name)) { throw notFound(); }
+    var rows: list[FieldValue] = [];
+    let all = exportedUsers(c.stage.broker.realm);
+    for (e in all.items) {
+        let its = textAt(e.value, "name");
+        let limits = fieldNamed(e.value, "limits")!;
+        if ((name == "" or its == name) and limits.items.length() > 0) {
+            let m = MapOf();
+            m.text("user", its);
+            m.add("value", limits);
+            rows.push(m.value());
+        }
+    }
+    let unsorted: list[string] = [];
+    c.replyList(rows, unsorted);
+}
+pub safe func userLimitApi(call: Call): void {
+    let c = call;
+    let name = c.id("user");
+    if (not hasUser(c, name)) { throw halt(404, "not_found", "user_not_found"); }
+    if (c.is_("DELETE")) { change(c, "clear_user_limits", [name, c.id("name")], false); return; }
+    let m = MapOf();
+    m.add(c.id("name"), fieldNamed(c.decodedWith(["value"]), "value")!);
+    change(c, "set_user_limits", [name, jsonOf(m.value())], false);
+}
+pub safe func whoamiApi(call: Call): void {
+    let c = call;
+    c.reply(whoRow(c));
+}
+safe func whoRow(c: Call): FieldValue {
+    let u = c.who();
+    let m = MapOf();
+    m.text("name", u.name);
+    m.add("tags", textList(u.tags));
+    m.flag("is_internal_user", true);
+    if (c.stage.settings.sessionTimeout >= 0) { m.number("login_session_timeout", c.stage.settings.sessionTimeout); }
+    return m.value();
+}
+## `POST` with a form is how the web pages sign in; the token is what they send from then on.
+pub safe func loginApi(call: Call): void {
+    let c = call;
+    if (c.is_("DELETE")) { c.done(); return; }
+    if (not c.request.header("content-type").to_lowercase().startsWith("application/x-www-form-urlencoded")) {
+        throw halt(415, "unsupported_media_type", "Unsupported Media Type");
+    }
+    var text = "";
+    try { text = c.request.body.toText(); } catch (ValueError as e) { throw badRequest("Malformed request body"); }
+    match formFields(text) {
+        Some(form) => {
+            var name = "";
+            var password = "";
+            match fieldIn(form, "username") {
+                Some(n) => { name = n; }
+                None => {}
+            }
+            match fieldIn(form, "password") {
+                Some(p) => { password = p; }
+                None => {}
+            }
+            c.login(name, password);
+            c.counted(name, true);
+            let token = MapOf();
+            token.text("type", "basic");
+            token.text("value", base64(bytesFromInts(codesOf(name + ":" + password))));
+            let m = MapOf();
+            m.add("token", token.value());
+            m.add("user", whoRow(c));
+            c.reply(m.value());
+        }
+        None => { throw badRequest("Malformed request body"); }
+    }
+}
+pub safe func hashPasswordApi(call: Call): void {
+    let c = call;
+    if (not c.is_("POST")) {
+        throw notFound("Passing the password in the URL is no longer supported. "
+            + "Use POST /auth/hash_password with a JSON body {\"password\": \"...\"} instead.");
+    }
+    let p = fieldNamed(c.decodedWith(["password"]), "password")!;
+    if (p.tag != TAG_LONGSTR) { throw badRequest("password must be a string"); }
+    let realm = c.stage.broker.realm;
+    var salt: list[int] = [];
+    let random = realm.salt();
+    for (var i = 0; i < random.length(); i = i + 1) { salt.push(random[i] as int); }
+    let m = MapOf();
+    m.text("ok", base64(bytesFromInts(saltedHash(realm.settings.hashing, salt, p.text))));
+    c.reply(m.value());
+}
+
+# ---- permissions
+
+pub safe func permissionsApi(call: Call): void {
+    let c = call;
+    let topic = c.route.startsWith("topic");
+    let all = exportedPermissions(c.stage.broker.realm, topic);
+    var rows: list[FieldValue] = [];
+    if (c.route.endsWith("_user")) {
+        let u = theUser(c, c.id("user"));
+        rows = only(all, "user", u.name);
+    } else if (c.route.endsWith("_vhost")) {
+        rows = only(all, "vhost", c.vhost().name);
+    } else {
+        rows = rowsIn(all);
+    }
+    c.replyList(rows, ["vhost", "user"]);
+}
+pub safe func permissionApi(call: Call): void {
+    let c = call;
+    let topic = c.route.startsWith("topic");
+    let user = c.id("user");
+    let vhost = c.vhostName();
+    let isKnown = hasUser(c, user) and c.vhostOf() != None;
+    var rows: list[FieldValue] = [];
+    if (isKnown) { rows = withText(only(exportedPermissions(c.stage.broker.realm, topic), "user", user), "vhost", vhost); }
+    if (c.is_("PUT")) {
+        if (not isKnown) { throw badRequest("vhost_or_user_not_found"); }
+        var keys = ["configure", "write", "read"];
+        if (topic) { keys = ["exchange", "write", "read"]; }
+        let b = c.decodedWith(keys);
+        var args = [user];
+        for (k in keys) {
+            let v = fieldNamed(b, k)!;
+            if (v.tag != TAG_LONGSTR) { throw badRequest(k + " must be a string"); }
+            args.push(v.text);
+        }
+        var command = "set_permissions";
+        if (topic) { command = "set_topic_permissions"; }
+        change(c, command, args, rows.length() == 0, vhost);
+        return;
+    }
+    if (rows.length() == 0) { throw notFound(); }
+    if (c.is_("DELETE")) {
+        if (not topic) {
+            change(c, "clear_permissions", [user], false, vhost);
+        } else if (c.has("exchange")) {
+            change(c, "clear_topic_permissions", [user, c.id("exchange")], false, vhost);
+        } else {
+            change(c, "clear_topic_permissions", [user], false, vhost);
+        }
+        return;
+    }
+    if (not topic) { c.reply(rows[0]); return; }
+    let l = ListOf();
+    for (r in rows) { l.add(r); }
+    c.reply(l.value());
+}
+safe func withText(rows: list[FieldValue], key: string, text: string): list[FieldValue] {
+    var out: list[FieldValue] = [];
+    for (r in rows) { if (textAt(r, key) == text) { out.push(r); } }
+    return out;
+}
+
+# ---- virtual hosts
+
+## Changes; what it is like is for `rabbit_mgmt_wm_stats`.
+pub safe func vhostChangeApi(call: Call): void {
+    let c = call;
+    let name = c.id("vhost");
+    let isThere = c.vhostOf() != None;
+    if (c.is_("DELETE")) {
+        if (not isThere) { throw notFound(); }
+        if (c.vhost().metadata.isProtected) {
+            throw halt(412, "precondition_failed", "Refusing to delete virtual host '" + name
+                + "' because it is protected from deletion");
+        }
+        change(c, "delete_vhost", [name], false);
+        return;
+    }
+    let b = c.decoded();
+    let m = MapOf();
+    m.text("name", name);
+    match fieldNamed(b, "tracing") {
+        Some(t) => { m.flag("tracing", boolIn(t)); }
+        None => {}
+    }
+    m.add("description", textOf(textAt(b, "description")));
+    match fieldNamed(b, "tags") {
+        Some(t) => { if (t.tag == TAG_VOID) { m.text("tags", ""); } else { m.add("tags", t); } }
+        None => { m.text("tags", ""); }
+    }
+    var wanted = fieldNamed(b, "default_queue_type");
+    if (wanted == None) { wanted = fieldNamed(b, "defaultqueuetype"); }
+    match wanted {
+        Some(t) => {
+            if (t.tag != TAG_VOID and textAt(b, "default_queue_type") != "undefined") {
+                if (not isText(t)) { throw badRequest(jsonOf(t) + " is not a valid default_queue_type value"); }
+                if (t.text == "") { throw badRequest("default_queue_type must not be an empty string"); }
+                if (not isQueueTypeName(t.text)) { throw badRequest(t.text + " is not a valid queue type"); }
+                m.text("default_queue_type", t.text);
+            }
+        }
+        None => {}
+    }
+    change(c, "put_vhost", [name, jsonOf(m.value()), c.who().name], not isThere);
+}
+func isQueueTypeName(text: string): bool {
+    try {
+        let name = queueTypeName(text);
+        return true;
+    } catch (AdminError as e) { return false; }
+}
+## `true` and `false`, also as text.
+pub func boolIn(v: FieldValue): bool {
+    if (v.tag == 116) { return v.num != 0; }
+    if (isText(v) and v.text == "true") { return true; }
+    if (isText(v) and v.text == "false") { return false; }
+    throw badValue("not_boolean", v);
+}
+pub safe func protectionApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    var command = "enable_vhost_deletion_protection";
+    if (c.is_("DELETE")) { command = "disable_vhost_deletion_protection"; }
+    change(c, command, [v.name], false);
+}
+safe func limitsOf(v: VHost): FieldValue { return limitsValue("max-connections", v.maxConnections, "max-queues", v.maxQueues); }
+pub safe func vhostLimitsApi(call: Call): void {
+    let c = call;
+    var rows: list[FieldValue] = [];
+    for (v in c.vhosts()) {
+        let limits = limitsOf(v);
+        if (limits.items.length() > 0 and c.sees(v.name)) {
+            let m = MapOf();
+            m.text("vhost", v.name);
+            m.add("value", limits);
+            rows.push(m.value());
+        }
+    }
+    let unsorted: list[string] = [];
+    c.replyList(rows, unsorted);
+}
+pub safe func vhostLimitApi(call: Call): void {
+    let c = call;
+    if (c.vhostOf() == None) { throw halt(404, "not_found", "vhost_not_found"); }
+    let v = c.vhost();
+    let name = c.id("name");
+    var limits = limitsOf(v).items;
+    if (c.is_("DELETE")) {
+        let had = limits.length();
+        limits = withoutField(limits, name);
+        if (limits.length() == had) { c.done(); return; }
+        if (limits.length() == 0) {
+            let none: list[string] = [];
+            change(c, "clear_vhost_limits", none, false, v.name);
+            return;
+        }
+    } else {
+        limits = setField(limits, name, fieldNamed(c.decodedWith(["value"]), "value")!);
+    }
+    change(c, "set_vhost_limits", [jsonOf(FieldValue.table(limits))], false, v.name);
+}
+
+# ---- policies
+
+safe func operatorPolicyRow(vhost: string, p: Policy): FieldValue {
+    let m = MapOf();
+    m.text("vhost", vhost);
+    m.text("name", p.name);
+    m.text("pattern", p.pattern);
+    m.text("apply-to", p.applyTo);
+    m.add("definition", FieldValue.table(p.settings));
+    m.number("priority", p.priority);
+    return m.value();
+}
+safe func policyRows(v: VHost, component: string): list[FieldValue] {
+    var out: list[FieldValue] = [];
+    for (p in v.policiesOf(component)) { out.push(operatorPolicyRow(v.name, p)); }
+    return out;
+}
+func componentOf(c: Call): string {
+    if (c.route.startsWith("operator")) { return OPERATOR_POLICY; }
+    return POLICY;
+}
+pub safe func policiesApi(call: Call): void {
+    let c = call;
+    var rows: list[FieldValue] = [];
+    for (v in c.vhosts()) { if (c.lists(v.name)) { for (r in policyRows(v, componentOf(c))) { rows.push(r); } } }
+    c.replyList(rows, ["priority"]);
+}
+pub safe func policyApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    let component = componentOf(c);
+    let name = c.id("name");
+    let found = withText(policyRows(v, component), "name", name);
+    if (c.is_("PUT")) {
+        let b = c.decodedWith(["pattern", "definition"]);
+        let m = MapOf();
+        for (k in ["pattern", "definition", "priority", "apply-to"]) {
+            match fieldNamed(b, k) {
+                Some(x) => { if (x.tag != TAG_VOID) { m.add(k, x); } }
+                None => {}
+            }
+        }
+        change(c, "put_policy", [component, name, jsonOf(m.value())], found.length() == 0, v.name);
+        return;
+    }
+    let row = theOne(found);
+    if (c.is_("DELETE")) {
+        var command = "clear_policy";
+        if (component == OPERATOR_POLICY) { command = "clear_operator_policy"; }
+        change(c, command, [name], false, v.name);
+        return;
+    }
+    c.reply(row);
+}
+
+# ---- parameters
+
+pub safe func parametersApi(call: Call): void {
+    let c = call;
+    var rows = rowsIn(exportedParameters(c.stage.broker.realm));
+    if (c.has("component")) { rows = withText(rows, "component", c.id("component")); }
+    if (c.namesVhost()) { rows = withText(rows, "vhost", c.vhost().name); }
+    c.replyList(inVisible(c, rows), ["vhost", "name"]);
+}
+pub safe func parameterApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    let component = c.id("component");
+    let name = c.id("name");
+    let found = v.parameter(component, name);
+    if (c.is_("PUT")) {
+        let value = fieldNamed(c.decodedWith(["value"]), "value")!;
+        change(c, "set_parameter", [component, name, jsonOf(value)], found == None, v.name);
+        return;
+    }
+    match found {
+        Some(value) => {
+            if (c.is_("DELETE")) { change(c, "clear_parameter", [component, name], false, v.name); return; }
+            let m = MapOf();
+            m.text("vhost", v.name);
+            m.text("component", component);
+            m.text("name", name);
+            m.add("value", value);
+            c.reply(m.value());
+        }
+        None => { throw notFound(); }
+    }
+}
+const ONLY_ADMINISTRATORS_READ: list[string] = ["mqtt_port_to_vhost_mapping", "mqtt_default_vhosts"];
+const ONLY_ADMINISTRATORS_WRITE: list[string] = ["cluster_name", "internal_cluster_id", "imported_definition_hash_value",
+    "mqtt_port_to_vhost_mapping", "mqtt_default_vhosts", "cluster_tags"];
+func isForAdministrators(c: Call, name: string): bool {
+    if (c.isRead()) { return ONLY_ADMINISTRATORS_READ.contains(name); }
+    return ONLY_ADMINISTRATORS_WRITE.contains(name);
+}
+pub safe func globalParametersApi(call: Call): void {
+    let c = call;
+    let realm = c.stage.broker.realm;
+    var rows: list[FieldValue] = [];
+    for (n in realm.globalNames()) {
+        if (c.isAdministrator() or not isForAdministrators(c, n)) {
+            let m = MapOf();
+            m.text("name", n);
+            m.add("value", realm.globalParameter(n)!);
+            rows.push(m.value());
+        }
+    }
+    c.replyList(rows, ["vhost", "name"]);
+}
+pub safe func globalParameterApi(call: Call): void {
+    let c = call;
+    let name = c.id("name");
+    if (isForAdministrators(c, name) and not c.isAdministrator()) { throw c.denied("Not administrator user"); }
+    let found = c.stage.broker.realm.globalParameter(name);
+    if (c.is_("PUT")) {
+        let value = fieldNamed(c.decodedWith(["value"]), "value")!;
+        change(c, "set_global_parameter", [name, jsonOf(value)], found == None);
+        return;
+    }
+    match found {
+        Some(value) => {
+            if (c.is_("DELETE")) {
+                if (name == "internal_cluster_id") { throw badRequest("internal_cluster_id cannot be deleted"); }
+                change(c, "clear_global_parameter", [name], false);
+                return;
+            }
+            let m = MapOf();
+            m.text("name", name);
+            m.add("value", value);
+            c.reply(m.value());
+        }
+        None => { throw notFound(); }
+    }
+}
+pub safe func clusterNameApi(call: Call): void {
+    let c = call;
+    if (c.is_("PUT")) {
+        if (not c.isAdministrator()) { throw c.denied("Not administrator user"); }
+        let name = fieldNamed(c.decodedWith(["name"]), "name")!;
+        change(c, "set_cluster_name", [name.text], false);
+        return;
+    }
+    let m = MapOf();
+    m.text("name", c.stage.broker.clusterName());
+    c.reply(m.value());
+}
+
+# ---- definitions
+
+# What belongs to one virtual host, without saying so.
+safe func ofOne(all: FieldValue, vhost: string): FieldValue {
+    let l = ListOf();
+    for (r in only(all, "vhost", vhost)) { l.add(FieldValue.table(withoutField(r.items, "vhost"))); }
+    return l.value();
+}
+safe func definitionsOf(c: Call, v: VHost): FieldValue {
+    let realm = c.stage.broker.realm;
+    let all = exportDefinitions(realm);
+    let m = MapOf();
+    aboutProduct(m);
+    m.text("rabbitmq_definition_format", "single_virtual_host");
+    m.text("original_vhost_name", v.name);
+    m.text("explanation", "Definitions of virtual host '" + v.name + "'");
+    m.add("metadata", metadataValue(v, ""));
+    m.text("description", v.metadata.description);
+    m.add("limits", limitsOf(v));
+    for (k in ["parameters", "policies", "queues", "exchanges", "bindings"]) { m.add(k, ofOne(fieldNamed(all, k)!, v.name)); }
+    return m.value();
+}
+safe func aboutProduct(to: MapOf): void {
+    let m = to;
+    m.text("rabbit_version", SERVER_VERSION);
+    m.text("rabbitmq_version", SERVER_VERSION);
+    m.text("product_name", "RabbitMQ");
+    m.text("product_version", SERVER_VERSION);
+}
+safe func definitionsOfAll(c: Call): FieldValue {
+    let b = c.stage.broker;
+    let m = MapOf();
+    aboutProduct(m);
+    m.text("rabbitmq_definition_format", "cluster");
+    m.text("original_cluster_name", b.clusterName());
+    m.text("explanation", "Definitions of cluster '" + b.clusterName() + "'");
+    let all = exportDefinitions(b.realm);
+    for (e in all.items) { if (e.key != "rabbit_version" and e.key != "rabbitmq_version") { m.add(e.key, e.value); } }
+    return m.value();
+}
+func isToken(text: string): bool {
+    if (text == "") { return false; }
+    for (var i = 0; i < text.byteLength(); i = i + 1) {
+        let x = text.byteAt(i);
+        if (x <= 32 or x >= 127 or "()<>@,;:\\\"/[]?={}".indexOf(text.substring(i, i + 1)) >= 0) { return false; }
+    }
+    return true;
+}
+const TO_ONE: list[string] = ["parameters", "policies", "queues", "exchanges", "bindings"];
+# The definitions of one virtual host, as if they were of all.
+safe func definitionsFor(b: FieldValue, vhost: string): FieldValue {
+    let m = MapOf();
+    for (e in b.items) {
+        if (TO_ONE.contains(e.key) and e.value.tag == TAG_ARRAY) {
+            let l = ListOf();
+            for (x in e.value.items) {
+                if (isMap(x.value)) { l.add(FieldValue.table(setField(x.value.items, "vhost", textOf(vhost)))); } else { l.add(x.value); }
+            }
+            m.add(e.key, l.value());
+        } else if (e.key == "rabbit_version" or e.key == "rabbitmq_version") {
+            m.add(e.key, e.value);
+        }
+    }
+    return m.value();
+}
+safe func uploaded(call: Call): FieldValue {
+    let c = call;
+    if (c.request.isTooLarge) { throw badRequest("Exceeded HTTP request body size limit"); }
+    let kind = c.request.header("content-type");
+    if (not kind.to_lowercase().startsWith("multipart/form-data")) {
+        try { return c.decoded(); } catch (Halt as h) { throw badRequest("failed_to_parse_json"); }
+    }
+    let parts = partsOf(kind, c.request.body);
+    var text = "";
+    var file = "";
+    for (p in parts) {
+        if (p.name == "file") {
+            file = p.file;
+            try { text = p.body.toText(); } catch (ValueError as e) { throw badRequest("failed_to_parse_json"); }
+        }
+    }
+    if (c.stage.settings.definitionsNeedJson and not file.to_lowercase().endsWith(".json")) {
+        throw badRequest("unsupported_file_extension");
+    }
+    if (text.startsWith("\u{feff}")) { text = text.substring(1, text.length()); }
+    try { return c.decodedFrom(text); } catch (Halt as h) { throw badRequest("failed_to_parse_json"); }
+}
+pub safe func definitionsApi(call: Call): void {
+    let c = call;
+    if (c.namesVhost() and c.vhostOf() == None) {
+        if (c.is_("POST")) { throw halt(404, "not_found", "vhost_not_found"); }
+        throw badRequest("vhost_not_found");
+    }
+    if (c.is_("POST")) {
+        var b = uploaded(c);
+        if (c.namesVhost()) { b = definitionsFor(b, c.vhost().name); }
+        change(c, "import_definitions", [jsonOf(b)], false);
+        return;
+    }
+    match c.request.param("download") {
+        Some(name) => {
+            if (not isToken(name)) { throw badRequest("Bad Request"); }
+            c.setField("content-disposition", "attachment; filename=" + name);
+        }
+        None => {}
+    }
+    # (nothing is gathered for somebody who has it already)
+    let state = c.stage.broker.metadataVersion();
+    if (state != "") {
+        var scope = "cluster";
+        if (c.namesVhost()) { scope = "vhost " + c.vhost().name; }
+        let tag = "\"" + state + "-" + crc32c(BufferView.of(bytesFromInts(codesOf(scope)))).to_string() + "\"";
+        c.setField("etag", tag);
+        if (c.request.header("if-none-match") == tag) {
+            c.setField("cache-control", "no-cache");
+            c.send(HttpReply(304, "", ""));
+            return;
+        }
+    }
+    if (c.namesVhost()) { c.sendJson(200, jsonOf(definitionsOf(c, c.vhost()))); } else { c.sendJson(200, jsonOf(definitionsOfAll(c))); }
+}
