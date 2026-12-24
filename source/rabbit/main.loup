@@ -9,17 +9,19 @@ from core.time import (Duration, sleep);
 from io.buffer import (Buffer);
 from io.fs import (DirRights, directory, exists, isDir, readText);
 from net.addressing import (IpAddr, SocketAddr);
-from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
+from net.tcp import (Endpoint, ListenOptions, Listener, Stream, connectTo, listenAt);
 from system.text import (parseInt);
 from system.time import (monotonicNs, realtimeNs);
 from ra.ra_server import (isRaKey);
 from rabbit_common.rabbit_misc import (AdminError, textLess);
-from rabbit.rabbit import (AdminWork, Broker);
+from rabbit.node_names import (addressOfHost);
+from rabbit.rabbit import (AdminWork, Broker, isPlaceKey);
 from rabbit.rabbit_cuttlefish import (Environment, Setting, parseSettings);
+from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, NodeLink, NodeLinks, NodePeer);
 from rabbit.rabbit_definitions import (importDefinitions);
 from rabbit.rabbit_reader import (Connection);
 from rabbit.rabbit_realm import (Realm);
-from rabbit.rabbit_settings import (ListenAddress, Settings);
+from rabbit.rabbit_settings import (ListenAddress, Settings, nodeNameProblem);
 from rabbit.rabbit_store import (Store);
 from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
 from rabbit.rabbit_vhost import (BrokerHost);
@@ -343,6 +345,132 @@ func addressOf(a: ListenAddress): SocketAddr {
     return SocketAddr(IpAddr.parse(host), a.port);
 }
 
+# ---- links to other nodes
+
+safe func takeFromLink(of: NodeLink, spare: Buffer): Buffer {
+    let l = of;
+    return l.take(spare);
+}
+async func sendToNode(s: Stream, of: NodeLink, signal: Signal): Task[void] {
+    let l = of;
+    var spare = Buffer.allocate(4096);
+    var on = true;
+    try {
+        while (on) {
+            on = await nextCall(signal);
+            while (l.length() > 0) {
+                let full = takeFromLink(l, spare);
+                let whole = full.filled();
+                let parts = [whole];
+                await s.writeAll(parts);
+                if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
+                safe { l.drained(); }
+            }
+            if (l.done) { on = false; }
+        }
+    } catch (IoError as e) {}
+    try { s.shutdownRead(); } catch (IoError as e) {}
+}
+async func receiveFromNode(s: Stream, of: NodeLink, links: NodeLinks, waker: TaskWaker): Task[void] {
+    let l = of;
+    let all = links;
+    var room = Buffer.allocate(FIRST_ROOM);
+    var on = true;
+    try {
+        while (on and not l.done) {
+            if (room._freeLength() == 0) {
+                let larger = Buffer.allocate(room.capacity() * 2);
+                larger.append(room.filled());
+                room = larger;
+            }
+            let n = await s.read(room);
+            if (n == 0) {
+                on = false;
+            } else {
+                var used = 0;
+                try { safe { used = l.feed(room.filled()); } } catch (Exception as e) { broke(e); }
+                room.discard(used);
+                if (room.capacity() > KEPT and room.length() == 0) { room = Buffer.allocate(FIRST_ROOM); }
+            }
+        }
+    } catch (IoError as e) {}
+    try { safe { all.closed(l); } } catch (Exception as e) { broke(e); }
+    waker.close();
+}
+# `to`: "" when the other node opened the connection.
+async func linkWith(s: Stream, links: NodeLinks, to: string): Task[void] {
+    let all = links;
+    let signal = Signal();
+    let waker = TaskWaker(signal);
+    var made: NodeLink? = None;
+    safe { if (to == "") { made = Some(all.accepted(waker)); } else { made = Some(all.opened(to, waker)); } }
+    let l: NodeLink = made!;
+    await group {
+        spawn sendToNode(s, l, signal);
+        spawn receiveFromNode(s, l, links, waker);
+    }
+    try { s.close(); } catch (IoError as e) {}
+}
+async func dial(peer: NodePeer, links: NodeLinks): Task[void] {
+    let all = links;
+    var made: Stream? = None;
+    var why = "";
+    try {
+        let ip = await addressOfHost(peer.host());
+        made = Some(await connectTo(Endpoint.Tcp(SocketAddr(ip, peer.port))));
+    } catch (Exception as e) { why = e.message; }
+    match made {
+        Some(s) => { await linkWith(s, links, peer.name); }
+        None => { safe { all.dialFailed(peer.name, why); } }
+    }
+}
+safe func peersToDial(links: NodeLinks): list[NodePeer] {
+    let all = links;
+    return all.toDial();
+}
+async func dialAll(broker: Broker): Task[void] {
+    let links = broker.links;
+    await group {
+        while (true) {
+            for (p in peersToDial(links)) { spawn dial(p, links); }
+            await sleep(Duration.milliseconds(50));
+        }
+    }
+}
+async func acceptNodes(l: Listener, links: NodeLinks): Task[void] {
+    await group {
+        while (true) {
+            let s = await l.accept();
+            spawn linkWith(s, links, "");
+        }
+    }
+}
+
+# What all nodes of a cluster know: `RABBITMQ_ERLANG_COOKIE`, or the file `.erlang.cookie` in the data directory. The one
+# in the home directory is for a node that is told to form a cluster.
+func cookieFor(data: string, isCluster: bool): string {
+    match env("RABBITMQ_ERLANG_COOKIE") {
+        Some(c) => { if (c.trim() != "") { return c.trim(); } }
+        None => {}
+    }
+    var places = [data + "/.erlang.cookie"];
+    if (isCluster) {
+        match env("HOME") {
+            Some(h) => { places.push(h + "/.erlang.cookie"); }
+            None => {}
+        }
+    }
+    for (p in places) { if (exists(p)) { return readText(p).trim(); } }
+    return "";
+}
+func nodePortFrom(text: string): int {
+    match parseInt(text) {
+        Ok(n) => { if (n > 0 and n < 65536) { return n; } }
+        Err(e) => {}
+    }
+    throw AdminError("RABBITMQ_DIST_PORT: there is no port " + text);
+}
+
 async func acceptAll(l: Listener, broker: Broker, sockets: Sockets, port: int): Task[void] {
     await group {
         while (true) {
@@ -354,7 +482,7 @@ async func acceptAll(l: Listener, broker: Broker, sockets: Sockets, port: int): 
 
 # Definitions used to be in the log one by one.
 func isFromBefore(s: Store): bool {
-    for (k in s.keys()) { if (not isRaKey(k)) { return true; } }
+    for (k in s.keys()) { if (not isRaKey(k) and not isPlaceKey(k)) { return true; } }
     return false;
 }
 
@@ -371,6 +499,25 @@ async func main(): Task[void] {
         exit(1);
     }
     let settings: Settings = told!;
+    var node = "rabbit@localhost";
+    match env("RABBITMQ_NODENAME") {
+        Some(n) => { if (n != "") { node = n; } }
+        None => {}
+    }
+    try {
+        let problem = nodeNameProblem(node);
+        if (problem != "") { throw AdminError(problem); }
+        var port = DEFAULT_NODE_PORT;
+        for (n in settings.clusterNodes) { if (n.host == node and n.port > 0) { port = n.port; } }
+        match env("RABBITMQ_DIST_PORT") {
+            Some(text) => { if (text != "") { port = nodePortFrom(text); } }
+            None => {}
+        }
+        safe { settings.link(port, cookieFor(o.data, settings.clusterNodes.length() > 0)); }
+    } catch (Exception as e) {
+        println("[critical] cannot start: " + e.message);
+        exit(1);
+    }
     let machine = Machine(settings);
     for (w in settings.warnings) { machine.log("warning", w); }
     var opened: StoreFiles? = None;
@@ -386,7 +533,7 @@ async func main(): Task[void] {
         if (warning != "") { machine.log("warning", warning); }
         opened = Some(f);
         filled = Some(s);
-        made = Some(Broker(machine, "rabbit@localhost", s, settings));
+        made = Some(Broker(machine, node, s, settings));
     } catch (Exception as e) {
         println("[critical] cannot start with the data directory " + o.data + ": " + e.message);
         exit(1);
@@ -395,7 +542,28 @@ async func main(): Task[void] {
     let store: Store = filled!;
     let broker: Broker = made!;
     let sockets = Sockets();
+    if (broker.failure != "") {
+        println("[critical] cannot start: " + broker.failure);
+        exit(1);
+    }
+    var nodePort: Listener? = None;
+    if (settings.cookie != "") {
+        try {
+            nodePort = Some(listenAt(Endpoint.Tcp(SocketAddr(IpAddr.v4(0, 0, 0, 0), settings.nodePort)), ListenOptions()));
+        } catch (Exception as e) {
+            println("[critical] cannot listen for other nodes on port " + settings.nodePort.to_string() + ": " + e.message);
+            exit(1);
+        }
+        machine.log("info", "node " + node + " listens for other nodes on port " + settings.nodePort.to_string());
+    }
     await group {
+        match nodePort {
+            Some(l) => {
+                spawn acceptNodes(l, broker.links);
+                spawn dialAll(broker);
+            }
+            None => {}
+        }
         spawn keepWriting(store, files, Signal());
         spawn runAll(broker, machine);
         spawn tickAll(broker, sockets);

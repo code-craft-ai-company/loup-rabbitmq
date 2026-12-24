@@ -13,13 +13,13 @@
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit_common.rabbit_json import (jsonOf);
-from rabbit_common.rabbit_misc import (AdminError, AmqpError, formatFieldTerm, lookupField, rsQueue, rsExchange);
+from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64Decode, formatFieldTerm, lookupField, textOfCodes, rsQueue, rsExchange);
 from io.buffer import (BufferView);
 from rabbit.mc import (Message, deadLettered, isDeathCycle);
 from rabbit.rabbit_amqqueue import (QueueSettings, hasArg, textArg);
 from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY, Policy, PolicySet, effectiveSettings, policyFrom);
 from rabbit.rabbit_amqqueue_process import (ClassicQueue, QueueHost);
-from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, NodeNames, QUORUM);
 from rabbit.rabbit_db import (Definitions, PARAMETER_KEY, VHOST_KEY, bindingKey, bindingValue, definitionKey, exchangeKey,
     exchangeValue, queueKey, writeFlag);
 from rabbit.rabbit_store import (Place, Store, Stored, readTexts, writeTexts);
@@ -39,7 +39,7 @@ pub interface BrokerHost {
 
 ## What becomes of quorum queues, which are on several nodes at once.
 pub interface QueueLinks {
-    ## A member of the queue is to be on this node.
+    ## The queue, or a member of it, is to be on this node.
     func queueHere(q: AmqQueue): void;
     ## The queue is deleted.
     func queueGone(q: AmqQueue): void;
@@ -47,6 +47,10 @@ pub interface QueueLinks {
     func queueSettings(q: AmqQueue): void;
     ## A message for the queue that nobody waits for.
     func passOn(q: AmqQueue, m: Message): void;
+    ## The nodes for a new queue of this kind, with these arguments.
+    func placeQueue(kind: int, args: list[TableEntry]): NodeNames;
+    ## Who gets the answers that go to `name`, if that is a connection on another node.
+    func replyClientFor(vhost: string, name: string): Replier?;
 }
 ## For a virtual host on trial.
 pub class NoLinks implements QueueLinks {
@@ -55,11 +59,18 @@ pub class NoLinks implements QueueLinks {
     pub func queueGone(q: AmqQueue): void {}
     pub func queueSettings(q: AmqQueue): void {}
     pub func passOn(q: AmqQueue, m: Message): void {}
+    pub func placeQueue(kind: int, args: list[TableEntry]): NodeNames { return NodeNames([]); }
+    pub func replyClientFor(vhost: string, name: string): Replier? { return None; }
 }
 
 ## A consumer of `amq.rabbitmq.reply-to`.
 pub interface ReplyClient {
     func deliverReply(m: Message): void;
+}
+## (An interface's value straight in an optional loses what it is, natively in Loup 1.36.1.)
+pub class Replier {
+    pub let client: ReplyClient;
+    pub func constructor(client: ReplyClient) { self.client = client; }
 }
 
 class DeadLetter {
@@ -99,6 +110,20 @@ pub class Route {
 const REPLY_PREFIX: string = "amq.rabbitmq.reply-to";
 
 pub func isReplyName(name: string): bool { return name.startsWith(REPLY_PREFIX); }
+## The node of the channel that has this name for its answers, "" if there is no telling. (rabbit_channel.loup makes them.)
+pub func replyNode(name: string): string {
+    let rest = name.substring(REPLY_PREFIX.length() + 1, name.length());
+    let i = rest.indexOf(".");
+    if (i <= 0) { return ""; }
+    match base64Decode(rest.substring(0, i)) {
+        Some(codes) => {
+            var name_: list[int] = [];
+            for (var k = 6; k < codes.length(); k = k + 1) { name_.push(codes[k]); }
+            return textOfCodes(name_);
+        }
+        None => { return ""; }
+    }
+}
 
 pub const LIMITS: string = "vhost-limits";
 
@@ -286,10 +311,9 @@ pub class VHost implements QueueHost {
             q.setClassic(c);
             if (q.policy.length() > 0) { c.applyPolicy(q.policy); }
             self.watch(c);
-        } else {
-            let l = self.links;
-            l.queueHere(q);
         }
+        let l = self.links;
+        l.queueHere(q);
     }
     func _policyFor(q: AmqQueue): list[TableEntry] {
         let quorum = q.kind == QUORUM;
@@ -325,10 +349,8 @@ pub class VHost implements QueueHost {
             if (none) { let done = self.exclusive.remove(q.owner); }
         }
         q.close();
-        if (q.kind == QUORUM) {
-            let l = self.links;
-            l.queueGone(q);
-        }
+        let l = self.links;
+        l.queueGone(q);
         match q.classic {
             Some(c) => {
                 let timed = self.timed.remove(c.id);
@@ -646,7 +668,16 @@ pub class VHost implements QueueHost {
 
     pub safe modifier func addReplyClient(name: string, client: ReplyClient): void { self.replies[name] = client; }
     pub safe modifier func dropReplyClient(name: string): void { let gone = self.replies.remove(name); }
-    pub func hasReplyClient(name: string): bool { return self.replies.contains(name); }
+    pub func hasReplyClient(name: string): bool {
+        return self.replies.contains(name) or self.links.replyClientFor(self.name, name) != None;
+    }
+    ## An answer from a channel on another node.
+    pub safe func passReply(name: string, m: Message): void {
+        match self.replies.get(name) {
+            Some(r) => { r.deliverReply(m); }
+            None => {}
+        }
+    }
 
     ## The queues `m` goes to from the exchange `start`, each once.
     pub safe modifier func route(start: Exchange, m: Message): Route {
@@ -709,7 +740,12 @@ pub class VHost implements QueueHost {
                 if (isReplyName(name)) {
                     match self.replies.get(name) {
                         Some(r) => { out.addReply(r); }
-                        None => {}
+                        None => {
+                            match self.links.replyClientFor(self.name, name) {
+                                Some(o) => { out.addReply(o.client); }
+                                None => {}
+                            }
+                        }
                     }
                 }
             }
@@ -779,7 +815,7 @@ pub class VHost implements QueueHost {
                         let to = self.routeDead(x, m);
                         let ok = self.deliver(m, to);
                         for (o in to.queues) {
-                            if (o.kind == QUORUM) {
+                            if (o.isApart()) {
                                 let l = self.links;
                                 l.passOn(o, m);
                             }

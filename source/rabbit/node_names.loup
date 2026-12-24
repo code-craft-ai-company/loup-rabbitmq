@@ -1,0 +1,201 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# Addresses of host names, what Erlang/OTP's `inet` is for: from /etc/hosts, or else from the name servers in
+# /etc/resolv.conf, asked over TCP, as Loup 1.36.1 has no UDP. IPv4 only.
+
+from io.buffer import (Buffer);
+from io.fs import (exists, readText);
+from net.addressing import (IpAddr, SocketAddr);
+from net.tcp import (Endpoint, connectTo);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+
+const A: int = 1;
+const MOST_ANSWER: int = 65535;
+
+# (word by word, as lists from `split` leak natively in Loup 1.36.1)
+func wordsOf(line: string): list[string] {
+    var out: list[string] = [];
+    var word = "";
+    for (var i = 0; i < line.length(); i = i + 1) {
+        let c = line.substring(i, i + 1);
+        if (c == "#" or c == ";") { break; }
+        if (c == " " or c == "\t" or c == "\r") {
+            if (word != "") { out.push(word); }
+            word = "";
+        } else {
+            word = word + c;
+        }
+    }
+    if (word != "") { out.push(word); }
+    return out;
+}
+# The words of each line that has any.
+class Lines {
+    pub var all: list[Words];
+    pub func constructor(path: string) {
+        self.all = [];
+        if (not exists(path)) { return; }
+        var text = readText(path);
+        while (text != "") {
+            var i = text.indexOf("\n");
+            if (i < 0) { i = text.length(); }
+            let w = Words(wordsOf(text.substring(0, i)));
+            if (w.all.length() > 0) { self.all.push(w); }
+            if (i + 1 >= text.length()) { text = ""; } else { text = text.substring(i + 1, text.length()); }
+        }
+    }
+}
+class Words {
+    pub let all: list[string];
+    pub func constructor(all: list[string]) { self.all = all; }
+}
+
+func parsed(text: string): IpAddr? {
+    try { return Some(IpAddr.parse(text)); } catch (Exception as e) { return None; }
+}
+
+func fromHosts(name: string): IpAddr? {
+    let lines = Lines("/etc/hosts");
+    var other: IpAddr? = None;
+    for (l in lines.all) {
+        for (var i = 1; i < l.all.length(); i = i + 1) {
+            if (l.all[i].to_lowercase() == name.to_lowercase()) {
+                # IPv4 first, as the node port listens there
+                if (l.all[0].indexOf(":") < 0) { return parsed(l.all[0]); }
+                other = parsed(l.all[0]);
+            }
+        }
+    }
+    return other;
+}
+
+safe func question(name: string): WireWriter {
+    let q = WireWriter(300);
+    q.u16(1);
+    # recursion is wanted; one question
+    q.u16(256);
+    q.u16(1);
+    q.u16(0);
+    q.u16(0);
+    q.u16(0);
+    var rest = name;
+    while (rest != "") {
+        var i = rest.indexOf(".");
+        if (i < 0) { i = rest.length(); }
+        q.shortstr(rest.substring(0, i));
+        if (i + 1 >= rest.length()) { rest = ""; } else { rest = rest.substring(i + 1, rest.length()); }
+    }
+    q.u8(0);
+    q.u16(A);
+    q.u16(1);
+    let w = WireWriter(302);
+    w.u16(q.length());
+    w.bytesOf(q.view());
+    return w;
+}
+func skipName(r: WireReader): void {
+    while (true) {
+        let n = r.u8();
+        if (n == 0) { return; }
+        if (n >= 192) {
+            let more = r.u8();
+            return;
+        }
+        let part = r.slice(n);
+    }
+}
+func answerIn(r: WireReader): IpAddr? {
+    let head = r.slice(4);
+    let questions = r.u16();
+    let answers = r.u16();
+    let others = r.u32();
+    for (var i = 0; i < questions; i = i + 1) {
+        skipName(r);
+        let kind = r.u32();
+    }
+    for (var i = 0; i < answers; i = i + 1) {
+        skipName(r);
+        let kind = r.u16();
+        let class_ = r.u16();
+        let ttl = r.u32();
+        let data = r.slice(r.u16());
+        if (kind == A and data.length() == 4) {
+            return Some(IpAddr.v4(data.byteAt(0), data.byteAt(1), data.byteAt(2), data.byteAt(3)));
+        }
+    }
+    return None;
+}
+
+async func ask(server: IpAddr, name: string): Task[IpAddr?] {
+    let s = await connectTo(Endpoint.Tcp(SocketAddr(server, 53)));
+    var found: IpAddr? = None;
+    try {
+        var said: WireWriter? = None;
+        safe { said = Some(question(name)); }
+        let q: WireWriter = said!;
+        let view = q.view();
+        let parts = [view];
+        await s.writeAll(parts);
+        let room = Buffer.allocate(MOST_ANSWER + 2);
+        var wanted = 2;
+        while (room.length() < wanted) {
+            let n = await s.read(room);
+            if (n == 0) { throw Exception("the name server hung up"); }
+            if (wanted == 2 and room.length() >= 2) {
+                let v = room.filled();
+                wanted = 2 + v.byteAt(0) * 256 + v.byteAt(1);
+            }
+        }
+        found = answerIn(WireReader(room.filled().slice(2, wanted)));
+    } catch (Exception as e) {
+        try { s.close(); } catch (IoError as x) {}
+        throw e;
+    }
+    try { s.close(); } catch (IoError as x) {}
+    return found;
+}
+
+## The address of a host; throws if there is none.
+pub async func addressOfHost(name: string): Task[IpAddr] {
+    match parsed(name) {
+        Some(a) => { return a; }
+        None => {}
+    }
+    match fromHosts(name) {
+        Some(a) => { return a; }
+        None => {}
+    }
+    if (name == "localhost") { return IpAddr.v4(127, 0, 0, 1); }
+    let config = Lines("/etc/resolv.conf");
+    var tried: list[string] = [];
+    if (name.indexOf(".") >= 0) { tried.push(name); }
+    for (l in config.all) {
+        if (l.all[0] == "search" or l.all[0] == "domain") {
+            for (var i = 1; i < l.all.length(); i = i + 1) { tried.push(name + "." + l.all[i]); }
+        }
+    }
+    if (name.indexOf(".") < 0) { tried.push(name); }
+    var why = "";
+    for (l in config.all) {
+        if (l.all[0] == "nameserver" and l.all.length() > 1) {
+            match parsed(l.all[1]) {
+                Some(server) => {
+                    try {
+                        for (t in tried) {
+                            match await ask(server, t) {
+                                Some(a) => { return a; }
+                                None => {}
+                            }
+                        }
+                    } catch (Exception as e) { why = " (" + e.message + ")"; }
+                }
+                None => {}
+            }
+        }
+    }
+    throw Exception("there is no address for host " + name + why);
+}

@@ -1,0 +1,343 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_classic_queue.erl (partial)
+
+# A channel of another node at a classic queue of this one. The channel's side is a `FifoClient`, as for quorum queues, and
+# sends the same commands; here they are carried out on the queue. The link between the nodes loses nothing while it is up,
+# and when it goes down both sides give up: nothing is ever sent again.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (AmqpError);
+from rabbit.amqqueue import (AmqQueue);
+from rabbit.rabbit_amqqueue_process import (ClassicQueue, Consumer, QueueClient, QueuedMessage);
+from rabbit.rabbit_fifo_msg import (ASK_COUNTS, ASK_SEEN, CANCEL, CHECKOUT, ConsumerSpec, COUNTS, DELIVERY, DEQUEUE, DISCARD, DONE,
+    DOWN, ENQUEUE, FAILED, FifoDelivery, FifoEvent, GOT, PURGE, REFUSED, RETURN, SETTLE);
+from rabbit.rabbit_store import (readMessage, writeMessage);
+from rabbit.rabbit_vhost import (Route, VHost);
+
+# So many deliveries may be on their way to a channel.
+const WINDOW: int = 1000;
+
+pub interface VisitorHome {
+    ## To the visitor's channel.
+    func visitorTells(e: FifoEvent): void;
+    ## The queue took a message; the channel may know when the log is safe up to `lsn`.
+    func visitorTook(client: string, number: int, lsn: int): void;
+    ## So much is on its way to the visitor's node that no more should be.
+    func visitorIsHeld(client: string): bool;
+    func deleteQueue(q: AmqQueue): void;
+}
+
+class Slot {
+    pub let item: QueuedMessage;
+    pub var done: bool;
+    pub func constructor(item: QueuedMessage) {
+        self.item = item;
+        self.done = false;
+    }
+    pub modifier func finish(): void { self.done = true; }
+}
+
+# What a consumer has, or a `get`. The numbers have no gaps.
+class Holding {
+    pub let consumer: Consumer?;
+    var slots: list[Slot];
+    var at: int;
+    # The number of the slot at `at`.
+    var first: int;
+    pub func constructor(consumer: Consumer?) {
+        self.consumer = consumer;
+        self.slots = [];
+        self.at = 0;
+        self.first = 0;
+    }
+    pub func isEmpty(): bool { return self.at == self.slots.length(); }
+    pub safe modifier func add(m: QueuedMessage): int {
+        self.slots.push(Slot(m));
+        return self.first + self.slots.length() - self.at - 1;
+    }
+    ## A number that is given away and comes never back.
+    pub modifier func skip(): int {
+        self.first = self.first + 1;
+        return self.first - 1;
+    }
+    pub safe modifier func take(id: int): QueuedMessage? {
+        let i = self.at + id - self.first;
+        if (i < self.at or i >= self.slots.length()) { return None; }
+        let s = self.slots[i];
+        if (s.done) { return None; }
+        s.finish();
+        while (self.at < self.slots.length() and self.slots[self.at].done) {
+            self.at = self.at + 1;
+            self.first = self.first + 1;
+        }
+        if (self.at == self.slots.length() or (self.at > 64 and self.at * 2 > self.slots.length())) {
+            var left: list[Slot] = [];
+            for (var k = self.at; k < self.slots.length(); k = k + 1) { left.push(self.slots[k]); }
+            self.slots = left;
+            self.at = 0;
+        }
+        return Some(s.item);
+    }
+    pub func putInto(edits all: list[QueuedMessage]): void {
+        for (var i = self.at; i < self.slots.length(); i = i + 1) { if (not self.slots[i].done) { all.push(self.slots[i].item); } }
+    }
+}
+
+pub class ClassicVisitor implements QueueClient {
+    pub let name: string;
+    pub let queue: AmqQueue;
+    let classic: ClassicQueue;
+    let vhost: VHost;
+    let home: VisitorHome;
+    # By what the consumers are called here.
+    var holdings: dict[string, Holding];
+    var sent: int;
+    var seen: int;
+    # `visitorTook` is called in the order of the messages, and with a place in the log that never goes back.
+    var lastLsn: int;
+    pub var ended: bool;
+
+    pub func constructor(name: string, queue: AmqQueue, classic: ClassicQueue, vhost: VHost, home: VisitorHome) {
+        self.name = name;
+        self.queue = queue;
+        self.classic = classic;
+        self.vhost = vhost;
+        self.home = home;
+        self.holdings = {};
+        self.sent = 0;
+        self.seen = 0;
+        self.lastLsn = 0;
+        self.ended = false;
+    }
+
+    # ---- what the queue says
+
+    pub safe func isBlocked(): bool {
+        let h = self.home;
+        return self.sent - self.seen >= WINDOW or h.visitorIsHeld(self.name);
+    }
+    pub safe modifier func deliver(c: Consumer, q: ClassicQueue, m: QueuedMessage): void {
+        let held = self.holdings[c.tag];
+        var id = 0;
+        if (c.ackRequired) { id = held.add(m); } else { id = held.skip(); }
+        self.sent = self.sent + 1;
+        let e = FifoEvent(DELIVERY, self.name, 0);
+        e.say(c.tag, false, 0, 0);
+        self._carry(e, id, m);
+        self._tell(e);
+    }
+    pub func consumerCancelled(tag: string): void {}
+
+    safe func _carry(on: FifoEvent, id: int, m: QueuedMessage): void {
+        let e = on;
+        let w = WireWriter(128 + m.message.props.length() + m.message.body.length());
+        writeMessage(edits: w, m.message);
+        var before = 0;
+        if (m.redelivered) { before = 1; }
+        let all = [FifoDelivery(id, before, 0, w.view(), "")];
+        e.carry(all);
+    }
+    safe func _tell(e: FifoEvent): void {
+        let h = self.home;
+        h.visitorTells(e);
+    }
+    safe func _done(number: int, first: int): void {
+        let e = FifoEvent(DONE, self.name, number);
+        e.say("", true, first, 0);
+        self._tell(e);
+    }
+
+    # ---- what the channel says
+
+    ## A command as rabbit_fifo_msg.loup writes them.
+    pub safe modifier func handle(data: BufferView): void {
+        if (self.ended) { return; }
+        let r = WireReader(data);
+        let kind = r.u8();
+        let client = r.shortstr();
+        let number = r.u64();
+        let q = self.classic;
+        if (kind == ENQUEUE) {
+            let v = self.vhost;
+            if (visitorPuts(v, self.queue, r)) {
+                if (v.deliveredAt > self.lastLsn) { self.lastLsn = v.deliveredAt; }
+                let h = self.home;
+                h.visitorTook(self.name, number, self.lastLsn);
+            } else {
+                self._tell(FifoEvent(REFUSED, self.name, number));
+            }
+        } else if (kind == CHECKOUT) {
+            let tag = r.longstr();
+            self._subscribe(number, tag, ConsumerSpec.read(r));
+        } else if (kind == SETTLE or kind == RETURN or kind == DISCARD) {
+            self._settle(kind, r);
+            self._done(number, 0);
+        } else if (kind == DEQUEUE) {
+            let tag = r.longstr();
+            self._get(number, tag, r.u8() == 1);
+        } else if (kind == PURGE) {
+            q.dropExpired();
+            self._done(number, q.purge());
+        } else if (kind == CANCEL) {
+            self._cancel(r.longstr(), r.u8() == 1);
+            self._done(number, 0);
+        } else if (kind == DOWN) {
+            self.close();
+            self._done(number, 0);
+        } else {
+            let e = FifoEvent(FAILED, self.name, number);
+            e.say("not_implemented", false, 0, 0);
+            self._tell(e);
+        }
+    }
+
+    safe modifier func _subscribe(number: int, tag: string, spec: ConsumerSpec): void {
+        let q = self.classic;
+        let c = Consumer(self, tag, spec.ack, spec.prefetch, spec.priority, spec.exclusive, spec.args);
+        self.holdings[tag] = Holding(Some(c));
+        try {
+            q.addConsumer(c);
+        } catch (AmqpError as x) {
+            let gone = self.holdings.remove(tag);
+            let e = FifoEvent(FAILED, self.name, number);
+            e.say(x.name + ":" + x.explanation, false, 0, 0);
+            self._tell(e);
+            return;
+        }
+        self._done(number, 0);
+        q.run();
+    }
+
+    safe modifier func _get(number: int, tag: string, ack: bool): void {
+        let q = self.classic;
+        let e = FifoEvent(GOT, self.name, number);
+        match q.fetch(ack) {
+            Some(m) => {
+                var id = 0;
+                if (ack) {
+                    let held = Holding(None);
+                    id = held.add(m);
+                    self.holdings[tag] = held;
+                }
+                self._carry(e, id, m);
+            }
+            None => {}
+        }
+        e.say(tag, true, q.messageCount(), 0);
+        self._tell(e);
+    }
+
+    safe modifier func _settle(kind: int, r: WireReader): void {
+        let q = self.classic;
+        let tag = r.longstr();
+        let n = r.u32();
+        match self.holdings.get(tag) {
+            Some(held) => {
+                var back: list[QueuedMessage] = [];
+                for (var i = 0; i < n; i = i + 1) {
+                    match held.take(r.u64()) {
+                        Some(m) => { if (kind == SETTLE) { q.ack(m); } else if (kind == DISCARD) { q.discard(m); } else { back.push(m); } }
+                        None => {}
+                    }
+                }
+                if (back.length() > 0) { q.requeue(back); }
+                self._forgetIfDone(tag, held);
+            }
+            None => {}
+        }
+        q.run();
+    }
+    safe modifier func _forgetIfDone(tag: string, held: Holding): void {
+        if (not held.isEmpty()) { return; }
+        match held.consumer {
+            Some(c) => { if (not c.gone) { return; } }
+            None => {}
+        }
+        let gone = self.holdings.remove(tag);
+    }
+
+    safe modifier func _cancel(tag: string, whole: bool): void {
+        let q = self.classic;
+        match self.holdings.get(tag) {
+            Some(held) => {
+                match held.consumer {
+                    Some(c) => { if (q.cancel(c)) { self._deleteUnused(); } }
+                    None => {}
+                }
+                if (whole) {
+                    var back: list[QueuedMessage] = [];
+                    held.putInto(edits: back);
+                    q.requeue(back);
+                    let gone = self.holdings.remove(tag);
+                } else {
+                    self._forgetIfDone(tag, held);
+                }
+            }
+            None => {}
+        }
+        q.run();
+    }
+    safe func _deleteUnused(): void {
+        let h = self.home;
+        h.deleteQueue(self.queue);
+    }
+
+    ## Asked beside the commands.
+    pub safe modifier func answer(kind: int, number: int, last: int): void {
+        let q = self.classic;
+        if (kind == ASK_COUNTS) {
+            q.dropExpired();
+            let e = FifoEvent(COUNTS, self.name, number);
+            e.say("", true, q.messageCount(), q.consumerCount());
+            self._tell(e);
+        } else if (kind == ASK_SEEN) {
+            self.seen = last;
+            self.resume();
+        }
+    }
+    ## Consumers that could not take more may do so now.
+    pub safe modifier func resume(): void {
+        if (self.ended or self.isBlocked()) { return; }
+        let q = self.classic;
+        for (h in self.holdings.values()) {
+            match h.consumer {
+                Some(c) => { if (not c.gone) { q.resume(c); } }
+                None => {}
+            }
+        }
+    }
+
+    ## The channel is gone, its node, or the queue.
+    pub safe modifier func close(): void {
+        if (self.ended) { return; }
+        self.ended = true;
+        let q = self.classic;
+        var back: list[QueuedMessage] = [];
+        var unused = false;
+        for (h in self.holdings.values()) {
+            h.putInto(edits: back);
+            match h.consumer {
+                Some(c) => { if (not c.gone and q.cancel(c)) { unused = true; } }
+                None => {}
+            }
+        }
+        self.holdings = {};
+        q.requeue(back);
+        if (unused) { self._deleteUnused(); } else { q.run(); }
+    }
+}
+
+## Puts the message of an ENQUEUE command, whose head is read, into the queue; false if it refuses.
+pub safe func visitorPuts(vhost: VHost, q: AmqQueue, r: WireReader): bool {
+    let v = vhost;
+    # its size, priority, and when it expires: the queue sees to that itself
+    r.skip(4 + 1 + 8 + 8);
+    let to = Route();
+    to.addQueue(q);
+    return v.deliver(readMessage(r), to);
+}

@@ -17,7 +17,7 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, MethodRecord, a
     ConfirmSelectOk, ExchangeBindOk, ExchangeDeclare, ExchangeDeclareOk, ExchangeDelete, ExchangeDeleteOk,
     ExchangeUnbindOk, QueueBindOk, QueueDeclare, QueueDeclareOk, QueueDelete, QueueDeleteOk, QueuePurgeOk, QueueUnbindOk,
     TxCommitOk, TxRollbackOk, TxSelectOk);
-from rabbit_common.rabbit_misc import (AmqpError, base64, fieldTypeName, guidName, lookupField, rsExchange, rsQueue,
+from rabbit_common.rabbit_misc import (codesOf, AmqpError, base64, fieldTypeName, guidName, lookupField, rsExchange, rsQueue,
     setField, sortFields, stripCrLf, withoutField);
 from rabbit.mc import (Message, Properties, decodeProperties, newMessage, rebuildProperties);
 from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkResourceAccess, checkTopicAccess, checkAnyResourceAccess,
@@ -29,7 +29,7 @@ from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, Queue
 from rabbit.rabbit_db import (exchangeValue);
 from rabbit.rabbit_exchange import (Binding, Exchange, isExchangeType);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoSubscription, FifoUser, Unconfirmed);
-from rabbit.rabbit_fifo_msg import (ConsumerSpec, FAILED, FifoDelivery, FifoEvent);
+from rabbit.rabbit_fifo_msg import (DONE, ConsumerSpec, FAILED, FifoDelivery, FifoEvent);
 from rabbit.rabbit_khepri import (OpWaiter, bindOp, exchangeAddOp, exchangeDeleteOp, queueAddOp, queueDeleteOp);
 from rabbit.rabbit_quorum_queue import (consumerTimeout, rejectsWhenFull);
 from rabbit.rabbit_settings import (Settings);
@@ -258,10 +258,11 @@ pub interface ChannelHome {
     ## A queue goes for a reason of its own.
     func deleteQueue(q: AmqQueue): void;
     func homeNode(): string;
-    ## The channel's side of a quorum queue.
+    func isNodeUp(node: string): bool;
+    ## The channel's side of a quorum queue, or of a classic one on another node. Throws if that node is down.
     func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient;
-    ## The nodes for a new quorum queue of `size` members; `locator` says how its first leader is chosen.
-    func placeQuorum(size: int, locator: string): NodeNames;
+    ## The nodes for a new queue, the first of which is to lead it.
+    func placeQueue(kind: int, args: list[TableEntry]): NodeNames;
     ## The channel has something to say that no method of the client's led to.
     func channelHasNews(number: int): void;
     ## Something went wrong that no method of the client's led to.
@@ -284,6 +285,8 @@ const THEN_PURGE: int = 4;
 const THEN_COUNTS: int = 5;
 const THEN_DELETE: int = 6;
 const THEN_COMMIT: int = 7;
+# (after a classic queue on another node did)
+const THEN_CONSUME: int = 8;
 
 # (`waitsFor` when it is not a change of the definitions that is waited for)
 const FOR_QUEUES: int = -1;
@@ -327,6 +330,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
     var answer: FifoEvent?;
     var askedQueue: AmqQueue?;
     var noReply: bool;
+    # The consumer that was asked for, and what `queue.delete` said.
+    var askedTag: string;
+    var ifUnused: bool;
+    var ifEmpty: bool;
     var noAck: bool;
     var lastQueue: string;
     var confirming: bool;
@@ -379,6 +386,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         self.answer = None;
         self.askedQueue = None;
         self.noReply = false;
+        self.askedTag = "";
+        self.ifUnused = false;
+        self.ifEmpty = false;
         self.noAck = false;
         self.outstanding = [];
         self.firstOut = 0;
@@ -498,7 +508,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
             u.push(quorumAck(tag, c, to.wireTag, d.id));
         }
         let o = self.out;
-        o.deliver(self.number, to.tag, tag, d.acquired > 0, messageOf(d));
+        o.deliver(self.number, to.tag, tag, d.acquired > 0, messageOf(c.queue, d));
     }
 
     safe modifier func _isReady(): void {
@@ -519,6 +529,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
             return;
         }
         self.answer = Some(e);
+        # (at once, as messages may follow)
+        if (self.then == THEN_CONSUME and e.kind == DONE) { self._reply(self.noReply, BasicConsumeOk(self.askedTag)); }
         self._isReady();
     }
 
@@ -642,11 +654,20 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         }
         let q: AmqQueue = of!;
         let a: FifoEvent = e!;
+        if (a.kind == FAILED and a.tag == "down") { throw nodeDown(q); }
+        if (self.then == THEN_CONSUME) {
+            if (a.kind == FAILED) { self._notConsumed(q, a.tag); }
+            return;
+        }
         if (self.then == THEN_COUNTS and a.kind == FAILED) {
             throw AmqpError("not_found", "no " + q.rs());
         } else if (self.then == THEN_COUNTS) {
             self._queueStands(q.name, self.noReply, a.first, a.second);
+        } else if (self.then == THEN_DELETE and a.kind == FAILED) {
+            throw AmqpError("internal_error", "Cannot delete " + q.rs() + ": " + a.tag);
         } else if (self.then == THEN_DELETE) {
+            if (self.ifEmpty and a.first > 0) { throw refused(q.rs() + " not empty"); }
+            if (self.ifUnused and a.second > 0) { throw refused(q.rs() + " in use"); }
             self._changeThenReply(queueDeleteOp(q.vhost, q.name, q.id), QUEUE_DELETION_TIMED_OUT, self.noReply, QueueDeleteOk(a.first));
         } else if (a.kind == FAILED and a.tag == "single_active_consumer") {
             throw AmqpError("resource_locked", "cannot obtain access to locked " + q.rs()
@@ -674,7 +695,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
                     None => {}
                 }
             }
-            let msg = messageOf(d);
+            let msg = messageOf(q, d);
             let o = self.out;
             o.content(self.number, BasicGetOk(tag, d.acquired > 0, msg.exchange, msg.routingKey(), a.first), msg);
         }
@@ -829,7 +850,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
                 self._allow(READ, "queue", name);
                 let r = self.vhost.queueOrFail(name);
                 r.checkExclusiveAccess(self.key, false);
-                if (r.kind == QUORUM) {
+                if (r.isApart()) {
                     let f = self._fifo(r);
                     self._await(f, f.purge(), THEN_PURGE);
                     self.askedQueue = Some(r);
@@ -952,7 +973,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
             return;
         }
         let taken = self._deliverTo(m, to, x.mandatory);
-        let quorum = quorumQueuesIn(to);
+        let quorum = queuesApart(to);
         if (not self.confirming) {
             if (quorum > 0) { self._enqueue(m, to, None); }
             return;
@@ -978,7 +999,24 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
             if (q.kind == QUORUM) {
                 let f = self._fifo(q);
                 f.enqueue(m, due, rejectsWhenFull(q), u);
+            } else if (q.isApart()) {
+                self._enqueueAway(m, due, q, u);
             }
+        }
+    }
+
+    safe modifier func _enqueueAway(m: Message, due: int, q: AmqQueue, u: Unconfirmed?): void {
+        if (self.home.isNodeUp(q.nodes[0])) {
+            let f = self._fifo(q);
+            f.enqueue(m, due, false, u);
+            return;
+        }
+        match u {
+            Some(x) => {
+                x.took();
+                self.fifoSettled(x, false);
+            }
+            None => {}
         }
     }
 
@@ -1008,7 +1046,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         self.txRefused = false;
         for (p in publishes) {
             if (not self._deliverTo(p.message, p.route, p.mandatory)) { all = false; }
-            let quorum = quorumQueuesIn(p.route);
+            let quorum = queuesApart(p.route);
             if (quorum > 0) {
                 self.txLeft = self.txLeft + 1;
                 self._enqueue(p.message, p.route, Some(Unconfirmed(0, quorum, 0)));
@@ -1133,7 +1171,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         self._allow(READ, "queue", name);
         let r = self.vhost.queueOrFail(name);
         r.checkExclusiveAccess(self.key, false);
-        if (r.kind == QUORUM) {
+        if (r.isApart()) {
             let none: list[TableEntry] = [];
             let f = self._fifo(r);
             self._await(f, f.get(not noAck, consumerTimeout(r, none, self.settings)), THEN_GET);
@@ -1183,12 +1221,18 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
             Some(v) => { priority = v.num; }
             None => {}
         }
-        if (r.kind == QUORUM) {
+        if (r.isApart()) {
             let f = self._fifo(r);
-            self._reply(x.nowait, BasicConsumeOk(tag));
+            if (r.kind == QUORUM) { self._reply(x.nowait, BasicConsumeOk(tag)); }
             let spec = ConsumerSpec(not x.noAck, self.prefetch, priority, consumerTimeout(r, x.arguments, self.settings),
                 x.exclusive, self.user.name, x.arguments);
             self.consumers[tag] = Subscription(tag, None, None, Some(f), Some(f.subscribe(tag, spec)));
+            if (r.kind != QUORUM) {
+                self._await(f, f.awaitLast(), THEN_CONSUME);
+                self.askedQueue = Some(r);
+                self.askedTag = tag;
+                self.noReply = x.nowait;
+            }
             return;
         }
         let q = here(r);
@@ -1199,6 +1243,21 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         q.run();
     }
 
+    # The queue on another node did not take the consumer, or did not answer.
+    safe modifier func _notConsumed(q: AmqQueue, why: string): void {
+        match self.consumers.remove(self.askedTag) {
+            Some(s) => {
+                let f: FifoClient = s.fifo!;
+                f.forget(s.to!);
+            }
+            None => {}
+        }
+        let i = why.indexOf(":");
+        if (i > 0) { throw AmqpError(why.substring(0, i), why.substring(i + 1, why.length())); }
+        if (why == "ended") { throw AmqpError("not_found", "no " + q.rs()); }
+        throw AmqpError("internal_error", "Cannot consume from " + q.rs() + ": " + why);
+    }
+
     safe modifier func _consumeReplies(x: BasicConsume): void {
         if (not x.noAck) { throw refused("reply consumer cannot acknowledge"); }
         if (self.replyName != "") { throw refused("reply consumer already set"); }
@@ -1207,7 +1266,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         self.replyTag = tag;
         let who = [self.connection >> 24 & 255, self.connection >> 16 & 255, self.connection >> 8 & 255,
             self.connection & 255, self.number >> 8, self.number & 255];
-        self.replyName = REPLY_TO + "." + base64(bytesFromInts(who)) + "." + base64(self.host.randomBytes(16));
+        var codes = who;
+        for (c in codesOf(self.home.homeNode())) { codes.push(c); }
+        self.replyName = REPLY_TO + "." + base64(bytesFromInts(codes)) + "." + base64(self.host.randomBytes(16));
         let v = self.vhost;
         v.addReplyClient(self.replyName, self);
         self._reply(x.nowait, BasicConsumeOk(tag));
@@ -1296,7 +1357,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
             checkAnyResourceAccess(self.user, "queue", v.name, name);
             let r = v.queueOrFail(name);
             r.checkExclusiveAccess(self.key, false);
-            if (r.kind == QUORUM) {
+            if (r.isApart()) {
                 self._queueCounts(r, x.nowait, THEN_COUNTS);
                 return;
             }
@@ -1333,7 +1394,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
     # go of it.)
     safe modifier func _declareAgain(x: QueueDeclare, name: string, r: AmqQueue, owner: string, args: list[TableEntry]): void {
         r.assertEquivalence(x.durable and not x.exclusive, x.autoDelete, owner, args, self.settings.relaxedQuorum);
-        if (r.kind == QUORUM) {
+        if (r.isApart()) {
             self._queueCounts(r, x.nowait, THEN_COUNTS);
             return;
         }
@@ -1366,26 +1427,20 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         }
         let kind = kindFor(args);
         if (kind == QUORUM) { checkQuorumFits(rs, x.durable, x.exclusive, x.autoDelete); }
-        let nodes = self._nodesFor(kind, args);
+        let nodes = self._nodesFor(kind, args, owner);
         let q = AmqQueue(v.name, name, durable, x.autoDelete, owner, args, kind, 0, nodes.all);
         self._change(queueAddOp(v.name, name, q.value()), "failed to perform operation on " + rs + " due to timeout",
             THEN_DECLARE_QUEUE);
         self.queueToDeclare = Some(QueueDeclare(0, name, false, x.durable, x.exclusive, x.autoDelete, x.nowait, x.arguments));
     }
 
-    func _nodesFor(kind: int, args: list[TableEntry]): NodeNames {
+    safe func _nodesFor(kind: int, args: list[TableEntry], owner: string): NodeNames {
         let h = self.home;
-        if (kind == QUORUM) {
-            var size = self.settings.quorumSize;
-            match lookupField(args, "x-quorum-initial-group-size") {
-                Some(v) => { size = v.num; }
-                None => {}
-            }
-            var locator = textArg(args, "x-queue-leader-locator");
-            if (locator == "") { locator = self.settings.leaderLocator; }
-            return h.placeQuorum(size, locator);
+        if (owner != "") {
+            let here = [h.homeNode()];
+            return NodeNames(here);
         }
-        return NodeNames([h.homeNode()]);
+        return h.placeQueue(kind, args);
     }
 
     func _defaultQueueType(): string {
@@ -1438,6 +1493,12 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         match v.queue(name) {
             Some(r) => {
                 r.checkExclusiveAccess(self.key, false);
+                self.ifUnused = x.ifUnused;
+                self.ifEmpty = x.ifEmpty;
+                if (r.kind != QUORUM and r.isApart()) {
+                    self._queueCounts(r, x.nowait, THEN_DELETE);
+                    return;
+                }
                 if (r.kind == QUORUM) {
                     for (what in ["if-unused", "if-empty"]) {
                         if ((what == "if-unused" and x.ifUnused) or (what == "if-empty" and x.ifEmpty)) {
@@ -1551,9 +1612,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
 const QUEUE_DELETION_TIMED_OUT: string = "The operation to delete the queue from the metadata store timed out";
 
 # A message of a quorum queue, with how often it was delivered before.
-func messageOf(d: FifoDelivery): Message {
+func messageOf(q: AmqQueue, d: FifoDelivery): Message {
     let m = readMessage(WireReader(d.data));
-    if (d.acquired <= 0) { return m; }
+    if (d.acquired <= 0 or q.kind != QUORUM) { return m; }
     let p = m.parsed;
     var headers = setField(p.headers, "x-acquired-count", FieldValue.number(TAG_LONG, d.acquired));
     if (d.failed > 0) { headers = setField(headers, "x-delivery-count", FieldValue.number(TAG_LONG, d.failed)); }
@@ -1562,9 +1623,9 @@ func messageOf(d: FifoDelivery): Message {
     return Message(m.exchange, m.routingKeys, m.bccKeys, props, m.body, parsed, m.deaths);
 }
 
-func quorumQueuesIn(to: Route): int {
+func queuesApart(to: Route): int {
     var n = 0;
-    for (q in to.queues) { if (q.kind == QUORUM) { n = n + 1; } }
+    for (q in to.queues) { if (q.isApart()) { n = n + 1; } }
     return n;
 }
 
@@ -1574,6 +1635,11 @@ safe func ascending(xs: list[int]): list[int] {
     for (var i = 1; i < xs.length(); i = i + 1) { if (xs[i] < xs[i - 1]) { sorted = false; } }
     if (sorted) { return xs; }
     return sortedInts(xs);
+}
+
+## The node of a classic queue is.
+pub func nodeDown(q: AmqQueue): AmqpError {
+    return AmqpError("not_found", "home node '" + q.nodes[0] + "' of durable " + q.rs() + " is down or inaccessible");
 }
 
 # The queue itself.

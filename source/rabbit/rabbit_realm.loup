@@ -12,16 +12,16 @@
 
 from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
-from rabbit_common.rabbit_binary_parser import (FieldValue, WireReader);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
 from rabbit_common.rabbit_json import (jsonOf, parseJson);
 from rabbit_common.rabbit_misc import (AdminError);
-from rabbit.amqqueue import (AmqQueue, readQueue);
+from rabbit.amqqueue import (AmqQueue, NodeNames, readQueue);
 from rabbit.rabbit_access_control import (AccessControl);
-from rabbit.rabbit_db import (BINDING_KEY, Definitions, EXCHANGE_KEY, GLOBAL_PARAMETER_KEY, PARAMETER_KEY, PERMISSION_KEY,
+from rabbit.rabbit_db import (BINDING_KEY, CLUSTER_KEY, NODE_KEY, Definitions, EXCHANGE_KEY, GLOBAL_PARAMETER_KEY, PARAMETER_KEY, PERMISSION_KEY,
     QUEUE_KEY, TOPIC_PERMISSION_KEY, USER_KEY, VHOST_KEY, definitionKey, readBinding, readExchange, sameValue);
 from rabbit.rabbit_khepri import (ID_ROOM);
 from rabbit.rabbit_policy import (OPERATOR_POLICY);
-from rabbit.rabbit_settings import (Settings, limitsFor, operatorPolicyOf);
+from rabbit.rabbit_settings import (ListenAddress, Settings, limitsFor, operatorPolicyOf);
 from rabbit.rabbit_store import (Store, readTexts, writeTexts);
 from rabbit.rabbit_vhost import (BrokerHost, LIMITS, NoLinks, QueueLinks, VHost, VHostMetadata);
 
@@ -39,7 +39,7 @@ pub class Closing {
 
 # What goes first comes first; new things come in the opposite order.
 const KINDS: list[string] = [BINDING_KEY, QUEUE_KEY, EXCHANGE_KEY, PARAMETER_KEY, TOPIC_PERMISSION_KEY, PERMISSION_KEY,
-    GLOBAL_PARAMETER_KEY, USER_KEY, VHOST_KEY];
+    GLOBAL_PARAMETER_KEY, USER_KEY, VHOST_KEY, NODE_KEY, CLUSTER_KEY];
 
 func kindOf(key: string): int {
     let first = key.substring(0, 1);
@@ -80,10 +80,13 @@ pub class Realm {
     ## What changed for users means that connections have to end.
     pub var closings: list[Closing];
     var lastId: int;
+    # Who says where new queues are to be (the broker's, also on trial).
+    var placement: QueueLinks;
 
     pub func constructor(host: BrokerHost, homeNode: string, node: string, store: Store, settings: Settings,
             links: QueueLinks) {
         self.links = links;
+        self.placement = links;
         self.homeNode = homeNode;
         self.host = host;
         self.node = node;
@@ -104,13 +107,20 @@ pub class Realm {
         let t = Realm(self.host, self.homeNode, "", Store.off(), self.settings, NoLinks());
         let mine = self.definitions;
         t.take(mine.pairs, version);
+        t.placeBy(self.placement);
         return t;
     }
+    modifier func placeBy(p: QueueLinks): void { self.placement = p; }
     safe modifier func take(pairs: dict[string, BufferView], version: int): void {
         self.become(pairs);
         self.lastId = version * ID_ROOM;
         let d = self.definitions;
         d.watch();
+    }
+    ## The nodes for a new queue.
+    pub safe func placeQueue(kind: int, args: list[TableEntry]): NodeNames {
+        let p = self.placement;
+        return p.placeQueue(kind, args);
     }
     ## A number for a new queue.
     pub modifier func newId(): int {
@@ -136,6 +146,39 @@ pub class Realm {
         let all = self.closings;
         self.closings = [];
         return all;
+    }
+
+    # ---- the cluster
+
+    ## What the cluster is called, "" while it has no name.
+    pub func clusterId(): string {
+        match self.definitions.value(CLUSTER_KEY) {
+            Some(v) => { return v.toText(); }
+            None => { return ""; }
+        }
+    }
+    ## A node started, that others reach at `port`; `cluster` is the cluster's name if it has none.
+    pub safe modifier func addNode(name: string, port: int, cluster: string): void {
+        let d = self.definitions;
+        let id = WireWriter(32);
+        id.text(cluster);
+        if (self.clusterId() == "") { d.put(CLUSTER_KEY, id.view()); }
+        let names = [name];
+        let w = WireWriter(64);
+        w.shortstr(name);
+        w.u32(port);
+        d.put(definitionKey(NODE_KEY, names), w.view());
+    }
+    pub safe func clusterNodes(): list[ListenAddress] {
+        var out: list[ListenAddress] = [];
+        for (k in self.definitions.keys()) {
+            if (k.startsWith(NODE_KEY)) {
+                let r = WireReader(self.definitions.value(k)!);
+                let name = r.shortstr();
+                out.push(ListenAddress(name, r.u32()));
+            }
+        }
+        return out;
     }
 
     # ---- changes
@@ -199,6 +242,7 @@ pub class Realm {
 
     safe modifier func _takeAway(key: string, value: BufferView, edits touched: dict[string, bool]): void {
         let kind = key.substring(0, 1);
+        if (kind == NODE_KEY or kind == CLUSTER_KEY) { return; }
         let r = WireReader(value);
         let access = self.access;
         if (kind == USER_KEY) {
@@ -248,6 +292,7 @@ pub class Realm {
 
     safe modifier func _add(key: string, old: BufferView?, value: BufferView, edits touched: dict[string, bool]): void {
         let kind = key.substring(0, 1);
+        if (kind == NODE_KEY or kind == CLUSTER_KEY) { return; }
         let r = WireReader(value);
         let access = self.access;
         if (kind == USER_KEY) {

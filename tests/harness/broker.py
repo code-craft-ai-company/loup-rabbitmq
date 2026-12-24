@@ -22,8 +22,17 @@ class Broker:
     def command(self):
         return [os.path.join(ROOT, "build", "loup-rabbitmq"), "--port", str(self.port), "--data", self.data] + self.options
 
+    def environment(self):
+        return None
+
     def start(self):
-        self.process = subprocess.Popen(self.command(), stdout=self.log, stderr=subprocess.STDOUT)
+        self.launch()
+        self.wait()
+
+    def launch(self):
+        self.process = subprocess.Popen(self.command(), stdout=self.log, stderr=subprocess.STDOUT, env=self.environment())
+
+    def wait(self):
         for _ in range(400):
             try:
                 socket.create_connection(("127.0.0.1", self.port), 1).close()

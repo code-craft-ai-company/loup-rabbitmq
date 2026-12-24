@@ -1,0 +1,627 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# The links between nodes, in the place of Erlang's distribution: at most one connection between two nodes, which either
+# may open.
+#
+# Everything is a frame: its length (4 bytes), its kind (1 byte) and what it says. A connection begins with
+#
+#   HELLO      from who opened it: its name, whom it wants, its run, its cluster and a random number
+#   CHALLENGE  the same from the other
+#   PROOF      an HMAC-SHA256 of all that both said, with the cookie as the key
+#   WELCOME    the same from the other, by which it is known too
+#
+# or ends with REFUSE and a reason. What follows is neither signed nor secret, as with Erlang's distribution: whoever can
+# change what nodes say to each other can do anything. Node ports belong into a network of their own.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (codesOf);
+from rabbit.rabbit_password_hashing_sha256 import (hmacSha256);
+from rabbit.rabbit_writer import (Waker);
+
+const VERSION: string = "loup-rabbitmq 1";
+pub const DEFAULT_NODE_PORT: int = 25672;
+
+const HELLO: int = 1;
+const CHALLENGE: int = 2;
+const PROOF: int = 3;
+const WELCOME: int = 4;
+const REFUSE: int = 5;
+const PING: int = 6;
+## Frames of this kind and above are not for the links, but for those they link.
+pub const FIRST_KIND: int = 16;
+
+# Before a peer has proved who it is, it may not say much.
+const MOST_UNPROVED: int = 4096;
+const MOST: int = 1073741824;
+const HANDSHAKE_MS: int = 5000;
+const DIAL_MS: int = 500;
+const PING_MS: int = 1000;
+# A node that says nothing for so long is down.
+const SILENCE_MS: int = 6000;
+# With this much unsent, a peer should get no more of what can wait.
+const FULL: int = 1048576;
+const KEPT_ROOM: int = 4194304;
+
+const THERE: string = "there is a connection already";
+const CROSSES: string = "a connection the other way is being made";
+
+const SAYS_HELLO: int = 0;
+const WAITS: int = 1;
+const PROVES: int = 2;
+const UP: int = 3;
+const OVER: int = 4;
+
+pub interface NodeHome {
+    func nowMs(): int;
+    func log(level: string, text: string): void;
+    func randomText(): string;
+    func linkUp(node: string): void;
+    func linkDown(node: string): void;
+    ## A frame; what is read from it stays as it is.
+    func linkSays(node: string, kind: int, r: WireReader): void;
+    ## A peer that was full no longer is.
+    func linkDrained(node: string): void;
+}
+
+const DIGITS: string = "0123456789abcdef";
+func hexText(xs: list[int]): string {
+    var out = "";
+    for (x in xs) { out = out + DIGITS.substring(x >> 4, (x >> 4) + 1) + DIGITS.substring(x & 15, (x & 15) + 1); }
+    return out;
+}
+# As long for what is nearly right as for what is not at all.
+func sameSecret(a: string, b: string): bool {
+    let x = codesOf(a);
+    let y = codesOf(b);
+    if (x.length() != y.length()) { return false; }
+    var other = 0;
+    for (var i = 0; i < x.length(); i = i + 1) { other = other | (x[i] ^ y[i]); }
+    return other == 0;
+}
+
+# What one side says of itself.
+class Side {
+    pub let node: string;
+    pub let boot: string;
+    pub let cluster: string;
+    pub let nonce: string;
+    pub func constructor(node: string, boot: string, cluster: string, nonce: string) {
+        self.node = node;
+        self.boot = boot;
+        self.cluster = cluster;
+        self.nonce = nonce;
+    }
+    pub safe func write(edits w: WireWriter): void {
+        w.shortstr(self.node);
+        w.shortstr(self.boot);
+        w.shortstr(self.cluster);
+        w.shortstr(self.nonce);
+    }
+    pub static func read(r: WireReader): Side {
+        let node = r.shortstr();
+        let boot = r.shortstr();
+        let cluster = r.shortstr();
+        return Side(node, boot, cluster, r.shortstr());
+    }
+    pub func text(): string {
+        var out = "";
+        for (s in [self.node, self.boot, self.cluster, self.nonce]) { out = out + s.byteLength().to_string() + ":" + s; }
+        return out;
+    }
+}
+func proofOf(role: string, dialler: Side, other: Side, cookie: string): string {
+    return hexText(hmacSha256(codesOf(cookie), codesOf(VERSION + role + dialler.text() + other.text())));
+}
+
+pub class NodeLink {
+    pub let id: int;
+    ## Whom it was opened to, "" if the other side opened it.
+    pub let to: string;
+    pub var peer: string;
+    ## Which run of the peer it is.
+    pub var boot: string;
+    pub var state: int;
+    ## Nothing more is to come, and what is unsent ends it.
+    pub var done: bool;
+    let owner: NodeLinks;
+    let waker: Waker;
+    var out: WireWriter;
+    pub var mine: Side;
+    var theirs: Side;
+    pub var heardAt: int;
+    pub var saidAt: int;
+    pub let since: int;
+    pub var stalled: bool;
+
+    pub func constructor(id: int, to: string, owner: NodeLinks, waker: Waker, mine: Side, now: int) {
+        self.id = id;
+        self.to = to;
+        self.peer = to;
+        self.boot = "";
+        self.state = SAYS_HELLO;
+        self.done = false;
+        self.owner = owner;
+        self.waker = waker;
+        self.out = WireWriter(4096);
+        self.mine = mine;
+        self.theirs = mine;
+        self.heardAt = now;
+        self.saidAt = now;
+        self.since = now;
+        self.stalled = false;
+    }
+
+    # ---- output
+
+    pub func length(): int {
+        let w = self.out;
+        return w.length();
+    }
+    ## What is to be sent; `spare` is used for what comes next.
+    pub safe modifier func take(spare: Buffer): Buffer {
+        let w = self.out;
+        return w.exchange(spare);
+    }
+    pub safe modifier func post(body: BufferView, now: int): void {
+        if (self.done) { return; }
+        let w = self.out;
+        w.u32(body.length());
+        w.bytesOf(body);
+        self.saidAt = now;
+        let k = self.waker;
+        k.wake();
+    }
+    ## What was taken is sent.
+    pub safe modifier func drained(): void {
+        if (not self.stalled or self.length() >= FULL) { return; }
+        self.stalled = false;
+        if (self.state == UP) {
+            let o = self.owner;
+            o.drained(self.peer);
+        }
+    }
+    pub modifier func isFull(): bool {
+        if (self.length() < FULL) { return false; }
+        self.stalled = true;
+        return true;
+    }
+    pub safe modifier func finish(): void {
+        self.done = true;
+        self.state = OVER;
+        let k = self.waker;
+        k.wake();
+    }
+
+    # ---- input
+
+    ## Reads the frames that are complete; how many bytes they were.
+    pub safe modifier func feed(data: BufferView): int {
+        let o = self.owner;
+        self.heardAt = o.nowMs();
+        var at = 0;
+        let n = data.length();
+        while (not self.done and n - at >= 4) {
+            let size = data.byteAt(at) << 24 | data.byteAt(at + 1) << 16 | data.byteAt(at + 2) << 8 | data.byteAt(at + 3);
+            if (size < 1 or size > MOST or (self.state != UP and size > MOST_UNPROVED)) {
+                o.close(self, "it said what is no frame");
+                return n;
+            }
+            if (n - at - 4 < size) { return at; }
+            # (a copy, as what is read from it is kept)
+            let copy = Buffer.allocate(size);
+            copy.append(data.slice(at + 4, at + 4 + size));
+            at = at + 4 + size;
+            let r = WireReader(copy.filled());
+            let kind = r.u8();
+            if (self.state == UP) {
+                if (kind >= FIRST_KIND) { o.says(self.peer, kind, r); }
+            } else {
+                self._handshake(kind, r);
+            }
+        }
+        return at;
+    }
+
+    safe modifier func _handshake(kind: int, r: WireReader): void {
+        try {
+            self._greet(kind, r);
+        } catch (Exception as e) {
+            let o = self.owner;
+            o.close(self, "it said what is no greeting: " + e.message);
+        }
+    }
+    safe modifier func _greet(kind: int, r: WireReader): void {
+        let o = self.owner;
+        if (kind == REFUSE) {
+            o.close(self, r.longstr());
+        } else if (kind == HELLO and self.to == "" and self.state == SAYS_HELLO) {
+            let version = r.shortstr();
+            let wanted = r.shortstr();
+            self.theirs = Side.read(r);
+            self.peer = self.theirs.node;
+            if (version != VERSION) {
+                self._refuse("this node speaks " + VERSION);
+                return;
+            }
+            if (wanted != self.mine.node) {
+                self._refuse("this is not " + wanted + " but " + self.mine.node);
+                return;
+            }
+            let why = o.objection(self.theirs.node, self.theirs.cluster);
+            if (why != "") {
+                self._refuse(why);
+                return;
+            }
+            self.state = PROVES;
+            let w = o.frame(CHALLENGE);
+            self.mine.write(edits: w);
+            self.post(w.view(), o.nowMs());
+        } else if (kind == CHALLENGE and self.to != "" and self.state == SAYS_HELLO) {
+            self.theirs = Side.read(r);
+            var why = o.objection(self.theirs.node, self.theirs.cluster);
+            if (self.theirs.node != self.to) { why = "it is " + self.theirs.node; }
+            if (why != "") {
+                o.close(self, why);
+                return;
+            }
+            self.state = WAITS;
+            let w = o.frame(PROOF);
+            w.shortstr(o.proof("D", self.mine, self.theirs));
+            self.post(w.view(), o.nowMs());
+        } else if (kind == PROOF and self.state == PROVES) {
+            if (not sameSecret(r.shortstr(), o.proof("D", self.theirs, self.mine))) {
+                self._refuse("the cookies are not the same");
+                return;
+            }
+            let why = o.crossing(self.peer, self.theirs.boot);
+            if (why != "") {
+                self._refuse(why);
+                return;
+            }
+            let w = o.frame(WELCOME);
+            w.shortstr(o.proof("A", self.theirs, self.mine));
+            self.post(w.view(), o.nowMs());
+            self._up();
+        } else if (kind == WELCOME and self.state == WAITS) {
+            if (not sameSecret(r.shortstr(), o.proof("A", self.mine, self.theirs))) {
+                o.close(self, "the cookies are not the same");
+                return;
+            }
+            self._up();
+        } else {
+            o.close(self, "it said what is no greeting");
+        }
+    }
+    safe modifier func _up(): void {
+        self.state = UP;
+        self.boot = self.theirs.boot;
+        let o = self.owner;
+        o.up(self);
+    }
+    safe modifier func _refuse(why: string): void {
+        let o = self.owner;
+        let w = o.frame(REFUSE);
+        w.longstr(why);
+        self.post(w.view(), o.nowMs());
+        o.close(self, why);
+    }
+}
+
+## Another node.
+pub class NodePeer {
+    pub let name: string;
+    pub var port: int;
+    var isFixed: bool;
+    ## It is being connected to.
+    pub var isDialled: bool;
+    pub var dialAt: int;
+    pub var link: NodeLink?;
+    # Said once until it changes.
+    var complaint: string;
+    pub func constructor(name: string, port: int) {
+        self.name = name;
+        self.port = port;
+        self.isFixed = false;
+        self.isDialled = false;
+        self.dialAt = 0;
+        self.link = None;
+        self.complaint = "";
+    }
+    pub func host(): string {
+        let i = self.name.indexOf("@");
+        return self.name.substring(i + 1, self.name.length());
+    }
+    pub modifier func setPort(n: int): void { if (not self.isFixed) { self.port = n; } }
+    pub modifier func fix(): void { self.isFixed = true; }
+    pub modifier func setLink(l: NodeLink?): void { self.link = l; }
+    pub modifier func dial(on: bool, again: int): void {
+        self.isDialled = on;
+        self.dialAt = again;
+    }
+    # Whether that is news.
+    pub modifier func complain(why: string): bool {
+        if (why == self.complaint) { return false; }
+        self.complaint = why;
+        return why != "";
+    }
+}
+
+pub class NodeLinks {
+    pub let node: string;
+    let boot: string;
+    let cookie: string;
+    let home: NodeHome;
+    ## The cluster this node is in, "" while it is in none.
+    pub var cluster: string;
+    var peers: dict[string, NodePeer];
+    var links: dict[int, NodeLink];
+    var lastId: int;
+    # What was said last about a connection that was refused.
+    var refusal: string;
+    var scratch: WireWriter;
+
+    pub func constructor(node: string, boot: string, cookie: string, home: NodeHome) {
+        self.node = node;
+        self.boot = boot;
+        self.cookie = cookie;
+        self.home = home;
+        self.cluster = "";
+        self.peers = {};
+        self.links = {};
+        self.lastId = 0;
+        self.refusal = "";
+        self.scratch = WireWriter(4096);
+    }
+    pub func isOn(): bool { return self.cookie != ""; }
+    pub modifier func setCluster(id: string): void { self.cluster = id; }
+
+    ## A node that the configuration names; its port, if that is not 0, stays whatever the node says of itself.
+    pub safe modifier func configure(name: string, port: int): void {
+        self.know(name, port);
+        match self.peers.get(name) {
+            Some(p) => { if (port > 0) { p.fix(); } }
+            None => {}
+        }
+    }
+    ## `port`: 0 if it is not known.
+    pub safe modifier func know(name: string, port: int): void {
+        if (name == self.node or not self.isOn()) { return; }
+        match self.peers.get(name) {
+            Some(p) => { if (port > 0) { p.setPort(port); } }
+            None => {
+                var at = port;
+                if (at == 0) { at = DEFAULT_NODE_PORT; }
+                self.peers[name] = NodePeer(name, at);
+            }
+        }
+    }
+    pub func isUp(node: string): bool {
+        match self.peers.get(node) {
+            Some(p) => { return p.link != None; }
+            None => { return false; }
+        }
+    }
+    ## Which run of the node it is, "" if it is not up.
+    pub func bootOf(node: string): string {
+        match self.peers.get(node) {
+            Some(p) => {
+                match p.link {
+                    Some(l) => { return l.boot; }
+                    None => { return ""; }
+                }
+            }
+            None => { return ""; }
+        }
+    }
+    pub func upNodes(): list[string] {
+        var out: list[string] = [];
+        for (p in self.peers.values()) { if (p.link != None) { out.push(p.name); } }
+        return out;
+    }
+
+    # ---- saying something
+
+    ## A frame to be filled, and then to be sent with `post`.
+    pub safe modifier func frame(kind: int): WireWriter {
+        if (self.scratch.length() > KEPT_ROOM) { self.scratch = WireWriter(4096); }
+        let w = self.scratch;
+        w.reset();
+        w.u8(kind);
+        return w;
+    }
+    ## Sends it; nothing happens if the node is not up.
+    pub safe modifier func post(node: string): void {
+        match self.peers.get(node) {
+            Some(p) => {
+                match p.link {
+                    Some(l) => {
+                        let w = self.scratch;
+                        l.post(w.view(), self.nowMs());
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func isFull(node: string): bool {
+        match self.peers.get(node) {
+            Some(p) => {
+                match p.link {
+                    Some(l) => { return l.isFull(); }
+                    None => { return true; }
+                }
+            }
+            None => { return true; }
+        }
+    }
+
+    # ---- connections
+
+    ## Those to connect to now; `dialFailed` or `opened` is to follow.
+    pub safe modifier func toDial(): list[NodePeer] {
+        var out: list[NodePeer] = [];
+        let now = self.nowMs();
+        for (p in self.peers.values()) {
+            if (not p.isDialled and p.link == None and now >= p.dialAt) {
+                p.dial(true, 0);
+                out.push(p);
+            }
+        }
+        return out;
+    }
+    pub safe modifier func dialFailed(name: string, why: string): void {
+        match self.peers.get(name) {
+            Some(p) => {
+                p.dial(false, self.nowMs() + DIAL_MS);
+                self._complain(p, why);
+            }
+            None => {}
+        }
+    }
+    ## A connection that this node opened.
+    pub safe modifier func opened(name: string, waker: Waker): NodeLink {
+        let l = self._link(name, waker);
+        let w = self.frame(HELLO);
+        w.shortstr(VERSION);
+        w.shortstr(name);
+        l.mine.write(edits: w);
+        l.post(w.view(), self.nowMs());
+        return l;
+    }
+    ## A connection that was opened to this node.
+    pub safe modifier func accepted(waker: Waker): NodeLink { return self._link("", waker); }
+    safe modifier func _link(to: string, waker: Waker): NodeLink {
+        self.lastId = self.lastId + 1;
+        let mine = Side(self.node, self.boot, self.cluster, self.home.randomText());
+        let l = NodeLink(self.lastId, to, self, waker, mine, self.nowMs());
+        self.links[l.id] = l;
+        return l;
+    }
+    safe func _complain(of: NodePeer, why: string): void {
+        let p = of;
+        if (p.link != None or why == CROSSES or why == THERE) { return; }
+        if (p.complain(why)) { self.home.log("warning", "cannot connect to node " + p.name + ": " + why); }
+    }
+
+    ## The connection ended.
+    pub safe modifier func closed(l: NodeLink): void { self.close(l, "the connection was closed"); }
+    pub safe modifier func close(what: NodeLink, why: string): void {
+        let l = what;
+        match self.links.remove(l.id) {
+            Some(x) => {}
+            None => { return; }
+        }
+        let was = l.state;
+        l.finish();
+        if (l.to != "") {
+            match self.peers.get(l.to) {
+                Some(p) => { p.dial(false, self.nowMs() + DIAL_MS); }
+                None => {}
+            }
+        }
+        if (was != UP) {
+            if (l.to == "") {
+                let said = "refused a connection from node " + l.peer + ": " + why;
+                if (l.peer != "" and not self.isUp(l.peer) and why != CROSSES and said != self.refusal) {
+                    self.refusal = said;
+                    self.home.log("warning", said);
+                }
+                return;
+            }
+            match self.peers.get(l.to) {
+                Some(p) => { self._complain(p, why); }
+                None => {}
+            }
+            return;
+        }
+        match self.peers.get(l.peer) {
+            Some(p) => {
+                match p.link {
+                    Some(x) => {
+                        if (x.id == l.id) {
+                            p.setLink(None);
+                            self.home.log("warning", "node " + l.peer + " is down: " + why);
+                            let h = self.home;
+                            h.linkDown(l.peer);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## Time passed.
+    pub safe modifier func tick(): void {
+        let now = self.nowMs();
+        for (l in self.links.values()) {
+            if (l.state != UP) {
+                if (now - l.since > HANDSHAKE_MS) { self.close(l, "it does not answer"); }
+            } else if (now - l.heardAt > SILENCE_MS) {
+                self.close(l, "it does not answer");
+            } else if (now - l.saidAt >= PING_MS) {
+                let w = self.frame(PING);
+                l.post(w.view(), now);
+            }
+        }
+    }
+
+    # ---- what connections ask
+
+    pub func nowMs(): int { return self.home.nowMs(); }
+    pub func proof(role: string, dialler: Side, other: Side): string { return proofOf(role, dialler, other, self.cookie); }
+    pub func objection(peer: string, cluster: string): string {
+        if (peer == self.node) { return "both nodes are named " + peer; }
+        if (self.cluster != "" and cluster != "" and cluster != self.cluster) {
+            return "nodes " + self.node + " and " + peer + " are in different clusters";
+        }
+        return "";
+    }
+    ## Both may connect to each other at once: then the connection stays that the first by name opened.
+    pub func crossing(peer: string, boot: string): string {
+        if (self.bootOf(peer) == boot) { return THERE; }
+        match self.peers.get(peer) {
+            Some(p) => { if (p.isDialled and self.node < peer) { return CROSSES; } }
+            None => {}
+        }
+        return "";
+    }
+    pub safe modifier func up(l: NodeLink): void {
+        self.know(l.peer, 0);
+        var old: NodeLink? = None;
+        match self.peers.get(l.peer) {
+            Some(p) => { old = p.link; }
+            None => {}
+        }
+        match old {
+            Some(x) => { self.close(x, "it started anew"); }
+            None => {}
+        }
+        match self.peers.get(l.peer) {
+            Some(p) => {
+                p.setLink(Some(l));
+                p.dial(false, 0);
+                let news = p.complain("");
+            }
+            None => {}
+        }
+        self.home.log("info", "node " + l.peer + " is up");
+        let h = self.home;
+        h.linkUp(l.peer);
+    }
+    pub safe modifier func says(peer: string, kind: int, r: WireReader): void {
+        let h = self.home;
+        h.linkSays(peer, kind, r);
+    }
+    pub safe modifier func drained(peer: string): void {
+        let h = self.home;
+        h.linkDrained(peer);
+    }
+}

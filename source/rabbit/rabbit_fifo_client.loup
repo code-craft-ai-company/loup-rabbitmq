@@ -4,17 +4,19 @@
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
 # Ports: deps/rabbit/src/rabbit_fifo_client.erl (partial)
 
-# One user's side of a quorum queue: a channel has one of these for every quorum queue it uses.
+# One user's side of a quorum queue: a channel has one of these for every quorum queue it uses, and for every classic
+# queue on another node (`isClassic`; the other side of that is rabbit_classic_visitor.loup).
 #
 # What it sends can get lost, when the queue's leader changes or a node goes. So it keeps every command until it hears
 # what came of it, and sends it again to whoever leads then: messages have consecutive numbers by which the queue knows
-# those it already has, and the other commands do no harm when they are carried out twice.
+# those it already has, and the other commands do no harm when they are carried out twice. With a classic queue all is
+# over when its node goes.
 
 from io.buffer import (BufferView);
-from rabbit.amqqueue import (AmqQueue);
+from rabbit.amqqueue import (AmqQueue, CLASSIC);
 from rabbit.mc import (Message);
-from rabbit.rabbit_fifo_msg import (ASK_CHECKED_OUT, ASK_COUNTS, CANCEL, ConsumerSpec, COUNTS, DELIVERY, DISCARD, DONE, DOWN,
-    ENDED, FAILED, FifoDelivery, FifoEvent, GOT, NEW_LEADER, NOT_LEADER, NOT_TAKEN, PURGE, REGISTER, RELEASED, RETURN,
+from rabbit.rabbit_fifo_msg import (ASK_CHECKED_OUT, ASK_COUNTS, ASK_SEEN, CANCEL, ConsumerSpec, COUNTS, DELIVERY, DISCARD, DONE, DOWN,
+    ENDED, FAILED, FifoDelivery, FifoEvent, GOT, NEW_LEADER, NOT_LEADER, NOT_TAKEN, PURGE, REFUSED, REGISTER, RELEASED, RETURN,
     SETTLE, STATUS, TAKEN, cancelCommand, checkoutCommand, dequeueCommand, enqueueCommand, idsCommand, plainCommand);
 
 ## A message that a publisher waits for, in however many queues it goes to.
@@ -169,6 +171,8 @@ class Waiting {
 # So long without an answer, and everything is sent again.
 const PATIENCE_MS: int = 5000;
 const SEARCH_MS: int = 100;
+# After so many deliveries a classic queue is told of them.
+const SAY_SEEN: int = 200;
 const COMMAND_TIMEOUT_MS: int = 30000;
 const COUNTS_TIMEOUT_MS: int = 250;
 # With this much on its way, the publisher is held up.
@@ -184,7 +188,11 @@ pub class FifoClient {
     pub let name: string;
     pub let queue: AmqQueue;
     pub let user: FifoUser;
+    pub let isClassic: bool;
     let post: FifoPost;
+    # Classic: how many deliveries came, and how many of them the queue was told of.
+    var got: int;
+    var toldGot: int;
     # Who is thought to lead, "" for nobody.
     var leader: string;
     let messages: Window;
@@ -222,6 +230,9 @@ pub class FifoClient {
         self.queue = queue;
         self.user = user;
         self.post = post;
+        self.isClassic = queue.kind == CLASSIC;
+        self.got = 0;
+        self.toldGot = 0;
         self.leader = post.fifoLeader(queue);
         self.messages = Window();
         self.commands = Window();
@@ -286,6 +297,13 @@ pub class FifoClient {
         self._command(checkoutCommand(self.name, self._nextCommand(), s.wireTag, spec));
         return s;
     }
+    ## The queue's word on the last command (DONE or FAILED) is to go to the user.
+    pub safe modifier func awaitLast(): int {
+        self._wait(self.lastCommand, false, COMMAND_TIMEOUT_MS);
+        return self.lastCommand;
+    }
+    ## The queue did not take the consumer.
+    pub safe modifier func forget(s: FifoSubscription): void { let gone = self.subscriptions.remove(s.wireTag); }
     ## The consumer goes; what it has can still be settled.
     pub safe modifier func unsubscribe(s: FifoSubscription): void {
         self._settleHeld(s);
@@ -313,7 +331,7 @@ pub class FifoClient {
     pub safe modifier func askCounts(): int {
         self.lastQuestion = self.lastQuestion + 1;
         let n = self.lastQuestion;
-        self._wait(n, true, COUNTS_TIMEOUT_MS);
+        if (self.isClassic) { self._wait(n, true, COMMAND_TIMEOUT_MS); } else { self._wait(n, true, COUNTS_TIMEOUT_MS); }
         if (self.leader == "") { self.leader = self.post.fifoLeader(self.queue); }
         self._ask();
         return n;
@@ -338,7 +356,7 @@ pub class FifoClient {
     }
     safe modifier func _noAnswer(): void {
         var e = FifoEvent(FAILED, self.name, self.wants);
-        if (self.wantsCounts) { e = FifoEvent(COUNTS, self.name, self.wants); } else { e.say("timeout", false, 0, 0); }
+        if (self.wantsCounts and not self.isClassic) { e = FifoEvent(COUNTS, self.name, self.wants); } else { e.say("timeout", false, 0, 0); }
         self._answer(e);
     }
 
@@ -364,7 +382,16 @@ pub class FifoClient {
     }
 
     ## The user can take more messages.
-    pub safe modifier func resume(): void { for (s in self.subscriptions.values()) { self._settleHeld(s); } }
+    pub safe modifier func resume(): void {
+        if (self.isClassic) { self._saySeen(); }
+        for (s in self.subscriptions.values()) { self._settleHeld(s); }
+    }
+    safe modifier func _saySeen(): void {
+        if (self.ended or self.got == self.toldGot or self.user.fifoIsBlocked()) { return; }
+        self.toldGot = self.got;
+        let p = self.post;
+        p.askFifo(self.queue.id, self.leader, self.name, ASK_SEEN, 0, "", self.got);
+    }
     safe modifier func _settleHeld(of: FifoSubscription): void {
         let s = of;
         for (id in s.takeHeld()) { self.settle(s.wireTag, id); }
@@ -409,19 +436,21 @@ pub class FifoClient {
     }
 
     ## The queue is deleted.
-    pub safe modifier func end(): void {
+    pub safe modifier func end(): void { self._end(true, "ended"); }
+    # Or its node is down, and nobody knows what it `took`.
+    safe modifier func _end(took: bool, why: string): void {
         if (self.ended) { return; }
         self.ended = true;
         for (var i = 0; i < self.messages.length(); i = i + 1) {
             let s = self.messages.item(i);
-            if (not s.done) { self._settled(s.unconfirmed, true); }
+            if (not s.done) { self._settled(s.unconfirmed, took); }
         }
-        for (w in self.waiting) { self._settled(w.unconfirmed, true); }
+        for (w in self.waiting) { self._settled(w.unconfirmed, took); }
         self.waiting = [];
         self.gathered = [];
         if (self.wants != 0) {
             var e = FifoEvent(FAILED, self.name, self.wants);
-            e.say("ended", false, 0, 0);
+            e.say(why, false, 0, 0);
             self._answer(e);
         }
         if (self.closing) {
@@ -488,6 +517,7 @@ pub class FifoClient {
             let u = self.user;
             u.fifoHasNews();
         }
+        if (self.isClassic) { return; }
         let m = self.messages;
         let c = self.commands;
         let late = (m.length() > 0 and now - m.since > PATIENCE_MS) or (c.length() > 0 and now - c.since > PATIENCE_MS);
@@ -523,6 +553,10 @@ pub class FifoClient {
     ## A node came or went.
     pub safe modifier func nodeChanged(node: string, isUp: bool): void {
         if (self.ended) { return; }
+        if (self.isClassic) {
+            if (node == self.leader and not isUp) { self._end(false, "down"); }
+            return;
+        }
         if (isUp) {
             if (node == self.leader or self.leader == "") { self._sendAgain(); }
         } else if (node == self.leader) {
@@ -569,6 +603,13 @@ pub class FifoClient {
                     Some(s) => { self._settled(s.unconfirmed, true); }
                     None => {}
                 }
+            }
+            if (self.closing and not self.leaving and w.length() == 0) { self._leave(); }
+        } else if (k == REFUSED) {
+            let w = self.messages;
+            match w.take(e.number, now) {
+                Some(s) => { self._settled(s.unconfirmed, false); }
+                None => {}
             }
             if (self.closing and not self.leaving and w.length() == 0) { self._leave(); }
         } else if (k == NOT_TAKEN) {
@@ -638,11 +679,15 @@ pub class FifoClient {
                     s.setAsked(-1);
                     if (e.second > s.next) { s.setNext(e.second); }
                 }
-                if (not s.ack and not self.user.fifoIsBlocked()) { self._settleHeld(s); }
+                if (self.isClassic) {
+                    self.got = self.got + e.messages.length();
+                    if (self.got - self.toldGot >= SAY_SEEN) { self._saySeen(); }
+                } else if (not s.ack and not self.user.fifoIsBlocked()) { self._settleHeld(s); }
             }
             None => {
                 # the consumer is cancelled, and the queue has yet to hear of it
                 if (self.leaving) { return; }
+                self.got = self.got + e.messages.length();
                 for (d in e.messages) { self.giveBack(e.tag, d.id); }
                 self.flush();
             }
@@ -652,6 +697,6 @@ pub class FifoClient {
         let s = to;
         let u = self.user;
         u.fifoDelivers(self, s, d);
-        if (not s.ack) { s.hold(d.id); }
+        if (not s.ack and not self.isClassic) { s.hold(d.id); }
     }
 }

@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""Clusters of several nodes on this machine, as pika sees them. Needs `pip install pika`; run tools/build.sh first."""
+import os, signal, socket, sys, threading, time, traceback
+import pika
+from pika.exceptions import AMQPError, ChannelClosedByBroker, NackError, UnroutableError
+from broker import Broker
+
+TESTS = []
+Q = {"x-queue-type": "quorum"}
+LOGS = None
+
+
+def test(f):
+    TESTS.append(f)
+    return f
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Proxy:
+    """What goes from one node to another; `cut` drops it, as a broken network would, without closing anything."""
+
+    def __init__(self, to):
+        self.to, self.cut = to, False
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                a, _ = self.listener.accept()
+            except OSError:
+                return
+            if self.cut:
+                a.close()
+                continue
+            try:
+                b = socket.create_connection(("127.0.0.1", self.to))
+            except OSError:
+                a.close()
+                continue
+            for x, y in ((a, b), (b, a)):
+                threading.Thread(target=self.pump, args=(x, y), daemon=True).start()
+
+    def pump(self, x, y):
+        try:
+            while True:
+                data = x.recv(65536)
+                if not data:
+                    break
+                if not self.cut:
+                    y.sendall(data)
+        except OSError:
+            pass
+        for s in (x, y):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def close(self):
+        self.listener.close()
+
+
+class Node(Broker):
+    def __init__(self, cluster, i, extra=""):
+        self.cluster, self.i, self.name = cluster, i, "rabbit-%d@localhost" % i
+        self.node_port, self.extra = cluster.ports[i], extra
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        import tempfile
+        self.home = tempfile.mkdtemp(prefix="loup-rabbitmq-")
+        self.data = os.path.join(self.home, "data")
+        self.log = open(os.path.join(LOGS, "node%d.log" % i) if LOGS else os.devnull, "a")
+        conf = os.path.join(self.home, "rabbitmq.conf")
+        with open(conf, "w") as f:
+            for j in range(cluster.size):
+                f.write("cluster_formation.classic_config.nodes.%d = rabbit-%d@localhost:%d\n" % (j + 1, j, cluster.port_for(i, j)))
+            f.write(cluster.conf + extra)
+        self.options = ["--config", conf]
+
+    def environment(self):
+        e = dict(os.environ)
+        e.update(RABBITMQ_NODENAME=self.name, RABBITMQ_DIST_PORT=str(self.node_port), RABBITMQ_ERLANG_COOKIE=self.cluster.cookie)
+        return e
+
+    def connect(self, **kw):
+        return pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", self.port, **kw))
+
+    def pause(self):
+        self.process.send_signal(signal.SIGSTOP)
+
+    def go_on(self):
+        self.process.send_signal(signal.SIGCONT)
+
+
+class Cluster:
+    def __init__(self, size=3, conf="", proxied=False, start=True):
+        self.size, self.conf, self.cookie = size, conf, "a secret for tests"
+        self.ports = [free_port() for _ in range(size)]
+        # the port that node i uses for node j
+        self.proxies = {}
+        if proxied:
+            self.proxies = {(i, j): Proxy(self.ports[j]) for i in range(size) for j in range(size) if i != j}
+        self.nodes = [Node(self, i) for i in range(size)]
+        if start:
+            try:
+                self.start()
+            except Exception:
+                self.stop()
+                raise
+
+    def port_for(self, i, j):
+        return self.proxies[i, j].port if (i, j) in self.proxies else self.ports[j]
+
+    def start(self):
+        for n in self.nodes:
+            n.launch()
+        for n in self.nodes:
+            n.wait()
+
+    def cut(self, i):
+        for (a, b), p in self.proxies.items():
+            if i in (a, b):
+                p.cut = True
+
+    def heal(self):
+        for p in self.proxies.values():
+            p.cut = False
+
+    def stop(self):
+        for n in self.nodes:
+            if hasattr(n, "process"):
+                n.go_on() if n.alive() else None
+                n.stop()
+        for p in self.proxies.values():
+            p.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.stop()
+
+
+def until(f, want=True, seconds=10):
+    end = time.time() + seconds
+    while True:
+        try:
+            got = f()
+        except (AMQPError, OSError) as e:
+            got = e
+        if got == want:
+            return
+        if time.time() > end:
+            raise AssertionError("%r is not %r" % (got, want))
+        time.sleep(0.05)
+
+
+def refused(code, text, f):
+    try:
+        f()
+    except (ChannelClosedByBroker, pika.exceptions.ConnectionClosedByBroker) as e:
+        assert e.reply_code == code and text in e.reply_text, (e.reply_code, e.reply_text)
+        return
+    raise AssertionError("not refused: " + text)
+
+
+def bodies(ch, q):
+    out = []
+    while True:
+        m, p, b = ch.basic_get(q, auto_ack=True)
+        if m is None:
+            return out
+        out.append(b.decode())
+
+
+def count(ch, q):
+    return ch.queue_declare(q, passive=True).method.message_count
+
+
+@test
+def definitions_are_everywhere():
+    with Cluster() as c:
+        chs = [n.connect().channel() for n in c.nodes]
+        chs[0].exchange_declare("x", "topic", durable=True)
+        chs[1].queue_declare("q", durable=True, arguments=Q)
+        until(lambda: count(chs[2], "q"), 0)
+        chs[2].queue_bind("q", "x", "a.*")
+        for i, ch in enumerate(chs):
+            ch.confirm_delivery()
+            until(lambda: ch.basic_publish("x", "a.b", b"%d" % i, mandatory=True), None)
+        until(lambda: count(chs[0], "q"), 3)
+        assert sorted(bodies(chs[2], "q")) == ["0", "1", "2"]
+
+
+@test
+def classic_queue_on_another_node():
+    with Cluster() as c:
+        a, b = c.nodes[0].connect(), c.nodes[1].connect()
+        ca, cb = a.channel(), b.channel()
+        ca.queue_declare("q", durable=True)
+        cb.confirm_delivery()
+        until(lambda: count(cb, "q"), 0)
+        for i in range(10):
+            cb.basic_publish("", "q", b"%d" % i, pika.BasicProperties(delivery_mode=2, headers={"n": i}), mandatory=True)
+        assert count(ca, "q") == 10 and count(cb, "q") == 10
+        m, p, body = cb.basic_get("q")
+        assert (body, p.headers, m.redelivered, m.message_count) == (b"0", {"n": 0}, False, 9), (body, p, m)
+        cb.basic_nack(m.delivery_tag, requeue=True)
+        m, p, body = cb.basic_get("q")
+        assert (body, p.headers, m.redelivered) == (b"0", {"n": 0}, True), (body, p, m)
+        cb.basic_ack(m.delivery_tag)
+        # a consumer with a prefetch, and what it had comes back when it goes
+        cb.basic_qos(prefetch_count=3)
+        got = []
+        tag = cb.basic_consume("q", lambda ch, m, p, body: got.append((m.delivery_tag, body)))
+        b.process_data_events(0.3)
+        assert [x[1] for x in got] == [b"1", b"2", b"3"], got
+        cb.basic_ack(got[1][0], multiple=True)
+        b.process_data_events(0.3)
+        assert [x[1] for x in got] == [b"1", b"2", b"3", b"4", b"5"], got
+        assert ca.queue_declare("q", passive=True).method.consumer_count == 1
+        b.close()
+        until(lambda: count(ca, "q"), 7)
+        assert bodies(ca, "q") == ["3", "4", "5", "6", "7", "8", "9"]
+        b = c.nodes[1].connect(); cb = b.channel()
+        for i in range(4):
+            cb.basic_publish("", "q", b"x")
+        until(lambda: count(cb, "q"), 4)
+        refused(406, "not empty", lambda: cb.queue_delete("q", if_empty=True))
+        cb = b.channel()
+        assert cb.queue_purge("q").method.message_count == 4
+        tag = ca.basic_consume("q", lambda *a: None, exclusive=True)
+        refused(403, "in exclusive use", lambda: cb.basic_consume("q", lambda *a: None))
+        cb = b.channel()
+        refused(406, "in use", lambda: cb.queue_delete("q", if_unused=True))
+        cb = b.channel()
+        ca.basic_cancel(tag)
+        gone = []
+        ca.add_on_cancel_callback(gone.append)
+        ca.basic_consume("q", lambda *a: None)
+        assert cb.queue_delete("q").method.message_count == 0
+        until(lambda: a.process_data_events(0.1) or len(gone), 1)
+
+
+@test
+def many_messages_through_another_node():
+    with Cluster() as c:
+        a, b = c.nodes[0].connect(), c.nodes[2].connect()
+        ca, cb = a.channel(), b.channel()
+        ca.queue_declare("q", durable=True)
+        until(lambda: count(cb, "q"), 0)
+        n = 30000
+        at = time.time()
+        for i in range(n):
+            cb.basic_publish("", "q", b"%d" % i)
+        until(lambda: count(cb, "q"), n, 30)
+        sent = time.time()
+        for auto in (False, True):
+            got = []
+            def take(ch, m, p, body):
+                got.append(int(body))
+                if not auto:
+                    ch.basic_ack(m.delivery_tag) if len(got) <= n // 2 else None
+                if len(got) == n // 2 or len(got) == n:
+                    ch.stop_consuming()
+            cb.basic_consume("q", take, auto_ack=auto)
+            cb.start_consuming()
+            assert got[:n // 2] == list(range(n // 2 * auto, n // 2 * auto + n // 2)), (len(got), got[:5], got[-5:])
+            if not auto:
+                b.close(); b = c.nodes[2].connect(); cb = b.channel()
+                until(lambda: count(cb, "q"), n // 2)
+        print("   %d/s in, %d/s out" % (n / (sent - at), n / (time.time() - sent)))
+
+
+@test
+def node_of_a_classic_queue_goes():
+    with Cluster() as c:
+        a, b = c.nodes[1].connect(), c.nodes[2].connect()
+        ca, cb = a.channel(), b.channel()
+        ca.queue_declare("q", durable=True)
+        ca.queue_declare("mine", exclusive=True)
+        cb.confirm_delivery()
+        until(lambda: count(cb, "q"), 0)
+        until(lambda: cb.basic_publish("", "q", b"kept", pika.BasicProperties(delivery_mode=2), mandatory=True), None)
+        gone = []
+        cb.add_on_cancel_callback(gone.append)
+        other = b.channel()
+        other.add_on_cancel_callback(gone.append)
+        other.basic_qos(prefetch_count=1)
+        other.basic_consume("q", lambda *a: None)
+        b.process_data_events(0.2)
+        c.nodes[1].kill()
+        until(lambda: b.process_data_events(0.1) or len(gone), 1)
+        try:
+            cb.basic_publish("", "q", b"lost")
+            raise AssertionError("confirmed by nobody")
+        except NackError:
+            pass
+        refused(404, "home node 'rabbit-1@localhost' of durable queue 'q' in vhost '/' is down or inaccessible", lambda: count(cb, "q"))
+        c.nodes[1].start()
+        until(lambda: count(b.channel(), "q"), 1)
+        assert bodies(b.channel(), "q") == ["kept"]
+        refused(404, "no queue 'mine'", lambda: count(b.channel(), "mine"))
+
+
+@test
+def direct_reply_to_between_nodes():
+    with Cluster() as c:
+        a, b = c.nodes[0].connect(), c.nodes[1].connect()
+        ca, cb = a.channel(), b.channel()
+        ca.queue_declare("asks", durable=True, arguments=Q)
+        until(lambda: count(cb, "asks"), 0)
+        got = []
+        ca.basic_consume("amq.rabbitmq.reply-to", lambda ch, m, p, body: got.append(body), auto_ack=True)
+        ca.basic_publish("", "asks", b"?", pika.BasicProperties(reply_to="amq.rabbitmq.reply-to"))
+        until(lambda: count(cb, "asks"), 1)
+        m, p, body = cb.basic_get("asks", auto_ack=True)
+        cb.queue_declare(p.reply_to, passive=True)
+        cb.basic_publish("", p.reply_to, b"!", mandatory=True)
+        until(lambda: a.process_data_events(0.1) or got, [b"!"])
+
+
+@test
+def leader_of_a_quorum_queue_goes():
+    with Cluster() as c:
+        a = c.nodes[0].connect(); ca = a.channel()
+        ca.queue_declare("q", durable=True, arguments=Q)
+        b = c.nodes[1].connect(); cb = b.channel(); cb.confirm_delivery()
+        until(lambda: count(cb, "q"), 0)
+        for i in range(100):
+            cb.basic_publish("", "q", b"%d" % i)
+        got = []
+        cc = b.channel()
+        cc.basic_qos(prefetch_count=10)
+        cc.basic_consume("q", lambda ch, m, p, body: got.append((m.delivery_tag, m.redelivered, body)))
+        b.process_data_events(0.3)
+        assert len(got) == 10
+        c.nodes[0].kill()
+        at = time.time()
+        cb.basic_publish("", "q", b"100")
+        print("   the first confirm after the leader went took %.2f s" % (time.time() - at))
+        # the consumer goes on where it was
+        while len(got) < 101:
+            cc.basic_ack(got[-1][0], multiple=True)
+            b.process_data_events(0.1)
+            assert time.time() - at < 20, len(got)
+        cc.basic_ack(got[-1][0], multiple=True)
+        assert [int(x[2]) for x in got] == list(range(101)) and not any(x[1] for x in got)
+        until(lambda: count(cb, "q"), 0)
+        c.nodes[0].start()
+        a = c.nodes[0].connect(); ca = a.channel()
+        assert count(ca, "q") == 0
+
+
+@test
+def without_a_majority_nothing_is_confirmed():
+    with Cluster() as c:
+        a = c.nodes[0].connect(); ca = a.channel(); ca.confirm_delivery()
+        ca.queue_declare("q", durable=True, arguments=Q)
+        ca.basic_publish("", "q", b"1")
+        c.nodes[1].kill(); c.nodes[2].kill()
+        done = []
+        def more():
+            ca.basic_publish("", "q", b"2")
+            done.append(1)
+        t = threading.Thread(target=more, daemon=True); t.start()
+        time.sleep(3)
+        assert not done
+        c.nodes[1].start()
+        t.join(15)
+        assert done
+        assert bodies(c.nodes[1].connect().channel(), "q") == ["1", "2"]
+
+
+@test
+def cluster_restarts():
+    with Cluster() as c:
+        ca = c.nodes[0].connect().channel(); ca.confirm_delivery()
+        ca.queue_declare("q", durable=True, arguments=Q)
+        ca.queue_declare("k", durable=True)
+        for i in range(50):
+            ca.basic_publish("", "q", b"%d" % i)
+            ca.basic_publish("", "k", b"%d" % i, pika.BasicProperties(delivery_mode=2))
+        for n in c.nodes:
+            n.kill()
+        at = time.time()
+        c.start()
+        print("   all nodes were back after %.1f s" % (time.time() - at))
+        cb = c.nodes[2].connect().channel()
+        until(lambda: count(cb, "q"), 50)
+        assert bodies(cb, "k") == [str(i) for i in range(50)] == bodies(cb, "q")
+
+
+@test
+def cut_off_node():
+    with Cluster(proxied=True) as c:
+        a, b = c.nodes[0].connect(), c.nodes[2].connect()
+        ca, cb = a.channel(), b.channel()
+        ca.confirm_delivery(); cb.confirm_delivery()
+        ca.queue_declare("q", durable=True, arguments=Q)
+        until(lambda: count(cb, "q"), 0)
+        ca.basic_publish("", "q", b"0")
+        c.cut(0)
+        at = time.time()
+        # the others go on without it
+        cb.basic_publish("", "q", b"1")
+        print("   the others went on after %.1f s" % (time.time() - at))
+        cb.queue_declare("new", durable=True, arguments=Q)
+        done = []
+        t = threading.Thread(target=lambda: (ca.basic_publish("", "q", b"2"), done.append(1)), daemon=True)
+        t.start()
+        time.sleep(1)
+        assert not done
+        c.heal()
+        t.join(20)
+        assert done
+        until(lambda: count(cb, "q"), 3)
+        assert bodies(cb, "q") == ["0", "1", "2"]
+        until(lambda: count(c.nodes[0].connect().channel(), "new"), 0)
+
+
+@test
+def other_cookie_and_lost_data():
+    with Cluster(start=False) as c:
+        c.nodes[0].launch(); c.nodes[1].launch(); c.nodes[2].launch()
+        for n in c.nodes:
+            n.wait()
+        n = c.nodes[2]
+        n.kill()
+        was, c.cookie = c.cookie, "another one"
+        n.launch()
+        time.sleep(1.5)
+        try:
+            socket.create_connection(("127.0.0.1", n.port), 1).close()
+            raise AssertionError("it let clients in")
+        except OSError:
+            pass
+        n.kill()
+        c.cookie = was
+        n.start()
+        n.kill()
+        import shutil
+        shutil.rmtree(n.data)
+        n.launch()
+        time.sleep(1.5)
+        text = open(n.log.name).read() if LOGS else "its data is gone"
+        assert "its data is gone" in text
+        assert n.alive()
+        # the others do not mind
+        ch = c.nodes[0].connect().channel()
+        ch.queue_declare("q", durable=True, arguments=Q)
+
+
+@test
+def queues_are_spread():
+    with Cluster(size=5, conf="queue_leader_locator = balanced\n") as c:
+        chs = [n.connect().channel() for n in c.nodes]
+        for i in range(10):
+            chs[0].queue_declare("k%d" % i, durable=True)
+            chs[0].queue_declare("q%d" % i, durable=True, arguments=Q)
+        for ch in chs:
+            until(lambda: count(ch, "q9"), 0)
+        # each classic queue is on one node: when one of five goes, two of ten do
+        c.nodes[4].kill()
+        time.sleep(0.5)
+        gone = 0
+        for i in range(10):
+            try:
+                count(c.nodes[0].connect().channel(), "k%d" % i)
+            except ChannelClosedByBroker:
+                gone += 1
+        assert gone == 2, gone
+        ch = c.nodes[1].connect().channel(); ch.confirm_delivery()
+        for i in range(10):
+            ch.basic_publish("", "q%d" % i, b"x")
+
+
+@test
+def nodes_are_killed_at_any_time():
+    """Of three nodes one at a time is killed and started again. Nothing that was confirmed may be lost."""
+    import random
+    with Cluster() as c:
+        ch = c.nodes[0].connect().channel()
+        ch.queue_declare("q", durable=True, arguments=dict(Q, **{"x-delivery-limit": -1}))
+        until(lambda: count(c.nodes[2].connect().channel(), "q"), 0)
+        stop, confirmed, seen, lock = threading.Event(), set(), {}, threading.Lock()
+        def publish(k):
+            i = 0
+            while not stop.is_set():
+                try:
+                    ch = random.choice(c.nodes).connect(socket_timeout=2, blocked_connection_timeout=20).channel()
+                    ch.confirm_delivery()
+                    while not stop.is_set():
+                        i += 1
+                        ch.basic_publish("", "q", b"%d-%d" % (k, i), mandatory=True)
+                        confirmed.add("%d-%d" % (k, i))
+                except (AMQPError, OSError, UnroutableError, NackError):
+                    time.sleep(0.05)
+        def consume():
+            while not stop.is_set():
+                try:
+                    con = random.choice(c.nodes).connect(socket_timeout=2)
+                    ch = con.channel()
+                    ch.basic_qos(prefetch_count=50)
+                    def take(ch, m, p, body):
+                        with lock:
+                            seen[body.decode()] = seen.get(body.decode(), 0) + 1
+                        ch.basic_ack(m.delivery_tag)
+                    ch.basic_consume("q", take)
+                    while not stop.is_set():
+                        con.process_data_events(0.2)
+                    # (what it has and did not look at goes back)
+                    con.close()
+                except (AMQPError, OSError):
+                    time.sleep(0.05)
+        ts = [threading.Thread(target=publish, args=(k,), daemon=True) for k in range(3)] + [threading.Thread(target=consume, daemon=True)]
+        for t in ts:
+            t.start()
+        for round in range(8):
+            time.sleep(random.uniform(0.3, 1.5))
+            n = random.choice(c.nodes)
+            n.kill()
+            time.sleep(random.uniform(0, 1))
+            n.start()
+        time.sleep(1)
+        stop.set()
+        for t in ts:
+            t.join(30)
+        assert not any(t.is_alive() for t in ts), "someone hangs"
+        ch = c.nodes[0].connect().channel()
+        until(lambda: count(ch, "q") >= 0)
+        end = time.time() + 20
+        while confirmed - set(seen) and time.time() < end:
+            for b in bodies(ch, "q"):
+                seen[b] = seen.get(b, 0) + 1
+            time.sleep(0.2)
+        missing = confirmed - set(seen)
+        print("   %d confirmed, %d of them seen more than once" % (len(confirmed), sum(1 for x in confirmed if seen.get(x, 0) > 1)))
+        assert not missing, (len(missing), sorted(missing)[:10])
+        assert len(confirmed) > 200
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args and os.path.isdir(args[0]):
+        LOGS = args.pop(0)
+    failed = 0
+    for t in TESTS:
+        if args and t.__name__ not in args:
+            continue
+        at = time.time()
+        try:
+            t()
+            print("ok %s (%.1f s)" % (t.__name__, time.time() - at), flush=True)
+        except Exception:
+            failed += 1
+            print("FAILED " + t.__name__, flush=True)
+            traceback.print_exc()
+    print("%d failed" % failed)
+    sys.exit(1 if failed else 0)
