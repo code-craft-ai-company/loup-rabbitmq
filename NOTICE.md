@@ -15,6 +15,8 @@ own. A module ported from one of them names its origin and licence in its header
 
 - `source/ra/`: Ra 3.2.0 (https://github.com/rabbitmq/ra), Copyright (c) 2017-2026 Broadcom, under the Mozilla Public
   License 2.0 (and, at your choice, the Apache License 2.0).
+- `source/osiris/`: Osiris 1.14.1 (https://github.com/rabbitmq/osiris), Copyright (c) 2007-2025 Broadcom, under the
+  Mozilla Public License 2.0 (and, at your choice, the Apache License 2.0).
 
 The web pages of the management interface, `source/rabbitmq_management/www/`, are RabbitMQ's own, unchanged. With them come
 libraries of others, whose licences are in `source/rabbitmq_management/LICENSE*`: ExplorerCanvas (Apache 2.0), base64.js (BSD), EJS,

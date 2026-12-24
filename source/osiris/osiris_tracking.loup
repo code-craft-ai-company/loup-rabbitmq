@@ -1,0 +1,168 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from Osiris 1.14.1, Copyright (c) 2007-2025 Broadcom. All Rights Reserved.
+
+# (osiris_tracking.erl) What a stream remembers beside its messages: the last sequence of each publisher, so that what it
+# sends twice is stored once, and the offsets that consumers store. It is kept in the log itself: what is new in the
+# trailer of a chunk, or in a chunk of its own, and all of it at the start of each segment.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+
+pub const TRACK_SEQUENCE: int = 0;
+pub const TRACK_OFFSET: int = 1;
+pub const TRACK_TIMESTAMP: int = 2;
+
+const MOST_SEQUENCES: int = 255;
+
+class Tracked {
+    pub let kind: int;
+    pub let id: string;
+    pub let value: int;
+    ## The chunk that a sequence came in.
+    pub let chunk: int;
+    pub func constructor(kind: int, id: string, value: int, chunk: int) {
+        self.kind = kind;
+        self.id = id;
+        self.value = value;
+        self.chunk = chunk;
+    }
+}
+
+func trackingKey(kind: int, id: string): string { return kind.to_string() + id; }
+
+# As a snapshot has it.
+safe func writeTracked(w: WireWriter, t: Tracked): void {
+    let o = w;
+    o.u8(t.kind);
+    o.shortstr(t.id);
+    if (t.kind == TRACK_SEQUENCE) { o.u64(t.chunk); }
+    o.u64(t.value);
+}
+
+pub class Tracking {
+    # By kind and id.
+    var known: dict[string, Tracked];
+    # What the log does not have yet.
+    var fresh: dict[string, Tracked];
+    ## Counts changes, for whoever keeps a copy.
+    pub var changes: int;
+    pub func constructor() {
+        self.known = {};
+        self.fresh = {};
+        self.changes = 0;
+    }
+    modifier func _take(t: Tracked): void {
+        self.known[trackingKey(t.kind, t.id)] = t;
+        self.changes = self.changes + 1;
+    }
+    ## Something new, which is to come with the chunk `chunk`.
+    pub modifier func add(kind: int, id: string, value: int, chunk: int): void {
+        let t = Tracked(kind, id, value, chunk);
+        self._take(t);
+        self.fresh[trackingKey(kind, id)] = t;
+    }
+    pub func hasFresh(): bool { return self.fresh.length() > 0; }
+    pub func isEmpty(): bool { return self.known.length() == 0; }
+    ## What is new, as a chunk has it; it is not new any more.
+    pub safe modifier func flush(): BufferView {
+        let w = WireWriter(64);
+        for (t in self.fresh.values()) {
+            w.u8(t.kind);
+            w.shortstr(t.id);
+            w.u64(t.value);
+        }
+        self.fresh = {};
+        return w.view();
+    }
+    ## All there is, less the offsets and times before the start of the log and the publishers that were here longest ago.
+    pub safe modifier func snapshot(firstOffset: int, firstTimestamp: int): BufferView {
+        var chunks: list[int] = [];
+        for (t in self.known.values()) { if (t.kind == TRACK_SEQUENCE) { chunks.push(t.chunk); } }
+        let oldest = leastKept(chunks, MOST_SEQUENCES);
+        var room = MOST_SEQUENCES;
+        let kept: dict[string, Tracked] = {};
+        let w = WireWriter(256);
+        for (t in self.known.values()) {
+            var keep = t.value >= firstOffset;
+            if (t.kind == TRACK_TIMESTAMP) { keep = t.value >= firstTimestamp; }
+            if (t.kind == TRACK_SEQUENCE) {
+                keep = t.chunk >= oldest and room > 0;
+                if (keep) { room = room - 1; }
+            }
+            if (keep) {
+                kept[trackingKey(t.kind, t.id)] = t;
+                writeTracked(w, t);
+            }
+        }
+        self.known = kept;
+        self.fresh = {};
+        return w.view();
+    }
+    ## All there is, as a snapshot has it.
+    pub safe func all(): BufferView {
+        let w = WireWriter(256);
+        for (t in self.known.values()) { writeTracked(w, t); }
+        return w.view();
+    }
+    ## Takes over a snapshot in place of all there is.
+    pub modifier func restore(view: BufferView): void {
+        self.known = {};
+        self.fresh = {};
+        let r = WireReader(view);
+        while (r.left() > 0) {
+            let kind = r.u8();
+            let id = r.shortstr();
+            var chunk = 0;
+            if (kind == TRACK_SEQUENCE) { chunk = r.u64(); }
+            self._take(Tracked(kind, id, r.u64(), chunk));
+        }
+    }
+    ## Takes in what came with a chunk.
+    pub modifier func apply(view: BufferView, chunk: int): void {
+        let r = WireReader(view);
+        while (r.left() > 0) {
+            let kind = r.u8();
+            let id = r.shortstr();
+            self._take(Tracked(kind, id, r.u64(), chunk));
+        }
+    }
+    ## -1 when there is none.
+    pub func value(kind: int, id: string): int {
+        match self.known.get(trackingKey(kind, id)) {
+            Some(t) => { return t.value; }
+            None => { return -1; }
+        }
+    }
+    ## The chunk of a publisher's last sequence.
+    pub func chunkOf(id: string): int {
+        match self.known.get(trackingKey(TRACK_SEQUENCE, id)) {
+            Some(t) => { return t.chunk; }
+            None => { return -1; }
+        }
+    }
+    ## The ids of one kind.
+    pub func ids(kind: int): list[string] {
+        var out: list[string] = [];
+        for (t in self.known.values()) { if (t.kind == kind) { out.push(t.id); } }
+        return out;
+    }
+}
+
+# The least of the `n` largest numbers.
+func leastKept(all: list[int], n: int): int {
+    if (all.length() <= n) { return 0; }
+    # Between `low`, which too many reach, and `high`, which few enough do.
+    var low = 0;
+    var high = 0;
+    for (x in all) { if (x >= high) { high = x + 1; } }
+    while (high - low > 1) {
+        let middle = (low + high) / 2;
+        var count = 0;
+        for (x in all) { if (x >= middle) { count = count + 1; } }
+        if (count >= n) { low = middle; } else { high = middle; }
+    }
+    return low;
+}

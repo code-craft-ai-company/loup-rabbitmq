@@ -1,0 +1,473 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/mc_amqpl.erl (partial)
+
+# A message of AMQP 0-9-1 as one of AMQP 1.0, and the other way round.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireError, WireReader, FieldValue, TableEntry, TAG_LONGSTR, TAG_SIGNEDINT,
+    TAG_DECIMAL, TAG_TIMESTAMP, TAG_TABLE, TAG_BYTE, TAG_DOUBLE, TAG_FLOAT, TAG_LONG, TAG_SHORT, TAG_BOOL, TAG_BINARY,
+    TAG_UNSIGNEDBYTE, TAG_UNSIGNEDSHORT, TAG_UNSIGNEDINT, TAG_VOID, TAG_ARRAY);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (PROP_CONTENT_TYPE, PROP_CONTENT_ENCODING, PROP_HEADERS,
+    PROP_DELIVERY_MODE, PROP_PRIORITY, PROP_CORRELATION_ID, PROP_REPLY_TO, PROP_EXPIRATION, PROP_MESSAGE_ID, PROP_TIMESTAMP,
+    PROP_TYPE, PROP_USER_ID, PROP_APP_ID, PROP_COUNT, basicPropertyKind);
+from rabbit_common.rabbit_misc import (lookupField, sortFields);
+from amqp10_common.amqp10_binary_parser import (Value10, noValues, null10, number10, bool10, utf810, symbol10, bytes10,
+    list10, map10, sectionsOf, V_NULL, V_BOOL, V_UBYTE, V_USHORT, V_UINT, V_ULONG, V_BYTE, V_SHORT, V_INT, V_LONG, V_FLOAT,
+    V_DOUBLE, V_CHAR, V_TIMESTAMP, V_UUID, V_BINARY, V_UTF8, V_SYMBOL, V_LIST, V_MAP, V_ARRAY, V_DESCRIBED, V_AS_IS,
+    SECTION_PROPERTIES, SECTION_APPLICATION_PROPERTIES, SECTION_DATA, SECTION_VALUE, SECTION_FOOTER);
+from amqp10_common.amqp10_binary_generator import (writeDescriptor10, writeBinary10);
+from rabbitmq_web_dispatch.http import (percentDecoded, percentEncoded);
+from rabbit.mc import (Message, Properties, Death, decodeProperties, propertyList);
+from rabbit.mc_amqp import (Message10, Header10, dataOf, writeMapSection, writeListSection, isPlainText, uuidText, uuidOf,
+    P_MESSAGE_ID, P_USER_ID, P_REPLY_TO, P_CORRELATION_ID, P_CONTENT_TYPE, P_CONTENT_ENCODING, P_CREATION_TIME, P_GROUP_ID,
+    P_COUNT);
+
+const AMQP10_TYPE: string = "amqp-1.0";
+
+# ---- to AMQP 1.0
+
+func from091(v: FieldValue): Value10 {
+    let t = v.tag;
+    if (t == TAG_LONGSTR) {
+        if (v.isRaw) { return bytes10(V_BINARY, BufferView.of(v.raw)); }
+        if (isPlainText(v.text)) { return utf810(v.text); }
+        return bytes10(V_BINARY, viewOfText(v.text));
+    }
+    if (t == TAG_BINARY) {
+        if (v.isRaw) { return bytes10(V_BINARY, BufferView.of(v.raw)); }
+        return bytes10(V_BINARY, viewOfText(v.text));
+    }
+    if (t == TAG_LONG) { return number10(V_LONG, v.num); }
+    if (t == TAG_UNSIGNEDBYTE) { return number10(V_UBYTE, v.num); }
+    if (t == TAG_SHORT) { return number10(V_SHORT, v.num); }
+    if (t == TAG_UNSIGNEDSHORT) { return number10(V_USHORT, v.num); }
+    if (t == TAG_UNSIGNEDINT) { return number10(V_UINT, v.num); }
+    if (t == TAG_SIGNEDINT) { return number10(V_INT, v.num); }
+    if (t == TAG_DOUBLE) { return number10(V_DOUBLE, v.num); }
+    if (t == TAG_FLOAT) { return number10(V_FLOAT, v.num); }
+    if (t == TAG_BOOL) { return number10(V_BOOL, v.num); }
+    if (t == TAG_TIMESTAMP) { return number10(V_TIMESTAMP, v.num * 1000); }
+    if (t == TAG_BYTE) { return number10(V_BYTE, v.num); }
+    let items = noValues();
+    if (t == TAG_ARRAY) {
+        for (e in v.items) { if (e.value.tag != TAG_DECIMAL) { items.push(from091(e.value)); } }
+        return list10(items);
+    }
+    if (t == TAG_TABLE) {
+        for (e in v.items) {
+            if (e.value.tag != TAG_DECIMAL) {
+                items.push(symbol10(e.key));
+                items.push(from091(e.value));
+            }
+        }
+        return map10(items);
+    }
+    return null10();
+}
+
+func viewOfText(s: string): BufferView {
+    let b = Buffer.allocate(s.byteLength() + 1);
+    b.appendText(s);
+    return b.filled();
+}
+
+## A message as AMQP 1.0 has it: the header, the message annotations, and the bytes from the properties on.
+pub class Converted10 {
+    pub let header: Header10;
+    pub let annotations: list[Value10];
+    pub let bare: BufferView;
+    pub func constructor(header: Header10, annotations: list[Value10], bare: BufferView) {
+        self.header = header;
+        self.annotations = annotations;
+        self.bare = bare;
+    }
+}
+
+# A text property as `kind`; null without it.
+func wrapped(all: list[TableEntry], name: string, kind: int): Value10 {
+    match lookupField(all, name) {
+        Some(v) => { return Value10(kind, 0, v.text, BufferView.of(b""), 0, noValues()); }
+        None => { return null10(); }
+    }
+}
+
+safe func idOf(all: list[TableEntry], name: string): Value10 {
+    match lookupField(all, name) {
+        Some(v) => {
+            match uuidOf(v.text) {
+                Some(raw) => { return bytes10(V_UUID, raw); }
+                None => { return utf810(v.text); }
+            }
+        }
+        None => { return null10(); }
+    }
+}
+
+# Whether a body that is said to be AMQP 1.0 is one: sections of a body, then at most a footer.
+func isEncodedBody(body: BufferView): bool {
+    try {
+        let all = sectionsOf(body, false);
+        for ((i, s) in all.enumerate()) {
+            let isBody = s.code >= SECTION_DATA and s.code <= SECTION_VALUE;
+            if (not isBody and not (i > 0 and i == all.length() - 1 and s.code == SECTION_FOOTER)) { return false; }
+        }
+        return all.length() > 0;
+    } catch (WireError as e) {
+        return false;
+    }
+}
+
+pub safe func toAmqp10(m: Message): Converted10 {
+    let p = m.parsed;
+    let all = propertyList(m.props);
+    var durable = 0;
+    if (p.deliveryMode == 2) { durable = 1; }
+    let header = Header10(durable, p.priority, p.ttl);
+
+    let annotations = noValues();
+    var kind = "";
+    match lookupField(all, "type") {
+        Some(v) => {
+            kind = v.text;
+            annotations.push(symbol10("x-basic-type"));
+            annotations.push(utf810(kind));
+        }
+        None => {}
+    }
+    let application = noValues();
+    for (e in p.headers) {
+        let t = e.value.tag;
+        if (t != TAG_DECIMAL) {
+            if (e.key.startsWith("x-")) {
+                annotations.push(symbol10(e.key));
+                annotations.push(from091(e.value));
+            } else {
+                if (e.key == "CC" and t == TAG_ARRAY) {
+                    annotations.push(symbol10("x-cc"));
+                    annotations.push(from091(e.value));
+                }
+                if (t != TAG_ARRAY and t != TAG_TABLE) {
+                    application.push(utf810(e.key));
+                    application.push(from091(e.value));
+                }
+            }
+        }
+    }
+
+    var replyTo = null10();
+    if (p.replyTo != "") { replyTo = utf810("/queues/" + percentEncoded(p.replyTo).replace("+", "%20")); }
+    var user = null10();
+    if (p.hasUserId) { user = bytes10(V_BINARY, viewOfText(p.userId)); }
+    var created = null10();
+    match lookupField(all, "timestamp") {
+        Some(v) => { created = number10(V_TIMESTAMP, v.num * 1000); }
+        None => {}
+    }
+    let properties = [idOf(all, "message_id"), user, null10(), null10(), replyTo, idOf(all, "correlation_id"),
+        wrapped(all, "content_type", V_SYMBOL), wrapped(all, "content_encoding", V_SYMBOL), null10(), created,
+        wrapped(all, "app_id", V_UTF8)];
+
+    let w = WireWriter(m.body.length() + 256);
+    writeListSection(edits: w, SECTION_PROPERTIES, properties);
+    writeMapSection(edits: w, SECTION_APPLICATION_PROPERTIES, application);
+    if (kind == AMQP10_TYPE and isEncodedBody(m.body)) {
+        w.bytesOf(m.body);
+    } else {
+        writeDescriptor10(edits: w, SECTION_DATA);
+        writeBinary10(edits: w, m.body);
+    }
+    return Converted10(header, annotations, w.view());
+}
+
+# ---- to AMQP 0-9-1
+
+func isShort(s: string): bool { return s.byteLength() <= 255; }
+
+# What AMQP 0-9-1 has no word for.
+func isUnconvertible(v: Value10): bool {
+    return v.kind == V_AS_IS or v.kind == V_CHAR or v.kind == V_UUID or v.kind == V_DESCRIBED;
+}
+
+pub func longstrOf(v: BufferView): FieldValue {
+    try {
+        let s = v.toText();
+        return FieldValue.longstr(s);
+    } catch (ValueError as e) {
+        let none: list[TableEntry] = [];
+        return FieldValue(TAG_LONGSTR, 0, 0, "", true, v.toBytes(), none);
+    }
+}
+
+pub func to091(v: Value10): FieldValue {
+    let k = v.kind;
+    if (k == V_UTF8 or k == V_SYMBOL) { return FieldValue.longstr(v.text); }
+    if (k == V_BINARY) { return longstrOf(v.raw); }
+    if (k == V_LONG or k == V_ULONG) { return FieldValue.number(TAG_LONG, v.num); }
+    if (k == V_BYTE) { return FieldValue.number(TAG_BYTE, v.num); }
+    if (k == V_UBYTE) { return FieldValue.number(TAG_UNSIGNEDBYTE, v.num); }
+    if (k == V_SHORT) { return FieldValue.number(TAG_SHORT, v.num); }
+    if (k == V_USHORT) { return FieldValue.number(TAG_UNSIGNEDSHORT, v.num); }
+    if (k == V_UINT) { return FieldValue.number(TAG_UNSIGNEDINT, v.num); }
+    if (k == V_INT) { return FieldValue.number(TAG_SIGNEDINT, v.num); }
+    if (k == V_DOUBLE) { return FieldValue.number(TAG_DOUBLE, v.num); }
+    if (k == V_FLOAT) { return FieldValue.number(TAG_FLOAT, v.num); }
+    if (k == V_TIMESTAMP) { return FieldValue.number(TAG_TIMESTAMP, v.num / 1000); }
+    if (k == V_BOOL) { return FieldValue.number(TAG_BOOL, v.num); }
+    let out: list[TableEntry] = [];
+    if (k == V_LIST or k == V_ARRAY) {
+        for (x in v.items) { if (not isUnconvertible(x)) { out.push(TableEntry("", to091(x))); } }
+        return FieldValue.array(out);
+    }
+    if (k == V_MAP) {
+        for ((i, x) in v.items.enumerate()) {
+            if (i % 2 == 1 and not isUnconvertible(x)) {
+                let key = v.items[i - 1];
+                if (key.isWord() and isShort(key.text)) { out.push(TableEntry(key.text, to091(x))); }
+            }
+        }
+        return FieldValue.table(out);
+    }
+    return FieldValue.number(TAG_VOID, 0);
+}
+
+func isInternal(name: string): bool {
+    return name.startsWith("x-basic-") or name == "x-routing-key" or name == "x-exchange" or name == "x-death";
+}
+
+func partOf(items: list[Value10], key: string, kind: int): Value10? {
+    for ((i, k) in items.enumerate()) {
+        if (i % 2 == 0 and k.kind == V_SYMBOL and k.text == key) {
+            let v = items[i + 1];
+            if (v.kind == kind) { return Some(v); }
+            return None;
+        }
+    }
+    return None;
+}
+func partText(items: list[Value10], key: string, kind: int): string {
+    match partOf(items, key, kind) {
+        Some(v) => { return v.text; }
+        None => { return ""; }
+    }
+}
+func partNumber(items: list[Value10], key: string, kind: int): int {
+    match partOf(items, key, kind) {
+        Some(v) => { return v.num; }
+        None => { return -1; }
+    }
+}
+
+## The deaths that a message's `x-opt-deaths` annotation tells of, in their order.
+pub func deathsFrom(v: Value10): list[Death] {
+    var out: list[Death] = [];
+    if (v.kind != V_ARRAY or v.sub != V_MAP) { return out; }
+    for (d in v.items) {
+        let m = d.items;
+        match partOf(m, "routing-keys", V_ARRAY) {
+            Some(keys) => {
+                let reason = partText(m, "reason", V_SYMBOL);
+                let count = partNumber(m, "count", V_ULONG);
+                if (reason != "" and count >= 0) {
+                    var names: list[string] = [];
+                    for (k in keys.items) { if (k.kind == V_UTF8) { names.push(k.text); } }
+                    out.push(Death(partText(m, "queue", V_UTF8), reason, partText(m, "exchange", V_UTF8), names, count,
+                        partNumber(m, "first-time", V_TIMESTAMP), partNumber(m, "ttl", V_UINT)));
+                }
+            }
+            None => {}
+        }
+    }
+    return out;
+}
+
+## A death as the `x-death` header has it.
+pub func deathField(d: Death): FieldValue {
+    var keys: list[TableEntry] = [];
+    for (k in d.routingKeys) { keys.push(TableEntry("", FieldValue.longstr(k))); }
+    var fields: list[TableEntry] = [];
+    if (d.ttl >= 0) { fields.push(TableEntry("original-expiration", FieldValue.longstr(d.ttl.to_string()))); }
+    fields.push(TableEntry("count", FieldValue.number(TAG_LONG, d.count)));
+    fields.push(TableEntry("reason", FieldValue.longstr(d.reason)));
+    fields.push(TableEntry("queue", FieldValue.longstr(d.queue)));
+    fields.push(TableEntry("time", FieldValue.number(TAG_TIMESTAMP, d.firstTimeMs / 1000)));
+    fields.push(TableEntry("exchange", FieldValue.longstr(d.exchange)));
+    fields.push(TableEntry("routing-keys", FieldValue.array(keys)));
+    return FieldValue.table(fields);
+}
+
+# An unsigned number of 64 bits, of which a Loup int has all but the top one.
+func unsignedText(n: int): string {
+    if (n >= 0) { return n.to_string(); }
+    let half = ((n >> 1) & 9223372036854775807) / 5;
+    let last = (n & 1) + ((n >> 1) & 9223372036854775807) % 5 * 2;
+    return half.to_string() + last.to_string();
+}
+
+# A message or correlation id: its text, "" when it has to be a header, which then is in `headers`.
+func idText(v: Value10, header: string, edits headers: list[TableEntry]): string {
+    if (v.kind == V_UUID) { return uuidText(v.raw); }
+    if (v.kind == V_ULONG) { return unsignedText(v.num); }
+    if (v.kind == V_BINARY) {
+        let raw = longstrOf(v.raw);
+        let none: list[TableEntry] = [];
+        headers.push(TableEntry(header, FieldValue(TAG_BINARY, 0, 0, raw.text, raw.isRaw, raw.raw, none)));
+    }
+    if (v.kind == V_UTF8) {
+        if (isShort(v.text)) { return v.text; }
+        headers.push(TableEntry(header, FieldValue.longstr(v.text)));
+    }
+    return "";
+}
+
+# Whether an id goes into its property.
+func isId(v: Value10): bool {
+    return v.kind == V_UUID or v.kind == V_ULONG or (v.kind == V_UTF8 and isShort(v.text));
+}
+func isShortWord(v: Value10): bool { return v.isWord() and isShort(v.text); }
+
+## The message for clients of AMQP 0-9-1. `more` are headers that the broker adds; when there are any, all are in the
+## order of their names.
+pub safe func fromAmqp10(m: Message10, exchange: string, keys: list[string], more: list[TableEntry]): Message {
+    var headers: list[TableEntry] = [];
+    var deaths: list[Death] = [];
+    var type0 = "";
+    for ((i, k) in m.annotations.enumerate()) {
+        if (i % 2 == 0) {
+            let v = m.annotations[i + 1];
+            let name = k.text;
+            if (name == "x-basic-type") { if (isShortWord(v)) { type0 = v.text; } }
+            if (name == "x-cc" and not isUnconvertible(v)) {
+                headers.push(TableEntry("CC", to091(v)));
+            } else if (name == "x-opt-rabbitmq-received-time" and v.kind == V_TIMESTAMP) {
+                headers.push(TableEntry("timestamp_in_ms", FieldValue.number(TAG_LONG, v.num)));
+            } else if (name == "x-opt-deaths") {
+                deaths = deathsFrom(v);
+                if (v.kind == V_ARRAY and v.sub == V_MAP) {
+                    var infos: list[TableEntry] = [];
+                    for (d in deaths) { infos.push(TableEntry("", deathField(d))); }
+                    headers.push(TableEntry("x-death", FieldValue.array(infos)));
+                }
+            } else if (not isUnconvertible(v) and isShort(name) and not isInternal(name)) {
+                headers.push(TableEntry(name, to091(v)));
+            }
+        }
+    }
+    # The ids that do not fit their properties come before the application properties.
+    let messageId = m.property(P_MESSAGE_ID);
+    let correlationId = m.property(P_CORRELATION_ID);
+    let correlationText = idText(correlationId, "x-correlation-id", edits: headers);
+    let messageText = idText(messageId, "x-message-id", edits: headers);
+    for ((i, k) in m.applicationProperties.enumerate()) {
+        if (i % 2 == 0 and k.kind == V_UTF8 and isShort(k.text)) {
+            let v = m.applicationProperties[i + 1];
+            if (not isUnconvertible(v)) { headers.push(TableEntry(k.text, to091(v))); }
+        }
+    }
+    if (more.length() > 0) { headers = mergedHeaders(headers, more); }
+
+    var body = m.bare.slice(m.bodyAt, m.bare.length());
+    if (m.bodyCode == SECTION_DATA) { body = dataOf(m); } else { type0 = AMQP10_TYPE; }
+
+    var user = "";
+    let userId = m.property(P_USER_ID);
+    if (userId.kind == V_BINARY) {
+        let u = longstrOf(userId.raw);
+        if (not u.isRaw and isShort(u.text) and not u.text.contains("\0")) { user = u.text; }
+    }
+    var replyTo = "";
+    let reply = m.property(P_REPLY_TO);
+    if (isShortWord(reply)) {
+        replyTo = reply.text;
+        if (replyTo.startsWith("/queues/")) {
+            match percentDecoded(replyTo.substring(8, replyTo.length()), false) {
+                Some(q) => { replyTo = q; }
+                None => { replyTo = ""; }
+            }
+        }
+    }
+    let h = m.header;
+    # A message that does not say whether it is durable has no delivery mode.
+    let mode = h.durable + 1;
+    let contentType = m.property(P_CONTENT_TYPE);
+    let encoding = m.property(P_CONTENT_ENCODING);
+    let created = m.property(P_CREATION_TIME);
+    let app = m.property(P_GROUP_ID);
+
+    var flags = 0;
+    let w = WireWriter(512);
+    if (isShortWord(contentType)) {
+        flags = flags | (1 << (15 - PROP_CONTENT_TYPE));
+        w.shortstr(contentType.text);
+    }
+    if (isShortWord(encoding)) {
+        flags = flags | (1 << (15 - PROP_CONTENT_ENCODING));
+        w.shortstr(encoding.text);
+    }
+    if (headers.length() > 0) {
+        flags = flags | (1 << (15 - PROP_HEADERS));
+        w.table(headers);
+    }
+    if (mode > 0) {
+        flags = flags | (1 << (15 - PROP_DELIVERY_MODE));
+        w.u8(mode);
+    }
+    if (h.priority >= 0) {
+        flags = flags | (1 << (15 - PROP_PRIORITY));
+        w.u8(h.priority);
+    }
+    if (isId(correlationId)) {
+        flags = flags | (1 << (15 - PROP_CORRELATION_ID));
+        w.shortstr(correlationText);
+    }
+    if (replyTo != "") {
+        flags = flags | (1 << (15 - PROP_REPLY_TO));
+        w.shortstr(replyTo);
+    }
+    if (h.ttl >= 0) {
+        flags = flags | (1 << (15 - PROP_EXPIRATION));
+        w.shortstr(h.ttl.to_string());
+    }
+    if (isId(messageId)) {
+        flags = flags | (1 << (15 - PROP_MESSAGE_ID));
+        w.shortstr(messageText);
+    }
+    if (created.kind == V_TIMESTAMP) {
+        flags = flags | (1 << (15 - PROP_TIMESTAMP));
+        w.u64(created.num / 1000);
+    }
+    if (type0 != "") {
+        flags = flags | (1 << (15 - PROP_TYPE));
+        w.shortstr(type0);
+    }
+    if (user != "") {
+        flags = flags | (1 << (15 - PROP_USER_ID));
+        w.shortstr(user);
+    }
+    if (isShortWord(app)) {
+        flags = flags | (1 << (15 - PROP_APP_ID));
+        w.shortstr(app.text);
+    }
+    let props = WireWriter(w.length() + 2);
+    props.u16(flags);
+    props.bytesOf(w.view());
+    let none: list[string] = [];
+    let parsed = Properties(headers.length() > 0, headers, mode, h.priority, h.ttl, replyTo, user != "", user);
+    return Message(exchange, keys, none, props.view(), body, parsed, deaths);
+}
+
+# One of each name, those of `more` first, in the order of their names.
+func mergedHeaders(headers: list[TableEntry], more: list[TableEntry]): list[TableEntry] {
+    var all: list[TableEntry] = [];
+    for (e in more) { all.push(e); }
+    for (e in headers) {
+        match lookupField(all, e.key) {
+            Some(v) => {}
+            None => { all.push(e); }
+        }
+    }
+    return sortFields(all);
+}

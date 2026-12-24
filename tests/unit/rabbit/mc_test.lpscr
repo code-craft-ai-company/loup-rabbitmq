@@ -1,0 +1,217 @@
+@mode(host.scripted)
+# Messages of AMQP 0-9-1 as those of AMQP 1.0 and back; the cases follow upstream's mc_unit_SUITE.
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireError, WireReader, FieldValue, TableEntry, TAG_LONG, TAG_BOOL,
+    TAG_UNSIGNEDBYTE, TAG_UNSIGNEDSHORT, TAG_UNSIGNEDINT, TAG_SIGNEDINT, TAG_TIMESTAMP, TAG_DOUBLE, TAG_FLOAT, TAG_VOID,
+    TAG_BINARY, TAG_LONGSTR, TAG_TABLE, TAG_ARRAY, TAG_DECIMAL);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (lookupField);
+from amqp10_common.amqp10_binary_parser import (Value10, noValues, null10, bool10, number10, utf810, symbol10, bytes10, list10,
+    map10, array10, described10, V_BINARY, V_UTF8, V_SYMBOL, V_ULONG, V_UUID, V_CHAR, V_TIMESTAMP, V_MAP, V_UINT, V_LIST,
+    SECTION_MESSAGE_ANNOTATIONS, SECTION_PROPERTIES, SECTION_APPLICATION_PROPERTIES, SECTION_DATA);
+from amqp10_common.amqp10_binary_generator import (encodeValue10);
+from rabbit.mc import (Message, newMessage, decodeProperties, propertyList);
+from rabbit.mc_amqp import (Message10, Header10, readMessage10, writeHeader10, writeMapSection, writeListSection, annotation,
+    uuidOf, uuidText);
+from rabbit.mc_amqpl import (toAmqp10, fromAmqp10, Converted10);
+
+func view(all: list[int]): BufferView { return BufferView.of(bytesFromInts(all)); }
+func textView(s: string): BufferView {
+    let b = Buffer.allocate(s.byteLength() + 1);
+    b.appendText(s);
+    return b.filled();
+}
+func none(): list[TableEntry] {
+    let out: list[TableEntry] = [];
+    return out;
+}
+func num(key: string, tag: int, n: int): TableEntry { return TableEntry(key, FieldValue.number(tag, n)); }
+func str(key: string, s: string): TableEntry { return TableEntry(key, FieldValue.longstr(s)); }
+
+func shown(v: FieldValue): string {
+    let parts: list[string] = [v.tag.to_string() + ":" + v.num.to_string() + ":" + v.text];
+    for (e in v.items) { parts.push("{" + e.key + "=" + shown(e.value) + "}"); }
+    return parts.join("");
+}
+func header(all: list[TableEntry], key: string): string {
+    match lookupField(all, key) {
+        Some(v) => { return shown(v); }
+        None => { return "none"; }
+    }
+}
+func found(all: list[Value10], key: string): string {
+    match annotation(all, key) {
+        Some(v) => { return v.kind.to_string() + ":" + v.num.to_string() + ":" + v.text; }
+        None => { return "none"; }
+    }
+}
+
+# As a stream keeps it.
+safe func stored(c: Converted10): BufferView {
+    let w = WireWriter(256);
+    writeHeader10(edits: w, c.header, true, 0);
+    writeMapSection(edits: w, SECTION_MESSAGE_ANNOTATIONS, c.annotations);
+    w.bytesOf(c.bare);
+    return w.view();
+}
+
+safe func test_round_trip(): void {
+    let long = "x".repeat(5000);
+    let headers = [num("a-stream-offset", TAG_LONG, 99), str("a-string", "a string"), str("a-very-long-string", long),
+        num("a-bool", TAG_BOOL, 0), num("a-unsignedbyte", TAG_UNSIGNEDBYTE, 1), num("a-unsignedshort", TAG_UNSIGNEDSHORT, 1),
+        num("a-unsignedint", TAG_UNSIGNEDINT, 1), num("a-signedint", TAG_SIGNEDINT, 1), num("a-timestamp", TAG_TIMESTAMP, 1),
+        num("a-double", TAG_DOUBLE, 4607182418800017408), num("a-float", TAG_FLOAT, 1065353216), num("a-void", TAG_VOID, 0),
+        TableEntry("a-array", FieldValue.array([num("", TAG_LONG, 1), num("", TAG_LONG, 2)])),
+        num("a-decimal", TAG_DECIMAL, 1), str("x-stream-filter", "apple"),
+        TableEntry("CC", FieldValue.array([str("", "q1"), str("", "q2")]))];
+    let w = WireWriter(256);
+    # All but the cluster id.
+    w.u16(65528);
+    w.shortstr("text/plain");
+    w.shortstr("gzip");
+    w.table(headers);
+    w.u8(2);
+    w.u8(98);
+    w.shortstr("corr");
+    w.shortstr("reply/to");
+    w.shortstr("1");
+    w.shortstr("urn:uuid:58b867b0-8151-1f56-1bd4-73229807fd60");
+    w.u64(99);
+    w.shortstr("45");
+    w.shortstr("banana");
+    w.shortstr("rmq");
+    let props = w.view();
+    let m = newMessage("exch", "apple", props, textView("data"), decodeProperties(props));
+    let c = toAmqp10(m);
+    expectEq(c.header.priority, 98, "priority");
+    expectEq(c.header.ttl, 1, "ttl");
+    expectEq(found(c.annotations, "x-basic-type"), "16:0:45", "type");
+    expectEq(found(c.annotations, "x-stream-filter"), "16:0:apple", "a header with x-");
+
+    let back = readMessage10(stored(c), true);
+    expectEq(back.header.durable, 1, "durable");
+    let app = back.applicationProperties;
+    expectEq(found(app, "a-stream-offset"), "9:99:", "long");
+    expectEq(found(app, "a-very-long-string"), "15:0:", "a long text is not looked through");
+    expectEq(found(app, "a-timestamp"), "13:1000:", "timestamp");
+    expectEq(found(app, "a-void"), "0:0:", "void");
+    expectEq(found(app, "a-array"), "none", "arrays stay behind");
+    expectEq(found(app, "a-decimal"), "none", "decimals stay behind");
+    expectEq(found(app, "x-stream-filter"), "none", "x- headers are annotations");
+    expectEq(back.property(4).text, "/queues/reply%2Fto", "reply to");
+    expectEq(back.property(6).kind, V_SYMBOL, "content type");
+    expectEq(back.property(0).kind, V_UUID, "message id");
+    expectEq(back.property(9).num, 99000, "creation time");
+
+    let last = fromAmqp10(back, "exch", ["apple", "q1", "q2"], none());
+    let all = propertyList(last.props);
+    for (k in ["content_type", "content_encoding", "delivery_mode", "priority", "correlation_id", "reply_to", "expiration",
+            "message_id", "timestamp", "type", "user_id", "app_id"]) {
+        let was = propertyList(props);
+        expectEq(header(all, k), header(was, k), k);
+    }
+    let h = last.parsed.headers;
+    for (e in headers) {
+        if (e.key != "a-array" and e.key != "a-decimal") {
+            expectEq(header(h, e.key), shown(e.value), e.key);
+        }
+    }
+    expectEq(h.length(), headers.length() - 2, "no other headers");
+    expectEq(last.body.toText(), "data", "body");
+
+    let more = fromAmqp10(back, "", ["q"], [num("x-stream-offset", TAG_LONG, 5)]);
+    let named = more.parsed.headers;
+    expectEq(named[0].key, "CC", "in order of names");
+    expectEq(header(named, "x-stream-offset"), "108:5:", "offset");
+}
+
+safe func from10(annotations: list[Value10], properties: list[Value10], app: list[Value10], body: BufferView): Message {
+    let w = WireWriter(256);
+    writeMapSection(edits: w, SECTION_MESSAGE_ANNOTATIONS, annotations);
+    writeListSection(edits: w, SECTION_PROPERTIES, properties);
+    writeMapSection(edits: w, SECTION_APPLICATION_PROPERTIES, app);
+    w.bytesOf(body);
+    return fromAmqp10(readMessage10(w.view(), true), "exch", ["apple"], none());
+}
+func data(): BufferView { return view([0, 83, 117, 160, 4, 100, 97, 116, 97]); }
+safe func withApp(app: list[Value10]): list[TableEntry] {
+    let m = from10(noValues(), noValues(), app, data());
+    return m.parsed.headers;
+}
+
+safe func test_what_has_no_word_is_left_out(): void {
+    let long = "b".repeat(256);
+    let zero = bytes10(V_UUID, view([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    let mine = described10(symbol10("my-type"), utf810("v"));
+    let h = withApp([utf810("area"), utf810("East Sussex"), utf810(long), utf810("apple"), utf810("char"),
+        number10(V_CHAR, 65), utf810("uuid"), zero, utf810("I am a 🐰"), utf810("dog")]);
+    expectEq(shown(FieldValue.table(h)), "70:0:{area=83:0:East Sussex}{I am a 🐰=83:0:dog}", "at the top");
+    let nested = map10([utf810("short"), utf810("ok"), utf810(long), utf810("nope"), utf810("char"), number10(V_CHAR, 65),
+        utf810("uuid"), zero, utf810("described"), mine, bool10(true), utf810("v"), zero, utf810("v"),
+        bytes10(V_BINARY, view([1])), utf810("v")]);
+    let a = withApp([utf810("m"), nested, utf810("l"), list10([nested, zero, mine, number10(V_ULONG, 7)]),
+        utf810("aa"), list10([array10(V_UTF8, [utf810("x"), utf810("y")])])]);
+    expectEq(header(a, "m"), "70:0:{short=83:0:ok}", "in a map");
+    expectEq(header(a, "l"), "65:0:{=70:0:{short=83:0:ok}}{=108:7:}", "in a list");
+    expectEq(header(a, "aa"), "65:0:{=65:0:{=83:0:x}{=83:0:y}}", "an array in a list");
+}
+
+safe func withId(v: Value10): Message { return from10(noValues(), [v, null10(), null10(), null10(), null10(), v], noValues(), data()); }
+func prop(m: Message, name: string): string { return header(propertyList(m.props), name); }
+
+safe func test_ids(): void {
+    expectEq(prop(withId(number10(V_ULONG, 1234)), "message_id"), "83:0:1234", "a number");
+    expectEq(prop(withId(number10(V_ULONG, -1)), "correlation_id"), "83:0:18446744073709551615", "the largest number");
+    let large = withId(utf810("a".repeat(256)));
+    expectEq(prop(large, "message_id"), "none", "too long");
+    expectEq(header(large.parsed.headers, "x-message-id"), "83:0:" + "a".repeat(256), "so a header");
+    let raw = withId(bytes10(V_BINARY, view([65, 66])));
+    expectEq(header(raw.parsed.headers, "x-correlation-id"), "120:0:AB", "a binary is a header");
+    expectEq(prop(withId(symbol10("no")), "message_id"), "none", "not a type for ids");
+    let id = view([88, 184, 103, 176, 129, 81, 31, 86, 27, 212, 115, 34, 152, 7, 253, 96]);
+    expectEq(prop(withId(bytes10(V_UUID, id)), "message_id"), "83:0:urn:uuid:58b867b0-8151-1f56-1bd4-73229807fd60", "a uuid");
+    match uuidOf("urn:uuid:58B867B0-8151-1F56-1BD4-73229807FD60") {
+        Some(v) => { expectEq(uuidText(v), "urn:uuid:58b867b0-8151-1f56-1bd4-73229807fd60", "large letters"); }
+        None => { expect(false, "large letters are fine"); }
+    }
+    for (bad in ["urn:uuid:zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz", "urn:uuid:" + "a".repeat(36), "urn:uuid:" + "-".repeat(36),
+            "urn:uuid:aaaaaaaaaaaaaaaa----aaaaaaaaaaaaaaaa", ""]) {
+        expect(uuidOf(bad) == None, bad);
+    }
+}
+
+safe func test_bodies(): void {
+    let empty = noValues();
+    let two = from10(empty, empty, empty, view([0, 83, 117, 160, 2, 97, 98, 0, 83, 117, 160, 1, 99, 0, 83, 120, 193, 1, 0]));
+    expectEq(two.body.toText(), "abc", "two data sections and a footer");
+    expectEq(prop(two, "type"), "none", "plain data has no type");
+    expectEq(prop(two, "delivery_mode"), "none", "nothing was said of durable");
+    let value = view([0, 83, 119, 161, 2, 104, 105]);
+    let m = from10(empty, empty, empty, value);
+    expectEq(prop(m, "type"), "83:0:amqp-1.0", "a value keeps its form");
+    expectEq(m.body.length(), 7, "with its section around it");
+    let c = toAmqp10(m);
+    expectEq(c.bare.length(), 7, "and is itself again");
+    let broken = Message(m.exchange, m.routingKeys, m.bccKeys, m.props, textView("no sections"), m.parsed, m.deaths);
+    expectEq(toAmqp10(broken).bare.byteAt(2), SECTION_DATA, "what is no section is data");
+}
+
+safe func test_annotations(): void {
+    let death = map10([symbol10("ttl"), number10(V_UINT, 20), symbol10("queue"), utf810("q"), symbol10("reason"),
+        symbol10("expired"), symbol10("count"), number10(V_ULONG, 3), symbol10("first-time"), number10(V_TIMESTAMP, 5000),
+        symbol10("exchange"), utf810("e"), symbol10("routing-keys"), array10(V_UTF8, [utf810("k")])]);
+    let m = from10([symbol10("x-opt-deaths"), array10(V_MAP, [death]), symbol10("x-exchange"), utf810("no"),
+        symbol10("x-opt-rabbitmq-received-time"), number10(V_TIMESTAMP, 77), symbol10("x-mine"), utf810("yes")], noValues(), noValues(),
+        data());
+    expectEq(shown(FieldValue.table(m.parsed.headers)), "70:0:{x-death=65:0:{=70:0:{original-expiration=83:0:20}{count=108:3:}"
+        + "{reason=83:0:expired}{queue=83:0:q}{time=84:5:}{exchange=83:0:e}{routing-keys=65:0:{=83:0:k}}}}"
+        + "{timestamp_in_ms=108:77:}{x-mine=83:0:yes}", "headers");
+    expectEq(m.deaths[0].count, 3, "deaths");
+    var why = "";
+    try { let x = from10([symbol10("mine"), utf810("yes")], noValues(), noValues(), data()); } catch (WireError as e) { why = e.message; }
+    expectEq(why, "{reserved_annotation_key,mine}", "names without x- are kept for the protocol");
+    why = "";
+    try { let x = readMessage10(view([0, 83, 115, 69]), true); } catch (WireError as e) { why = e.message; }
+    expectEq(why, "missing_amqp_message_body", "no body");
+}

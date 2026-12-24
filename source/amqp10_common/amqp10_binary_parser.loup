@@ -1,0 +1,432 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/amqp10_common/src/amqp10_binary_parser.erl
+
+# Reading AMQP 1.0 values, and finding the sections of a message without reading its body.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireError, WireReader);
+
+# The kinds of a value.
+pub const V_NULL: int = 0;
+pub const V_BOOL: int = 1;
+pub const V_UBYTE: int = 2;
+pub const V_USHORT: int = 3;
+pub const V_UINT: int = 4;
+pub const V_ULONG: int = 5;
+pub const V_BYTE: int = 6;
+pub const V_SHORT: int = 7;
+pub const V_INT: int = 8;
+pub const V_LONG: int = 9;
+pub const V_FLOAT: int = 10;
+pub const V_DOUBLE: int = 11;
+pub const V_CHAR: int = 12;
+pub const V_TIMESTAMP: int = 13;
+pub const V_UUID: int = 14;
+pub const V_BINARY: int = 15;
+pub const V_UTF8: int = 16;
+pub const V_SYMBOL: int = 17;
+pub const V_LIST: int = 18;
+pub const V_MAP: int = 19;
+pub const V_ARRAY: int = 20;
+pub const V_DESCRIBED: int = 21;
+## A type that is only passed on: the decimals.
+pub const V_AS_IS: int = 22;
+
+## An AMQP 1.0 value. `num` holds numbers, a bool as 0 or 1, and the raw bits of a float; `text` a string or a symbol;
+## `raw` a binary, a uuid, and all of a value read that is written back as it was: an array and `V_AS_IS`. `items` are
+## the elements of a list or an array, a map's keys and values in turn, and a described value's descriptor and value.
+## `sub` is the kind of an array's elements.
+pub class Value10 {
+    pub let kind: int;
+    pub let num: int;
+    pub let text: string;
+    pub let raw: BufferView;
+    pub let sub: int;
+    pub let items: list[Value10];
+
+    pub func constructor(kind: int, num: int, text: string, raw: BufferView, sub: int, items: list[Value10]) {
+        self.kind = kind;
+        self.num = num;
+        self.text = text;
+        self.raw = raw;
+        self.sub = sub;
+        self.items = items;
+    }
+
+    pub func isNull(): bool { return self.kind == V_NULL; }
+    ## Whether this is a string or a symbol.
+    pub func isWord(): bool { return self.kind == V_UTF8 or self.kind == V_SYMBOL; }
+}
+
+let NOTHING: BufferView = BufferView.of(b"");
+
+pub func noValues(): list[Value10] {
+    let out: list[Value10] = [];
+    return out;
+}
+pub func null10(): Value10 { return Value10(V_NULL, 0, "", NOTHING, 0, noValues()); }
+pub func number10(kind: int, n: int): Value10 { return Value10(kind, n, "", NOTHING, 0, noValues()); }
+pub func bool10(on: bool): Value10 {
+    var n = 0;
+    if (on) { n = 1; }
+    return number10(V_BOOL, n);
+}
+pub func text10(kind: int, s: string): Value10 { return Value10(kind, 0, s, NOTHING, 0, noValues()); }
+pub func utf810(s: string): Value10 { return text10(V_UTF8, s); }
+pub func symbol10(s: string): Value10 { return text10(V_SYMBOL, s); }
+pub func bytes10(kind: int, v: BufferView): Value10 { return Value10(kind, 0, "", v, 0, noValues()); }
+pub func list10(items: list[Value10]): Value10 { return Value10(V_LIST, 0, "", NOTHING, 0, items); }
+pub func map10(items: list[Value10]): Value10 { return Value10(V_MAP, 0, "", NOTHING, 0, items); }
+pub func array10(sub: int, items: list[Value10]): Value10 { return Value10(V_ARRAY, 0, "", NOTHING, sub, items); }
+pub func described10(descriptor: Value10, value: Value10): Value10 {
+    return Value10(V_DESCRIBED, 0, "", NOTHING, 0, [descriptor, value]);
+}
+
+# How deep values may nest: a client's frame must not exhaust the stack.
+const MAX_NESTING: int = 128;
+
+# The codes of the message sections, which are the numbers of their descriptors.
+pub const SECTION_HEADER: int = 112;
+pub const SECTION_DELIVERY_ANNOTATIONS: int = 113;
+pub const SECTION_MESSAGE_ANNOTATIONS: int = 114;
+pub const SECTION_PROPERTIES: int = 115;
+pub const SECTION_APPLICATION_PROPERTIES: int = 116;
+pub const SECTION_DATA: int = 117;
+pub const SECTION_SEQUENCE: int = 118;
+pub const SECTION_VALUE: int = 119;
+pub const SECTION_FOOTER: int = 120;
+
+const MAX_SECTIONS: int = 10000;
+const MAX_ARRAY_DESCRIPTOR_SIZE: int = 64;
+const MAX_PARSED_SECTION_SIZE: int = 131072;
+
+func bad10(what: string, r: WireReader): WireError {
+    return WireError("{" + what + ",{position," + r.position().to_string() + "}}");
+}
+
+func signed10(n: int, bits: int): int {
+    if (n >= (1 << (bits - 1))) { return n - (1 << bits); }
+    return n;
+}
+
+# A string or a symbol; one that is not UTF-8 stays the bytes it is.
+func wordOf(kind: int, v: BufferView): Value10 {
+    try {
+        let s = v.toText();
+        return text10(kind, s);
+    } catch (ValueError as e) {
+        return bytes10(V_BINARY, v);
+    }
+}
+
+## The next value.
+pub func readValue10(r: WireReader): Value10 { return valueAt(r, 0); }
+
+func valueAt(r: WireReader, depth: int): Value10 {
+    if (depth > MAX_NESTING) { throw bad10("nested_too_deep", r); }
+    if (r.left() == 0) { throw bad10("insufficient_input", r); }
+    let code = r.u8();
+    if (code == 0) {
+        let d = valueAt(r, depth + 1);
+        let v = valueAt(r, depth + 1);
+        return described10(d, v);
+    }
+    return primitive(r, code, depth);
+}
+
+func primitive(r: WireReader, code: int, depth: int): Value10 {
+    if (code == 161) { return wordOf(V_UTF8, r.slice(r.u8())); }
+    if (code == 163) { return wordOf(V_SYMBOL, r.slice(r.u8())); }
+    if (code == 64) { return null10(); }
+    if (code == 65) { return bool10(true); }
+    if (code == 66) { return bool10(false); }
+    if (code == 67) { return number10(V_UINT, 0); }
+    if (code == 68) { return number10(V_ULONG, 0); }
+    if (code == 69) { return list10(noValues()); }
+    if (code == 80) { return number10(V_UBYTE, r.u8()); }
+    if (code == 81) { return number10(V_BYTE, signed10(r.u8(), 8)); }
+    if (code == 82) { return number10(V_UINT, r.u8()); }
+    if (code == 83) { return number10(V_ULONG, r.u8()); }
+    if (code == 84) { return number10(V_INT, signed10(r.u8(), 8)); }
+    if (code == 85) { return number10(V_LONG, signed10(r.u8(), 8)); }
+    if (code == 86) {
+        let n = r.u8();
+        if (n > 1) { throw bad10("primitive_type_unsupported,86", r); }
+        return bool10(n == 1);
+    }
+    if (code == 96) { return number10(V_USHORT, r.u16()); }
+    if (code == 97) { return number10(V_SHORT, signed10(r.u16(), 16)); }
+    if (code == 112) { return number10(V_UINT, r.u32()); }
+    if (code == 113) { return number10(V_INT, signed10(r.u32(), 32)); }
+    if (code == 114) { return number10(V_FLOAT, r.u32()); }
+    if (code == 115) { return number10(V_CHAR, r.u32()); }
+    if (code == 128) { return number10(V_ULONG, r.u64()); }
+    if (code == 129) { return number10(V_LONG, r.u64()); }
+    if (code == 130) { return number10(V_DOUBLE, r.u64()); }
+    if (code == 131) { return number10(V_TIMESTAMP, r.u64()); }
+    if (code == 152) { return bytes10(V_UUID, r.slice(16)); }
+    if (code == 160) { return bytes10(V_BINARY, r.slice(r.u8())); }
+    if (code == 176) { return bytes10(V_BINARY, r.slice(r.u32())); }
+    if (code == 177) { return wordOf(V_UTF8, r.slice(r.u32())); }
+    if (code == 179) { return wordOf(V_SYMBOL, r.slice(r.u32())); }
+    if (code == 192 or code == 193) { return compound(r, code == 193, r.u8(), 1, depth); }
+    if (code == 208 or code == 209) { return compound(r, code == 209, r.u32(), 4, depth); }
+    if (code == 224 or code == 240) {
+        let from0 = r.position() - 1;
+        var unit = 1;
+        if (code == 240) { unit = 4; }
+        var size = 0;
+        if (unit == 1) { size = r.u8(); } else { size = r.u32(); }
+        let body = r.slice(size);
+        let all = r.view.slice(from0, r.position());
+        return arrayOf(body, unit, all, depth + 1);
+    }
+    if (code == 116 or code == 132 or code == 148) {
+        let from0 = r.position() - 1;
+        var n = 4;
+        if (code == 132) { n = 8; }
+        if (code == 148) { n = 16; }
+        let at = r.skip(n);
+        return bytes10(V_AS_IS, r.view.slice(from0, r.position()));
+    }
+    throw bad10("primitive_type_unsupported," + code.to_string(), r);
+}
+
+func compound(r: WireReader, isMap: bool, size: int, unit: int, depth: int): Value10 {
+    if (size < unit) { throw bad10("invalid_compound_size", r); }
+    let v = r.slice(size);
+    # The count is of no use: the size says it all.
+    let inner = WireReader(v.slice(unit, size));
+    var items: list[Value10] = [];
+    while (inner.left() > 0) { items.push(valueAt(inner, depth + 1)); }
+    if (isMap) {
+        if (items.length() % 2 == 1) { throw WireError("map_with_odd_number_of_elements"); }
+        return map10(items);
+    }
+    return list10(items);
+}
+
+func arrayFailed(what: string): WireError { return WireError("{" + what + "}"); }
+
+# The kind of the elements that an array's constructor announces.
+func kindOfCode(code: int): int {
+    let codes = [64, 65, 66, 86, 80, 96, 112, 67, 128, 68, 81, 97, 113, 129, 114, 130, 115, 131, 152, 160, 176, 161, 177,
+        163, 179, 69, 208, 209, 240];
+    let kinds = [V_NULL, V_BOOL, V_BOOL, V_BOOL, V_UBYTE, V_USHORT, V_UINT, V_UINT, V_ULONG, V_ULONG, V_BYTE, V_SHORT, V_INT,
+        V_LONG, V_FLOAT, V_DOUBLE, V_CHAR, V_TIMESTAMP, V_UUID, V_BINARY, V_BINARY, V_UTF8, V_UTF8, V_SYMBOL, V_SYMBOL,
+        V_LIST, V_LIST, V_MAP, V_ARRAY];
+    for ((i, c) in codes.enumerate()) { if (c == code) { return kinds[i]; } }
+    throw arrayFailed("failed_to_parse_constructor," + code.to_string());
+}
+
+# An array: how many elements, their type once, then the elements without it. `all` is how it was written.
+func arrayOf(body: BufferView, unit: int, all: BufferView, depth: int): Value10 {
+    if (depth > MAX_NESTING) { throw arrayFailed("nested_too_deep"); }
+    let r = WireReader(body);
+    if (r.left() < unit) { throw arrayFailed("failed_to_parse_array_count,{size," + r.left().to_string() + "}"); }
+    var count = 0;
+    if (unit == 1) { count = r.u8(); } else { count = r.u32(); }
+    if (r.left() == 0) { throw arrayFailed("failed_to_parse_array_element_constructor," + count.to_string()); }
+    var code = r.u8();
+    let descriptors = noValues();
+    if (code == 0) {
+        if (r.left() == 0) { throw arrayFailed("failed_to_parse_array_element_constructor," + count.to_string()); }
+        let next = body.byteAt(r.position());
+        if (next == 0 or next >= 192) {
+            throw arrayFailed("array_descriptor_type_unsupported," + next.to_string() + "," + count.to_string());
+        }
+        let start = r.position();
+        descriptors.push(valueAt(r, depth + 1));
+        let size = r.position() - start;
+        if (size > MAX_ARRAY_DESCRIPTOR_SIZE) {
+            throw arrayFailed("array_descriptor_too_large," + size.to_string() + "," + count.to_string());
+        }
+        if (r.left() == 0) { throw arrayFailed("failed_to_parse_array_element_constructor," + count.to_string()); }
+        code = r.u8();
+        if (code == 0) {
+            throw arrayFailed("array_of_nested_described_elements_unsupported," + count.to_string());
+        }
+        if (code >= 64 and code <= 69) {
+            throw arrayFailed("array_of_described_zero_width_elements_unsupported," + count.to_string());
+        }
+    }
+    let items = noValues();
+    if (code >= 64 and code <= 69) {
+        # Elements without a byte of their own: a count may promise billions of them, so they are not made.
+        if (r.left() > 0) {
+            throw arrayFailed("failed_to_parse_array_extra_input_remaining," + code.to_string() + ","
+                + r.left().to_string());
+        }
+        return Value10(V_ARRAY, count, "", all, kindOfCode(code), items);
+    }
+    if (count > r.left()) {
+        throw arrayFailed("failed_to_parse_array_count_exceeds_input," + code.to_string() + "," + count.to_string() + ","
+            + r.left().to_string());
+    }
+    let sub = kindOfCode(code);
+    for (var i = 0; i < count; i = i + 1) {
+        let v = primitive(r, code, depth + 1);
+        if (descriptors.length() > 0) {
+            items.push(described10(descriptors[0], v));
+        } else {
+            items.push(v);
+        }
+    }
+    if (r.left() > 0) { throw arrayFailed("failed_to_parse_array_extra_input_remaining," + code.to_string()); }
+    if (descriptors.length() > 0) { return Value10(V_ARRAY, count, "", all, V_DESCRIBED, items); }
+    return Value10(V_ARRAY, count, "", all, sub, items);
+}
+
+## Steps over the next value and answers with how long it is, without reading what is in it.
+pub func skipValue10(r: WireReader): int {
+    let start = r.position();
+    if (r.left() == 0) { throw WireError("{insufficient_input,peek_value_size}"); }
+    let code = r.u8();
+    var n = 0;
+    if (code == 0) {
+        let d = skipValue10(r);
+        let v = skipValue10(r);
+        return r.position() - start;
+    }
+    let group = code >> 4;
+    if (group == 4) {
+        n = 0;
+    } else if (group == 5) {
+        n = 1;
+    } else if (group == 6) {
+        n = 2;
+    } else if (group == 7) {
+        n = 4;
+    } else if (group == 8) {
+        n = 8;
+    } else if (group == 9) {
+        n = 16;
+    } else if (group == 10 or group == 12 or group == 14) {
+        n = r.u8();
+    } else if (group == 11 or group == 13 or group == 15) {
+        n = r.u32();
+    } else {
+        throw WireError("{primitive_type_unsupported," + code.to_string() + ",peek_value_size}");
+    }
+    let at = r.skip(n);
+    return r.position() - start;
+}
+
+let SECTION_SYMBOLS: list[string] = ["amqp:header:list", "amqp:delivery-annotations:map", "amqp:message-annotations:map",
+    "amqp:properties:list", "amqp:application-properties:map", "amqp:data:binary", "amqp:amqp-sequence:list",
+    "amqp:amqp-value:*", "amqp:footer:map"];
+
+const SECTION_NAMES: list[string] = ["header", "delivery_annotations", "message_annotations", "properties",
+    "application_properties", "data", "amqp_sequence", "amqp_value", "footer"];
+
+func sectionName(code: int): string {
+    if (code >= SECTION_HEADER and code <= SECTION_FOOTER) { return SECTION_NAMES[code - SECTION_HEADER]; }
+    if (code == -1) { return "unknown_section_descriptor"; }
+    return code.to_string();
+}
+
+## Where one section of a message is: `start` at its descriptor, `value` at its value, `stop` after it.
+pub class Section10 {
+    pub let code: int;
+    pub let start: int;
+    pub let value: int;
+    pub let stop: int;
+    pub func constructor(code: int, start: int, value: int, stop: int) {
+        self.code = code;
+        self.start = start;
+        self.value = value;
+        self.stop = stop;
+    }
+}
+
+# The code a section's descriptor says; -1 for a symbol that is not known.
+func descriptorCode(r: WireReader, at: int): int {
+    if (r.left() >= 2 and r.u8() == 0) {
+        let c = r.u8();
+        if (c == 83 and r.left() >= 1) { return r.u8(); }
+        if (c == 128 and r.left() >= 8) { return r.u64(); }
+        if (c == 163 or c == 179) {
+            var n = 0;
+            if (c == 163 and r.left() >= 1) { n = r.u8(); }
+            if (c == 179 and r.left() >= 4) { n = r.u32(); }
+            if (r.left() >= n) {
+                let v = r.slice(n);
+                let word = wordOf(V_SYMBOL, v);
+                for ((i, s) in SECTION_SYMBOLS.enumerate()) {
+                    if (word.text == s) { return SECTION_HEADER + i; }
+                }
+                return -1;
+            }
+        }
+    }
+    throw WireError("{not_a_message_section,{position," + at.to_string() + "}}");
+}
+
+# What a section's value must be: a list, a map, a binary, or anything.
+func valueKind(code: int): string {
+    if (code == SECTION_HEADER or code == SECTION_PROPERTIES or code == SECTION_SEQUENCE) { return "list"; }
+    if (code == SECTION_DATA) { return "binary"; }
+    if (code == SECTION_VALUE) { return "any"; }
+    return "map";
+}
+
+func checkValue(view: BufferView, at: int, code: int): void {
+    let kind = valueKind(code);
+    if (at >= view.length()) {
+        throw WireError("{invalid_section_value," + kind + ",{position," + at.to_string() + "}}");
+    }
+    let c = view.byteAt(at);
+    if ((c == 208 or c == 209) and code < SECTION_DATA and at + 5 <= view.length()) {
+        let r = WireReader(view.slice(at + 1, at + 5));
+        if (r.u32() > MAX_PARSED_SECTION_SIZE) {
+            throw WireError("{message_section_too_large," + MAX_PARSED_SECTION_SIZE.to_string() + ",{position,"
+                + at.to_string() + "}}");
+        }
+    }
+    var ok = kind == "any";
+    if (kind == "list") { ok = c == 69 or c == 192 or c == 208; }
+    if (kind == "map") { ok = c == 193 or c == 209; }
+    if (kind == "binary") { ok = c == 160 or c == 176; }
+    if (not ok) { throw WireError("{invalid_section_value," + kind + ",{position," + at.to_string() + "}}"); }
+}
+
+## The sections of a message, which must be in the order the protocol gives them, with one kind of body (`strict`: a
+## client's message; one of our own need not be looked at twice).
+pub func sectionsOf(view: BufferView, strict: bool): list[Section10] {
+    var out: list[Section10] = [];
+    let r = WireReader(view);
+    # What was seen last: a code up to the application properties, then the code of the body, then the footer.
+    var last = 0;
+    while (r.left() > 0) {
+        let start = r.position();
+        if (out.length() == MAX_SECTIONS) {
+            throw WireError("{too_many_message_sections," + MAX_SECTIONS.to_string() + ",{position," + start.to_string()
+                + "}}");
+        }
+        let code = descriptorCode(r, start);
+        let value = r.position();
+        if (strict) {
+            var ok = code >= SECTION_HEADER and code <= SECTION_FOOTER and code > last;
+            if (code == last and (code == SECTION_DATA or code == SECTION_SEQUENCE)) { ok = true; }
+            if (code > SECTION_DATA and code < SECTION_FOOTER and last >= SECTION_DATA and code != last) { ok = false; }
+            if (code == SECTION_FOOTER and last < SECTION_DATA) { ok = false; }
+            if (not ok) {
+                throw WireError("{unexpected_message_section," + sectionName(code) + ",{position," + start.to_string()
+                    + "}}");
+            }
+            checkValue(view, value, code);
+        }
+        last = code;
+        var size = 0;
+        try {
+            size = skipValue10(r);
+        } catch (WireError as e) {
+            throw WireError("{invalid_section_value," + valueKind(code) + ",{position," + value.to_string() + "}}");
+        }
+        out.push(Section10(code, start, value, r.position()));
+    }
+    return out;
+}

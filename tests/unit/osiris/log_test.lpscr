@@ -1,0 +1,348 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from Osiris 1.14.1, Copyright (c) 2007-2025 Broadcom. All Rights Reserved.
+
+# The stream log on a disk made of memory: what it writes is what a start finds, whatever happens in between.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from osiris.osiris_bloom import (FilterMatcher);
+from osiris.osiris_log import (Chunk, EpochRange, FOUND_HEAD, LogLimits, LogStart, StreamLog, WORK_APPEND, WORK_CUT, crc32, indexName, segmentName);
+from osiris.osiris_tracking import (TRACK_OFFSET, TRACK_SEQUENCE);
+from osiris.osiris_reader import (FROM_FIRST, FROM_LAST, FROM_NEXT, FROM_OFFSET, FROM_TIMESTAMP, READ_CHUNK, READ_END, StreamReader);
+from osiris.osiris_writer import (StreamWriter);
+
+class Content {
+    pub var view: BufferView;
+    pub func constructor() { self.view = BufferView.of(b""); }
+    pub modifier func set(v: BufferView): void { self.view = v; }
+}
+
+class Disk {
+    pub let files: dict[string, Content];
+    pub func constructor() { self.files = {}; }
+    pub func named(name: string): Content {
+        match self.files.get(name) {
+            Some(c) => { return c; }
+            None => { return Content(); }
+        }
+    }
+    ## Does all the log wants.
+    pub safe modifier func sync(log: StreamLog): void {
+        let l = log;
+        while (l.hasWork()) {
+            let w = l.nextWork();
+            let c = self.named(w.name);
+            if (w.op == WORK_APPEND) {
+                let out = WireWriter(c.view.length() + w.data.length());
+                out.bytesOf(c.view);
+                out.bytesOf(w.data);
+                c.set(out.view());
+                self.files[w.name] = c;
+            } else if (w.op == WORK_CUT) {
+                c.set(c.view.slice(0, w.size));
+            } else {
+                let gone = self.files.remove(w.name);
+            }
+            let moved = l.didWork();
+        }
+        l.shorten();
+    }
+    func firsts(): list[int] {
+        var out: list[int] = [];
+        for (k in self.files.keys()) {
+            if (k.endsWith(".segment")) {
+                out.push(numberOf(k));
+            }
+        }
+        for (var i = 1; i < out.length(); i = i + 1) {
+            for (var j = i; j > 0 and out[j - 1] > out[j]; j = j - 1) {
+                let x = out[j];
+                out[j] = out[j - 1];
+                out[j - 1] = x;
+            }
+        }
+        return out;
+    }
+    pub safe func load(limits: LogLimits, limit: int): LogStart {
+        let s = LogStart(limits, limit);
+        for (n in self.firsts()) {
+            let v = self.named(segmentName(n)).view;
+            var h = v.length();
+            if (h > FOUND_HEAD) { h = FOUND_HEAD; }
+            s.found(n, v.length(), self.named(indexName(n)).view, v.slice(0, h));
+        }
+        s.begin();
+        while (s.wants()) {
+            let v = self.named(segmentName(s.segment())).view;
+            var to = s.at() + 300;
+            if (s.amount() < 1048577) {} else { to = s.at() + s.amount(); }
+            var isEnd = false;
+            if (to >= v.length()) {
+                to = v.length();
+                isEnd = true;
+            }
+            var from_ = s.at();
+            if (from_ > to) { from_ = to; }
+            # reads of 300 bytes unless more is needed: too short for some chunks
+            if (not isEnd and to - from_ == 300) { to = min(v.length(), from_ + 2000); }
+            isEnd = to == v.length();
+            s.scanned(v.slice(from_, to), isEnd);
+        }
+        return s;
+    }
+}
+func min(a: int, b: int): int {
+    if (a < b) { return a; }
+    return b;
+}
+func numberOf(name: string): int {
+    var n = 0;
+    for (var i = 0; i < 20; i = i + 1) { n = n * 10 + name.byteAt(i) - 48; }
+    return n;
+}
+func bytesOf(s: string): BufferView {
+    let b = Buffer.allocate(s.byteLength() + 1);
+    b.appendText(s);
+    return b.filled();
+}
+func limitsOf(size: int, bytes: int, age: int): LogLimits {
+    let l = LogLimits();
+    safe { l.set(size, bytes, age); }
+    return l;
+}
+func messagesOf(c: Chunk, from_: int): list[string] {
+    var out: list[string] = [];
+    let r = WireReader(c.data());
+    var at = c.id;
+    while (r.left() > 0) {
+        let text = r.slice(r.u32()).toText();
+        if (at >= from_) { out.push(at.to_string() + "=" + text); }
+        at = at + 1;
+    }
+    return out;
+}
+# All a reader gets, `offset=message` each.
+safe func readAll(disk: Disk, log: StreamLog, from_: int, value: int, matcher: FilterMatcher): string {
+    let r = StreamReader(matcher, false);
+    r.start(log, from_, value, log.next);
+    var out: list[string] = [];
+    var first = 0;
+    if (from_ == FROM_OFFSET) { first = value; }
+    while (true) {
+        let k = r.next(log, log.next);
+        if (k == READ_END) { return out.join(" "); }
+        if (k == READ_CHUNK) {
+            let c: Chunk = r.chunk!;
+            for (m in messagesOf(c, first)) { out.push(m); }
+        } else {
+            let v = disk.named(r.file()).view;
+            # as little as is asked for, and less than a chunk at first
+            expect(r.took(v.slice(r.position, min(v.length(), r.position + r.amount))), "the file has more");
+        }
+    }
+}
+let NO_FILTER: list[string] = [];
+func every(): FilterMatcher { return FilterMatcher(NO_FILTER, false); }
+
+safe func test_crc32(): void { expectEq(crc32(bytesOf("123456789")), 3421780262, "the check value of CRC-32"); }
+
+# Chunks of 1 to 3 messages, one each 10 ms.
+safe func fill(disk: Disk, w: StreamWriter, from_: int, chunks: int): void {
+    let d = disk;
+    let o = w;
+    for (var i = 0; i < chunks; i = i + 1) {
+        let now = (from_ + i) * 10;
+        for (var k = 0; k <= (from_ + i) % 3; k = k + 1) {
+            var value = "";
+            if ((from_ + i) % 4 == 1) { value = "v" + ((from_ + i) % 8).to_string(); }
+            let at = o.write(bytesOf("m" + (from_ + i).to_string() + "." + k.to_string()), value, "p", (from_ + i) * 10 + k, now);
+        }
+        o.flush(now);
+        if (i % 3 == 0) { d.sync(o.log); }
+    }
+    d.sync(o.log);
+}
+func sum(log: StreamLog): string {
+    var parts = [log.next.to_string(), log.lastChunk.to_string(), log.lastUser.to_string(), log.firstOffset().to_string(),
+        log.segments.length().to_string(), log.bytes().to_string(), log.tracking.value(TRACK_SEQUENCE, "p").to_string()];
+    for (e in log.epochs) { parts.push(e.epoch.to_string() + ":" + e.first.to_string() + "-" + e.last.to_string()); }
+    return parts.join(" ");
+}
+
+safe func test_restart_and_read(): void {
+    let disk = Disk();
+    var log = StreamLog(limitsOf(600, -1, -1), 0);
+    var want: list[string] = [];
+    for (var epoch = 1; epoch < 4; epoch = epoch + 1) {
+        let w = StreamWriter(log, epoch, NO_FILTER, 16);
+        fill(disk, w, epoch * 10, 10);
+        expect(w.commit(), "alone, all that is written is committed");
+        expectEq(w.committed, log.next, "all of it");
+        let before = sum(log);
+        let s = disk.load(limitsOf(600, -1, -1), -1);
+        expectEq(s.damage, "", "nothing is wrong");
+        expectEq(sum(s.result()), before, "the same after a start");
+        log = s.result();
+        expect(not log.hasWork(), "nothing to mend");
+    }
+    expect(log.segments.length() > 3, "many segments");
+    let all = readAll(disk, log, FROM_FIRST, 0, every()).split(" ");
+    var n = 0;
+    for (i in 10..40) { for (k in 0..(i % 3 + 1)) { expect(all[n].endsWith("=m" + i.to_string() + "." + k.to_string()), all[n]); n = n + 1; } }
+    expectEq(all.length(), n, "each once");
+    for ((i, m) in all.enumerate()) {
+        if (i % 23 == 0) {
+            let at = m.split("=")[0];
+            var o = 0;
+            for (var j = 0; j < at.length(); j = j + 1) { o = o * 10 + at.byteAt(j) - 48; }
+            let some = readAll(disk, log, FROM_OFFSET, o, every());
+            expect(some.startsWith(m), "from " + m + ", not " + some);
+            expect(some.endsWith(all[n - 1]), "to the end");
+        }
+    }
+    expectEq(readAll(disk, log, FROM_NEXT, 0, every()), "", "nothing is after the end");
+    expect(readAll(disk, log, FROM_LAST, 0, every()).endsWith("m39.0"), "the last chunk");
+    expectEq(readAll(disk, log, FROM_LAST, 0, every()).split(" ").length(), 1, "and only that");
+    expect(readAll(disk, log, FROM_TIMESTAMP, 235, every()).split(" ")[0].endsWith("=m24.0"), "the first that is not before");
+    expect(readAll(disk, log, FROM_TIMESTAMP, 240, every()).split(" ")[0].endsWith("=m24.0"), "or just then");
+    expect(readAll(disk, log, FROM_TIMESTAMP, 1, every()).split(" ")[0].endsWith("=m10.0"), "all is later");
+    expectEq(readAll(disk, log, FROM_TIMESTAMP, 9999, every()), "", "nothing is");
+    let some = readAll(disk, log, FROM_FIRST, 0, FilterMatcher(["v5"], false));
+    expect(some.contains("=m13.0") and some.contains("=m37.0"), "has what is asked for");
+    expect(not some.contains("=m12.0") and not some.contains("=m17.0"), "and leaves out the rest");
+    let others = readAll(disk, log, FROM_FIRST, 0, FilterMatcher(["v5"], true));
+    expect(others.contains("=m12.0") and not others.contains("=m17.0"), "with those that have none");
+}
+
+safe func test_damaged_ends(): void {
+    let disk = Disk();
+    let log = StreamLog(limitsOf(400, -1, -1), 0);
+    fill(disk, StreamWriter(log, 1, NO_FILTER, 16), 0, 9);
+    let whole = readAll(disk, log, FROM_FIRST, 0, every());
+    let name = segmentName(log.lastSegment().first);
+    let file = disk.named(name);
+    let good = file.view;
+    let index = disk.named(indexName(log.lastSegment().first)).view;
+    for (cut in 0..good.length()) {
+        if (cut % 97 != 0) { continue; }
+        file.set(good.slice(0, cut));
+        disk.files[name] = file;
+        let ix = Content();
+        ix.set(index);
+        disk.files[indexName(log.lastSegment().first)] = ix;
+        let s = disk.load(limitsOf(400, -1, -1), -1);
+        let l = s.result();
+        disk.sync(l);
+        let text = readAll(disk, l, FROM_FIRST, 0, every());
+        expect(whole.startsWith(text), "a part of it");
+        # goes on
+        let w = StreamWriter(l, 2, NO_FILTER, 16);
+        let at = w.write(bytesOf("more"), "", "", 0, 5000);
+        w.flush(5000);
+        disk.sync(l);
+        let t = disk.load(limitsOf(400, -1, -1), -1);
+        expectEq(t.damage, "", "nothing is wrong any more");
+        expectEq(sum(t.result()), sum(l), "the same after another start, cut at " + cut.to_string());
+        var must = "";
+        if (text != "") { must = text + " "; }
+        expectEq(readAll(disk, t.result(), FROM_FIRST, 0, every()), must + at.to_string() + "=more", "all there");
+        for (n in disk.firsts()) {
+            if (n > log.lastSegment().first) { let a = disk.files.remove(segmentName(n)); let b = disk.files.remove(indexName(n)); }
+        }
+    }
+}
+
+safe func test_lost_index(): void {
+    let disk = Disk();
+    let log = StreamLog(limitsOf(600, -1, -1), 0);
+    fill(disk, StreamWriter(log, 1, NO_FILTER, 16), 0, 20);
+    let whole = readAll(disk, log, FROM_FIRST, 0, every());
+    for (s in log.segments) { let gone = disk.files.remove(indexName(s.first)); }
+    let l = disk.load(limitsOf(600, -1, -1), -1).result();
+    expectEq(readAll(disk, l, FROM_FIRST, 0, every()), whole, "all is there");
+    expectEq(l.next, log.next, "to the end");
+}
+
+safe func test_truncation(): void {
+    let disk = Disk();
+    let log = StreamLog(limitsOf(600, -1, -1), 0);
+    fill(disk, StreamWriter(log, 1, NO_FILTER, 16), 0, 10);
+    let common = log.lastChunk;
+    let kept = readAll(disk, log, FROM_FIRST, 0, every());
+    fill(disk, StreamWriter(log, 2, NO_FILTER, 16), 10, 10);
+    expectEq(log.commonWith([EpochRange(1, 0, common), EpochRange(3, common + 1, common + 9)]), common, "epoch 1 is the same");
+    expectEq(log.commonWith([EpochRange(1, 0, 3)]), 3, "as far as theirs goes");
+    expectEq(log.commonWith([EpochRange(5, 0, 3)]), -1, "nothing");
+    let l = disk.load(limitsOf(600, -1, -1), common).result();
+    disk.sync(l);
+    expectEq(readAll(disk, l, FROM_FIRST, 0, every()), kept, "the common part");
+    expectEq(l.epochs.length(), 1, "of one epoch");
+    expectEq(sum(disk.load(limitsOf(600, -1, -1), -1).result()), sum(l), "and so on the disk");
+}
+
+safe func test_retention(): void {
+    let disk = Disk();
+    let limits = limitsOf(600, -1, -1);
+    let log = StreamLog(limits, 0);
+    fill(disk, StreamWriter(log, 1, NO_FILTER, 16), 0, 40);
+    let n = log.segments.length();
+    log.retain(400);
+    expectEq(log.segments.length(), n, "no limit");
+    limits.set(600, -1, 200);
+    log.retain(400);
+    expect(log.segments.length() < n and log.firstTimestamp() <= 200, "what is older is gone");
+    expect(log.segments[0].lastTimestamp >= 200, "but not what is not");
+    limits.set(600, 1300, -1);
+    log.retain(400);
+    expect(log.bytes() <= 1300 + 600, "about as large as it may be");
+    limits.set(600, 0, 0);
+    log.retain(400000);
+    expectEq(log.segments.length(), 1, "the last segment stays");
+    disk.sync(log);
+    expectEq(disk.files.length(), 2, "a segment and its index");
+    expectEq(log.epochs[0].first, log.firstOffset(), "the epoch starts later");
+    let text = readAll(disk, log, FROM_OFFSET, 0, every());
+    expectEq(text, readAll(disk, log, FROM_FIRST, 0, every()), "too early is the first");
+    let l = disk.load(limits, -1).result();
+    expectEq(sum(l), sum(log), "the same after a start");
+}
+
+safe func test_duplicates_and_commits(): void {
+    let disk = Disk();
+    let log = StreamLog(LogLimits(), 0);
+    let w = StreamWriter(log, 1, ["b", "c"], 16);
+    expectEq(w.duplicateOf("p", 1), -1, "new");
+    expectEq(w.write(bytesOf("one"), "", "p", 1, 1), 0, "its offset");
+    expectEq(w.duplicateOf("p", 1), 0, "in the chunk to come");
+    expectEq(w.write(bytesOf("two"), "", "p", 2, 1), 1, "the next");
+    expectEq(w.writeBatch(bytesOf("packed"), 2, 10, 100, "", 0, 1), 2, "ten at once");
+    expectEq(w.write(bytesOf("three"), "", "q", 0, 1), 12, "after them");
+    w.flush(1);
+    expectEq(log.next, 13, "all in one chunk");
+    expect(not w.commit(), "not written");
+    disk.sync(log);
+    expect(not w.commit(), "nobody else has it");
+    w.has("b", 13);
+    expect(w.commit(), "two of three");
+    expectEq(w.committed, 13, "all");
+    w.track(TRACK_OFFSET, "c", 5);
+    w.flush(2);
+    expectEq(log.next, 14, "a chunk of its own");
+    disk.sync(log);
+    let x = StreamWriter(log, 2, ["b", "c"], 16);
+    x.has("b", 13);
+    expect(not x.commit(), "a new leader waits until what it had is with a majority");
+    x.has("c", 14);
+    expect(x.commit(), "now it is");
+    expectEq(x.committed, 14, "all");
+    x.setOthers(["d"]);
+    expectEq(x.nextOf("d"), 0, "it has nothing yet");
+    let y = disk.load(LogLimits(), -1).result();
+    expectEq(y.tracking.value(TRACK_OFFSET, "c"), 5, "kept");
+    expectEq(y.tracking.value(TRACK_SEQUENCE, "p"), 2, "kept");
+    expectEq(y.tracking.value(TRACK_SEQUENCE, "q"), 0, "kept");
+}

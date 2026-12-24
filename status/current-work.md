@@ -134,6 +134,8 @@ Each of these leaks memory; the code works around them.
 - Two variables of one name in an async function, even in blocks that have nothing to do with each other.
 - A field of what a function returned (`for (e in c.info().items)`); bind the object first.
 - `env(name)` (about 130 bytes for a dozen names).
+- A list variable that takes another list's place in a loop (`all = next`): the old one stays with all its objects.
+- An object with a list in it, in an optional field, and a list field that is given another list.
 - Each receive from a `sync.channel` (about 40 bytes); `source/rabbit/signal.loup` uses a semaphore.
 - Not worked around: a `bytes` value that passes through two returns (about 170 bytes for each connection of a client, 330 for each run of a tool).
 

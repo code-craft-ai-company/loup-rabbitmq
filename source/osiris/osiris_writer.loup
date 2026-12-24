@@ -1,0 +1,192 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from Osiris 1.14.1, Copyright (c) 2007-2025 Broadcom. All Rights Reserved.
+
+# (osiris_writer.erl) The leader's side of a stream: it makes chunks of what is published, all that came in at once in
+# one chunk, and knows what is committed, which is what a majority of the members has.
+#
+# A leader does not commit anything before a majority has all that was in its log when it became the leader: only then
+# is that what a later leader will have, too. (Upstream commits at once; a chunk that an earlier leader failed to
+# replicate could then be committed and be lost all the same.)
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from osiris.osiris_bloom import (FilterSet);
+from osiris.osiris_tracking import (TRACK_SEQUENCE);
+from osiris.osiris_log import (CHUNK_SNAPSHOT, CHUNK_TRACKING, CHUNK_USER, StreamLog, chunkAt, chunkBytes);
+
+const MOST_ENTRIES: int = 65535;
+const MOST_DATA: int = 4194304;
+
+let NOTHING: BufferView = BufferView.of(b"");
+
+## Another member, and the end of the log it has.
+class Follower {
+    pub let node: string;
+    pub var next: int;
+    pub func constructor(node: string) {
+        self.node = node;
+        self.next = 0;
+    }
+    pub modifier func has(next: int): void { self.next = next; }
+}
+
+pub class StreamWriter {
+    pub let log: StreamLog;
+    pub let epoch: int;
+    let start: int;
+    var followers: list[Follower];
+    ## The end of what is committed.
+    pub var committed: int;
+    let filter: FilterSet;
+    # The chunk to come.
+    var data: WireWriter;
+    var entries: int;
+    var records: int;
+    pub func constructor(log: StreamLog, epoch: int, others: list[string], filterSize: int) {
+        self.log = log;
+        self.epoch = epoch;
+        self.start = log.next;
+        self.followers = [];
+        for (n in others) { self.followers.push(Follower(n)); }
+        self.committed = 0;
+        self.filter = FilterSet(filterSize);
+        self.data = WireWriter(256);
+        self.entries = 0;
+        self.records = 0;
+    }
+
+    safe modifier func _put(kind: int, entries: int, records: int, now: int, filter: list[int], data: BufferView,
+            trailer: BufferView): void {
+        let l = self.log;
+        let bytes = chunkBytes(kind, entries, records, now, self.epoch, l.next, filter, data, trailer);
+        l.append(chunkAt(bytes, 0, bytes.length()));
+    }
+    safe modifier func _record(kind: int, now: int, body: BufferView): void {
+        let none: list[int] = [];
+        let w = WireWriter(body.length() + 4);
+        w.u32(body.length());
+        w.bytesOf(body);
+        self._put(kind, 1, 1, now, none, w.view(), NOTHING);
+    }
+    # Before the first entry of a chunk, so that it has the offset it was told.
+    safe modifier func _open(now: int): void {
+        let l = self.log;
+        if (l.isSegmentFull() and not l.tracking.isEmpty()) {
+            let t = l.tracking;
+            self._record(CHUNK_SNAPSHOT, now, t.snapshot(l.firstOffset(), l.firstTimestamp()));
+        }
+    }
+    # The offset its first record will have.
+    safe modifier func _entry(size: int, records: int, now: int, value: string): int {
+        if (self.entries == MOST_ENTRIES or (self.entries > 0 and self.data.length() + size > MOST_DATA)) {
+            self.flush(now);
+        }
+        if (self.entries == 0) { self._open(now); }
+        let offset = self.log.next + self.records;
+        self.filter.insert(value);
+        self.entries = self.entries + 1;
+        self.records = self.records + records;
+        return offset;
+    }
+    ## The chunk that has what a publisher sends for the second time, -1 if it is new.
+    pub func duplicateOf(publisher: string, sequence: int): int {
+        if (publisher == "" or sequence > self.log.tracking.value(TRACK_SEQUENCE, publisher)) { return -1; }
+        return self.log.tracking.chunkOf(publisher);
+    }
+    safe modifier func _sequence(publisher: string, sequence: int): void {
+        if (publisher == "") { return; }
+        let t = self.log.tracking;
+        t.add(TRACK_SEQUENCE, publisher, sequence, self.log.next);
+    }
+
+    ## Takes a message. `value` is what readers filter by, "" for none; `publisher` "" if it has no name, or else its
+    ## `sequence` is new (`duplicateOf`). The message's offset; it is committed once `committed` is beyond that.
+    pub safe modifier func write(message: BufferView, value: string, publisher: string, sequence: int, now: int): int {
+        let offset = self._entry(message.length() + 4, 1, now, value);
+        self.data.u32(message.length());
+        self.data.bytesOf(message);
+        self._sequence(publisher, sequence);
+        return offset;
+    }
+    ## Takes a batch of messages, as a publisher packed them: `messages` is `size` bytes long when unpacked.
+    pub safe modifier func writeBatch(messages: BufferView, compression: int, records: int, size: int,
+            publisher: string, sequence: int, now: int): int {
+        let offset = self._entry(messages.length() + 11, records, now, "");
+        self.data.u8(128 | (compression << 4));
+        self.data.u16(records);
+        self.data.u32(size);
+        self.data.u32(messages.length());
+        self.data.bytesOf(messages);
+        self._sequence(publisher, sequence);
+        return offset;
+    }
+    ## Stores an offset or a time under a name.
+    pub safe modifier func track(kind: int, id: string, value: int): void {
+        let t = self.log.tracking;
+        t.add(kind, id, value, self.log.next);
+    }
+    pub func hasBatch(): bool { return self.entries > 0 or self.log.tracking.hasFresh(); }
+
+    ## Puts what came in into the log.
+    pub safe modifier func flush(now: int): void {
+        let t = self.log.tracking;
+        if (self.entries > 0) {
+            let trailer = t.flush();
+            self._put(CHUNK_USER, self.entries, self.records, now, self.filter.bytesFor(), self.data.view(), trailer);
+            self.filter.reset();
+            self.data = WireWriter(256);
+            self.entries = 0;
+            self.records = 0;
+        } else if (t.hasFresh()) {
+            self._open(now);
+            if (t.hasFresh()) { self._record(CHUNK_TRACKING, now, t.flush()); }
+        }
+    }
+
+    # ---- what is committed
+
+    ## The members are these and this one, from now on.
+    pub safe modifier func setOthers(nodes: list[string]): void {
+        var left: list[Follower] = [];
+        for (n in nodes) {
+            var f = Follower(n);
+            for (o in self.followers) { if (o.node == n) { f = o; } }
+            left.push(f);
+        }
+        self.followers = left;
+    }
+    pub func isFollowedBy(node: string): bool {
+        for (f in self.followers) { if (f.node == node) { return true; } }
+        return false;
+    }
+    ## The end of the log that a member has, as far as it is known.
+    pub func nextOf(node: string): int {
+        for (f in self.followers) { if (f.node == node) { return f.next; } }
+        return 0;
+    }
+    ## A member has this one's log up to there.
+    pub safe modifier func has(node: string, next: int): void {
+        for (f in self.followers) { if (f.node == node and next > f.next) { f.has(next); } }
+    }
+    ## Works out what is committed; whether that is more than it was.
+    pub modifier func commit(): bool {
+        let need = (self.followers.length() + 1) / 2;
+        var best = -1;
+        # the furthest end that more than half have
+        if (self._having(self.log.written) > need) { best = self.log.written; }
+        for (f in self.followers) {
+            if (f.next > best and f.next <= self.log.written and self._having(f.next) > need) { best = f.next; }
+        }
+        if (best <= self.committed or best < self.start) { return false; }
+        self.committed = best;
+        return true;
+    }
+    func _having(next: int): int {
+        var n = 0;
+        if (self.log.written >= next) { n = 1; }
+        for (f in self.followers) { if (f.next >= next) { n = n + 1; } }
+        return n;
+    }
+}

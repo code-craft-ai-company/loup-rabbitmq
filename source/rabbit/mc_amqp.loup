@@ -1,0 +1,242 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/mc_amqp.erl (partial)
+# Ports: deps/rabbit/src/mc_util.erl
+# Ports: deps/amqp10_common/src/amqp10_framing.erl (partial)
+
+# A message as AMQP 1.0 has it. What a client sent from its properties on (the bare message) stays the bytes it was;
+# the header and the annotations before that are read, and written anew for whoever gets the message.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireError, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from amqp10_common.amqp10_binary_parser import (Value10, Section10, readValue10, sectionsOf, noValues, number10, bool10,
+    null10, symbol10, V_NULL, V_BOOL, V_UBYTE, V_UINT, V_TIMESTAMP, V_BINARY, V_UTF8, V_SYMBOL, V_LIST, V_MAP,
+    SECTION_HEADER, SECTION_MESSAGE_ANNOTATIONS, SECTION_PROPERTIES, SECTION_APPLICATION_PROPERTIES, SECTION_DATA,
+    SECTION_SEQUENCE, SECTION_VALUE, SECTION_FOOTER);
+from amqp10_common.amqp10_binary_generator import (writeValue10, writeDescriptor10, writeCompound10);
+
+# The places of the fields in the properties section.
+pub const P_MESSAGE_ID: int = 0;
+pub const P_USER_ID: int = 1;
+pub const P_TO: int = 2;
+pub const P_SUBJECT: int = 3;
+pub const P_REPLY_TO: int = 4;
+pub const P_CORRELATION_ID: int = 5;
+pub const P_CONTENT_TYPE: int = 6;
+pub const P_CONTENT_ENCODING: int = 7;
+pub const P_ABSOLUTE_EXPIRY_TIME: int = 8;
+pub const P_CREATION_TIME: int = 9;
+pub const P_GROUP_ID: int = 10;
+pub const P_GROUP_SEQUENCE: int = 11;
+pub const P_REPLY_TO_GROUP_ID: int = 12;
+pub const P_COUNT: int = 13;
+
+## The header section; `priority` and `ttl` are -1 when it does not say, `durable` 1, 0 or -1.
+pub class Header10 {
+    pub let durable: int;
+    pub let priority: int;
+    pub let ttl: int;
+    pub func constructor(durable: int, priority: int, ttl: int) {
+        self.durable = durable;
+        self.priority = priority;
+        self.ttl = ttl;
+    }
+}
+
+pub class Message10 {
+    ## Whether the message has a header section.
+    pub let hasHeader: bool;
+    pub let header: Header10;
+    ## Keys and values in turn, as `applicationProperties`.
+    pub let annotations: list[Value10];
+    ## Empty, or as many as were given.
+    pub let properties: list[Value10];
+    pub let applicationProperties: list[Value10];
+    ## All from the properties on.
+    pub let bare: BufferView;
+    ## Where the body starts in `bare`, and what it is made of.
+    pub let bodyAt: int;
+    pub let bodyCode: int;
+    pub func constructor(hasHeader: bool, header: Header10, annotations: list[Value10], properties: list[Value10],
+            applicationProperties: list[Value10], bare: BufferView, bodyAt: int, bodyCode: int) {
+        self.hasHeader = hasHeader;
+        self.header = header;
+        self.annotations = annotations;
+        self.properties = properties;
+        self.applicationProperties = applicationProperties;
+        self.bare = bare;
+        self.bodyAt = bodyAt;
+        self.bodyCode = bodyCode;
+    }
+    ## The property at a place, null when there is none.
+    pub func property(at: int): Value10 {
+        if (at < self.properties.length()) { return self.properties[at]; }
+        return null10();
+    }
+}
+
+func fieldsOf(view: BufferView, s: Section10): list[Value10] {
+    let v = readValue10(WireReader(view.slice(s.value, s.stop)));
+    return v.items;
+}
+
+func numberOf(items: list[Value10], at: int, kind: int): int {
+    if (at < items.length() and items[at].kind == kind) { return items[at].num; }
+    return -1;
+}
+
+## A message's bytes taken apart (`strict`: as a client sent them, so all of its form is checked).
+pub func readMessage10(view: BufferView, strict: bool): Message10 {
+    var hasHeader = false;
+    var durable = -1;
+    var priority = -1;
+    var ttl = -1;
+    var annotations = noValues();
+    var properties = noValues();
+    var application = noValues();
+    var bareAt = -1;
+    var bodyAt = -1;
+    var code = 0;
+    for (s in sectionsOf(view, strict)) {
+        if (s.code == SECTION_HEADER) {
+            let fields = fieldsOf(view, s);
+            hasHeader = true;
+            durable = numberOf(fields, 0, V_BOOL);
+            priority = numberOf(fields, 1, V_UBYTE);
+            ttl = numberOf(fields, 2, V_UINT);
+        } else if (s.code == SECTION_MESSAGE_ANNOTATIONS) {
+            annotations = fieldsOf(view, s);
+            for ((i, k) in annotations.enumerate()) {
+                if (i % 2 == 0 and not (k.kind == V_SYMBOL and k.text.startsWith("x-"))) {
+                    throw WireError("{reserved_annotation_key," + k.text + "}");
+                }
+            }
+        } else if (s.code >= SECTION_PROPERTIES) {
+            if (bareAt < 0) { bareAt = s.start; }
+            if (s.code == SECTION_PROPERTIES) {
+                properties = fieldsOf(view, s);
+                if (properties.length() > P_COUNT) { throw WireError("too many properties"); }
+            } else if (s.code == SECTION_APPLICATION_PROPERTIES) {
+                application = fieldsOf(view, s);
+            } else if (bodyAt < 0) {
+                bodyAt = s.start - bareAt;
+                code = s.code;
+            }
+        }
+    }
+    if (bodyAt < 0) { throw WireError("missing_amqp_message_body"); }
+    return Message10(hasHeader, Header10(durable, priority, ttl), annotations, properties, application,
+        view.slice(bareAt, view.length()), bodyAt, code);
+}
+
+## The bytes in a message's data sections, one after the other.
+pub safe func dataOf(m: Message10): BufferView {
+    let view = m.bare.slice(m.bodyAt, m.bare.length());
+    let parts = sectionsOf(view, false);
+    if (parts.length() == 1 or (parts.length() == 2 and parts[1].code == SECTION_FOOTER)) {
+        let v = readValue10(WireReader(view.slice(parts[0].value, parts[0].stop)));
+        return v.raw;
+    }
+    let w = WireWriter(view.length() + 1);
+    for (s in parts) {
+        if (s.code == SECTION_DATA) {
+            let v = readValue10(WireReader(view.slice(s.value, s.stop)));
+            let raw = v.raw;
+            w.bytesOf(raw);
+        }
+    }
+    return w.view();
+}
+
+## The value of a key, whichever word it is.
+pub func annotation(items: list[Value10], key: string): Value10? {
+    for ((i, k) in items.enumerate()) {
+        if (i % 2 == 0 and k.isWord() and k.text == key) {
+            let v = items[i + 1];
+            return Some(v);
+        }
+    }
+    return None;
+}
+
+## A section that is a map.
+pub safe func writeMapSection(edits w: WireWriter, code: int, items: list[Value10]): void {
+    if (items.length() == 0) { return; }
+    writeDescriptor10(edits: w, code);
+    let inner = WireWriter(256);
+    for (v in items) { writeValue10(edits: inner, v); }
+    writeCompound10(edits: w, true, items.length(), inner.view());
+}
+
+## The fields of a section, without the nulls at the end; no section when nothing is left.
+pub safe func writeListSection(edits w: WireWriter, code: int, items: list[Value10]): void {
+    var n = items.length();
+    while (n > 0 and items[n - 1].isNull()) { n = n - 1; }
+    if (n == 0) { return; }
+    writeDescriptor10(edits: w, code);
+    let inner = WireWriter(256);
+    for ((i, v) in items.enumerate()) { if (i < n) { writeValue10(edits: inner, v); } }
+    writeCompound10(edits: w, false, n, inner.view());
+}
+
+## The header as whoever gets the message sees it.
+pub safe func writeHeader10(edits w: WireWriter, h: Header10, isFirst: bool, deliveryCount: int): void {
+    var priority = null10();
+    if (h.priority >= 0) { priority = number10(V_UBYTE, h.priority); }
+    var ttl = null10();
+    if (h.ttl >= 0) { ttl = number10(V_UINT, h.ttl); }
+    writeListSection(edits: w, SECTION_HEADER, [bool10(h.durable != 0), priority, ttl, bool10(isFirst),
+        number10(V_UINT, deliveryCount)]);
+}
+
+const UTF8_SCAN_LIMIT: int = 4096;
+
+## Whether `s` can be a text without a null byte, as far as anyone looks.
+pub func isPlainText(s: string): bool { return s.byteLength() <= UTF8_SCAN_LIMIT and not s.contains("\0"); }
+
+const HEX: string = "0123456789abcdef";
+
+## A uuid as `urn:uuid:...`.
+pub func uuidText(raw: BufferView): string {
+    let out: list[string] = ["urn:uuid:"];
+    for (var i = 0; i < 16; i = i + 1) {
+        if (i == 4 or i == 6 or i == 8 or i == 10) { out.push("-"); }
+        let b = raw.byteAt(i);
+        out.push(HEX.substring(b >> 4, (b >> 4) + 1));
+        out.push(HEX.substring(b & 15, (b & 15) + 1));
+    }
+    return out.join("");
+}
+
+func hexDigit(c: int): int {
+    if (c >= 48 and c <= 57) { return c - 48; }
+    if (c >= 97 and c <= 102) { return c - 87; }
+    if (c >= 65 and c <= 70) { return c - 55; }
+    return -1;
+}
+
+## The sixteen bytes of a text like that; none if it is something else.
+pub safe func uuidOf(s: string): BufferView? {
+    if (s.byteLength() != 45 or not s.startsWith("urn:uuid:")) { return None; }
+    let w = WireWriter(16);
+    var high = -1;
+    for (var i = 9; i < 45; i = i + 1) {
+        let c = s.byteAt(i);
+        if (i == 17 or i == 22 or i == 27 or i == 32) {
+            if (c != 45) { return None; }
+        } else {
+            let d = hexDigit(c);
+            if (d < 0) { return None; }
+            if (high < 0) {
+                high = d;
+            } else {
+                w.u8(high * 16 + d);
+                high = -1;
+            }
+        }
+    }
+    return Some(w.view());
+}

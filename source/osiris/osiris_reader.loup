@@ -1,0 +1,156 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from Osiris 1.14.1, Copyright (c) 2007-2025 Broadcom. All Rights Reserved.
+
+# (osiris_log.erl, its readers) Reads a stream chunk by chunk, from wherever it is asked to start. What is no longer in
+# memory comes from the files, and those the program around this reads: `next` says what to do.
+
+from io.buffer import (Buffer, BufferView);
+from osiris.osiris_bloom import (FilterMatcher);
+from osiris.osiris_log import (CHUNK_HEAD, CHUNK_USER, Chunk, LogSegment, StreamLog, chunkAt, chunkSizeAt, segmentName);
+
+pub const FROM_FIRST: int = 0;
+pub const FROM_LAST: int = 1;
+pub const FROM_NEXT: int = 2;
+pub const FROM_OFFSET: int = 3;
+pub const FROM_TIMESTAMP: int = 4;
+
+## There is nothing more until more is committed.
+pub const READ_END: int = 0;
+## `chunk` is next.
+pub const READ_CHUNK: int = 1;
+## `file`, from `position` on, `amount` bytes if it has as many, is to be read for `took`.
+pub const READ_FILE: int = 2;
+
+# A read from a file is at least so long.
+const AT_ONCE: int = 65536;
+
+pub class StreamReader {
+    let matcher: FilterMatcher;
+    # With this, chunks that have no messages come, too: another member wants all there is.
+    let all: bool;
+    ## The next chunk is the one that has this offset.
+    pub var offset: int;
+    # Not before the first chunk of this time, -1 when that is behind.
+    var time: int;
+    pub var chunk: Chunk?;
+    # The segment that is read from, -1 for none, and where in it.
+    var segment: int;
+    pub var position: int;
+    pub var amount: int;
+    # What was read and is not looked at yet.
+    var ahead: BufferView;
+    pub func constructor(matcher: FilterMatcher, all: bool) {
+        self.matcher = matcher;
+        self.all = all;
+        self.offset = 0;
+        self.time = -1;
+        self.chunk = None;
+        self.segment = -1;
+        self.position = 0;
+        self.amount = AT_ONCE;
+        self.ahead = BufferView.of(b"");
+    }
+    ## Where to start. `committed` is the end of what readers may see.
+    pub modifier func start(log: StreamLog, from_: int, value: int, committed: int): void {
+        self.segment = -1;
+        self.time = -1;
+        self.offset = committed;
+        if (from_ == FROM_FIRST) { self.offset = log.firstOffset(); }
+        if (from_ == FROM_LAST and log.lastUser >= 0 and log.lastUser < committed) { self.offset = log.lastUser; }
+        if (from_ == FROM_OFFSET and value < committed) { self.offset = value; }
+        if (from_ == FROM_TIMESTAMP) {
+            match log.segmentOfTime(value) {
+                Some(s) => {
+                    self.offset = s.floorOfTime(value).id;
+                    self.time = value;
+                }
+                None => {}
+            }
+        }
+        if (self.offset < log.firstOffset()) { self.offset = log.firstOffset(); }
+    }
+    ## The files are not as they were: looks for its place anew.
+    pub modifier func reset(): void { self.segment = -1; }
+    pub func file(): string { return segmentName(self.segment); }
+
+    func _wants(c: Chunk): bool {
+        if (self.all) { return true; }
+        if (c.timestamp < self.time or c.kind != CHUNK_USER) { return false; }
+        return self.matcher.isEmpty() or self.matcher.matches(c.filter());
+    }
+    modifier func _passed(c: Chunk): void {
+        self.offset = c.after();
+        if (c.timestamp >= self.time) { self.time = -1; }
+    }
+
+    ## What is next (`READ_*`), looking at no more than `most` chunks.
+    pub modifier func next(log: StreamLog, committed: int): int {
+        self.chunk = None;
+        while (true) {
+            if (self.offset >= committed) { return READ_END; }
+            if (self.offset < log.firstOffset()) {
+                # what was next is gone
+                self.offset = log.firstOffset();
+                self.segment = -1;
+            }
+            let near = log.inMemory(self.offset);
+            if (near != None) {
+                let c: Chunk = near!;
+                self.segment = -1;
+                let wanted = self._wants(c);
+                self._passed(c);
+                if (wanted) {
+                    self.chunk = Some(c);
+                    return READ_CHUNK;
+                }
+            } else {
+                let s = log.segmentOf(self.offset);
+                if (self.segment != s.first) {
+                    self.segment = s.first;
+                    self.position = s.floorOf(self.offset).position;
+                    self.ahead = BufferView.of(b"");
+                            }
+                let r = self._look(s);
+                if (r != READ_END) { return r; }
+            }
+        }
+    }
+    # The next chunk of what was read, or READ_FILE; READ_END if it was not one that is wanted.
+    modifier func _look(s: LogSegment): int {
+        let n = self.ahead.length();
+        let size = chunkSizeAt(self.ahead, 0);
+        if (size < 0) {
+            self.amount = AT_ONCE;
+            return READ_FILE;
+        }
+        # its head and its filter are enough to tell
+        var have = size;
+        if (n < size) { have = n; }
+        let filterSize = self.ahead.byteAt(CHUNK_HEAD - 4);
+        if (have < CHUNK_HEAD + filterSize) {
+            self.amount = AT_ONCE;
+            return READ_FILE;
+        }
+        let c = chunkAt(self.ahead, 0, have);
+        let wanted = c.after() > self.offset and self._wants(c);
+        if (wanted and n < size) {
+            self.amount = size;
+            if (size < AT_ONCE) { self.amount = AT_ONCE; }
+            return READ_FILE;
+        }
+        if (c.after() > self.offset) { self._passed(c); }
+        self.position = self.position + size;
+        self.ahead = self.ahead.slice(have, n);
+        if (not wanted) { return READ_END; }
+        self.chunk = Some(c);
+        return READ_CHUNK;
+    }
+    ## What the file has there; false if that is too little to go on with.
+    pub modifier func took(v: BufferView): bool {
+        let more = v.length() > self.ahead.length();
+        self.ahead = v;
+        return more;
+    }
+}

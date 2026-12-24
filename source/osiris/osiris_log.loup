@@ -1,0 +1,767 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from Osiris 1.14.1, Copyright (c) 2007-2025 Broadcom. All Rights Reserved.
+
+# (osiris_log.erl) A stream's log. Entries come in chunks, which stay as they are for good: on the disk, between nodes, and
+# to clients of the stream protocol, who know this form:
+#
+#     magic 5 and version 0 (a byte) | kind (1) | entries (2) | records (4) | timestamp (8) | epoch (8) | id (8)
+#     | CRC-32 of the data (4) | size of the data (4) | of the trailer (4) | of the filter (1) | nothing (3)
+#     | filter | data | trailer
+#
+# A chunk's id is the offset of its first record. An entry of the data is one record, `0 and its size (4) | record`, or a
+# batch, `1, compression (3 bits), nothing (4 bits) | records (2) | size unpacked (4) | size (4) | the records`.
+#
+# The log is a row of segments, each named by its first offset: `<offset>.segment`, chunks one after the other behind a
+# head of eight bytes, and `<offset>.index`, which is our own: every so often the place of a chunk and all that is tracked
+# up to it, so that a start or a look-up reads a little of the segment and not all of it.
+#
+# This does no I/O itself. The program around it carries out what `nextWork` returns, in that order, and calls `didWork`;
+# and it reads what `LogStart` and readers ask for.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader, WireError);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from osiris.osiris_tracking import (Tracking);
+
+pub const CHUNK_USER: int = 0;
+pub const CHUNK_TRACKING: int = 1;
+pub const CHUNK_SNAPSHOT: int = 2;
+
+pub const CHUNK_HEAD: int = 48;
+pub const SEGMENT_HEAD: int = 8;
+
+const DEFAULT_SEGMENT_SIZE: int = 500000000;
+const MOST_CHUNKS: int = 256000;
+# So much of a segment lies between two entries of its index.
+const INDEX_STEP: int = 1048576;
+# So much of the end of the log stays in memory.
+const TAIL_KEPT: int = 1048576;
+
+func crc32Table(): list[int] {
+    var t: list[int] = [];
+    for (var i = 0; i < 256; i = i + 1) {
+        var c = i;
+        for (var k = 0; k < 8; k = k + 1) { if ((c & 1) == 1) { c = (c >> 1) ^ 0xEDB88320; } else { c = c >> 1; } }
+        t.push(c);
+    }
+    return t;
+}
+let CRC32_TABLE: list[int] = crc32Table();
+
+pub func crc32(v: BufferView): int {
+    var c = 0xFFFFFFFF;
+    let n = v.length();
+    for (var i = 0; i < n; i = i + 1) { c = CRC32_TABLE[(c ^ v.byteAt(i)) & 255] ^ (c >> 8); }
+    return c ^ 0xFFFFFFFF;
+}
+
+pub class Chunk {
+    pub let kind: int;
+    pub let entries: int;
+    pub let records: int;
+    pub let timestamp: int;
+    pub let epoch: int;
+    pub let id: int;
+    pub let crc: int;
+    pub let dataSize: int;
+    pub let trailerSize: int;
+    pub let filterSize: int;
+    ## All of it, from its head on.
+    pub let view: BufferView;
+    pub func constructor(r: WireReader, view: BufferView) {
+        self.kind = r.u8();
+        self.entries = r.u16();
+        self.records = r.u32();
+        self.timestamp = r.u64();
+        self.epoch = r.u64();
+        self.id = r.u64();
+        self.crc = r.u32();
+        self.dataSize = r.u32();
+        self.trailerSize = r.u32();
+        self.filterSize = r.u8();
+        self.view = view;
+    }
+    pub func size(): int { return CHUNK_HEAD + self.filterSize + self.dataSize + self.trailerSize; }
+    ## The offset after its last record.
+    pub func after(): int { return self.id + self.records; }
+    pub func head(): BufferView { return self.view.slice(0, CHUNK_HEAD); }
+    pub func filter(): BufferView { return self.view.slice(CHUNK_HEAD, CHUNK_HEAD + self.filterSize); }
+    pub func data(): BufferView {
+        let at = CHUNK_HEAD + self.filterSize;
+        return self.view.slice(at, at + self.dataSize);
+    }
+    pub func trailer(): BufferView {
+        let at = CHUNK_HEAD + self.filterSize + self.dataSize;
+        return self.view.slice(at, at + self.trailerSize);
+    }
+    pub func isWhole(): bool { return crc32(self.data()) == self.crc; }
+}
+
+## How long the chunk at `at` is; -1 when its head is not all there.
+pub func chunkSizeAt(view: BufferView, at: int): int {
+    if (at + CHUNK_HEAD > view.length()) { return -1; }
+    if (view.byteAt(at) != 80) { throw WireError("no chunk starts here"); }
+    let r = WireReader(view.slice(at + 36, at + CHUNK_HEAD));
+    let data = r.u32();
+    let trailer = r.u32();
+    return CHUNK_HEAD + data + trailer + r.u8();
+}
+
+## The chunk at `at`, whose size is known to be there.
+pub func chunkAt(view: BufferView, at: int, size: int): Chunk {
+    let v = view.slice(at, at + size);
+    let r = WireReader(v);
+    let magic = r.u8();
+    return Chunk(r, v);
+}
+
+## A chunk's bytes from its parts.
+pub safe func chunkBytes(kind: int, entries: int, records: int, timestamp: int, epoch: int, id: int, filter: list[int],
+        data: BufferView, trailer: BufferView): BufferView {
+    let w = WireWriter(CHUNK_HEAD + filter.length() + data.length() + trailer.length());
+    w.u8(80);
+    w.u8(kind);
+    w.u16(entries);
+    w.u32(records);
+    w.u64(timestamp);
+    w.u64(epoch);
+    w.u64(id);
+    w.u32(crc32(data));
+    w.u32(data.length());
+    w.u32(trailer.length());
+    w.u8(filter.length());
+    w.u8(0);
+    w.u16(0);
+    for (b in filter) { w.u8(b); }
+    w.bytesOf(data);
+    w.bytesOf(trailer);
+    return w.view();
+}
+
+## A place in a segment where a chunk starts.
+pub class IndexEntry {
+    pub let id: int;
+    pub let timestamp: int;
+    pub let epoch: int;
+    pub let position: int;
+    ## The chunk before it, -1 for none, and the last one with messages before it.
+    pub let previous: int;
+    pub let lastUser: int;
+    ## How many chunks of the segment come before it.
+    pub let chunks: int;
+    pub func constructor(id: int, timestamp: int, epoch: int, position: int, previous: int, lastUser: int, chunks: int) {
+        self.id = id;
+        self.timestamp = timestamp;
+        self.epoch = epoch;
+        self.position = position;
+        self.previous = previous;
+        self.lastUser = lastUser;
+        self.chunks = chunks;
+    }
+}
+
+const INDEX_FIELDS: int = 56;
+
+# size (4) | CRC-32 (4) | the fields | what is tracked
+safe func indexRecord(e: IndexEntry, tracked: BufferView): BufferView {
+    let body = WireWriter(INDEX_FIELDS + tracked.length());
+    for (n in [e.id, e.timestamp, e.epoch, e.position, e.previous, e.lastUser, e.chunks]) { body.u64(n); }
+    body.bytesOf(tracked);
+    let v = body.view();
+    let w = WireWriter(v.length() + 8);
+    w.u32(v.length());
+    w.u32(crc32(v));
+    w.bytesOf(v);
+    return w.view();
+}
+
+pub class LogSegment {
+    ## Its first offset, which is its name.
+    pub let first: int;
+    pub var size: int;
+    pub var chunks: int;
+    pub var lastTimestamp: int;
+    pub let index: list[IndexEntry];
+    pub var indexSize: int;
+    pub func constructor(first: int) {
+        self.first = first;
+        self.size = SEGMENT_HEAD;
+        self.chunks = 0;
+        self.lastTimestamp = 0;
+        self.index = [];
+        self.indexSize = 0;
+    }
+    pub modifier func indexed(e: IndexEntry, size: int): void {
+        self.index.push(e);
+        self.indexSize = self.indexSize + size;
+    }
+    pub modifier func sized(n: int): void { self.size = n; }
+    pub modifier func counted(chunks: int, timestamp: int): void {
+        self.chunks = chunks;
+        self.lastTimestamp = timestamp;
+    }
+    pub modifier func took(c: Chunk): void {
+        self.size = self.size + c.size();
+        self.chunks = self.chunks + 1;
+        self.lastTimestamp = c.timestamp;
+    }
+    pub func firstTimestamp(): int {
+        if (self.index.length() == 0) { return 0; }
+        return self.index[0].timestamp;
+    }
+    ## The last place in the index at or before the offset; the segment has one.
+    pub func floorOf(offset: int): IndexEntry {
+        var low = 0;
+        var high = self.index.length();
+        while (high - low > 1) {
+            let middle = (low + high) / 2;
+            if (self.index[middle].id <= offset) { low = middle; } else { high = middle; }
+        }
+        return self.index[low];
+    }
+    ## The same for a time: chunks from there on may be the first that is not before it.
+    pub func floorOfTime(timestamp: int): IndexEntry {
+        var low = 0;
+        var high = self.index.length();
+        while (high - low > 1) {
+            let middle = (low + high) / 2;
+            if (self.index[middle].timestamp < timestamp) { low = middle; } else { high = middle; }
+        }
+        return self.index[low];
+    }
+}
+
+func offsetName(offset: int): string {
+    let s = offset.to_string();
+    return "0".repeat(20 - s.length()) + s;
+}
+pub func segmentName(first: int): string { return offsetName(first) + ".segment"; }
+pub func indexName(first: int): string { return offsetName(first) + ".index"; }
+
+pub const WORK_APPEND: int = 1;
+## The file is to end at `size`.
+pub const WORK_CUT: int = 2;
+pub const WORK_REMOVE: int = 3;
+
+## Something to do to a file.
+pub class FileWork {
+    pub let op: int;
+    pub let name: string;
+    pub let data: BufferView;
+    pub let size: int;
+    ## The end of the log once this is done, -1 if that is as it was.
+    pub let after: int;
+    pub func constructor(op: int, name: string, data: BufferView, size: int, after: int) {
+        self.op = op;
+        self.name = name;
+        self.data = data;
+        self.size = size;
+        self.after = after;
+    }
+}
+
+let NO_BYTES: BufferView = BufferView.of(b"");
+
+## The chunks an epoch has.
+pub class EpochRange {
+    pub let epoch: int;
+    pub let first: int;
+    pub var last: int;
+    pub func constructor(epoch: int, first: int, last: int) {
+        self.epoch = epoch;
+        self.first = first;
+        self.last = last;
+    }
+    pub modifier func reaches(id: int): void { self.last = id; }
+}
+
+pub class LogLimits {
+    pub var segmentSize: int;
+    pub var segmentChunks: int;
+    ## -1 for none, as `maxAge`, in milliseconds.
+    pub var maxBytes: int;
+    pub var maxAge: int;
+    pub func constructor() {
+        self.segmentSize = DEFAULT_SEGMENT_SIZE;
+        self.segmentChunks = MOST_CHUNKS;
+        self.maxBytes = -1;
+        self.maxAge = -1;
+    }
+    pub modifier func set(segmentSize: int, maxBytes: int, maxAge: int): void {
+        self.segmentSize = segmentSize;
+        if (segmentSize <= 0) { self.segmentSize = DEFAULT_SEGMENT_SIZE; }
+        self.maxBytes = maxBytes;
+        self.maxAge = maxAge;
+    }
+    pub modifier func setChunks(n: int): void { self.segmentChunks = n; }
+}
+
+pub class StreamLog {
+    pub let limits: LogLimits;
+    ## Never empty: a log without chunks has one segment without any.
+    pub var segments: list[LogSegment];
+    ## Ascending.
+    pub var epochs: list[EpochRange];
+    pub let tracking: Tracking;
+    ## The offset the next chunk gets.
+    pub var next: int;
+    ## The last chunk and the last with messages, -1 for none.
+    pub var lastChunk: int;
+    pub var lastUser: int;
+    ## The end of what the files have.
+    pub var written: int;
+    ## The end of the log, as far as it is in memory; from `_head` on.
+    var _tail: list[Chunk];
+    var _head: int;
+    var _tailBytes: int;
+    var _work: list[FileWork];
+    var _workHead: int;
+    pub func constructor(limits: LogLimits, first: int) {
+        self.limits = limits;
+        self.segments = [LogSegment(first)];
+        self.epochs = [];
+        self.tracking = Tracking();
+        self.next = first;
+        self.lastChunk = -1;
+        self.lastUser = -1;
+        self.written = first;
+        self._tail = [];
+        self._head = 0;
+        self._tailBytes = 0;
+        self._work = [];
+        self._workHead = 0;
+    }
+
+    pub func isEmpty(): bool { return self.lastChunk < 0; }
+    pub func firstOffset(): int { return self.segments[0].first; }
+    pub func firstTimestamp(): int { return self.segments[0].firstTimestamp(); }
+    pub func lastSegment(): LogSegment { return self.segments[self.segments.length() - 1]; }
+    pub func bytes(): int {
+        var n = 0;
+        for (s in self.segments) { n = n + s.size; }
+        return n;
+    }
+    pub func lastEpoch(): int {
+        if (self.epochs.length() == 0) { return 0; }
+        return self.epochs[self.epochs.length() - 1].epoch;
+    }
+
+    # ---- what the files are to be told
+
+    modifier func _do(op: int, name: string, data: BufferView, size: int, after: int): void {
+        self._work.push(FileWork(op, name, data, size, after));
+    }
+    pub func hasWork(): bool { return self._workHead < self._work.length(); }
+    ## What to do next; the same again until `didWork`.
+    pub func nextWork(): FileWork { return self._work[self._workHead]; }
+    ## Whether that moved the end of what the files have.
+    pub modifier func didWork(): bool {
+        let after = self._work[self._workHead].after;
+        self._workHead = self._workHead + 1;
+        if (self._workHead == self._work.length()) {
+            self._work = [];
+            self._workHead = 0;
+        }
+        if (after >= 0 and after != self.written) {
+            self.written = after;
+            return true;
+        }
+        return false;
+    }
+
+    # ---- the end of the log
+
+    ## Whether the next chunk opens a segment.
+    pub func isSegmentFull(): bool {
+        let s = self.lastSegment();
+        return s.chunks > 0 and (s.size >= self.limits.segmentSize or s.chunks >= self.limits.segmentChunks);
+    }
+
+    safe modifier func _known(c: Chunk): void {
+        let n = self.epochs.length();
+        if (n == 0 or self.epochs[n - 1].epoch != c.epoch) {
+            self.epochs.push(EpochRange(c.epoch, c.id, c.id));
+        } else {
+            self._lastEpochReaches(c.id);
+        }
+        self.lastChunk = c.id;
+        if (c.kind == CHUNK_USER) { self.lastUser = c.id; }
+        self.next = c.after();
+    }
+    safe modifier func _lastEpochReaches(id: int): void {
+        let e = self.epochs[self.epochs.length() - 1];
+        e.reaches(id);
+    }
+
+    ## Puts a chunk at the end; its id must be `next`.
+    pub safe modifier func append(c: Chunk): void {
+        if (c.id != self.next) {
+            throw ValueError("chunk " + c.id.to_string() + " is not next, but " + self.next.to_string());
+        }
+        if (self.isSegmentFull()) { self.segments.push(LogSegment(self.next)); }
+        let s = self.lastSegment();
+        if (s.size == SEGMENT_HEAD) {
+            let w = WireWriter(SEGMENT_HEAD);
+            w.text("OSIL");
+            w.u32(1);
+            self._do(WORK_APPEND, segmentName(s.first), w.view(), 0, -1);
+        }
+        self._index(s, c);
+        s.took(c);
+        self._do(WORK_APPEND, segmentName(s.first), c.view, 0, c.after());
+        self._track(c);
+        self._known(c);
+        self._tail.push(c);
+        self._tailBytes = self._tailBytes + c.size();
+        self._shorten();
+    }
+    # An entry for the chunk, if it is time for one or its epoch is new.
+    safe modifier func _index(segment: LogSegment, c: Chunk): void {
+        let s = segment;
+        let n = s.index.length();
+        if (n > 0) {
+            let last = s.index[n - 1];
+            if (last.epoch == c.epoch and s.size - last.position < INDEX_STEP) { return; }
+        }
+        let e = IndexEntry(c.id, c.timestamp, c.epoch, s.size, self.lastChunk, self.lastUser, s.chunks);
+        let record = indexRecord(e, self.tracking.all());
+        s.indexed(e, record.length());
+        self._do(WORK_APPEND, indexName(s.first), record, 0, -1);
+    }
+    safe modifier func _track(c: Chunk): void {
+        let t = self.tracking;
+        if (c.kind == CHUNK_USER) {
+            if (c.trailerSize > 0) { t.apply(c.trailer(), c.id); }
+        } else {
+            let r = WireReader(c.data());
+            let body = r.slice(r.u32());
+            if (c.kind == CHUNK_SNAPSHOT) { t.restore(body); } else { t.apply(body, c.id); }
+        }
+    }
+    # Lets go of what is more than is to be kept in memory, but never of what no file has.
+    modifier func _shorten(): void {
+        while (self._tailBytes > TAIL_KEPT and self._tail[self._head].after() <= self.written) {
+            self._tailBytes = self._tailBytes - self._tail[self._head].size();
+            self._head = self._head + 1;
+        }
+        if (self._head > 32 and self._head * 2 > self._tail.length()) {
+            var left: list[Chunk] = [];
+            for ((i, c) in self._tail.enumerate()) { if (i >= self._head) { left.push(c); } }
+            self._tail = left;
+            self._head = 0;
+        }
+    }
+    ## The chunk that has the offset, if it is still in memory.
+    pub func inMemory(offset: int): Chunk? {
+        var low = self._head;
+        var high = self._tail.length();
+        if (low == high or self._tail[low].id > offset or offset >= self.next) { return None; }
+        while (high - low > 1) {
+            let middle = (low + high) / 2;
+            if (self._tail[middle].id <= offset) { low = middle; } else { high = middle; }
+        }
+        return Some(self._tail[low]);
+    }
+
+    ## Lets go of what is in memory beyond what is to be kept, now that more is written.
+    pub modifier func shorten(): void { self._shorten(); }
+
+    # ---- where things are
+
+    ## The segment that has the offset; the first or the last if none does.
+    pub func segmentOf(offset: int): LogSegment {
+        var low = 0;
+        var high = self.segments.length();
+        while (high - low > 1) {
+            let middle = (low + high) / 2;
+            if (self.segments[middle].first <= offset) { low = middle; } else { high = middle; }
+        }
+        return self.segments[low];
+    }
+    ## The segment with the first chunk that is not before the time; none if there is no such chunk.
+    pub func segmentOfTime(timestamp: int): LogSegment? {
+        for (s in self.segments) {
+            if (s.chunks > 0 and s.lastTimestamp >= timestamp) { return Some(s); }
+        }
+        return None;
+    }
+    ## The last chunk that a log with these epochs has in common with this one, -1 for none.
+    pub func commonWith(theirs: list[EpochRange]): int {
+        for (var i = self.epochs.length() - 1; i >= 0; i = i - 1) {
+            let mine = self.epochs[i];
+            for (t in theirs) {
+                if (t.epoch == mine.epoch) {
+                    if (t.last < mine.last) { return t.last; }
+                    return mine.last;
+                }
+            }
+        }
+        return -1;
+    }
+
+    # ---- what goes at the start
+
+    ## Drops the oldest segments that the limits do not allow.
+    pub modifier func retain(nowMs: int): void {
+        let n = self.segments.length();
+        var drop = 0;
+        if (self.limits.maxBytes >= 0) {
+            var room = self.limits.maxBytes - self.segments[n - 1].size;
+            var i = n - 2;
+            while (i >= 0 and self.segments[i].size <= room) {
+                room = room - self.segments[i].size;
+                i = i - 1;
+            }
+            drop = i + 1;
+        }
+        if (self.limits.maxAge >= 0) {
+            while (drop < n - 1 and self.segments[drop].lastTimestamp < nowMs - self.limits.maxAge) { drop = drop + 1; }
+        }
+        # what no file has yet is not gone through with
+        while (drop > 0 and self.segments[drop].first > self.written) { drop = drop - 1; }
+        if (drop == 0) { return; }
+        var left: list[LogSegment] = [];
+        for ((i, s) in self.segments.enumerate()) {
+            if (i < drop) { self._remove(s.first); } else { left.push(s); }
+        }
+        self.segments = left;
+        self._forgetEpochs();
+    }
+    modifier func _remove(first: int): void {
+        self._do(WORK_REMOVE, segmentName(first), NO_BYTES, 0, -1);
+        self._do(WORK_REMOVE, indexName(first), NO_BYTES, 0, -1);
+    }
+    modifier func _forgetEpochs(): void {
+        let first = self.firstOffset();
+        var left: list[EpochRange] = [];
+        for (e in self.epochs) {
+            if (e.last >= first) {
+                if (e.first < first) { left.push(EpochRange(e.epoch, first, e.last)); } else { left.push(e); }
+            }
+        }
+        self.epochs = left;
+    }
+
+    # ---- for `LogStart`
+
+    pub modifier func takeOver(segments: list[LogSegment], epochs: list[EpochRange], first: int): void {
+        self.segments = segments;
+        self.epochs = epochs;
+        self.next = first;
+    }
+    pub modifier func standsAt(e: IndexEntry): void {
+        self.next = e.id;
+        self.written = e.id;
+        self.lastChunk = e.previous;
+        self.lastUser = e.lastUser;
+    }
+    ## A chunk that is in the files.
+    pub safe modifier func replay(c: Chunk): void {
+        let s = self.lastSegment();
+        self._index(s, c);
+        s.took(c);
+        self._track(c);
+        self._known(c);
+        self.written = self.next;
+    }
+    ## The last segment has no chunk: the one before it is the last then, or it starts anew. Whether there is one before.
+    pub safe modifier func dropEmpty(): bool {
+        let first = self.lastSegment().first;
+        if (self.segments.length() > 1) {
+            self._remove(first);
+            self.segments.pop();
+            return true;
+        }
+        self.cut(segmentName(first), 0);
+        self.cut(indexName(first), 0);
+        self.segments = [LogSegment(first)];
+        return false;
+    }
+    ## The epochs end where the log does.
+    pub safe modifier func endEpochs(): void {
+        var n = self.epochs.length();
+        while (n > 0 and self.epochs[n - 1].first > self.lastChunk) {
+            self.epochs.pop();
+            n = n - 1;
+        }
+        if (n > 0) { self._lastEpochReaches(self.lastChunk); }
+    }
+    pub modifier func cut(name: string, size: int): void { self._do(WORK_CUT, name, NO_BYTES, size, -1); }
+    pub modifier func remove(first: int): void { self._remove(first); }
+}
+
+pub const FOUND_HEAD: int = 56;
+# How much is read at once.
+const SCAN: int = 1048576;
+
+## Reads a log that is there. First `found` for every segment, ascending, with what its index has. Then, while `wants`
+## says so, `scanned` with what the segment `segment()` has from `position()` on. A log that is not of one piece, as a
+## broker that stopped in the middle of writing leaves it, ends before the damage; with `limit` not -1 it ends after the
+## chunk that has that id, whatever comes then.
+pub class LogStart {
+    let log: StreamLog;
+    let limit: int;
+    let segments: list[LogSegment];
+    let epochs: list[EpochRange];
+    var lastUser: int;
+    var position: int;
+    # The next read must be of this size at least.
+    var _need: int;
+    var _on: bool;
+    pub var damage: string;
+    pub func constructor(limits: LogLimits, limit: int) {
+        self.log = StreamLog(limits, 0);
+        self.limit = limit;
+        self.segments = [];
+        self.epochs = [];
+        self.lastUser = -1;
+        self.position = 0;
+        self._need = 0;
+        self._on = false;
+        self.damage = "";
+    }
+
+    safe modifier func _epoch(e: IndexEntry): void {
+        let n = self.epochs.length();
+        if (n > 0 and self.epochs[n - 1].epoch == e.epoch) { return; }
+        if (n > 0) {
+            let last = self.epochs[n - 1];
+            last.reaches(e.previous);
+        }
+        self.epochs.push(EpochRange(e.epoch, e.id, e.id));
+    }
+
+    ## A segment there is, how large its file is, what its index has, and the first `FOUND_HEAD` bytes of it.
+    pub safe modifier func found(first: int, size: int, index: BufferView, head: BufferView): void {
+        let l = self.log;
+        if (self.limit >= 0 and first > self.limit) {
+            l.remove(first);
+            return;
+        }
+        let s = LogSegment(first);
+        s.sized(size);
+        let r = WireReader(index);
+        while (r.left() >= 8) {
+            let n = r.u32();
+            let crc = r.u32();
+            if (n < INDEX_FIELDS or r.left() < n) { break; }
+            let v = r.slice(n);
+            if (crc32(v) != crc) { break; }
+            let f = WireReader(v);
+            let e = IndexEntry(f.u64(), f.u64(), f.u64(), f.u64(), f.u64(), f.u64(), f.u64());
+            if (e.position + CHUNK_HEAD > size or (self.limit >= 0 and e.id > self.limit)) { break; }
+            s.indexed(e, n + 8);
+            s.counted(e.chunks + 1, e.timestamp);
+            self._epoch(e);
+            let t = l.tracking;
+            t.restore(f.slice(f.left()));
+        }
+        if (s.indexSize < index.length()) { l.cut(indexName(first), s.indexSize); }
+        if (s.index.length() == 0 and head.length() >= FOUND_HEAD) {
+            # The index is lost. The start of the segment is a place to look from, too.
+            var c: Chunk? = None;
+            try { c = Some(chunkAt(head, SEGMENT_HEAD, CHUNK_HEAD)); } catch (Exception as x) {}
+            match c {
+                Some(k) => {
+                    if (k.id == first) {
+                        let e = IndexEntry(first, k.timestamp, k.epoch, SEGMENT_HEAD, first - 1, self.lastUser, 0);
+                        s.indexed(e, 0);
+                        self._epoch(e);
+                    }
+                }
+                None => {}
+            }
+        }
+        if (s.index.length() > 0) { self.lastUser = s.index[s.index.length() - 1].lastUser; }
+        self.segments.push(s);
+    }
+
+    ## After the last `found`.
+    pub safe modifier func begin(): void {
+        let l = self.log;
+        let n = self.segments.length();
+        if (n == 0) { return; }
+        # A segment knows its last time from the next one's first chunk at the latest.
+        for ((i, s) in self.segments.enumerate()) {
+            if (i + 1 < n) {
+                let after = self.segments[i + 1];
+                if (after.index.length() > 0) { s.counted(s.chunks, after.firstTimestamp()); }
+            }
+        }
+        l.takeOver(self.segments, self.epochs, self.segments[0].first);
+        self._aim();
+    }
+    # At the last place that the last segment's index has.
+    safe modifier func _aim(): void {
+        let l = self.log;
+        let last = l.lastSegment();
+        if (last.index.length() > 0) {
+            let e = last.index[last.index.length() - 1];
+            last.counted(e.chunks, e.timestamp);
+            self.position = e.position;
+            l.standsAt(e);
+        } else {
+            # Without an index all of it is read.
+            self.position = SEGMENT_HEAD;
+            last.counted(0, 0);
+            l.standsAt(IndexEntry(last.first, 0, 0, SEGMENT_HEAD, -1, -1, 0));
+        }
+        self._on = true;
+    }
+    pub func wants(): bool { return self._on; }
+    pub func segment(): int { return self.log.lastSegment().first; }
+    pub func at(): int { return self.position; }
+    pub func amount(): int {
+        if (self._need > SCAN) { return self._need; }
+        return SCAN;
+    }
+
+    ## What the segment has there; `isEnd` when that is all.
+    pub safe modifier func scanned(v: BufferView, isEnd: bool): void {
+        let l = self.log;
+        let s = l.lastSegment();
+        var at = 0;
+        var why = "";
+        self._need = 0;
+        while (self._on and why == "") {
+            var size = -1;
+            try { size = chunkSizeAt(v, at); } catch (WireError as e) { why = "no chunk"; }
+            if (why == "" and (size < 0 or at + size > v.length())) {
+                if (isEnd) {
+                    self._on = false;
+                    if (at < v.length()) { why = "half a chunk"; }
+                } else {
+                    self._need = size;
+                    self.position = self.position + at;
+                    return;
+                }
+            } else if (why == "") {
+                let c = chunkAt(v, at, size);
+                if (c.id != l.next or not c.isWhole()) {
+                    why = "a damaged chunk";
+                } else if (self.limit >= 0 and c.id > self.limit) {
+                    why = "more than is wanted";
+                } else {
+                    s.sized(self.position + at);
+                    l.replay(c);
+                    at = at + size;
+                }
+            }
+        }
+        self._on = false;
+        self.position = self.position + at;
+        s.sized(self.position);
+        if (why != "") {
+            if (self.limit < 0) { self.damage = segmentName(s.first) + " has " + why + " at byte " + self.position.to_string(); }
+            l.cut(segmentName(s.first), self.position);
+        }
+        if (s.chunks == 0) {
+            if (l.dropEmpty()) { self._aim(); }
+        }
+        if (not self._on) { l.endEpochs(); }
+    }
+    ## The log, when nothing more is wanted.
+    pub func result(): StreamLog { return self.log; }
+}
