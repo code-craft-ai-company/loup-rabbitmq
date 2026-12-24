@@ -18,7 +18,7 @@ from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireRead
 from rabbit_common.rabbit_binary_generator import (WireWriter, FRAME_METHOD, FRAME_HEADER, FRAME_BODY, FRAME_HEARTBEAT,
     FRAME_END, EMPTY_FRAME_SIZE);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, amqpErrorCode, amqpErrorIsHard, amqpErrorText,
-    amqpMethodHasContent, amqpMethodName, decodeAmqpMethod, ChannelClose, ConnectionClose, ConnectionCloseOk,
+    amqpMethodHasContent, amqpMethodName, decodeAmqpMethod, BasicGetEmpty, BasicPublish, ChannelClose, ConnectionClose, ConnectionCloseOk,
     ConnectionOpenOk, ConnectionStart, ConnectionStartOk, ConnectionTune, ConnectionTuneOk, ConnectionUpdateSecretOk);
 from rabbit_common.rabbit_misc import (AmqpError, fieldIsTrue, lookupField, sortFields);
 from rabbit.rabbit_access_control import (AccessControl, LoginOutcome, User, checkVhostAccess);
@@ -69,7 +69,9 @@ class ChannelSlot {
     # 0: a method comes next, 1: a content's header, 2: its body, 3: the body of a message that is too large
     pub var expects: int;
     pub var methodId: int;
-    pub var method: AmqpMethod?;
+    # The method whose content this is; none for one that only a server sends. (Not the `AmqpMethod` itself: an enum
+    # with an object in it leaks from an optional field in natively compiled Loup 1.36.1.)
+    pub var method: BasicPublish?;
     pub var left: int;
     pub var gathered: WireWriter?;
     pub var propsLength: int;
@@ -89,7 +91,10 @@ class ChannelSlot {
     pub modifier func list(on: bool): void { self.listed = on; }
     pub modifier func beginContent(id: int, m: AmqpMethod): void {
         self.methodId = id;
-        self.method = Some(m);
+        match m {
+            AmqpMethod.BasicPublish(x) => { self.method = Some(x); }
+            _ => { self.method = None; }
+        }
         self.expects = 1;
     }
     pub modifier func beginBody(size: int, props: int, w: WireWriter): void {
@@ -266,13 +271,15 @@ pub class Connection {
     }
 
     safe modifier func _start(): void {
-        let props = sortFields([TableEntry("capabilities", capabilities()),
+        # (bound before the call: a list literal of new objects given straight to one leaks in Loup 1.36.1)
+        let unsorted: list[TableEntry] = [TableEntry("capabilities", capabilities()),
             TableEntry("product", FieldValue.longstr("RabbitMQ")),
             TableEntry("version", FieldValue.longstr(SERVER_VERSION)),
             TableEntry("cluster_name", FieldValue.longstr(self.home.clusterName())),
             TableEntry("platform", FieldValue.longstr("Loup")),
             TableEntry("copyright", FieldValue.longstr(COPYRIGHT)),
-            TableEntry("information", FieldValue.longstr("Licensed under the MPL 2.0. Website: https://rabbitmq.com"))]);
+            TableEntry("information", FieldValue.longstr("Licensed under the MPL 2.0. Website: https://rabbitmq.com"))];
+        let props = sortFields(unsorted);
         self.state = STARTING;
         let o = self.out;
         o.method(0, ConnectionStart(0, 9, props, "PLAIN AMQPLAIN ANONYMOUS", "en_US"));
@@ -469,12 +476,15 @@ pub class Connection {
     safe modifier func _deliverContent(slot: ChannelSlot): void {
         let s = slot;
         let w: WireWriter = s.gathered!;
-        let m: AmqpMethod = s.method!;
+        let method = s.method;
         let all = w.view();
         let props = all.slice(0, s.propsLength);
         let body = all.slice(s.propsLength, all.length());
         s.reset();
-        self._run(s, m, props, body);
+        match method {
+            Some(x) => { self._run(s, AmqpMethod.BasicPublish(x), props, body); }
+            None => { self._run(s, AmqpMethod.BasicGetEmpty(BasicGetEmpty("")), props, body); }
+        }
     }
 
     safe modifier func _run(slot: ChannelSlot, m: AmqpMethod, props: BufferView, body: BufferView): void {
@@ -782,7 +792,12 @@ func plainParts(response: bytes): list[string] {
     let n = v.length();
     if (n > 0 and v.byteAt(0) == 0) {
         let second = v.indexOf(0, 1);
-        if (second > 0 and v.indexOf(0, second + 1) < 0) { return [v.sliceText(1, second), v.sliceText(second + 1, n)]; }
+        if (second > 0 and v.indexOf(0, second + 1) < 0) {
+            var out: list[string] = [];
+            out.push(v.sliceText(1, second));
+            out.push(v.sliceText(second + 1, n));
+            return out;
+        }
     }
     throw AmqpError("syntax_error", "PLAIN response invalid");
 }

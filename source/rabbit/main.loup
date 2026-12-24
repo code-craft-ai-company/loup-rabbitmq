@@ -15,16 +15,21 @@ from system.time import (monotonicNs, realtimeNs);
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_reader import (Connection);
 from rabbit.rabbit_vhost import (BrokerHost);
-from rabbit.rabbit_writer import (Waker);
+from rabbit.rabbit_writer import (ConnOutput, Waker);
 
 const FIRST_ROOM: int = 16384;
 const QUEUE_TICK_MS: int = 20;
 const CONNECTION_TICK_MS: int = 500;
+# How long a connection that is done may take to send the rest.
+const LINGER_MS: int = 3000;
 # A buffer that grew larger than this is not kept.
 const KEPT: int = 1048576;
 
 class Machine implements BrokerHost {
-    pub func randomBytes(n: int): bytes { return runtime.entropy().bytes(n); }
+    pub func randomBytes(n: int): bytes {
+        let b = runtime.entropy().bytes(n);
+        return b;
+    }
     pub func nowMs(): int { return monotonicNs() / 1000000; }
     pub func wallMs(): int { return realtimeNs() / 1000000; }
     pub func log(level: string, text: string): void { println("[" + level + "] " + text); }
@@ -39,6 +44,44 @@ class TaskWaker implements Waker {
     pub func close(): void { self.tx.close(); }
 }
 
+# The sockets by connection, so that one whose client reads nothing any more can be shut.
+class Sockets {
+    pub var streams: dict[int, Stream];
+    pub var doneFor: dict[int, int];
+    pub func constructor() {
+        self.streams = {};
+        self.doneFor = {};
+    }
+    pub modifier func add(id: int, s: Stream): void { self.streams[id] = s; }
+    pub modifier func drop(id: int): void {
+        let s = self.streams.remove(id);
+        let n = self.doneFor.remove(id);
+    }
+    # The connection is done: after a while its socket is shut though not everything was sent.
+    pub modifier func done(id: int): void {
+        var n = 1;
+        match self.doneFor.get(id) {
+            Some(k) => { n = k + 1; }
+            None => {}
+        }
+        self.doneFor[id] = n;
+        if (n * CONNECTION_TICK_MS < LINGER_MS) { return; }
+        match self.streams.get(id) {
+            Some(s) => {
+                try { s.shutdownWrite(); } catch (IoError as e) {}
+                try { s.shutdownRead(); } catch (IoError as e) {}
+            }
+            None => {}
+        }
+    }
+}
+
+# (A function of its own: a buffer that a `safe` block in an async function replaces leaks in Loup 1.36.1.)
+safe func takeFrom(of: ConnOutput, spare: Buffer): Buffer {
+    let o = of;
+    return o.take(spare);
+}
+
 # Sends what gathers for a client, and closes the socket when the connection is done.
 async func sendAll(s: Stream, of: Connection, rx: Receiver[int]): Task[void] {
     let c = of;
@@ -50,8 +93,7 @@ async func sendAll(s: Stream, of: Connection, rx: Receiver[int]): Task[void] {
             if (woken == None) { on = false; }
             let o = c.out;
             while (o.length() > 0) {
-                var full = Buffer.allocate(16);
-                safe { full = o.take(spare); }
+                let full = takeFrom(o, spare);
                 await s.writeAll([full.filled()]);
                 if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
                 safe { c.drained(); }
@@ -63,7 +105,7 @@ async func sendAll(s: Stream, of: Connection, rx: Receiver[int]): Task[void] {
     try { s.shutdownRead(); } catch (IoError as e) {}
 }
 
-async func serve(s: Stream, broker: Broker, port: int): Task[void] {
+async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int): Task[void] {
     let ends: (Sender[int], Receiver[int]) = channel(1);
     let waker = TaskWaker(ends.0);
     var peer = "?";
@@ -81,11 +123,16 @@ async func serve(s: Stream, broker: Broker, port: int): Task[void] {
     var made: Connection? = None;
     safe { made = Some(b.connect(peer + " -> " + port.to_string(), loopback, waker)); }
     let c: Connection = made!;
+    let open = sockets;
+    safe { open.add(c.id, s); }
     await group {
         spawn sendAll(s, c, ends.1);
         spawn receiveAll(s, c, waker);
     }
-    safe { b.disconnect(c); }
+    safe {
+        open.drop(c.id);
+        b.disconnect(c);
+    }
     try { s.close(); } catch (IoError as e) {}
 }
 
@@ -115,8 +162,9 @@ async func receiveAll(s: Stream, of: Connection, waker: TaskWaker): Task[void] {
     waker.close();
 }
 
-async func tickAll(broker: Broker): Task[void] {
+async func tickAll(broker: Broker, sockets: Sockets): Task[void] {
     let b = broker;
+    let open = sockets;
     var passed = 0;
     while (true) {
         await sleep(Duration.milliseconds(QUEUE_TICK_MS));
@@ -124,7 +172,13 @@ async func tickAll(broker: Broker): Task[void] {
         passed = passed + QUEUE_TICK_MS;
         if (passed >= CONNECTION_TICK_MS) {
             passed = 0;
-            safe { for (c in b.tickConnections()) { let o = c.out; o.nudge(); } }
+            safe {
+                for (c in b.tickConnections()) {
+                    let o = c.out;
+                    o.nudge();
+                    open.done(c.id);
+                }
+            }
         }
     }
 }
@@ -142,13 +196,14 @@ async func main(): Task[void] {
         }
     }
     let broker = Broker(Machine(), "rabbit@localhost");
+    let sockets = Sockets();
     let l = listenAt(Endpoint.Tcp(SocketAddr(IpAddr.v4(0, 0, 0, 0), port)), ListenOptions());
     println("[info] started TCP listener on 0.0.0.0:" + port.to_string());
     await group {
-        spawn tickAll(broker);
+        spawn tickAll(broker, sockets);
         while (true) {
             let s = await l.accept();
-            spawn serve(s, broker, port);
+            spawn serve(s, broker, sockets, port);
         }
     }
 }

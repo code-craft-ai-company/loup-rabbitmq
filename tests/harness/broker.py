@@ -29,6 +29,9 @@ class Broker:
         with open("/proc/%d/statm" % self.process.pid) as f:
             return int(f.read().split()[1]) * 4
 
+    def open_files(self):
+        return len(os.listdir("/proc/%d/fd" % self.process.pid))
+
     def stop(self):
         self.process.terminate()
         self.process.wait(10)

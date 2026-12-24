@@ -469,6 +469,30 @@ def backlog_to_a_slow_reader(c):
     ch.queue_delete("slow")
 
 
+@test
+def dead_clients_are_dropped(c):
+    """A client that stops reading (and sending) goes after its heartbeat time, and its messages come back."""
+    ch = c.channel()
+    ch.queue_declare("stuck", durable=True)
+    before = B.open_files()
+    ch.confirm_delivery()
+    for _ in range(200):
+        ch.basic_publish("", "stuck", b"z" * 100000)
+    x = connect(heartbeat=1)
+    x.channel().basic_consume("stuck", print, auto_ack=False)
+    ready = lambda: ch.queue_declare("stuck", passive=True).method.message_count
+    wait_for(lambda: ready() < 200)
+    wait_for(lambda: ready() == 200, 8)
+    wait_for(lambda: B.open_files() == before, 8)
+    # and one that never says anything
+    s = raw(b"")
+    s.settimeout(15)
+    t = time.time()
+    assert s.recv(10) == b"" and 8 < time.time() - t < 13, time.time() - t
+    ch.queue_delete("stuck")
+    x._impl._transport.abort()
+
+
 def main():
     global B
     B = Broker(sys.argv[2] if len(sys.argv) > 2 else None)

@@ -1,0 +1,268 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# A broker without sockets: frames go in as bytes, and what comes out is read back as frames.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter, writeContentFrames);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (MethodRecord, AmqpMethod, amqpMethodName, decodeAmqpMethod, BasicAck,
+    BasicConsume, BasicGet, BasicPublish, ChannelClose, ChannelCloseOk, ChannelOpen, ConfirmSelect, ConnectionClose,
+    ConnectionCloseOk, ConnectionOpen, ConnectionStartOk, ConnectionTuneOk, ExchangeDeclare, QueueBind, QueueDeclare);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.rabbit_writer import (Waker);
+
+class Clock implements BrokerHost {
+    pub var now: int;
+    pub func constructor() { self.now = 1000; }
+    pub func randomBytes(n: int): bytes {
+        var xs: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { xs.push(i); }
+        return bytesFromInts(xs);
+    }
+    pub func nowMs(): int { return self.now; }
+    pub func wallMs(): int { return 5000; }
+    pub func log(level: string, text: string): void {}
+    pub modifier func pass(ms: int): void { self.now = self.now + ms; }
+}
+class Nobody implements Waker { pub func wake(): void {} }
+
+safe func put(w0: WireWriter, channel: int, m: MethodRecord): void {
+    let w = w0;
+    let b = WireWriter(100);
+    m.encodeFields(edits: b);
+    w.u8(1);
+    w.u16(channel);
+    w.u32(4 + b.length());
+    w.u32(m.methodNumber());
+    w.bytesOf(b.view());
+    w.u8(206);
+}
+safe func send(c0: Connection, channel: int, m: MethodRecord): void {
+    let c = c0;
+    let w = WireWriter(100);
+    put(w, channel, m);
+    expectEq(c.feed(w.view()), w.length(), "all taken");
+}
+# What the broker said: `channel method` each, with the reply text of closes, and `header`/`body text` for contents.
+safe func heard(c: Connection): list[string] {
+    let o = c.out;
+    let b = o.take(Buffer.allocate(64));
+    let v = b.filled();
+    var out: list[string] = [];
+    var at = 0;
+    while (at < v.length()) {
+        let kind = v.byteAt(at);
+        let channel = v.byteAt(at + 2);
+        let n = v.byteAt(at + 4) * 65536 + v.byteAt(at + 5) * 256 + v.byteAt(at + 6);
+        let p = v.slice(at + 7, at + 7 + n);
+        at = at + n + 8;
+        var line = channel.to_string() + " ";
+        if (kind == 1) {
+            let r = WireReader(p);
+            let id = r.u32();
+            line = line + amqpMethodName(id);
+            match decodeAmqpMethod(id, r) {
+                AmqpMethod.ChannelClose(x) => { line = line + " " + x.replyText; }
+                AmqpMethod.ConnectionClose(x) => { line = line + " " + x.replyText; }
+                AmqpMethod.BasicDeliver(x) => { line = line + " " + x.deliveryTag.to_string(); }
+                AmqpMethod.BasicAck(x) => { line = line + " " + x.deliveryTag.to_string() + " " + x.multiple.to_string(); }
+                _ => {}
+            }
+        } else if (kind == 2) {
+            line = line + "header";
+        } else if (kind == 3) {
+            line = line + "body " + p.toText();
+        } else {
+            line = line + "heartbeat";
+        }
+        out.push(line);
+    }
+    return out;
+}
+func same(got: list[string], want: list[string], what: string): void { expectEq(got.join("|"), want.join("|"), what); }
+
+func hello(): BufferView {
+    let b = Buffer.allocate(8);
+    b.append(BufferView.of(bytesFromInts([65, 77, 81, 80, 0, 0, 9, 1])));
+    return b.filled();
+}
+safe func opened(b0: Broker): Connection {
+    let b = b0;
+    let c = b.connect("t", true, Nobody());
+    let caps: list[TableEntry] = [TableEntry("consumer_cancel_notify", FieldValue.bool(true)),
+        TableEntry("authentication_failure_close", FieldValue.bool(true))];
+    let props: list[TableEntry] = [TableEntry("capabilities", FieldValue.table(caps))];
+    expectEq(c.feed(hello()), 8, "header");
+    send(c, 0, ConnectionStartOk(props, "PLAIN", bytesFromInts([0, 103, 117, 101, 115, 116, 0, 103, 117, 101, 115, 116]),
+        "en_US"));
+    send(c, 0, ConnectionTuneOk(10, 8192, 10));
+    send(c, 0, ConnectionOpen("/", "", false));
+    send(c, 1, ChannelOpen(""));
+    same(heard(c), ["0 connection.start", "0 connection.tune", "0 connection.open_ok", "1 channel.open_ok"], "opening");
+    return c;
+}
+safe func publish(w0: WireWriter, exchange: string, key: string, body: string): void {
+    let w = w0;
+    put(w, 1, BasicPublish(0, exchange, key, false, false));
+    let b = Buffer.allocate(100);
+    b.appendText(body);
+    let p = WireWriter(2);
+    p.u16(0);
+    writeContentFrames(edits: w, 1, 60, p.view(), b.filled(), 8192);
+}
+
+safe func test_byte_by_byte(): void {
+    let c = opened(Broker(Clock(), "n"));
+    let w = WireWriter(100);
+    put(w, 1, QueueDeclare(0, "q", false, true, false, false, false, []));
+    publish(w, "", "q", "one");
+    put(w, 1, BasicGet(0, "q", true));
+    let v = w.view();
+    var from_ = 0;
+    for (var to = 1; to <= v.length(); to = to + 1) { from_ = from_ + c.feed(v.slice(from_, to)); }
+    expectEq(from_, v.length(), "all taken");
+    same(heard(c), ["1 queue.declare_ok", "1 basic.get_ok", "1 header", "1 body one"], "answers");
+}
+
+safe func test_confirms_come_together(): void {
+    let c = opened(Broker(Clock(), "n"));
+    send(c, 1, QueueDeclare(0, "q", false, true, false, false, false, []));
+    send(c, 1, ConfirmSelect(false));
+    let w = WireWriter(100);
+    for (x in ["a", "b", "c"]) { publish(w, "", "q", x); }
+    let n = c.feed(w.view());
+    let one = WireWriter(100);
+    publish(one, "", "q", "d");
+    let m = c.feed(one.view());
+    same(heard(c), ["1 queue.declare_ok", "1 confirm.select_ok", "1 basic.ack 3 true", "1 basic.ack 4 false"], "confirms");
+}
+
+safe func test_channel_error_leaves_the_connection(): void {
+    let c = opened(Broker(Clock(), "n"));
+    send(c, 1, BasicGet(0, "no", true));
+    send(c, 1, BasicGet(0, "no", true));
+    send(c, 1, ChannelCloseOk());
+    send(c, 1, ChannelOpen(""));
+    same(heard(c), ["1 channel.close NOT_FOUND - no queue 'no' in vhost '/'", "1 channel.open_ok"], "answers");
+}
+
+safe func test_frames_out_of_order(): void {
+    let c = opened(Broker(Clock(), "n"));
+    send(c, 1, BasicPublish(0, "", "q", false, false));
+    send(c, 1, BasicGet(0, "q", true));
+    same(heard(c), ["0 connection.close UNEXPECTED_FRAME - expected content header for class 60, got non content header frame instead"],
+        "answer");
+    send(c, 0, ConnectionCloseOk());
+    expect(c.done, "the socket can close");
+}
+
+safe func test_heartbeats(): void {
+    let clock = Clock();
+    let b = Broker(clock, "n");
+    let c = opened(b);
+    c.tick();
+    clock.pass(5000);
+    c.tick();
+    same(heard(c), ["0 heartbeat"], "after half the time");
+    clock.pass(14999);
+    c.tick();
+    expect(not c.done, "not yet");
+    clock.pass(1);
+    c.tick();
+    expect(c.done, "two intervals without a word");
+}
+
+safe func test_handshake_times_out(): void {
+    let clock = Clock();
+    let b = Broker(clock, "n");
+    let c = b.connect("t", true, Nobody());
+    clock.pass(9999);
+    c.tick();
+    expect(not c.done, "not yet");
+    clock.pass(1);
+    c.tick();
+    expect(c.done, "ten seconds");
+}
+
+safe func test_guest_only_from_here(): void {
+    let b = Broker(Clock(), "n");
+    let c = b.connect("t", false, Nobody());
+    let used = c.feed(hello());
+    send(c, 0, ConnectionStartOk([], "ANONYMOUS", bytesFromInts([]), "en_US"));
+    same(heard(c), ["0 connection.start"], "no tune");
+}
+
+safe func test_no_vhost(): void {
+    let b = Broker(Clock(), "n");
+    let c = b.connect("t", true, Nobody());
+    let used = c.feed(hello());
+    send(c, 0, ConnectionStartOk([], "ANONYMOUS", bytesFromInts([]), "en_US"));
+    send(c, 0, ConnectionTuneOk(10, 8192, 0));
+    send(c, 0, ConnectionOpen("x", "", false));
+    expect(heard(c)[2].startsWith("0 connection.close NOT_ALLOWED - "), "refused");
+}
+
+safe func test_topic_routing(): void {
+    let c = opened(Broker(Clock(), "n"));
+    var n = 0;
+    for (key in ["#", "a.#", "a.*", "*.b", "a.#.b", "", "#.#", "*.*.*", "a..b"]) {
+        n = n + 1;
+        let q = "q" + n.to_string();
+        send(c, 1, QueueDeclare(0, q, false, true, false, false, false, []));
+        send(c, 1, QueueBind(0, q, "amq.topic", key, false, []));
+        send(c, 1, BasicConsume(0, q, q, false, true, false, false, []));
+    }
+    let skip = heard(c);
+    var got = "";
+    for (key in ["", "a", "a.b", "a.x.b", "a..b", "b", "x.y.z"]) {
+        let w = WireWriter(100);
+        publish(w, "amq.topic", key, "m");
+        let used = c.feed(w.view());
+        got = got + key + "=";
+        let o = c.out;
+        let b = o.take(Buffer.allocate(64));
+        let v = b.filled();
+        # the consumer tags, in the order of delivery
+        for (var i = 0; i + 2 < v.length(); i = i + 1) {
+            if (v.byteAt(i) == 2 and v.byteAt(i + 1) == 113 and v.byteAt(i + 2) > 48 and v.byteAt(i + 2) <= 57) {
+                got = got + (v.byteAt(i + 2) - 48).to_string();
+            }
+        }
+        got = got + " ";
+    }
+    # sorted: which queues get it matters, not in which order
+    expectEq(sortedDigits(got), "=167 a=127 a.b=123457 a.x.b=12578 a..b=125789 b=17 x.y.z=178 ", "routes");
+}
+func sortedDigits(s: string): string {
+    var out = "";
+    for (part in s.split(" ")) {
+        if (part != "") {
+            let at = part.split("=");
+            out = out + at[0] + "=";
+            for (d in ["1", "2", "3", "4", "5", "6", "7", "8", "9"]) { if (at[1].contains(d)) { out = out + d; } }
+            out = out + " ";
+        }
+    }
+    return out;
+}
+
+safe func test_disconnect_gives_back(): void {
+    let b = Broker(Clock(), "n");
+    let c = opened(b);
+    send(c, 1, QueueDeclare(0, "q", false, true, false, false, false, []));
+    let w = WireWriter(100);
+    publish(w, "", "q", "one");
+    let used = c.feed(w.view());
+    send(c, 1, BasicGet(0, "q", false));
+    b.disconnect(c);
+    expectEq(b.connectionCount(), 0, "gone");
+    let d = opened(b);
+    send(d, 1, BasicGet(0, "q", false));
+    same(heard(d), ["1 basic.get_ok", "1 header", "1 body one"], "it is back");
+}
