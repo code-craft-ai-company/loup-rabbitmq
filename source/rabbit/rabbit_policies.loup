@@ -1,0 +1,147 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_policies.erl
+# Ports: deps/rabbit/src/rabbit_parameter_validation.erl (partial)
+
+# What policies can set, and what comes of it when an operator policy sets the same.
+
+from system.regex import (Regex);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_BOOL, TAG_LONG, TAG_LONGSTR);
+from rabbit_common.rabbit_misc import (formatFieldTerm, lookupField);
+
+const OPERATOR_KEYS: list[string] = ["expires", "message-ttl", "max-length", "max-length-bytes", "max-in-memory-length",
+    "max-in-memory-bytes", "delivery-limit", "queue-version", "overflow"];
+
+func isOneOf(s: string, xs: list[string]): bool {
+    for (x in xs) { if (x == s) { return true; } }
+    return false;
+}
+
+func number(v: FieldValue, least: int, most: int): bool { return v.tag == TAG_LONG and v.num >= least and v.num <= most; }
+func text(v: FieldValue): bool { return v.tag == TAG_LONGSTR; }
+func word(v: FieldValue, words: list[string]): bool { return v.tag == TAG_LONGSTR and isOneOf(v.text, words); }
+
+const MOST: int = 0x7fffffffffffffff;
+
+# "7D": a number and one of Y M D h m s.
+func isAge(v: FieldValue): bool {
+    if (v.tag != TAG_LONGSTR) { return false; }
+    match Regex.compile("^[0-9]+[YMDhms]$") {
+        Ok(r) => { return r.isMatch(v.text); }
+        Err(e) => { return false; }
+    }
+}
+
+# What is wrong with a setting; "" for nothing, "?" for one there is not.
+func checkSetting(key: string, v: FieldValue): string {
+    var good = false;
+    var what = "";
+    if (key == "alternate-exchange") {
+        good = text(v);
+        what = "is not a valid alternate exchange name";
+    } else if (key == "consumer-disconnected-timeout") {
+        good = number(v, 0, MOST);
+        what = "is not a valid consumer disconnected timeout";
+    } else if (key == "consumer-timeout") {
+        good = number(v, 0, MOST);
+        what = "is not a valid consumer timeout";
+    } else if (key == "dead-letter-exchange") {
+        good = text(v);
+        what = "is not a valid dead letter exchange name";
+    } else if (key == "dead-letter-routing-key") {
+        good = text(v);
+        what = "is not a valid dead letter routing key";
+    } else if (key == "dead-letter-strategy") {
+        good = word(v, ["at-most-once", "at-least-once"]);
+        what = "is not a valid dead letter strategy";
+    } else if (key == "message-ttl") {
+        good = number(v, 0, MOST);
+        what = "is not a valid message TTL";
+    } else if (key == "expires") {
+        good = number(v, 1, MOST);
+        what = "is not a valid queue expiry";
+    } else if (key == "max-length") {
+        good = number(v, 0, MOST);
+        what = "is not a valid maximum length";
+    } else if (key == "max-length-bytes") {
+        good = number(v, 0, MOST);
+        what = "is not a valid maximum length in bytes";
+    } else if (key == "max-in-memory-length" or key == "max-in-memory-bytes") {
+        good = number(v, 0, MOST);
+        what = "is not a valid maximum memory in bytes";
+    } else if (key == "queue-mode") {
+        good = word(v, ["default", "lazy"]);
+        what = "is not a valid queue-mode value";
+    } else if (key == "queue-version") {
+        good = number(v, 1, 2);
+        what = "is not a valid queue-version value";
+    } else if (key == "overflow") {
+        good = word(v, ["drop-head", "reject-publish", "reject-publish-dlx"]);
+        what = "is not a valid overflow value";
+    } else if (key == "delivery-limit") {
+        good = v.tag == TAG_LONG;
+        what = "is not a valid delivery limit";
+    } else if (key == "max-age") {
+        good = isAge(v);
+        what = "is not a valid max age";
+    } else if (key == "queue-leader-locator") {
+        good = word(v, ["client-local", "balanced", "random", "least-leaders"]);
+        what = "is not a valid queue leader locator value";
+    } else if (key == "initial-cluster-size") {
+        good = number(v, 0, MOST);
+        what = "is not a valid cluster size";
+    } else if (key == "stream-max-segment-size-bytes") {
+        good = number(v, 0, 3000000000);
+        what = "is not a valid segment size";
+    } else if (key == "stream-filter-size-bytes") {
+        good = number(v, 16, 255);
+        what = "is not a valid filter size. Valid range is 16-255";
+    } else {
+        return "?";
+    }
+    if (good) { return ""; }
+    return formatFieldTerm(v) + " " + what;
+}
+
+## What is wrong with a policy's settings; "" for nothing.
+pub func checkSettings(settings: list[TableEntry], operator_: bool): string {
+    if (settings.length() == 0) { return "no policy provided"; }
+    var unknown: list[string] = [];
+    for (e in settings) {
+        let why = checkSetting(e.key, e.value);
+        if (why == "?" or (operator_ and not isOneOf(e.key, OPERATOR_KEYS))) {
+            unknown.push("{<<\"" + e.key + "\">>," + formatFieldTerm(e.value) + "}");
+        } else if (why != "") {
+            return why;
+        }
+    }
+    if (unknown.length() > 0) { return "[" + unknown.join(",") + "] are not recognised policy settings"; }
+    return "";
+}
+
+func mergedValue(key: string, own: FieldValue, operators: FieldValue): FieldValue {
+    if (own.tag != TAG_LONG or key == "queue-version") { return operators; }
+    # limits: the lower counts, but a negative delivery limit is none at all
+    let lower = own.num < operators.num;
+    let wantsHigher = key == "delivery-limit" and (own.num < 0 or operators.num < 0);
+    if (lower != wantsHigher) { return own; }
+    return operators;
+}
+
+## What a policy and an operator policy come to together.
+pub func mergeSettings(own: list[TableEntry], operators: list[TableEntry]): list[TableEntry] {
+    var out: list[TableEntry] = [];
+    for (e in own) {
+        match lookupField(operators, e.key) {
+            Some(o) => {
+                let v = mergedValue(e.key, e.value, o);
+                out.push(TableEntry(e.key, v));
+            }
+            None => { out.push(e); }
+        }
+    }
+    for (e in operators) { if (lookupField(own, e.key) == None) { out.push(e); } }
+    return out;
+}

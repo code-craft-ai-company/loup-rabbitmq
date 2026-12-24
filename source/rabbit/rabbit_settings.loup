@@ -1,0 +1,459 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_config.erl (partial)
+
+# What the broker is told by its configuration, and what it does when it is told nothing.
+
+from system.regex import (Regex);
+from system.text import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG);
+from rabbit_common.rabbit_misc import (AdminError, lookupField);
+from rabbit.rabbit_cuttlefish import (Setting, bytesOf, durationOf, flagOf, integerOf, limitOf);
+from rabbit.rabbit_password import (MD5, SHA256, SHA512, isHashingAlgorithm);
+from rabbit.rabbit_schema import (coreKeys, pluginKeys);
+
+const LARGEST_MESSAGE: int = 536870912;
+const LEVELS: list[string] = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency", "none"];
+
+func levelOf(name: string): int {
+    for (var i = 0; i < LEVELS.length(); i = i + 1) { if (LEVELS[i] == name) { return i; } }
+    return -1;
+}
+
+## Where to listen: an address, "" for all, and a port.
+pub class ListenAddress {
+    pub let host: string;
+    pub let port: int;
+    pub func constructor(host: string, port: int) {
+        self.host = host;
+        self.port = port;
+    }
+}
+
+## Settings that belong together under a name: `default_users.<name>.password` and so on.
+pub class SettingGroup {
+    pub let name: string;
+    pub var settings: list[Setting];
+    pub func constructor(name: string) {
+        self.name = name;
+        self.settings = [];
+    }
+    modifier func add(s: Setting): void { self.settings.push(s); }
+    ## The value of `key`, or `other` without one.
+    pub func text(key: string, other: string): string {
+        var out = other;
+        for (s in self.settings) { if (s.key == key) { out = s.value; } }
+        return out;
+    }
+    pub func setting(key: string): Setting? {
+        var out: Setting? = None;
+        for (s in self.settings) { if (s.key == key) { out = Some(s); } }
+        return out;
+    }
+    ## Whether the pattern under `key`, if any, matches.
+    pub func matches(key: string, name: string): bool {
+        match self.setting(key) {
+            Some(s) => {
+                match Regex.compile(s.value) {
+                    Ok(r) => { return r.isMatch(name); }
+                    Err(e) => { return false; }
+                }
+            }
+            None => { return true; }
+        }
+    }
+}
+
+# The named groups, by name.
+class Groups {
+    pub var all: list[SettingGroup];
+    pub func constructor() { self.all = []; }
+    pub safe modifier func add(name: string, s: Setting): void {
+        for (g in self.all) {
+            if (g.name == name) {
+                g.add(s);
+                return;
+            }
+        }
+        let made = SettingGroup(name);
+        made.add(s);
+        var out: list[SettingGroup] = [];
+        var placed = false;
+        for (g in self.all) {
+            if (not placed and name < g.name) {
+                out.push(made);
+                placed = true;
+            }
+            out.push(g);
+        }
+        if (not placed) { out.push(made); }
+        self.all = out;
+    }
+}
+
+class Mechanism {
+    pub let place: string;
+    pub let name: string;
+    pub func constructor(place: string, name: string) {
+        self.place = place;
+        self.name = name;
+    }
+}
+
+## Without a limit, a limit is -1.
+pub class Settings {
+    pub var listeners: list[ListenAddress];
+    pub var frameMax: int;
+    pub var channelMax: int;
+    pub var heartbeat: int;
+    pub var handshakeTimeout: int;
+    pub var maxMessageSize: int;
+    pub var connectionMax: int;
+    pub var channelMaxPerNode: int;
+    pub var consumerMaxPerChannel: int;
+    pub var txMessageMax: int;
+    pub var vhostMax: int;
+    pub var queueMax: int;
+    pub var exchangeMax: int;
+    pub var loopbackUsers: list[string];
+    pub var mechanisms: list[string];
+    ## "" when nobody may log in without a name.
+    pub var anonymousUser: string;
+    pub var anonymousPassword: string;
+    pub var hashing: string;
+    pub var defaultVhost: string;
+    pub var defaultUser: string;
+    pub var defaultPassword: string;
+    pub var defaultTags: list[string];
+    pub var defaultConfigure: string;
+    pub var defaultWrite: string;
+    pub var defaultRead: string;
+    pub var defaultQueueType: string;
+    ## For every new virtual host that they match.
+    pub let vhostUsers: Groups;
+    pub let vhostPolicies: Groups;
+    pub let vhostLimits: Groups;
+    pub var clusterName: string;
+    pub var transientQueues: bool;
+    ## A definition file or a directory of them; "" for none.
+    pub var definitions: string;
+    pub var logLevel: int;
+    ## What is in the configuration but does nothing here.
+    pub var warnings: list[string];
+    var _mechanisms: list[Mechanism];
+
+    pub func constructor() {
+        self.listeners = [];
+        self.frameMax = 131072;
+        self.channelMax = 256;
+        self.heartbeat = 60;
+        self.handshakeTimeout = 10000;
+        self.maxMessageSize = 16777216;
+        self.connectionMax = -1;
+        self.channelMaxPerNode = -1;
+        self.consumerMaxPerChannel = -1;
+        self.txMessageMax = 10000;
+        self.vhostMax = -1;
+        self.queueMax = -1;
+        self.exchangeMax = -1;
+        self.loopbackUsers = ["guest"];
+        self.mechanisms = ["PLAIN", "AMQPLAIN", "ANONYMOUS"];
+        self.anonymousUser = "guest";
+        self.anonymousPassword = "guest";
+        self.hashing = SHA256;
+        self.defaultVhost = "/";
+        self.defaultUser = "guest";
+        self.defaultPassword = "guest";
+        self.defaultTags = ["administrator"];
+        self.defaultConfigure = ".*";
+        self.defaultWrite = ".*";
+        self.defaultRead = ".*";
+        self.defaultQueueType = "classic";
+        self.vhostUsers = Groups();
+        self.vhostPolicies = Groups();
+        self.vhostLimits = Groups();
+        self.clusterName = "";
+        self.transientQueues = false;
+        self.definitions = "";
+        self.logLevel = 1;
+        self.warnings = [];
+        self._mechanisms = [];
+    }
+
+    pub func logs(level: string): bool { return levelOf(level) >= self.logLevel; }
+    pub func offers(mechanism: string): bool {
+        for (m in self.mechanisms) { if (m == mechanism) { return m != "ANONYMOUS" or self.anonymousUser != ""; } }
+        return false;
+    }
+
+    ## Takes what the configuration says. Later settings win over earlier ones.
+    pub safe modifier func apply(all: list[Setting]): void {
+        var tcp = true;
+        var loopback = true;
+        # (lists that are given at all are given whole)
+        for (s in all) {
+            if (s.key.startsWith("loopback_users.") and loopback) {
+                self.loopbackUsers = [];
+                loopback = false;
+            }
+            if (s.key.startsWith("default_user_tags.")) { self.defaultTags = []; }
+        }
+        for (s in all) {
+            if (s.key == "loopback_users") { loopback = false; }
+            if (s.key == "listeners.tcp") { tcp = false; }
+        }
+        for (s in all) {
+            let w = s.words();
+            if (w[0] == "listeners" and w.length() == 3 and w[1] == "tcp") {
+                if (tcp) { self._listen(s); }
+            } else {
+                self._set(s, w);
+            }
+        }
+        if (tcp and self.listeners.length() == 0) { self.listeners.push(ListenAddress("", 5672)); }
+        if (self._mechanisms.length() > 0) { self._orderMechanisms(); }
+    }
+
+    ## Takes the place of all listeners there are.
+    pub safe modifier func listenOn(port: int): void { self.listeners = [ListenAddress("", port)]; }
+
+    safe modifier func _listen(s: Setting): void {
+        var host = "";
+        var port = s.value;
+        if (s.value.startsWith("unix:") or s.value.startsWith("local:")) {
+            throw AdminError(s.key + ": listening on a Unix domain socket is not ported to loup-rabbitmq yet");
+        }
+        let at = s.value.lastIndexOf(":");
+        if (at >= 0) {
+            host = s.value.substring(0, at);
+            port = s.value.substring(at + 1, s.value.length());
+        }
+        match parseInt(port) {
+            Ok(n) => {
+                if (n > 0 and n < 65536) {
+                    self.listeners.push(ListenAddress(host, n));
+                    return;
+                }
+            }
+            Err(e) => {}
+        }
+        throw AdminError("Error transforming datatype for: " + s.key + "\n\"" + s.value + "\" cannot be converted to an IP");
+    }
+
+    safe modifier func _orderMechanisms(): void {
+        var out: list[string] = [];
+        var left = self._mechanisms;
+        while (left.length() > 0) {
+            var least = 0;
+            for (var i = 1; i < left.length(); i = i + 1) { if (left[i].place < left[least].place) { least = i; } }
+            out.push(left[least].name);
+            var rest: list[Mechanism] = [];
+            for (var i = 0; i < left.length(); i = i + 1) { if (i != least) { rest.push(left[i]); } }
+            left = rest;
+        }
+        self.mechanisms = out;
+    }
+
+    safe modifier func _set(s: Setting, w: list[string]): void {
+        let k = s.key;
+        let first = w[0];
+        if (k == "listeners.tcp") {
+            if (s.value != "none") { throw AdminError("listeners.tcp can only be none"); }
+        } else if (first == "listeners" and w[1] == "ssl" and w.length() == 2 and s.value == "none") {
+        } else if (first == "ssl_options" or (first == "listeners" and w[1] == "ssl")) {
+            throw AdminError(k + ": TLS is not ported to loup-rabbitmq yet");
+        } else if (first == "auth_backends") {
+            if (s.value != "internal" and s.value != "rabbit_auth_backend_internal") {
+                throw AdminError(k + ": only the internal authentication backend is ported to loup-rabbitmq yet");
+            }
+        } else if (k == "proxy_protocol" and flagOf(s)) {
+            throw AdminError(k + ": the PROXY protocol is not ported to loup-rabbitmq yet");
+        } else if (first == "credential_validator") {
+            throw AdminError(k + ": credential validation is not ported to loup-rabbitmq yet");
+        } else if (first == "auth_mechanisms" and w.length() == 2) {
+            if (s.value != "PLAIN" and s.value != "AMQPLAIN" and s.value != "ANONYMOUS") {
+                throw AdminError(k + ": the mechanism " + s.value + " is not ported to loup-rabbitmq yet");
+            }
+            self._mechanisms.push(Mechanism(w[1], s.value));
+        } else if (k == "anonymous_login_user") {
+            self.anonymousUser = s.value;
+            if (s.value == "none") { self.anonymousUser = ""; }
+        } else if (k == "anonymous_login_pass") {
+            self.anonymousPassword = plainSecret(s);
+        } else if (k == "handshake_timeout") {
+            self.handshakeTimeout = limitOf(s);
+        } else if (k == "heartbeat") {
+            self.heartbeat = integerOf(s);
+            if (self.heartbeat < 0 or self.heartbeat > 65535) { throw AdminError("heartbeat must be from 0 to 65535"); }
+        } else if (k == "frame_max") {
+            self.frameMax = bytesOf(s);
+        } else if (k == "channel_max" or k == "max_channels_per_connection") {
+            self.channelMax = integerOf(s);
+            if (self.channelMax < 0 or self.channelMax > 65535) { throw AdminError(k + " must be from 0 to 65535"); }
+        } else if (k == "channel_max_per_node") {
+            self.channelMaxPerNode = limitOf(s);
+        } else if (k == "consumer_max_per_channel") {
+            self.consumerMaxPerChannel = limitOf(s);
+            if (self.consumerMaxPerChannel == 0) {
+                throw AdminError("consumer_max_per_channel invalid, number should be greater or equal to one");
+            }
+        } else if (k == "channel_tx_message_max") {
+            self.txMessageMax = limitOf(s);
+        } else if (k == "max_connections" or k == "connection_max") {
+            self.connectionMax = limitOf(s);
+        } else if (k == "vhost_max") {
+            self.vhostMax = limitOf(s);
+        } else if (k == "cluster_queue_limit") {
+            self.queueMax = limitOf(s);
+        } else if (k == "cluster_exchange_limit") {
+            self.exchangeMax = limitOf(s);
+        } else if (k == "max_message_size") {
+            self.maxMessageSize = integerOf(s);
+            if (self.maxMessageSize <= 0 or self.maxMessageSize > LARGEST_MESSAGE) {
+                throw AdminError("max_message_size invalid, Max message size should be between 0 and 512MB");
+            }
+        } else if (k == "loopback_users") {
+            if (s.value != "none") { throw AdminError("loopback_users can only be none"); }
+            self.loopbackUsers = [];
+        } else if (first == "loopback_users") {
+            if (flagOf(s)) { self.loopbackUsers.push(w[1]); }
+        } else if (k == "password_hashing_module") {
+            if (not isHashingAlgorithm(s.value)) { throw AdminError(k + ": there is no " + s.value); }
+            self.hashing = s.value;
+        } else if (k == "default_vhost") {
+            self.defaultVhost = s.value;
+        } else if (k == "default_user") {
+            self.defaultUser = s.value;
+        } else if (k == "default_pass") {
+            self.defaultPassword = plainSecret(s);
+        } else if (first == "default_user_tags") {
+            if (flagOf(s)) { self.defaultTags.push(w[1]); }
+        } else if (k == "default_permissions.configure") {
+            self.defaultConfigure = checkedPattern(s);
+        } else if (k == "default_permissions.write") {
+            self.defaultWrite = checkedPattern(s);
+        } else if (k == "default_permissions.read") {
+            self.defaultRead = checkedPattern(s);
+        } else if (k == "default_queue_type") {
+            self.defaultQueueType = queueTypeName(s.value);
+        } else if (first == "default_users" and w.length() == 3) {
+            self._group(self.vhostUsers, s, w[1], w[2]);
+        } else if (first == "default_policies" and w.length() == 4) {
+            self._group(self.vhostPolicies, s, w[2], w[3]);
+        } else if (first == "default_policies" and w.length() == 5 and w[4] == "queue_version") {
+            self._group(self.vhostPolicies, s, w[2], w[4]);
+        } else if (first == "default_limits" and w.length() == 4) {
+            self._group(self.vhostLimits, s, w[2], w[3]);
+        } else if (k == "cluster_name") {
+            self.clusterName = s.value;
+        } else if (k == "deprecated_features.permit.transient_nonexcl_queues") {
+            self.transientQueues = flagOf(s);
+        } else if (k == "load_definitions" or k == "definitions.local.path") {
+            self.definitions = s.value;
+        } else if (k == "definitions.import_backend") {
+            if (s.value != "local_filesystem" and s.value != "local") {
+                throw AdminError(k + ": definitions can only come from files in loup-rabbitmq yet");
+            }
+        } else if (k == "log.console.level") {
+            self.logLevel = levelOf(s.value);
+            if (self.logLevel < 0) { throw AdminError(k + ": there is no level " + s.value); }
+        } else if (k == "log.console") {
+            if (not flagOf(s)) { self.logLevel = LEVELS.length(); }
+        } else if (isAmong(coreKeys(), w)) {
+            self.warnings.push(k + " is not ported to loup-rabbitmq yet and does nothing");
+        } else if (isAmong(pluginKeys(), w)) {
+            self.warnings.push(k + " is for a plugin that is not ported to loup-rabbitmq yet and does nothing");
+        } else {
+            throw AdminError("You've tried to set " + k + ", but there is no setting with that name.");
+        }
+    }
+
+    safe func _group(groups: Groups, s: Setting, name: string, key: string): void {
+        if (not isAmong(coreKeys(), s.words())) {
+            throw AdminError("You've tried to set " + s.key + ", but there is no setting with that name.");
+        }
+        if (key == "password") { let good = plainSecret(s); }
+        if (key.endsWith("pattern") or key == "configure" or key == "write" or key == "read") { let good = checkedPattern(s); }
+        let g = groups;
+        g.add(name, Setting(key, s.value, s.line));
+    }
+}
+
+func plainSecret(s: Setting): string {
+    if (s.value.startsWith("encrypted:")) {
+        throw AdminError(s.key + ": encrypted values are not ported to loup-rabbitmq yet");
+    }
+    return s.value;
+}
+
+func checkedPattern(s: Setting): string {
+    match Regex.compile(s.value) {
+        Ok(r) => { return s.value; }
+        Err(e) => { throw AdminError(s.key + " invalid, string must be a valid regular expression"); }
+    }
+}
+
+## The short name of a type of queues.
+pub func queueTypeName(name: string): string {
+    if (name == "classic" or name == "rabbit_classic_queue") { return "classic"; }
+    if (name == "quorum" or name == "rabbit_quorum_queue") { return "quorum"; }
+    if (name == "stream" or name == "rabbit_stream_queue") { return "stream"; }
+    throw AdminError("invalid queue type '" + name + "'");
+}
+
+func isAmong(keys: string, words: list[string]): bool {
+    for (k in keys.split(" ")) {
+        let ws = k.split(".");
+        if (ws.length() == words.length()) {
+            var same = true;
+            for (var i = 0; i < ws.length(); i = i + 1) {
+                if (not ws[i].startsWith("$") and ws[i] != words[i]) { same = false; }
+            }
+            if (same) { return true; }
+        }
+    }
+    return false;
+}
+
+func dashed(key: string): string { return key.replace("_", "-"); }
+
+## The limits of a new virtual host; empty for none.
+pub func limitsFor(settings: Settings, vhost: string): list[TableEntry] {
+    var out: list[TableEntry] = [];
+    for (g in settings.vhostLimits.all) {
+        if (g.matches("pattern", vhost)) {
+            for (s in g.settings) {
+                if (s.key != "pattern") { out.push(TableEntry(dashed(s.key), FieldValue.number(TAG_LONG, integerOf(s)))); }
+            }
+            return out;
+        }
+    }
+    return out;
+}
+
+## An operator policy's value, from its group.
+pub func operatorPolicyOf(g: SettingGroup): list[TableEntry] {
+    var definition: list[TableEntry] = [];
+    for (s in g.settings) {
+        if (s.key != "vhost_pattern" and s.key != "queue_pattern" and s.key != "apply_to") {
+            var n = 0;
+            if (s.key == "expires" or s.key == "message_ttl") {
+                n = durationOf(s);
+            } else if (s.key == "max_length_bytes" or s.key == "max_in_memory_bytes") {
+                n = bytesOf(s);
+            } else {
+                n = integerOf(s);
+            }
+            let v = FieldValue.number(TAG_LONG, n);
+            definition.push(TableEntry(dashed(s.key), v));
+        }
+    }
+    let pattern = FieldValue.longstr(g.text("queue_pattern", ".*"));
+    let applyTo = FieldValue.longstr(g.text("apply_to", "all"));
+    let settings = FieldValue.table(definition);
+    let out: list[TableEntry] = [TableEntry("pattern", pattern), TableEntry("apply-to", applyTo),
+        TableEntry("definition", settings)];
+    return out;
+}

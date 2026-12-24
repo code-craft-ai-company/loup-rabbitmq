@@ -20,11 +20,12 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, MethodRecord, a
 from rabbit_common.rabbit_misc import (AmqpError, base64, fieldTypeName, guidName, lookupField, rsExchange, rsQueue,
     sortFields, stripCrLf, withoutField);
 from rabbit.mc import (Message, Properties, decodeProperties, newMessage, rebuildProperties);
-from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkResourceAccess, checkAnyResourceAccess,
+from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkResourceAccess, checkTopicAccess, checkAnyResourceAccess,
     checkUserId);
 from rabbit.rabbit_amqqueue import (augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments, numberArg);
 from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, QueueClient, QueuedMessage);
 from rabbit.rabbit_exchange import (Binding, Exchange, isExchangeType);
+from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, isReplyName);
 from rabbit.rabbit_writer import (ConnOutput);
 
@@ -34,7 +35,6 @@ pub const CHANNEL_RUNNING: int = 1;
 pub const CHANNEL_CLOSING: int = 2;
 pub const CHANNEL_GONE: int = 3;
 
-const MAX_TX_MESSAGES: int = 10000;
 const REPLY_TO: string = "amq.rabbitmq.reply-to";
 
 const OP_ACK: int = 0;
@@ -222,6 +222,7 @@ pub class Channel implements QueueClient, ReplyClient {
     let host: BrokerHost;
     let vhost: VHost;
     let user: User;
+    let settings: Settings;
     let out: ConnOutput;
     let cancelNotify: bool;
     pub var state: int;
@@ -243,8 +244,9 @@ pub class Channel implements QueueClient, ReplyClient {
     var replyTag: string;
     var replyName: string;
 
-    pub func constructor(number: int, connection: int, host: BrokerHost, vhost: VHost, user: User, out: ConnOutput,
-            cancelNotify: bool) {
+    pub func constructor(number: int, connection: int, host: BrokerHost, vhost: VHost, user: User, settings: Settings,
+            out: ConnOutput, cancelNotify: bool) {
+        self.settings = settings;
         self.number = number;
         self.connection = connection;
         self.host = host;
@@ -531,8 +533,8 @@ pub class Channel implements QueueClient, ReplyClient {
 
     safe modifier func _publish(x: BasicPublish, props0: BufferView, body: BufferView): void {
         if (x.immediate) { throw AmqpError("not_implemented", "immediate=true"); }
-        if (self.inTx and self.txPublishes.length() >= MAX_TX_MESSAGES) {
-            throw refused("transaction has reached the maximum of " + MAX_TX_MESSAGES.to_string()
+        if (self.inTx and self.settings.txMessageMax >= 0 and self.txPublishes.length() >= self.settings.txMessageMax) {
+            throw refused("transaction has reached the maximum of " + self.settings.txMessageMax.to_string()
                 + " uncommitted publishes");
         }
         self._allow(WRITE, "exchange", x.exchange);
@@ -547,6 +549,9 @@ pub class Channel implements QueueClient, ReplyClient {
             parsed = decodeProperties(props);
         }
         let m = newMessage(x.exchange, x.routingKey, props, body, parsed);
+        if (e.kind == "topic") {
+            for (k in m.routingKeys) { checkTopicAccess(self.user, WRITE, v.name, x.exchange, k); }
+        }
         if (parsed.hasUserId) { checkUserId(self.user, parsed.userId); }
         let to = v.route(e, m);
         if (self.inTx) {
@@ -696,6 +701,10 @@ pub class Channel implements QueueClient, ReplyClient {
         if (self.consumers.contains(x.consumerTag) or (x.consumerTag != "" and x.consumerTag == self.replyTag)) {
             throw AmqpError("not_allowed", "attempt to reuse consumer tag '" + x.consumerTag + "'");
         }
+        if (self.settings.consumerMaxPerChannel >= 0 and self.consumers.length() >= self.settings.consumerMaxPerChannel) {
+            throw AmqpError("not_allowed", "reached maximum (" + self.settings.consumerMaxPerChannel.to_string()
+                + ") of consumers per channel");
+        }
         if (x.queue == REPLY_TO) {
             self._consumeReplies(x);
             return;
@@ -788,7 +797,7 @@ pub class Channel implements QueueClient, ReplyClient {
         if (x.exclusive) { owner = self.connection; }
         let durable = x.durable and not x.exclusive;
         let given = withoutField(x.arguments, "x-name-prefix");
-        let args = augmentDeclareArgs(given);
+        let args = augmentDeclareArgs(given, self._defaultQueueType(), durable and not x.autoDelete);
         if (name == "") {
             name = guidName(self._namePrefix(x.arguments), self.host.randomBytes(16));
         } else {
@@ -811,13 +820,35 @@ pub class Channel implements QueueClient, ReplyClient {
             Some(to) => {
                 self._allow(READ, "queue", name);
                 self._allow(WRITE, "exchange", to);
+                match lookupField(args, "x-dead-letter-routing-key") {
+                    Some(key) => { if (key.tag == TAG_LONGSTR) { self._allowTopic(WRITE, to, key.text); } }
+                    None => {}
+                }
             }
             None => {}
         }
         checkDeclareArguments(rs, args);
-        if (not durable and not x.exclusive) { throw AmqpError("internal_error", transientQueueWarning()); }
+        if (not durable and not x.exclusive and not self.settings.transientQueues) { throw AmqpError("internal_error", transientQueueWarning()); }
+        if (self.settings.queueMax >= 0 and v.queueCount() >= self.settings.queueMax) {
+            throw refused("cannot declare queue '" + name + "': queue limit in cluster (" + self.settings.queueMax.to_string()
+                + ") is reached");
+        }
         let made = v.addQueue(name, durable, x.autoDelete, owner, args);
         self._queueStands(name, x.nowait, 0, 0);
+    }
+
+    func _defaultQueueType(): string {
+        let m = self.vhost.metadata;
+        if (m.queueType != "") { return m.queueType; }
+        return self.settings.defaultQueueType;
+    }
+
+    # On topic exchanges there can be permissions for routing keys too.
+    func _allowTopic(what: int, exchange: string, key: string): void {
+        match self.vhost.exchange(exchange) {
+            Some(x) => { if (x.kind == "topic") { checkTopicAccess(self.user, what, self.vhost.name, exchange, key); } }
+            None => {}
+        }
     }
 
     func _namePrefix(args: list[TableEntry]): string {
@@ -890,6 +921,10 @@ pub class Channel implements QueueClient, ReplyClient {
                 }
                 None => {}
             }
+            if (self.settings.exchangeMax >= 0 and v.exchangeCount() >= self.settings.exchangeMax) {
+                throw refused("cannot declare " + rsExchange(v.name, name) + ": exchange limit of "
+                    + self.settings.exchangeMax.to_string() + " is reached");
+            }
             let made = v.addExchange(name, x.kind, x.durable, x.autoDelete, x.internal, x.arguments);
         }
         let e = v.exchangeOrFail(name);
@@ -926,6 +961,7 @@ pub class Channel implements QueueClient, ReplyClient {
         if (not toQueue) { notDefaultExchange(destination); }
         notDefaultExchange(source);
         self._allow(READ, "exchange", source);
+        self._allowTopic(READ, source, key);
         let sorted = sortFields(args);
         let b = Binding(source, toQueue, destination, key, sorted);
         let v = self.vhost;

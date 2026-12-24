@@ -1,0 +1,288 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_json.erl
+
+# JSON, as field tables: an object is a table, a string a longstr, an integer a long. So definitions that come as JSON and
+# those that come from clients are the same.
+
+from io.buffer import (Buffer, BufferView);
+from system.text import (parseFloat, parseInt);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_ARRAY, TAG_BOOL, TAG_DOUBLE, TAG_LONG, TAG_LONGSTR,
+    TAG_TABLE, TAG_VOID);
+from rabbit_common.rabbit_misc import (AdminError);
+
+pub safe func parseJson(text: string): FieldValue {
+    let all = Buffer.allocate(text.byteLength() + 1);
+    all.appendText(text);
+    let r = JsonReader(all.filled());
+    let v = r.value(0);
+    r.finish();
+    return v;
+}
+
+const MOST_NESTED: int = 200;
+
+func isSpace(c: int): bool { return c == 32 or c == 10 or c == 13 or c == 9; }
+func hexDigit(c: int): int {
+    if (c >= 48 and c <= 57) { return c - 48; }
+    if (c >= 97 and c <= 102) { return c - 87; }
+    if (c >= 65 and c <= 70) { return c - 55; }
+    return -1;
+}
+safe func appendCodePoint(edits out: WireWriter, c: int): void {
+    if (c < 128) {
+        out.u8(c);
+    } else if (c < 2048) {
+        out.u8(192 | (c >> 6));
+        out.u8(128 | (c & 63));
+    } else if (c < 65536) {
+        out.u8(224 | (c >> 12));
+        out.u8(128 | ((c >> 6) & 63));
+        out.u8(128 | (c & 63));
+    } else {
+        out.u8(240 | (c >> 18));
+        out.u8(128 | ((c >> 12) & 63));
+        out.u8(128 | ((c >> 6) & 63));
+        out.u8(128 | (c & 63));
+    }
+}
+
+class JsonReader {
+    let view: BufferView;
+    var at: int;
+    pub func constructor(view: BufferView) {
+        self.view = view;
+        self.at = 0;
+        # some editors begin a file with a byte order mark
+        if (view.length() >= 3 and view.byteAt(0) == 0xef and view.byteAt(1) == 0xbb and view.byteAt(2) == 0xbf) { self.at = 3; }
+    }
+
+    func _wrong(what: string): AdminError {
+        var line = 1;
+        for (var i = 0; i < self.at and i < self.view.length(); i = i + 1) {
+            if (self.view.byteAt(i) == 10) { line = line + 1; }
+        }
+        return AdminError("not_json: line " + line.to_string() + ": " + what);
+    }
+    # The next byte that is not space; -1 at the end.
+    modifier func _next(): int {
+        while (self.at < self.view.length() and isSpace(self.view.byteAt(self.at))) { self.at = self.at + 1; }
+        if (self.at == self.view.length()) { return -1; }
+        return self.view.byteAt(self.at);
+    }
+    pub modifier func finish(): void { if (self._next() >= 0) { throw self._wrong("something follows the value"); } }
+
+    pub safe modifier func value(depth: int): FieldValue {
+        if (depth > MOST_NESTED) { throw self._wrong("too deeply nested"); }
+        let c = self._next();
+        if (c == 123) { return self._object(depth); }
+        if (c == 91) { return self._array(depth); }
+        if (c == 34) { return FieldValue.longstr(self._string()); }
+        let from_ = self.at;
+        while (self.at < self.view.length() and not self._endsWord(self.view.byteAt(self.at))) { self.at = self.at + 1; }
+        let word = self.view.sliceText(from_, self.at);
+        if (word == "true") { return FieldValue.bool(true); }
+        if (word == "false") { return FieldValue.bool(false); }
+        if (word == "null") { return FieldValue.number(TAG_VOID, 0); }
+        if (c == 45 or (c >= 48 and c <= 57)) { return numberFrom(word); }
+        if (c < 0) { throw self._wrong("something is missing at the end"); }
+        throw self._wrong("a value was expected");
+    }
+    func _endsWord(c: int): bool { return isSpace(c) or c == 44 or c == 93 or c == 125 or c == 58 or c == 34; }
+
+    # After an item: true for another one, false for the end.
+    modifier func _another(end: int): bool {
+        let c = self._next();
+        if (c != 44 and c != end) { throw self._wrong("a comma or the end of the list or object was expected"); }
+        self.at = self.at + 1;
+        return c == 44;
+    }
+
+    safe modifier func _array(depth: int): FieldValue {
+        var out: list[TableEntry] = [];
+        self.at = self.at + 1;
+        var more = true;
+        if (self._next() == 93) {
+            self.at = self.at + 1;
+            more = false;
+        }
+        while (more) {
+            let v = self.value(depth + 1);
+            out.push(TableEntry("", v));
+            more = self._another(93);
+        }
+        return FieldValue.array(out);
+    }
+
+    safe modifier func _object(depth: int): FieldValue {
+        var out: list[TableEntry] = [];
+        self.at = self.at + 1;
+        var more = true;
+        if (self._next() == 125) {
+            self.at = self.at + 1;
+            more = false;
+        }
+        while (more) {
+            if (self._next() != 34) { throw self._wrong("a key was expected"); }
+            let key = self._string();
+            if (self._next() != 58) { throw self._wrong("a colon was expected"); }
+            self.at = self.at + 1;
+            let v = self.value(depth + 1);
+            out.push(TableEntry(key, v));
+            more = self._another(125);
+        }
+        return FieldValue.table(out);
+    }
+
+    modifier func _escaped4(): int {
+        var x = 0;
+        for (var i = 0; i < 4; i = i + 1) {
+            var d = -1;
+            if (self.at < self.view.length()) { d = hexDigit(self.view.byteAt(self.at)); }
+            if (d < 0) { throw self._wrong("four hexadecimal digits were expected"); }
+            x = x * 16 + d;
+            self.at = self.at + 1;
+        }
+        return x;
+    }
+
+    safe modifier func _string(): string {
+        let from_ = self.at + 1;
+        var end = from_;
+        let v = self.view;
+        while (end < v.length() and v.byteAt(end) != 34 and v.byteAt(end) != 92 and v.byteAt(end) >= 32) { end = end + 1; }
+        if (end < v.length() and v.byteAt(end) == 34) {
+            self.at = end + 1;
+            return v.sliceText(from_, end);
+        }
+        let out = WireWriter(64);
+        self.at = from_;
+        while (true) {
+            if (self.at >= v.length()) { throw self._wrong("a string does not end"); }
+            var c = v.byteAt(self.at);
+            self.at = self.at + 1;
+            if (c == 34) { return out.view().toText(); }
+            if (c < 32) { throw self._wrong("a control character in a string"); }
+            if (c == 92) {
+                if (self.at >= v.length()) { throw self._wrong("a string does not end"); }
+                let e = v.byteAt(self.at);
+                self.at = self.at + 1;
+                c = -1;
+                if (e == 34 or e == 92 or e == 47) { c = e; }
+                if (e == 98) { c = 8; }
+                if (e == 102) { c = 12; }
+                if (e == 110) { c = 10; }
+                if (e == 114) { c = 13; }
+                if (e == 116) { c = 9; }
+                if (e == 117) {
+                    c = self._escaped4();
+                    if (c >= 0xd800 and c < 0xdc00) {
+                        # the second half of a pair must follow
+                        var low = 0;
+                        if (self.at + 1 < v.length() and v.byteAt(self.at) == 92 and v.byteAt(self.at + 1) == 117) {
+                            self.at = self.at + 2;
+                            low = self._escaped4();
+                        }
+                        if (low < 0xdc00 or low > 0xdfff) { throw self._wrong("half a surrogate pair"); }
+                        c = 65536 + ((c - 0xd800) << 10) + (low - 0xdc00);
+                    } else if (c >= 0xdc00 and c < 0xe000) {
+                        throw self._wrong("half a surrogate pair");
+                    }
+                }
+                if (c < 0) { throw self._wrong("an unknown escape in a string"); }
+                appendCodePoint(edits: out, c);
+            } else {
+                out.u8(c);
+            }
+        }
+        return "";
+    }
+}
+
+# A number as the eight bytes that stand for it (IEEE 754).
+func doubleBits(x: float): int {
+    if (x == 0.0) { return 0; }
+    var sign = 0;
+    var m = x;
+    if (m < 0.0) {
+        sign = 1 << 63;
+        m = 0.0 - m;
+    }
+    var e = 1075;
+    # the fraction becomes a whole number of 53 bits
+    while (m < 4503599627370496.0 and e > 1) {
+        m = m * 2.0;
+        e = e - 1;
+    }
+    while (m >= 9007199254740992.0 and e < 2047) {
+        m = m / 2.0;
+        e = e + 1;
+    }
+    if (e >= 2047) { return sign | (2047 << 52); }
+    let whole = m as int;
+    if (whole < 4503599627370496) { return sign | whole; }
+    return sign | (e << 52) | (whole - 4503599627370496);
+}
+
+func numberFrom(word: string): FieldValue {
+    match parseInt(word) {
+        Ok(i) => { return FieldValue.number(TAG_LONG, i); }
+        Err(e) => {}
+    }
+    match parseFloat(word) {
+        # with its own text, so that it is written as it was read
+        Ok(x) => {
+            let none: list[TableEntry] = [];
+            return FieldValue(TAG_DOUBLE, doubleBits(x), 0, word, false, b"", none);
+        }
+        Err(e) => { throw AdminError("not_json: " + word + " is not a number"); }
+    }
+}
+
+const HEX: string = "0123456789abcdef";
+
+pub func jsonString(s: string): string {
+    var plain = true;
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let b = s.byteAt(i);
+        if (b < 32 or b == 34 or b == 92) { plain = false; }
+    }
+    if (plain) { return "\"" + s + "\""; }
+    var out = "\"";
+    for (var i = 0; i < s.length(); i = i + 1) {
+        let c = s.substring(i, i + 1);
+        let b = c.byteAt(0);
+        if (b == 34 or b == 92) {
+            out = out + "\\" + c;
+        } else if (b < 32) {
+            out = out + "\\u00" + HEX.substring(b >> 4, (b >> 4) + 1) + HEX.substring(b & 15, (b & 15) + 1);
+        } else {
+            out = out + c;
+        }
+    }
+    return out + "\"";
+}
+
+## A value that came from JSON, as JSON without spaces.
+pub func jsonOf(v: FieldValue): string {
+    if (v.tag == TAG_LONGSTR) { return jsonString(v.text); }
+    if (v.tag == TAG_VOID) { return "null"; }
+    if (v.tag == TAG_BOOL) {
+        if (v.num != 0) { return "true"; }
+        return "false";
+    }
+    if (v.tag == TAG_ARRAY or v.tag == TAG_TABLE) {
+        var parts: list[string] = [];
+        for (e in v.items) {
+            let x = jsonOf(e.value);
+            if (v.tag == TAG_TABLE) { parts.push(jsonString(e.key) + ":" + x); } else { parts.push(x); }
+        }
+        if (v.tag == TAG_TABLE) { return "{" + parts.join(",") + "}"; }
+        return "[" + parts.join(",") + "]";
+    }
+    if (v.tag == TAG_DOUBLE) { return v.text; }
+    return v.num.to_string();
+}

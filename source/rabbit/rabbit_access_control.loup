@@ -8,8 +8,13 @@
 # Users, their permissions, and the checks on them.
 
 from system.regex import (Regex);
-from rabbit_common.rabbit_misc import (AmqpError);
-from rabbit.rabbit_password_hashing_sha256 import (saltedHash, passwordMatches);
+from rabbit_common.rabbit_misc import (AdminError, AmqpError);
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit.rabbit_db import (PERMISSION_KEY, TOPIC_PERMISSION_KEY, USER_KEY, definitionKey);
+from rabbit.rabbit_password import (SHA256, passwordMatches, saltedHash);
+from rabbit.rabbit_store import (Store, readTexts, writeTexts);
 
 pub const CONFIGURE: int = 0;
 pub const WRITE: int = 1;
@@ -21,18 +26,25 @@ func permissionName(p: int): string {
     return "read";
 }
 
-# One of a permission's three patterns. An empty one matches the empty name only.
+func compiled(text: string): Regex {
+    var pattern = text;
+    # an empty one matches the empty name only
+    if (pattern == "") { pattern = "^$"; }
+    match Regex.compile(pattern) {
+        Ok(r) => { return r; }
+        Err(e) => { throw AdminError("{invalid_regexp,\"" + text + "\"," + e + "}"); }
+    }
+}
+
+# One of a permission's patterns.
 class NamePattern {
-    pub let all: bool;
-    pub let regex: Regex?;
-    pub func constructor(text: string) {
+    pub let text: string;
+    let all: bool;
+    let regex: Regex?;
+    pub func constructor(text: string, regex: Regex) {
+        self.text = text;
         self.all = text == ".*";
-        var pattern = text;
-        if (pattern == "") { pattern = "^$"; }
-        match Regex.compile(pattern) {
-            Ok(r) => { self.regex = Some(r); }
-            Err(e) => { throw ValueError("invalid permission pattern '" + text + "': " + e); }
-        }
+        self.regex = Some(regex);
     }
     pub func covers(name: string): bool {
         if (self.all) { return true; }
@@ -43,35 +55,103 @@ class NamePattern {
     }
 }
 
+func namePattern(text: string): NamePattern { return NamePattern(text, compiled(text)); }
+
 class Permission {
     pub let patterns: list[NamePattern];
-    pub func constructor(configure: string, write: string, read: string) {
-        let c = NamePattern(configure);
-        let w = NamePattern(write);
-        let r = NamePattern(read);
-        self.patterns = [c, w, r];
+    pub func constructor(patterns: list[NamePattern]) { self.patterns = patterns; }
+    pub func sameAs(o: Permission): bool {
+        for (var i = 0; i < self.patterns.length(); i = i + 1) {
+            if (self.patterns[i].text != o.patterns[i].text) { return false; }
+        }
+        return true;
+    }
+}
+
+## `text` with what is special in a pattern taken as itself.
+func escaped(text: string): string {
+    var out = "";
+    for (var i = 0; i < text.length(); i = i + 1) {
+        let c = text.substring(i, i + 1);
+        if ("\\^$.[]|()?*+{}-#".contains(c)) { out = out + "\\"; }
+        out = out + c;
+    }
+    return out;
+}
+
+func hasWildcard(text: string): bool {
+    for (w in text.split(".")) { if (w == "*" or w == "#") { return true; } }
+    return false;
+}
+
+# What a user may do with the routing keys of a topic exchange. The patterns can have {username} and {vhost} in them.
+class TopicPermission {
+    pub let write: string;
+    pub let read: string;
+    let writeNames: NamePattern;
+    let readNames: NamePattern;
+    # A name with a wildcard in it would let the user bind to more than their own.
+    let neverReads: bool;
+    pub func constructor(user: string, vhost: string, write: string, read: string) {
+        self.write = write;
+        self.read = read;
+        self.writeNames = namePattern(write.replace("{username}", escaped(user)).replace("{vhost}", escaped(vhost)));
+        self.readNames = namePattern(read.replace("{username}", escaped(user)).replace("{vhost}", escaped(vhost)));
+        self.neverReads = (read.contains("{username}") and hasWildcard(user)) or (read.contains("{vhost}") and hasWildcard(vhost));
+    }
+    pub func covers(what: int, key: string): bool {
+        if (what == WRITE) { return self.writeNames.covers(key); }
+        return not self.neverReads and self.readNames.covers(key);
     }
 }
 
 pub class User {
     pub let name: string;
-    pub let tags: list[string];
-    let hash: list[int];
-    var permissions: dict[string, Permission];
-    pub func constructor(name: string, tags: list[string], hash: list[int]) {
+    pub var tags: list[string];
+    pub var hash: list[int];
+    pub var algorithm: string;
+    ## -1 for no limit.
+    pub var maxConnections: int;
+    pub var maxChannels: int;
+    pub var permissions: dict[string, Permission];
+    # By virtual host, then exchange.
+    pub var topics: dict[string, dict[string, TopicPermission]];
+    pub func constructor(name: string, tags: list[string], algorithm: string, hash: list[int]) {
         self.name = name;
         self.tags = tags;
+        self.algorithm = algorithm;
         self.hash = hash;
+        self.maxConnections = -1;
+        self.maxChannels = -1;
         self.permissions = {};
+        self.topics = {};
     }
     pub func hasTag(tag: string): bool {
         for (t in self.tags) { if (t == tag) { return true; } }
         return false;
     }
-    pub func matches(password: string): bool { return passwordMatches(self.hash, password); }
-    pub modifier func setPermission(vhost: string, configure: string, write: string, read: string): void {
-        self.permissions[vhost] = Permission(configure, write, read);
+    pub func matches(password: string): bool { return passwordMatches(self.algorithm, self.hash, password); }
+    modifier func become(tags: list[string], algorithm: string, hash: list[int]): void {
+        self.tags = tags;
+        self.algorithm = algorithm;
+        self.hash = hash;
     }
+    modifier func limit(connections: int, channels: int): void {
+        self.maxConnections = connections;
+        self.maxChannels = channels;
+    }
+    modifier func setPermission(vhost: string, p: Permission): void { self.permissions[vhost] = p; }
+    modifier func dropPermission(vhost: string): void { let gone = self.permissions.remove(vhost); }
+    modifier func setTopic(vhost: string, exchange: string, p: TopicPermission): void {
+        var all: dict[string, TopicPermission] = {};
+        match self.topics.get(vhost) {
+            Some(d) => { all = d; }
+            None => {}
+        }
+        all[exchange] = p;
+        self.topics[vhost] = all;
+    }
+    modifier func dropTopics(vhost: string): void { let gone = self.topics.remove(vhost); }
     pub func mayEnter(vhost: string): bool { return self.permissions.contains(vhost); }
     pub func may(what: int, vhost: string, name: string): bool {
         match self.permissions.get(vhost) {
@@ -82,6 +162,35 @@ pub class User {
             None => { return false; }
         }
     }
+    ## Without a topic permission for the exchange there is nothing more to it than the exchange's own.
+    pub func mayTopic(what: int, vhost: string, exchange: string, key: string): bool {
+        match self.topics.get(vhost) {
+            Some(d) => {
+                match d.get(exchange) {
+                    Some(p) => { return p.covers(what, key); }
+                    None => { return true; }
+                }
+            }
+            None => { return true; }
+        }
+    }
+}
+
+safe func userValue(u: User): BufferView {
+    let w = WireWriter(128);
+    w.longstr(u.name);
+    w.longstr(u.algorithm);
+    w.u16(u.hash.length());
+    for (b in u.hash) { w.u8(b); }
+    writeTexts(edits: w, u.tags);
+    w.u64(u.maxConnections);
+    w.u64(u.maxChannels);
+    return w.view();
+}
+safe func textsValue(xs: list[string]): BufferView {
+    let w = WireWriter(128);
+    writeTexts(edits: w, xs);
+    return w.view();
 }
 
 ## What a login comes to: a user, or why not (for the log; clients are told less).
@@ -94,22 +203,181 @@ pub class LoginOutcome {
     }
 }
 
+func noSuchUser(name: string): AdminError { return AdminError("{no_such_user,<<\"" + name + "\">>}"); }
+
 pub class AccessControl {
+    let store: Store;
     var users: dict[string, User];
     var loopbackUsers: list[string];
-    pub func constructor() {
+    pub func constructor(store: Store, loopbackUsers: list[string]) {
+        self.store = store;
         self.users = {};
-        self.loopbackUsers = ["guest"];
+        self.loopbackUsers = loopbackUsers;
+    }
+
+    pub func user(name: string): User? { return self.users.get(name); }
+    pub func userNames(): list[string] { return self.users.keys(); }
+    func _userOrFail(name: string): User {
+        match self.users.get(name) {
+            Some(u) => { return u; }
+            None => { throw noSuchUser(name); }
+        }
+    }
+    safe func _put(key: string, value: BufferView): void {
+        let s = self.store;
+        s.put(key, value);
+    }
+    safe func _drop(key: string): void {
+        let s = self.store;
+        s.drop(key);
+    }
+    safe func _putUser(u: User): void {
+        let names = [u.name];
+        self._put(definitionKey(USER_KEY, names), userValue(u));
+    }
+
+    # ---- from the log, when the broker starts: first users, then what they may do
+
+    pub safe modifier func restoreUser(v: BufferView): void {
+        let r = WireReader(v);
+        let name = r.longstr();
+        let algorithm = r.longstr();
+        var hash: list[int] = [];
+        let n = r.u16();
+        for (var i = 0; i < n; i = i + 1) { hash.push(r.u8()); }
+        let tags = readTexts(r);
+        let u = User(name, tags, algorithm, hash);
+        let connections = r.u64();
+        let channels = r.u64();
+        u.limit(connections, channels);
+        self.users[name] = u;
+    }
+    pub safe modifier func restorePermission(v: BufferView): void {
+        let x = readTexts(WireReader(v));
+        match self.users.get(x[0]) {
+            Some(u) => {
+                let patterns = [namePattern(x[2]), namePattern(x[3]), namePattern(x[4])];
+                u.setPermission(x[1], Permission(patterns));
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func restoreTopicPermission(v: BufferView): void {
+        let x = readTexts(WireReader(v));
+        match self.users.get(x[0]) {
+            Some(u) => { u.setTopic(x[1], x[2], TopicPermission(x[0], x[1], x[3], x[4])); }
+            None => {}
+        }
+    }
+
+    # ---- users
+
+    ## A new user, or an old one with a new password and tags. An empty hash is no password: nobody can log in with it.
+    pub safe modifier func putUser(name: string, algorithm: string, hash: list[int], tags: list[string]): User {
+        match self.users.get(name) {
+            Some(u) => {
+                u.become(tags, algorithm, hash);
+                self._putUser(u);
+                return u;
+            }
+            None => {}
+        }
+        let u = User(name, tags, algorithm, hash);
+        self.users[name] = u;
+        self._putUser(u);
+        return u;
     }
 
     ## `salt` is four random bytes.
-    pub safe modifier func addUser(name: string, password: string, tags: list[string], salt: bytes): User {
+    pub safe modifier func addUser(name: string, password: string, algorithm: string, tags: list[string], salt: bytes): User {
         var s: list[int] = [];
         for (var i = 0; i < 4; i = i + 1) { s.push(salt[i] as int); }
-        let u = User(name, tags, saltedHash(s, password));
-        self.users[name] = u;
-        return u;
+        return self.putUser(name, algorithm, saltedHash(algorithm, s, password), tags);
     }
+
+    pub safe modifier func setLimits(name: string, connections: int, channels: int): void {
+        let u = self._userOrFail(name);
+        u.limit(connections, channels);
+        self._putUser(u);
+    }
+
+    pub safe modifier func deleteUser(name: string): void {
+        let u = self._userOrFail(name);
+        for (v in u.permissions.keys()) { self.clearPermission(name, v); }
+        for (v in u.topics.keys()) { self.clearTopicPermissions(name, v); }
+        let gone = self.users.remove(name);
+        let names = [name];
+        self._drop(definitionKey(USER_KEY, names));
+    }
+
+    # ---- permissions
+
+    ## True when the user had other permissions in the virtual host before.
+    pub safe modifier func setPermission(name: string, vhost: string, configure: string, write: string, read: string): bool {
+        let patterns = [namePattern(configure), namePattern(write), namePattern(read)];
+        let p = Permission(patterns);
+        let u = self._userOrFail(name);
+        var changed = false;
+        match u.permissions.get(vhost) {
+            Some(old) => { changed = not old.sameAs(p); }
+            None => {}
+        }
+        u.setPermission(vhost, p);
+        let names = [name, vhost];
+        let value = [name, vhost, configure, write, read];
+        self._put(definitionKey(PERMISSION_KEY, names), textsValue(value));
+        return changed;
+    }
+    pub safe modifier func clearPermission(name: string, vhost: string): void {
+        let u = self._userOrFail(name);
+        u.dropPermission(vhost);
+        let names = [name, vhost];
+        self._drop(definitionKey(PERMISSION_KEY, names));
+    }
+
+    ## True when the user had other permissions for the exchange before, or none.
+    pub safe modifier func setTopicPermission(name: string, vhost: string, exchange: string, write: string, read: string): bool {
+        let u = self._userOrFail(name);
+        let p = TopicPermission(name, vhost, write, read);
+        var changed = true;
+        match u.topics.get(vhost) {
+            Some(d) => {
+                match d.get(exchange) {
+                    Some(old) => { changed = old.write != write or old.read != read; }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        u.setTopic(vhost, exchange, p);
+        let names = [name, vhost, exchange];
+        let value = [name, vhost, exchange, write, read];
+        self._put(definitionKey(TOPIC_PERMISSION_KEY, names), textsValue(value));
+        return changed;
+    }
+    pub safe modifier func clearTopicPermissions(name: string, vhost: string): void {
+        let u = self._userOrFail(name);
+        match u.topics.get(vhost) {
+            Some(d) => {
+                for (x in d.keys()) {
+                    let names = [name, vhost, x];
+                    self._drop(definitionKey(TOPIC_PERMISSION_KEY, names));
+                }
+            }
+            None => {}
+        }
+        u.dropTopics(vhost);
+    }
+
+    ## A virtual host goes, and everyone's permissions there with it.
+    pub safe modifier func clearVhost(vhost: string): void {
+        for (n in self.users.keys()) {
+            self.clearPermission(n, vhost);
+            self.clearTopicPermissions(n, vhost);
+        }
+    }
+
+    # ---- checks
 
     pub func checkLogin(name: string, password: string): LoginOutcome {
         if (password == "") {
@@ -156,6 +424,13 @@ pub func checkAnyResourceAccess(u: User, kind: string, vhost: string, name: stri
     let key = permissionKey(kind, name);
     if (u.may(READ, vhost, key) or u.may(WRITE, vhost, key) or u.may(CONFIGURE, vhost, key)) { return; }
     throw refusedAccess(u, CONFIGURE, kind, vhost, key);
+}
+
+## A routing key that is published to a topic exchange, or that a queue is bound to one with.
+pub func checkTopicAccess(u: User, what: int, vhost: string, exchange: string, key: string): void {
+    if (u.mayTopic(what, vhost, exchange, key)) { return; }
+    throw AmqpError("access_refused", permissionName(what) + " access to topic '" + key + "' in exchange topic '" + exchange
+        + "' in vhost '" + vhost + "' refused for user '" + u.name + "'");
 }
 
 pub func checkUserId(u: User, claimed: string): void {

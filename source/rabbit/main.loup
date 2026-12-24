@@ -7,13 +7,18 @@
 
 from core.time import (Duration, sleep);
 from io.buffer import (Buffer);
+from io.fs import (DirRights, directory, exists, isDir, readText);
 from net.addressing import (IpAddr, SocketAddr);
 from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
 from sync.channel import (channel, Receiver, Sender);
 from system.text import (parseInt);
 from system.time import (monotonicNs, realtimeNs);
+from rabbit_common.rabbit_misc import (AdminError, textLess);
 from rabbit.rabbit import (Broker);
+from rabbit.rabbit_cuttlefish import (Environment, Setting, parseSettings);
+from rabbit.rabbit_definitions import (importDefinitions);
 from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_settings import (ListenAddress, Settings);
 from rabbit.rabbit_store import (Store);
 from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
 from rabbit.rabbit_vhost import (BrokerHost);
@@ -28,13 +33,17 @@ const LINGER_MS: int = 3000;
 const KEPT: int = 1048576;
 
 class Machine implements BrokerHost {
+    let settings: Settings;
+    pub func constructor(settings: Settings) { self.settings = settings; }
     pub func randomBytes(n: int): bytes {
         let b = runtime.entropy().bytes(n);
         return b;
     }
     pub func nowMs(): int { return monotonicNs() / 1000000; }
     pub func wallMs(): int { return realtimeNs() / 1000000; }
-    pub func log(level: string, text: string): void { println("[" + level + "] " + text); }
+    pub func log(level: string, text: string): void {
+        if (self.settings.logs(level)) { println("[" + level + "] " + text); }
+    }
 }
 
 class TaskWaker implements Waker {
@@ -189,17 +198,29 @@ async func tickAll(broker: Broker, sockets: Sockets): Task[void] {
 const SEGMENT_BYTES: int = 16777216;
 # With less than this, the log is not tidied.
 const LOG_FLOOR: int = 67108864;
-const USAGE: string = "usage: loup-rabbitmq [--port N] [--data DIRECTORY]";
+const USAGE: string = "usage: loup-rabbitmq [--config FILE] [--port N] [--data DIRECTORY]";
 
 class Options {
+    ## 0 for what the configuration says.
     pub var port: int;
     pub var data: string;
+    ## A file, or a directory of them; "" for none.
+    pub var config: string;
     ## What is wrong with them; "" if nothing is.
     pub var problem: string;
     pub func constructor(given: list[string]) {
-        self.port = 5672;
+        self.port = 0;
         self.data = "rabbitmq-data";
+        self.config = "";
         self.problem = "";
+        match env("RABBITMQ_CONFIG_FILE") {
+            Some(path) => {
+                self.config = path;
+                # (as upstream has it, the name can come without its ending)
+                if (path != "" and not exists(path) and exists(path + ".conf")) { self.config = path + ".conf"; }
+            }
+            None => {}
+        }
         # (the first may be the program's own name)
         var i = 0;
         if (given.length() % 2 == 1) { i = 1; }
@@ -207,15 +228,88 @@ class Options {
             let value = given[i + 1];
             if (given[i] == "--port") {
                 match parseInt(value) {
-                    Ok(n) => { self.port = n; }
+                    Ok(n) => {
+                        self.port = n;
+                        if (n < 1 or n > 65535) { self.problem = "not a port: " + value; }
+                    }
                     Err(e) => { self.problem = "not a port: " + value; }
                 }
             } else if (given[i] == "--data") {
                 self.data = value;
+            } else if (given[i] == "--config") {
+                self.config = value;
             } else {
                 self.problem = "unknown option " + given[i];
             }
             i = i + 2;
+        }
+    }
+}
+
+class ProcessEnvironment implements Environment {
+    pub func constructor() {}
+    pub func lookup(name: string): string? { return env(name); }
+}
+
+# The file `path`, or those in the directory `path` that end with `ending`, by name.
+func filesAt(path: string, ending: string): list[string] {
+    if (not exists(path)) { throw AdminError(path + ": file does not exist or cannot be read by the node"); }
+    if (not isDir(path)) { return [path]; }
+    var out: list[string] = [];
+    let d = directory(path, DirRights.Read);
+    for (e in d.list(".")) {
+        if (e.name.endsWith(ending)) {
+            var at = out.length();
+            out.push(e.name);
+            while (at > 0 and textLess(e.name, out[at - 1])) {
+                out[at] = out[at - 1];
+                at = at - 1;
+            }
+            out[at] = e.name;
+        }
+    }
+    var paths: list[string] = [];
+    for (n in out) { paths.push(path + "/" + n); }
+    return paths;
+}
+
+safe func settingsFor(o: Options): Settings {
+    let s = Settings();
+    var all: list[Setting] = [];
+    if (o.config != "") {
+        for (f in filesAt(o.config, ".conf")) {
+            try {
+                for (x in parseSettings(readText(f), ProcessEnvironment())) { all.push(x); }
+            } catch (AdminError as e) {
+                throw AdminError(f + ": " + e.message);
+            }
+        }
+    }
+    s.apply(all);
+    if (o.port != 0) { s.listenOn(o.port); }
+    return s;
+}
+
+safe func loadDefinitions(into: Broker, path: string): void {
+    let b = into;
+    for (f in filesAt(path, ".json")) {
+        importDefinitions(b, readText(f), f);
+        b.log("info", "imported definitions from " + f);
+    }
+}
+
+func addressOf(a: ListenAddress): SocketAddr {
+    if (a.host == "") { return SocketAddr(IpAddr.v4(0, 0, 0, 0), a.port); }
+    var host = a.host;
+    if (host.startsWith("[") and host.endsWith("]")) { host = host.substring(1, host.length() - 1); }
+    return SocketAddr(IpAddr.parse(host), a.port);
+}
+
+async func acceptAll(l: Listener, broker: Broker, sockets: Sockets, port: int): Task[void] {
+    await group {
+        while (true) {
+            let s = await l.accept();
+            spawn serve(s, broker, sockets, port);
         }
     }
 }
@@ -227,6 +321,14 @@ async func main(): Task[void] {
         println(USAGE);
         exit(2);
     }
+    var told: Settings? = None;
+    try { safe { told = Some(settingsFor(o)); } } catch (Exception as e) {
+        println("[critical] cannot start with the configuration: " + e.message);
+        exit(1);
+    }
+    let settings: Settings = told!;
+    let machine = Machine(settings);
+    for (w in settings.warnings) { machine.log("warning", w); }
     var opened: StoreFiles? = None;
     var filled: Store? = None;
     var made: Broker? = None;
@@ -234,10 +336,10 @@ async func main(): Task[void] {
         let f = StoreFiles(o.data);
         let s = Store(SEGMENT_BYTES, LOG_FLOOR);
         let warning = await readFiles(f, s);
-        if (warning != "") { println("[warning] " + warning); }
+        if (warning != "") { machine.log("warning", warning); }
         opened = Some(f);
         filled = Some(s);
-        made = Some(Broker(Machine(), "rabbit@localhost", s));
+        made = Some(Broker(machine, "rabbit@localhost", s, settings));
     } catch (Exception as e) {
         println("[critical] cannot start with the data directory " + o.data + ": " + e.message);
         exit(1);
@@ -245,16 +347,30 @@ async func main(): Task[void] {
     let files: StoreFiles = opened!;
     let store: Store = filled!;
     let broker: Broker = made!;
+    if (settings.definitions != "") {
+        try { safe { loadDefinitions(broker, settings.definitions); } } catch (Exception as e) {
+            println("[critical] cannot import the definitions: " + e.message);
+            exit(1);
+        }
+    }
     let sockets = Sockets();
-    let l = listenAt(Endpoint.Tcp(SocketAddr(IpAddr.v4(0, 0, 0, 0), o.port)), ListenOptions());
-    println("[info] started TCP listener on 0.0.0.0:" + o.port.to_string());
+    var listeners: list[Listener] = [];
+    for (a in settings.listeners) {
+        try {
+            let at = addressOf(a);
+            listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
+            machine.log("info", "started TCP listener on " + at.toString());
+        } catch (Exception as e) {
+            println("[critical] cannot listen on " + a.host + ":" + a.port.to_string() + ": " + e.message);
+            exit(1);
+        }
+    }
     let calls: (Sender[int], Receiver[int]) = channel(1);
     await group {
         spawn keepWriting(store, files, calls);
         spawn tickAll(broker, sockets);
-        while (true) {
-            let s = await l.accept();
-            spawn serve(s, broker, sockets, o.port);
+        for (var i = 0; i < listeners.length(); i = i + 1) {
+            spawn acceptAll(listeners[i], broker, sockets, settings.listeners[i].port);
         }
     }
 }

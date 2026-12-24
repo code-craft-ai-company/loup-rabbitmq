@@ -1,0 +1,168 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_policy.erl (partial)
+
+# Policies: settings for every queue and exchange whose name matches a pattern. Of several that match, the one with the
+# highest priority counts, alone.
+
+from system.regex import (Regex);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, TAG_LONGSTR, TAG_TABLE);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbit_common.rabbit_misc import (AdminError, formatFieldTerm, lookupField);
+from rabbit.rabbit_policies import (checkSettings, mergeSettings);
+
+pub const POLICY: string = "policy";
+pub const OPERATOR_POLICY: string = "operator_policy";
+
+const MAX_NAME_LENGTH: int = 1024;
+const MAX_DEFINITION_SIZE: int = 65536;
+
+# A policy with one of these is for other types of queues.
+const NOT_FOR_CLASSIC: list[string] = ["max-age", "stream-max-segment-size-bytes", "initial-cluster-size",
+    "delivery-limit", "dead-letter-strategy", "max-in-memory-length", "max-in-memory-bytes", "target-group-size",
+    "selector-fields", "selector-field-max-bytes"];
+
+pub class Policy {
+    pub let name: string;
+    pub let pattern: string;
+    pub let applyTo: string;
+    pub let priority: int;
+    pub let settings: list[TableEntry];
+    let regex: Regex?;
+    let forClassic: bool;
+    pub func constructor(name: string, pattern: string, applyTo: string, priority: int, settings: list[TableEntry],
+            regex: Regex?) {
+        self.name = name;
+        self.pattern = pattern;
+        self.applyTo = applyTo;
+        self.priority = priority;
+        self.settings = settings;
+        self.regex = regex;
+        var fits = applyTo == "all" or applyTo == "queues" or applyTo == "classic_queues";
+        for (e in settings) { for (k in NOT_FOR_CLASSIC) { if (k == e.key) { fits = false; } } }
+        self.forClassic = fits;
+    }
+    func _fits(name: string): bool {
+        match self.regex {
+            Some(r) => { return r.isMatch(name); }
+            None => { return false; }
+        }
+    }
+    pub func coversQueue(name: string): bool { return self.forClassic and self._fits(name); }
+    pub func coversExchange(name: string): bool {
+        return (self.applyTo == "all" or self.applyTo == "exchanges") and self._fits(name);
+    }
+    ## As it is kept among the runtime parameters.
+    pub func value(): FieldValue {
+        let pattern = FieldValue.longstr(self.pattern);
+        let definition = FieldValue.table(self.settings);
+        let priority = FieldValue.number(TAG_LONG, self.priority);
+        let applyTo = FieldValue.longstr(self.applyTo);
+        let all: list[TableEntry] = [TableEntry("pattern", pattern), TableEntry("definition", definition),
+            TableEntry("priority", priority), TableEntry("apply-to", applyTo)];
+        return FieldValue.table(all);
+    }
+}
+
+func invalid(why: string): AdminError { return AdminError("Validation failed\n\n" + why); }
+
+func absentOr(term: list[TableEntry], key: string, other: FieldValue): FieldValue {
+    match lookupField(term, key) {
+        Some(v) => { return v; }
+        None => { return other; }
+    }
+}
+
+## A policy from its value (`pattern`, `definition`, `priority`, `apply-to`), checked.
+pub func policyFrom(name: string, term: list[TableEntry], operator_: bool): Policy {
+    let nothing: list[TableEntry] = [];
+    let pattern = absentOr(term, "pattern", FieldValue.number(TAG_LONG, 0));
+    let definition = absentOr(term, "definition", FieldValue.table(nothing));
+    let priority = absentOr(term, "priority", FieldValue.number(TAG_LONG, 0));
+    let applyTo = absentOr(term, "apply-to", FieldValue.longstr("all"));
+    if (name.byteLength() > MAX_NAME_LENGTH) {
+        throw invalid("policy name exceeds the maximum length of " + MAX_NAME_LENGTH.to_string() + " bytes");
+    }
+    if (jsonOf(definition).byteLength() > MAX_DEFINITION_SIZE) {
+        throw invalid("policy definition exceeds the maximum size of " + MAX_DEFINITION_SIZE.to_string() + " bytes");
+    }
+    if (priority.tag != TAG_LONG) {
+        throw invalid("priority should be a number, actually was " + formatFieldTerm(priority));
+    }
+    if (pattern.tag != TAG_LONGSTR) {
+        throw invalid("pattern should be a binary but was " + formatFieldTerm(pattern));
+    }
+    if (applyTo.tag != TAG_LONGSTR or not (applyTo.text == "all" or applyTo.text == "exchanges" or applyTo.text == "queues"
+            or applyTo.text == "classic_queues" or applyTo.text == "quorum_queues" or applyTo.text == "streams")) {
+        throw invalid("apply-to '" + applyTo.text + "' unrecognised; should be one of: 'queues', 'classic_queues', "
+            + " 'quorum_queues', 'streams', 'exchanges', or 'all'");
+    }
+    if (definition.tag != TAG_TABLE) {
+        throw invalid("definition must be a dictionary: " + formatFieldTerm(definition));
+    }
+    let why = checkSettings(definition.items, operator_);
+    if (why != "") { throw invalid(why); }
+    match Regex.compile(pattern.text) {
+        Ok(r) => { return Policy(name, pattern.text, applyTo.text, priority.num, definition.items, Some(r)); }
+        Err(e) => { throw invalid("pattern should be regular expression but is invalid: " + e); }
+    }
+}
+
+## The policies of one kind in a virtual host.
+pub class PolicySet {
+    # By priority, the highest first; those of one priority by name.
+    var all: list[Policy];
+    pub func constructor() { self.all = []; }
+    pub func list_(): list[Policy] {
+        let out = self.all;
+        return out;
+    }
+    pub modifier func remove(name: string): bool {
+        var left: list[Policy] = [];
+        var found = false;
+        for (p in self.all) { if (p.name == name) { found = true; } else { left.push(p); } }
+        self.all = left;
+        return found;
+    }
+    pub safe modifier func set(p: Policy): void {
+        let had = self.remove(p.name);
+        var out: list[Policy] = [];
+        var placed = false;
+        for (x in self.all) {
+            if (not placed and (x.priority < p.priority or (x.priority == p.priority and p.name < x.name))) {
+                out.push(p);
+                placed = true;
+            }
+            out.push(x);
+        }
+        if (not placed) { out.push(p); }
+        self.all = out;
+    }
+    pub func forQueue(name: string): Policy? {
+        for (p in self.all) { if (p.coversQueue(name)) { return Some(p); } }
+        return None;
+    }
+    pub func forExchange(name: string): Policy? {
+        for (p in self.all) { if (p.coversExchange(name)) { return Some(p); } }
+        return None;
+    }
+}
+
+func settingsOf(p: Policy?): list[TableEntry] {
+    match p {
+        Some(x) => { return x.settings; }
+        None => {
+            let none: list[TableEntry] = [];
+            return none;
+        }
+    }
+}
+
+## What policy and operator policy, if any, say together.
+pub func effectiveSettings(own: Policy?, operators: Policy?): list[TableEntry] {
+    let a = settingsOf(own);
+    let b = settingsOf(operators);
+    return mergeSettings(a, b);
+}

@@ -1,0 +1,367 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_definitions.erl (partial)
+# Ports: deps/rabbit/src/rabbit_auth_backend_internal.erl (partial)
+
+# Definitions from JSON, as `rabbitmqctl export_definitions` and the management plugin write them: virtual hosts, users,
+# their permissions, policies, queues, exchanges and bindings. What there is already stays.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_ARRAY, TAG_BOOL, TAG_LONG, TAG_LONGSTR,
+    TAG_TABLE, TAG_VOID);
+from rabbit_common.rabbit_json import (parseJson);
+from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64Decode, formatFieldTerm, lookupField, rsExchange,
+    rsQueue, sortFields);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_amqqueue import (augmentDeclareArgs, checkDeclareArguments);
+from rabbit.rabbit_exchange import (Binding, isExchangeType);
+from rabbit.rabbit_password import (MD5, SHA256, isHashingAlgorithm);
+from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY);
+from rabbit.rabbit_settings import (queueTypeName);
+from rabbit.rabbit_vhost import (VHost, VHostMetadata);
+
+const MOST_TAGS: int = 32;
+
+# One JSON object of the file.
+class Item {
+    pub let kind: string;
+    let fields: list[TableEntry];
+    pub func constructor(kind: string, value: FieldValue) {
+        if (value.tag != TAG_TABLE) { throw AdminError(kind + " must be an object: " + formatFieldTerm(value)); }
+        self.kind = kind;
+        self.fields = value.items;
+    }
+    # `null` is as good as nothing.
+    pub func get(key: string): FieldValue? {
+        match lookupField(self.fields, key) {
+            Some(v) => { if (v.tag == TAG_VOID) { return None; } else { return Some(v); } }
+            None => { return None; }
+        }
+    }
+    func _wrong(key: string, v: FieldValue): AdminError {
+        return AdminError(self.kind + ": " + key + " is not what it should be: " + formatFieldTerm(v));
+    }
+    pub func text(key: string): string {
+        match self.get(key) {
+            Some(v) => {
+                if (v.tag != TAG_LONGSTR) { throw self._wrong(key, v); }
+                return v.text;
+            }
+            None => { throw AdminError(self.kind + ": key_missing: " + key); }
+        }
+    }
+    pub func textOr(key: string, other: string): string {
+        if (self.get(key) == None) { return other; }
+        return self.text(key);
+    }
+    pub func flagOr(key: string, other: bool): bool {
+        match self.get(key) {
+            Some(v) => {
+                if (v.tag != TAG_BOOL) { throw self._wrong(key, v); }
+                return v.num != 0;
+            }
+            None => { return other; }
+        }
+    }
+    pub func numberOr(key: string, other: int): int {
+        match self.get(key) {
+            Some(v) => {
+                if (v.tag != TAG_LONG) { throw self._wrong(key, v); }
+                return v.num;
+            }
+            None => { return other; }
+        }
+    }
+    pub func value(key: string): FieldValue {
+        match lookupField(self.fields, key) {
+            Some(v) => { return v; }
+            None => { throw AdminError(self.kind + ": key_missing: " + key); }
+        }
+    }
+    ## The arguments of a queue, an exchange or a binding.
+    pub func arguments(): list[TableEntry] {
+        match self.get("arguments") {
+            Some(v) => {
+                # (an empty list is how some writers put an empty object)
+                if (v.tag != TAG_TABLE and not (v.tag == TAG_ARRAY and v.items.length() == 0)) { throw self._wrong("arguments", v); }
+                checkNoNull(v);
+                return sortFields(v.items);
+            }
+            None => {
+                let none: list[TableEntry] = [];
+                return none;
+            }
+        }
+    }
+    ## Tags: a list, or a text with commas.
+    pub func tags(): list[string] {
+        var out: list[string] = [];
+        match self.get("tags") {
+            Some(v) => {
+                if (v.tag == TAG_LONGSTR) {
+                    for (t in v.text.split(",")) { if (t.trim() != "") { out.push(t.trim()); } }
+                } else if (v.tag == TAG_ARRAY) {
+                    for (e in v.items) {
+                        let x = e.value;
+                        if (x.tag != TAG_LONGSTR) { throw self._wrong("tags", v); }
+                        out.push(x.text.trim());
+                    }
+                } else {
+                    throw self._wrong("tags", v);
+                }
+            }
+            None => {}
+        }
+        if (out.length() > MOST_TAGS) { throw AdminError(self.kind + ": too_many_tags"); }
+        return out;
+    }
+}
+
+func checkNoNull(v: FieldValue): void {
+    if (v.tag == TAG_VOID) { throw AdminError("null_not_allowed"); }
+    for (e in v.items) { checkNoNull(e.value); }
+}
+
+func itemsOf(all: list[TableEntry], key: string): list[Item] {
+    var out: list[Item] = [];
+    match lookupField(all, key) {
+        Some(v) => {
+            if (v.tag != TAG_ARRAY) { throw AdminError(key + " must be a list"); }
+            for (e in v.items) { out.push(Item(key, e.value)); }
+        }
+        None => {}
+    }
+    return out;
+}
+
+# Files with the objects of one virtual host do not say which it was.
+func checkNotOrphaned(all: list[TableEntry]): void {
+    for (key in ["exchanges", "queues", "bindings"]) {
+        for (x in itemsOf(all, key)) {
+            if (x.get("vhost") == None) {
+                throw AdminError("invalid_definitions_file: Definitions import: some queues, exchanges or bindings in the "
+                    + "definition file are missing the virtual host field. Such files are produced when definitions of a "
+                    + "single virtual host are exported. They cannot be used to import definitions at boot time");
+            }
+        }
+    }
+}
+
+# Whether a version, as "3.5.8", is before 3.6.0, when passwords were hashed with MD5.
+func isBefore360(version: string): bool {
+    for (old in ["3.0.", "3.1.", "3.2.", "3.3.", "3.4.", "3.5."]) { if (version.startsWith(old)) { return true; } }
+    return false;
+}
+
+safe func putUser(into: Broker, x: Item, version: string): void {
+    let b = into;
+    let a = b.accessControl();
+    let name = x.text("name");
+    var tags = x.tags();
+    if (x.get("tags") == None) {
+        if (x.get("administrator") == None) { throw AdminError("user '" + name + "': tags_not_present"); }
+        if (x.flagOr("administrator", false)) { tags = ["administrator"]; }
+    }
+    var algorithm = SHA256;
+    if (isBefore360(version)) { algorithm = MD5; }
+    algorithm = x.textOr("hashing_algorithm", algorithm);
+    if (not isHashingAlgorithm(algorithm)) { throw AdminError("user '" + name + "': there is no " + algorithm); }
+    if (x.get("password") != None and x.get("password_hash") != None) {
+        throw AdminError("user '" + name + "': both_password_and_password_hash_are_provided");
+    }
+    if (x.get("password") != None) {
+        let made = a.addUser(name, x.text("password"), b.settings.hashing, tags, b.salt());
+    } else {
+        var hash: list[int] = [];
+        match base64Decode(x.textOr("password_hash", "")) {
+            Some(h) => { hash = h; }
+            None => { throw AdminError("user '" + name + "': the password hash is not base64"); }
+        }
+        let made = a.putUser(name, algorithm, hash, tags);
+    }
+    match x.get("limits") {
+        Some(v) => {
+            # (an empty list is how some writers put an empty object)
+            if (v.tag == TAG_TABLE) {
+                let limits = Item("limits", v);
+                a.setLimits(name, limits.numberOr("max-connections", -1), limits.numberOr("max-channels", -1));
+            }
+        }
+        None => {}
+    }
+    match x.get("permissions") {
+        Some(v) => {
+            if (v.tag == TAG_TABLE) {
+                for (e in v.items) {
+                    let p = Item("permissions", e.value);
+                    b.setPermission(name, e.key, p.text("configure"), p.text("write"), p.text("read"));
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+safe func addVhost(into: Broker, x: Item): void {
+    let b = into;
+    let name = x.text("name");
+    let m = VHostMetadata();
+    match b.vhostNamed(name) {
+        Some(old) => {
+            let was = old.metadata;
+            m.describe(was.description);
+            m.setTags(was.tags);
+            m.setQueueType(was.queueType);
+            m.setTracing(was.tracing);
+            m.protect(was.isProtected);
+        }
+        None => {}
+    }
+    m.setTracing(x.flagOr("tracing", m.tracing));
+    # newer files have most of it in an object of its own, some have both
+    describeFrom(m, x);
+    match x.get("metadata") {
+        Some(v) => { if (v.tag == TAG_TABLE) { describeFrom(m, Item("metadata", v)); } }
+        None => {}
+    }
+    let v = b.addVhost(name, m);
+}
+
+safe func describeFrom(to: VHostMetadata, x: Item): void {
+    let m = to;
+    m.describe(x.textOr("description", m.description));
+    if (x.get("tags") != None) { m.setTags(x.tags()); }
+    let t = x.textOr("default_queue_type", "");
+    if (t != "" and t != "undefined") { m.setQueueType(queueTypeName(t)); }
+    m.protect(x.flagOr("protected_from_deletion", m.isProtected));
+}
+
+func vhostOf(b: Broker, x: Item): VHost {
+    let name = x.text("vhost");
+    match b.vhostNamed(name) {
+        Some(v) => { return v; }
+        None => { throw AdminError("Please create virtual host \"" + name + "\" prior to importing definitions."); }
+    }
+}
+
+safe func addExchange(into: Broker, x: Item): void {
+    let v = vhostOf(into, x);
+    let name = x.text("name");
+    if (name == "" or name.startsWith("amq.") or v.hasExchange(name)) { return; }
+    let kind = x.text("type");
+    if (not isExchangeType(kind)) {
+        throw AdminError(rsExchange(v.name, name) + ": unknown exchange type '" + kind + "'");
+    }
+    let made = v.addExchange(name, kind, x.flagOr("durable", true), x.flagOr("auto_delete", false),
+        x.flagOr("internal", false), x.arguments());
+}
+
+safe func addQueue(into: Broker, x: Item): void {
+    let b = into;
+    let v = vhostOf(b, x);
+    let name = x.text("name");
+    if (name.startsWith("amq.") or v.queue(name) != None) { return; }
+    let durable = x.flagOr("durable", true);
+    let autoDelete = x.flagOr("auto_delete", false);
+    var queueType = v.metadata.queueType;
+    if (queueType == "") { queueType = b.settings.defaultQueueType; }
+    let args = augmentDeclareArgs(x.arguments(), queueType, durable and not autoDelete);
+    checkDeclareArguments(rsQueue(v.name, name), args);
+    let made = v.addQueue(name, durable, autoDelete, 0, args);
+}
+
+safe func addBinding(into: Broker, x: Item): void {
+    let v = vhostOf(into, x);
+    let source = x.text("source");
+    let destination = x.text("destination");
+    let kind = x.text("destination_type");
+    if (kind != "queue" and kind != "exchange") { throw AdminError("bindings: there is no destination type " + kind); }
+    let toQueue = kind == "queue";
+    # the default exchange's bindings are not real ones, and queues that the broker named are not in the file
+    if (source == "" or (toQueue and destination.startsWith("amq.") and v.queue(destination) == None)) { return; }
+    v.bind(Binding(source, toQueue, destination, x.text("routing_key"), x.arguments()), 0);
+}
+
+safe func setParameter(into: Broker, x: Item, component: string): void {
+    let v = vhostOf(into, x);
+    v.setParameter(component, x.text("name"), x.value("value"));
+}
+
+# Policies are kept as they came, less what is not a policy's.
+safe func setPolicy(into: Broker, x: Item): void {
+    let v = vhostOf(into, x);
+    var out: list[TableEntry] = [];
+    for (k in ["pattern", "definition", "priority", "apply-to"]) {
+        match x.get(k) {
+            Some(value) => { out.push(TableEntry(k, value)); }
+            None => {}
+        }
+    }
+    v.setParameter(POLICY, x.text("name"), FieldValue.table(out));
+}
+
+## Takes the definitions of a file; `from_` is its name. Stops at the first thing that cannot be.
+pub safe func importDefinitions(into: Broker, text: string, from_: string): void {
+    let b = into;
+    if (text.trim() == "") { return; }
+    let top = parseJson(text);
+    if (top.tag != TAG_TABLE) { throw AdminError(from_ + ": invalid_definitions_file"); }
+    let all = top.items;
+    checkNotOrphaned(all);
+    var version = "";
+    for (k in ["rabbit_version", "rabbitmq_version"]) {
+        match lookupField(all, k) {
+            Some(v) => { version = v.text; }
+            None => {}
+        }
+    }
+    # which thing it is about, for the message
+    var what = "";
+    try {
+        for (x in itemsOf(all, "users")) {
+            what = "user " + x.textOr("name", "?");
+            putUser(b, x, version);
+        }
+        for (x in itemsOf(all, "vhosts")) {
+            what = "vhost " + x.textOr("name", "?");
+            addVhost(b, x);
+        }
+        for (x in itemsOf(all, "permissions")) {
+            what = "permissions of " + x.textOr("user", "?");
+            b.setPermission(x.text("user"), vhostOf(b, x).name, x.text("configure"), x.text("write"), x.text("read"));
+        }
+        for (x in itemsOf(all, "exchanges")) {
+            what = "exchange " + x.textOr("name", "?");
+            addExchange(b, x);
+        }
+        for (x in itemsOf(all, "topic_permissions")) {
+            what = "topic permissions of " + x.textOr("user", "?");
+            b.setTopicPermission(x.text("user"), vhostOf(b, x).name, x.text("exchange"), x.text("write"), x.text("read"));
+        }
+        for (x in itemsOf(all, "global_parameters")) {
+            what = "global parameter " + x.textOr("name", "?");
+            b.setGlobal(x.text("name"), x.value("value"));
+        }
+        for (x in itemsOf(all, "policies")) {
+            what = "policy " + x.textOr("name", "?");
+            setPolicy(b, x);
+        }
+        for (x in itemsOf(all, "parameters")) {
+            what = "parameter " + x.textOr("name", "?");
+            setParameter(b, x, x.text("component"));
+        }
+        for (x in itemsOf(all, "queues")) {
+            what = "queue " + x.textOr("name", "?");
+            addQueue(b, x);
+        }
+        for (x in itemsOf(all, "bindings")) {
+            what = "binding of " + x.textOr("source", "?") + " to " + x.textOr("destination", "?");
+            addBinding(b, x);
+        }
+    } catch (AdminError as e) {
+        throw AdminError(from_ + ": " + what + ": " + e.message);
+    } catch (AmqpError as e) {
+        throw AdminError(from_ + ": " + what + ": " + e.name + ": " + e.explanation);
+    }
+}

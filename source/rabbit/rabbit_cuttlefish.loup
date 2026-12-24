@@ -1,0 +1,175 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_cuttlefish.erl (partial)
+
+# The format of `rabbitmq.conf`: lines of `key = value`, with # for comments, 'quotes' around a value that has one in it,
+# and $(NAME) for the value of an environment variable.
+
+from system.text import (parseInt);
+from rabbit_common.rabbit_misc import (AdminError);
+
+pub class Setting {
+    pub let key: string;
+    pub let value: string;
+    pub let line: int;
+    pub func constructor(key: string, value: string, line: int) {
+        self.key = key;
+        self.value = value;
+        self.line = line;
+    }
+    ## The words of the key; `\.` is a dot within one.
+    pub func words(): list[string] {
+        var out: list[string] = [];
+        for (w in self.key.replace("\\.", "\u{1}").split(".")) { out.push(w.replace("\u{1}", ".")); }
+        return out;
+    }
+}
+
+## The environment that `$(NAME)` is read from.
+pub interface Environment {
+    func lookup(name: string): string?;
+}
+
+func isKey(s: string): bool {
+    if (s == "") { return false; }
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i);
+        # printable, and none of the characters that mean something
+        if (c <= 32 or c == 35 or c == 39 or c == 61 or c == 127) { return false; }
+    }
+    return true;
+}
+
+func filledIn(value: string, from_: Environment, line: int): string {
+    var out = "";
+    var left = value;
+    while (left != "") {
+        let at = left.indexOf("$(");
+        if (at < 0) { return out + left; }
+        let rest = left.substring(at + 2, left.length());
+        let end = rest.indexOf(")");
+        if (end < 0) { return out + left; }
+        let name = rest.substring(0, end);
+        match from_.lookup(name) {
+            Some(v) => { out = out + left.substring(0, at) + v; }
+            None => { throw AdminError("line " + line.to_string() + ": the environment variable " + name + " is not set"); }
+        }
+        left = rest.substring(end + 1, rest.length());
+    }
+    return out;
+}
+
+## The settings of a file, in its order.
+pub func parseSettings(text: string, environment: Environment): list[Setting] {
+    var out: list[Setting] = [];
+    var n = 0;
+    for (raw in text.split("\n")) {
+        n = n + 1;
+        let line = raw.trim();
+        if (line != "" and not line.startsWith("#")) {
+            let at = line.indexOf("=");
+            var key = "";
+            if (at > 0) { key = line.substring(0, at).trim(); }
+            if (not isKey(key)) { throw AdminError("line " + n.to_string() + " is not of the form `key = value`"); }
+            var value = line.substring(at + 1, line.length()).trim();
+            if (value.startsWith("'")) {
+                let rest = value.substring(1, value.length());
+                let end = rest.indexOf("'");
+                if (end < 0) { throw AdminError("line " + n.to_string() + ": the quote is not closed"); }
+                let after = rest.substring(end + 1, rest.length()).trim();
+                if (after != "" and not after.startsWith("#")) {
+                    throw AdminError("line " + n.to_string() + ": something follows the quoted value");
+                }
+                value = rest.substring(0, end);
+            } else {
+                let comment = value.indexOf("#");
+                if (comment >= 0) { value = value.substring(0, comment).trim(); }
+                if (value == "") { throw AdminError("line " + n.to_string() + ": " + key + " has no value"); }
+            }
+            let whole = filledIn(value, environment, n);
+            out.push(Setting(key, whole, n));
+        }
+    }
+    return out;
+}
+
+func unreadable(s: Setting, what: string): AdminError {
+    return AdminError("Error transforming datatype for: " + s.key + "\n\"" + s.value + "\" cannot be converted to " + what);
+}
+
+pub func integerOf(s: Setting): int {
+    match parseInt(s.value) {
+        Ok(n) => { return n; }
+        Err(e) => { throw unreadable(s, "an integer"); }
+    }
+}
+
+pub func flagOf(s: Setting): bool {
+    if (s.value == "true") { return true; }
+    if (s.value == "false") { return false; }
+    throw unreadable(s, "a boolean");
+}
+
+## -1 for `infinity`.
+pub func limitOf(s: Setting): int {
+    if (s.value == "infinity") { return -1; }
+    let n = integerOf(s);
+    if (n < 0) { throw AdminError(s.key + " invalid, number should be greater or equal to zero"); }
+    return n;
+}
+
+func digitsIn(s: string): int {
+    var n = 0;
+    while (n < s.byteLength() and s.byteAt(n) >= 48 and s.byteAt(n) <= 57) { n = n + 1; }
+    return n;
+}
+
+## `128KB`: a number of bytes.
+pub func bytesOf(s: Setting): int {
+    let n = digitsIn(s.value);
+    let unit = s.value.substring(n, s.value.length());
+    var factor = 0;
+    if (unit == "") { factor = 1; }
+    if (unit == "kb" or unit == "KB") { factor = 1024; }
+    if (unit == "mb" or unit == "MB") { factor = 1048576; }
+    if (unit == "gb" or unit == "GB") { factor = 1073741824; }
+    match parseInt(s.value.substring(0, n)) {
+        Ok(x) => { if (factor > 0 and x < 1 << 32) { return x * factor; } }
+        Err(e) => {}
+    }
+    throw unreadable(s, "a bytesize");
+}
+
+## `1h30m`: in milliseconds.
+pub func durationOf(s: Setting): int {
+    var left = s.value;
+    var total = 0;
+    while (left != "") {
+        let n = digitsIn(left);
+        let number = left.substring(0, n);
+        var unit = left.substring(n, left.length());
+        let more = unit;
+        var u = 0;
+        while (u < more.length() and digitsIn(more.substring(u, u + 1)) == 0) { u = u + 1; }
+        unit = more.substring(0, u);
+        left = more.substring(u, more.length());
+        var factor = 0;
+        if (unit == "ms") { factor = 1; }
+        if (unit == "s") { factor = 1000; }
+        if (unit == "m") { factor = 60000; }
+        if (unit == "h") { factor = 3600000; }
+        if (unit == "d") { factor = 86400000; }
+        if (unit == "w") { factor = 604800000; }
+        if (unit == "f") { factor = 1209600000; }
+        match parseInt(number) {
+            Ok(x) => {
+                if (factor == 0 or x >= 1 << 32) { throw unreadable(s, "a duration"); }
+                total = total + x * factor;
+            }
+            Err(e) => { throw unreadable(s, "a duration"); }
+        }
+    }
+    return total;
+}

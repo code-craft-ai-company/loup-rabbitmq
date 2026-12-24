@@ -10,13 +10,18 @@
 
 # A virtual host: its exchanges and queues, the bindings between them, and the way of a message through them.
 
-from rabbit_common.rabbit_binary_parser import (TableEntry);
-from rabbit_common.rabbit_misc import (AmqpError, rsQueue, rsExchange, sortFields);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbit_common.rabbit_misc import (AdminError, AmqpError, formatFieldTerm, lookupField, rsQueue, rsExchange);
+from io.buffer import (BufferView);
 from rabbit.mc import (Message, deadLettered, isDeathCycle);
-from rabbit.rabbit_amqqueue import (textArg);
+from rabbit.rabbit_amqqueue import (hasArg, textArg);
+from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY, Policy, PolicySet, effectiveSettings, policyFrom);
 from rabbit.rabbit_amqqueue_process import (ClassicQueue, QueueHost);
-from rabbit.rabbit_db import (bindingKey, bindingValue, exchangeKey, exchangeValue, queueKey, queueValue);
-from rabbit.rabbit_store import (Place, Store, Stored);
+from rabbit.rabbit_db import (PARAMETER_KEY, VHOST_KEY, bindingKey, bindingValue, definitionKey, exchangeKey, exchangeValue,
+    queueKey, queueValue, writeFlag);
+from rabbit.rabbit_store import (Place, Store, Stored, readTexts, writeTexts);
 from rabbit.rabbit_exchange import (Binding, Destinations, Exchange);
 
 ## What the broker gets from the machine it runs on.
@@ -62,6 +67,72 @@ const REPLY_PREFIX: string = "amq.rabbitmq.reply-to";
 
 pub func isReplyName(name: string): bool { return name.startsWith(REPLY_PREFIX); }
 
+pub const LIMITS: string = "vhost-limits";
+
+func limitIn(items: list[TableEntry], key: string): int {
+    match lookupField(items, key) {
+        Some(v) => {
+            if (v.num < 0) { return -1; }
+            return v.num;
+        }
+        None => { return -1; }
+    }
+}
+
+func checkLimits(name: string, items: list[TableEntry]): void {
+    for (e in items) {
+        if (e.key != "max-connections" and e.key != "max-queues") {
+            throw AdminError("Validation failed\n\nUnrecognised terms [{<<\"" + e.key + "\">>," + formatFieldTerm(e.value)
+                + "}] in " + name);
+        }
+        if (e.value.tag != TAG_LONG) {
+            throw AdminError("Validation failed\n\n" + e.key + " should be a number, actually was " + formatFieldTerm(e.value));
+        }
+    }
+}
+
+## What is known about a virtual host beside its name.
+pub class VHostMetadata {
+    pub var description: string;
+    pub var tags: list[string];
+    ## The type of queues that are declared without one; "" for the broker's default.
+    pub var queueType: string;
+    pub var tracing: bool;
+    pub var isProtected: bool;
+    pub func constructor() {
+        self.description = "";
+        self.tags = [];
+        self.queueType = "";
+        self.tracing = false;
+        self.isProtected = false;
+    }
+    pub modifier func describe(text: string): void { self.description = text; }
+    pub modifier func setTags(tags: list[string]): void { self.tags = tags; }
+    pub modifier func setQueueType(name: string): void { self.queueType = name; }
+    pub modifier func setTracing(on: bool): void { self.tracing = on; }
+    pub modifier func protect(on: bool): void { self.isProtected = on; }
+    pub safe func value(name: string): BufferView {
+        let w = WireWriter(128);
+        w.longstr(name);
+        w.longstr(self.description);
+        w.longstr(self.queueType);
+        writeFlag(edits: w, self.tracing);
+        writeFlag(edits: w, self.isProtected);
+        writeTexts(edits: w, self.tags);
+        return w.view();
+    }
+    ## From a value whose name is already read.
+    pub static safe func read(r: WireReader): VHostMetadata {
+        let m = VHostMetadata();
+        m.describe(r.longstr());
+        m.setQueueType(r.longstr());
+        m.setTracing(r.u8() == 1);
+        m.protect(r.u8() == 1);
+        m.setTags(readTexts(r));
+        return m;
+    }
+}
+
 pub class VHost implements QueueHost {
     pub let name: string;
     let host: BrokerHost;
@@ -77,6 +148,12 @@ pub class VHost implements QueueHost {
     var timed: dict[int, ClassicQueue];
     var dead: list[DeadLetter];
     var runs: int;
+    pub var metadata: VHostMetadata;
+    let policies: PolicySet;
+    let operatorPolicies: PolicySet;
+    ## -1 for no limit.
+    pub var maxConnections: int;
+    pub var maxQueues: int;
 
     pub func constructor(name: string, host: BrokerHost, store: Store) {
         self.name = name;
@@ -90,6 +167,11 @@ pub class VHost implements QueueHost {
         self.timed = {};
         self.dead = [];
         self.runs = 0;
+        self.metadata = VHostMetadata();
+        self.policies = PolicySet();
+        self.operatorPolicies = PolicySet();
+        self.maxConnections = -1;
+        self.maxQueues = -1;
         let none: list[TableEntry] = [];
         for (x in [("", "direct"), ("amq.direct", "direct"), ("amq.topic", "topic"), ("amq.match", "headers"),
                 ("amq.headers", "headers"), ("amq.fanout", "fanout"), ("amq.rabbitmq.trace", "topic")]) {
@@ -116,6 +198,7 @@ pub class VHost implements QueueHost {
     pub func exchange(name: string): Exchange? { return self.exchanges.get(name); }
     pub func queue(name: string): ClassicQueue? { return self.queues.get(name); }
     pub func queueCount(): int { return self.queues.length(); }
+    pub func exchangeCount(): int { return self.exchanges.length(); }
 
     pub func exchangeOrFail(name: string): Exchange {
         match self.exchanges.get(name) {
@@ -134,6 +217,10 @@ pub class VHost implements QueueHost {
 
     pub safe modifier func addQueue(name: string, durable: bool, autoDelete: bool, owner: int,
             args: list[TableEntry]): ClassicQueue {
+        if (self.maxQueues >= 0 and self.queues.length() >= self.maxQueues) {
+            throw AmqpError("precondition_failed", "cannot declare queue '" + name + "': queue limit in vhost '" + self.name
+                + "' (" + self.maxQueues.to_string() + ") is reached");
+        }
         let q = self._newQueue(self.newQueueId(), name, durable, autoDelete, owner, args);
         if (durable) {
             let s = self.store;
@@ -157,6 +244,8 @@ pub class VHost implements QueueHost {
             args: list[TableEntry]): ClassicQueue {
         let q = ClassicQueue(self, id, self.name, name, durable, autoDelete, owner, args);
         self.queues[name] = q;
+        let settings = effectiveSettings(self.policies.forQueue(name), self.operatorPolicies.forQueue(name));
+        if (settings.length() > 0) { q.applyPolicy(settings); }
         return q;
     }
 
@@ -197,7 +286,8 @@ pub class VHost implements QueueHost {
 
     pub safe modifier func addExchange(name: string, kind: string, durable: bool, autoDelete: bool, internal: bool,
             args: list[TableEntry]): Exchange {
-        let x = Exchange(self.name, name, kind, durable, autoDelete, internal, args, textArg(args, "alternate-exchange"));
+        let x = Exchange(self.name, name, kind, durable, autoDelete, internal, args, "");
+        self._setAlternate(x);
         self.exchanges[name] = x;
         if (durable) {
             let s = self.store;
@@ -314,12 +404,110 @@ pub class VHost implements QueueHost {
         s.drop(bindingKey(self.name, b));
     }
 
+    # ---- policies, limits and what else is known about the virtual host
+
+    # The alternate exchange that the exchange's own argument names, or a policy.
+    safe func _setAlternate(of: Exchange): void {
+        let x = of;
+        if (hasArg(x.args, "alternate-exchange")) {
+            x.setAlternate(textArg(x.args, "alternate-exchange"));
+            return;
+        }
+        let settings = effectiveSettings(self.policies.forExchange(x.name), self.operatorPolicies.forExchange(x.name));
+        x.setAlternate(textArg(settings, "alternate-exchange"));
+    }
+
+    # Policies changed: everything takes what now is for it.
+    safe modifier func _applyPolicies(): void {
+        for (q in self.queues.values()) {
+            q.applyPolicy(effectiveSettings(self.policies.forQueue(q.name), self.operatorPolicies.forQueue(q.name)));
+            self.watch(q);
+        }
+        for (x in self.exchanges.values()) { self._setAlternate(x); }
+        self.settle();
+    }
+
+    pub func policyNames(component: string): list[string] {
+        var out: list[string] = [];
+        if (component == POLICY) { for (p in self.policies.list_()) { out.push(p.name); } }
+        if (component == OPERATOR_POLICY) { for (p in self.operatorPolicies.list_()) { out.push(p.name); } }
+        return out;
+    }
+
+    ## A runtime parameter: a policy, an operator policy or the limits.
+    pub safe modifier func setParameter(component: string, name: string, value: FieldValue): void {
+        self._takeParameter(component, name, value);
+        let names = [self.name, component, name];
+        let texts = [self.name, component, name, jsonOf(value)];
+        let w = WireWriter(128);
+        writeTexts(edits: w, texts);
+        let s = self.store;
+        s.put(definitionKey(PARAMETER_KEY, names), w.view());
+        if (component != LIMITS) { self._applyPolicies(); }
+    }
+    ## The same from the log, before there are queues.
+    pub safe modifier func restoreParameter(component: string, name: string, value: FieldValue): void {
+        self._takeParameter(component, name, value);
+    }
+
+    safe modifier func _takeParameter(component: string, name: string, value: FieldValue): void {
+        if (component == POLICY or component == OPERATOR_POLICY) {
+            let p = policyFrom(name, value.items, component == OPERATOR_POLICY);
+            var set = self.policies;
+            if (component == OPERATOR_POLICY) { set = self.operatorPolicies; }
+            set.set(p);
+        } else if (component == LIMITS) {
+            checkLimits(name, value.items);
+            self.maxConnections = limitIn(value.items, "max-connections");
+            self.maxQueues = limitIn(value.items, "max-queues");
+        } else {
+            throw AdminError("Validation failed\n\ncomponent " + component + " not found");
+        }
+    }
+
+    pub safe modifier func clearParameter(component: string, name: string): void {
+        if (component == LIMITS) {
+            self.maxConnections = -1;
+            self.maxQueues = -1;
+        } else {
+            var set = self.policies;
+            if (component == OPERATOR_POLICY) { set = self.operatorPolicies; }
+            if (not set.remove(name)) { throw AdminError("Parameter does not exist"); }
+        }
+        let names = [self.name, component, name];
+        let s = self.store;
+        s.drop(definitionKey(PARAMETER_KEY, names));
+        if (component != LIMITS) { self._applyPolicies(); }
+    }
+
+    ## Description, tags and so on; they are kept.
+    pub safe modifier func describe(metadata: VHostMetadata): void {
+        self.metadata = metadata;
+        let names = [self.name];
+        let s = self.store;
+        s.put(definitionKey(VHOST_KEY, names), metadata.value(self.name));
+    }
+    pub safe modifier func restoreMetadata(metadata: VHostMetadata): void { self.metadata = metadata; }
+
+    ## The virtual host is being deleted: all there is in it goes.
+    pub safe modifier func destroy(): void {
+        for (q in self.queues.values()) { self.deleteQueue(q); }
+        self.dead = [];
+        for (x in self.exchanges.values()) { self.deleteExchange(x); }
+        for (c in [POLICY, OPERATOR_POLICY]) { for (n in self.policyNames(c)) { self.clearParameter(c, n); } }
+        self.clearParameter(LIMITS, "limits");
+        let names = [self.name];
+        let s = self.store;
+        s.drop(definitionKey(VHOST_KEY, names));
+    }
+
     # ---- from the log, when the broker starts
 
     pub safe modifier func restoreExchange(name: string, kind: string, autoDelete: bool, internal: bool,
             args: list[TableEntry]): void {
-        self.exchanges[name] = Exchange(self.name, name, kind, true, autoDelete, internal, args,
-            textArg(args, "alternate-exchange"));
+        let x = Exchange(self.name, name, kind, true, autoDelete, internal, args, "");
+        self._setAlternate(x);
+        self.exchanges[name] = x;
     }
     pub safe modifier func restoreQueue(id: int, name: string, autoDelete: bool, args: list[TableEntry]): void {
         let q = self._newQueue(id, name, true, autoDelete, 0, args);

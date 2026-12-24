@@ -4,16 +4,25 @@
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
 # Ports: deps/rabbit/src/rabbit.erl (partial)
 # Ports: deps/rabbit/src/rabbit_networking.erl (partial)
+# Ports: deps/rabbit/src/rabbit_vhost_limit.erl
+# Ports: deps/rabbit/src/rabbit_db_vhost_defaults.erl
+# Ports: deps/rabbit/src/rabbit_runtime_parameters.erl (partial)
 
 # The broker: its virtual hosts, users and connections.
 
-from rabbit.rabbit_access_control import (AccessControl);
-from rabbit_common.rabbit_binary_parser import (WireReader);
-from rabbit.rabbit_db import (BINDING_KEY, EXCHANGE_KEY, QUEUE_KEY);
+from rabbit.rabbit_access_control import (AccessControl, User);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (FieldValue, WireReader);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.rabbit_misc import (AdminError, AmqpError);
+from rabbit.rabbit_db import (BINDING_KEY, EXCHANGE_KEY, GLOBAL_PARAMETER_KEY, PARAMETER_KEY, PERMISSION_KEY, QUEUE_KEY,
+    TOPIC_PERMISSION_KEY, USER_KEY, VHOST_KEY, definitionKey);
 from rabbit.rabbit_exchange import (Binding);
+from rabbit.rabbit_policy import (OPERATOR_POLICY);
 from rabbit.rabbit_reader import (Connection, ConnectionHome);
-from rabbit.rabbit_store import (Store);
-from rabbit.rabbit_vhost import (BrokerHost, VHost);
+from rabbit.rabbit_settings import (Settings, limitsFor, operatorPolicyOf);
+from rabbit.rabbit_store import (Store, readTexts, writeTexts);
+from rabbit.rabbit_vhost import (BrokerHost, LIMITS, VHost, VHostMetadata);
 from rabbit.rabbit_writer import (ConnOutput, Waker);
 
 # This much may wait to be written to the disk before clients are held up.
@@ -23,60 +32,110 @@ pub class Broker implements ConnectionHome {
     let host: BrokerHost;
     let nodeName: string;
     let store: Store;
+    pub let settings: Settings;
     let access: AccessControl;
     var vhosts: dict[string, VHost];
+    # Runtime parameters that belong to no virtual host.
+    var globals: dict[string, FieldValue];
     var connections: dict[int, Connection];
     var lastId: int;
 
-    pub safe func constructor(host: BrokerHost, nodeName: string, store: Store) {
+    pub safe func constructor(host: BrokerHost, nodeName: string, store: Store, settings: Settings) {
         self.host = host;
         self.nodeName = nodeName;
         self.store = store;
+        self.settings = settings;
         self.vhosts = {};
+        self.globals = {};
         self.connections = {};
         self.lastId = 0;
-        let access = AccessControl();
-        let guest = access.addUser("guest", "guest", ["administrator"], host.randomBytes(4));
-        guest.setPermission("/", ".*", ".*", ".*");
-        self.access = access;
-        self.vhosts["/"] = VHost("/", host, store);
+        self.access = AccessControl(store, settings.loopbackUsers);
         self._restore();
+        # a new broker gets one virtual host and one user, unless definitions are to say what there is
+        if (self.vhosts.length() == 0 and self.access.userNames().length() == 0 and settings.definitions == "") {
+            let m = VHostMetadata();
+            m.describe("Default virtual host");
+            self.addVhost(settings.defaultVhost, m);
+            let a = self.access;
+            let u = a.addUser(settings.defaultUser, settings.defaultPassword, settings.hashing, settings.defaultTags,
+                host.randomBytes(4));
+            let was = a.setPermission(u.name, settings.defaultVhost, settings.defaultConfigure, settings.defaultWrite,
+                settings.defaultRead);
+        }
+        if (settings.clusterName != "") { self.setGlobal("cluster_name", FieldValue.longstr(settings.clusterName)); }
     }
 
-    # What the log has.
+    # What the log has. Each kind of thing comes after those it depends on.
     safe modifier func _restore(): void {
         let s = self.store;
         let keys = s.keys();
+        let access = self.access;
         for (k in keys) {
-            if (k.startsWith(EXCHANGE_KEY)) {
+            if (k.startsWith(VHOST_KEY)) {
                 let r = WireReader(s.value(k)!);
-                let v = self.vhosts[r.longstr()];
-                let name = r.longstr();
-                let kind = r.longstr();
-                let autoDelete = r.u8() == 1;
-                let internal = r.u8() == 1;
-                v.restoreExchange(name, kind, autoDelete, internal, r.table());
+                let v = VHost(r.longstr(), self.host, self.store);
+                v.restoreMetadata(VHostMetadata.read(r));
+                self.vhosts[v.name] = v;
+            } else if (k.startsWith(USER_KEY)) {
+                access.restoreUser(s.value(k)!);
+            } else if (k.startsWith(GLOBAL_PARAMETER_KEY)) {
+                let x = readTexts(WireReader(s.value(k)!));
+                self.globals[x[0]] = parseJson(x[1]);
             }
         }
         for (k in keys) {
-            if (k.startsWith(QUEUE_KEY)) {
+            if (k.startsWith(PERMISSION_KEY)) {
+                access.restorePermission(s.value(k)!);
+            } else if (k.startsWith(TOPIC_PERMISSION_KEY)) {
+                access.restoreTopicPermission(s.value(k)!);
+            } else if (k.startsWith(PARAMETER_KEY)) {
+                let x = readTexts(WireReader(s.value(k)!));
+                match self.vhosts.get(x[0]) {
+                    Some(v) => { v.restoreParameter(x[1], x[2], parseJson(x[3])); }
+                    None => { s.drop(k); }
+                }
+            }
+        }
+        # (a virtual host that was being deleted when the broker stopped may have left something)
+        for (k in keys) {
+            if (k.startsWith(EXCHANGE_KEY)) {
                 let r = WireReader(s.value(k)!);
-                let v = self.vhosts[r.longstr()];
-                let name = r.longstr();
-                let id = r.u64();
-                let autoDelete = r.u8() == 1;
-                v.restoreQueue(id, name, autoDelete, r.table());
+                match self.vhosts.get(r.longstr()) {
+                    Some(v) => {
+                        let name = r.longstr();
+                        let kind = r.longstr();
+                        let autoDelete = r.u8() == 1;
+                        let internal = r.u8() == 1;
+                        v.restoreExchange(name, kind, autoDelete, internal, r.table());
+                    }
+                    None => { s.drop(k); }
+                }
+            } else if (k.startsWith(QUEUE_KEY)) {
+                let r = WireReader(s.value(k)!);
+                match self.vhosts.get(r.longstr()) {
+                    Some(v) => {
+                        let name = r.longstr();
+                        let id = r.u64();
+                        let autoDelete = r.u8() == 1;
+                        v.restoreQueue(id, name, autoDelete, r.table());
+                    }
+                    None => { s.drop(k); }
+                }
             }
         }
         for (k in keys) {
             if (k.startsWith(BINDING_KEY)) {
                 let r = WireReader(s.value(k)!);
-                let v = self.vhosts[r.longstr()];
-                let source = r.longstr();
-                let toQueue = r.u8() == 1;
-                let destination = r.longstr();
-                let key = r.longstr();
-                v.restoreBinding(Binding(source, toQueue, destination, key, r.table()));
+                match self.vhosts.get(r.longstr()) {
+                    Some(v) => {
+                        let source = r.longstr();
+                        let toQueue = r.u8() == 1;
+                        let destination = r.longstr();
+                        let key = r.longstr();
+                        v.restoreBinding(Binding(source, toQueue, destination, key, r.table()));
+                    }
+                    None => { s.drop(k); }
+                }
             }
         }
         var queues: list[int] = [];
@@ -89,9 +148,181 @@ pub class Broker implements ConnectionHome {
     pub func isBehind(): bool { return self.store.pendingBytes() > MOST_PENDING; }
 
     pub func vhostNamed(name: string): VHost? { return self.vhosts.get(name); }
+    pub func vhostOrFail(name: string): VHost {
+        match self.vhosts.get(name) {
+            Some(v) => { return v; }
+            None => { throw AdminError("{no_such_vhost,<<\"" + name + "\">>}"); }
+        }
+    }
+    pub func vhostNames(): list[string] { return self.vhosts.keys(); }
     pub func accessControl(): AccessControl { return self.access; }
-    pub func clusterName(): string { return self.nodeName; }
-    pub func connectionCount(): int { return self.connections.length(); }
+    pub func brokerSettings(): Settings { return self.settings; }
+    pub func clusterName(): string {
+        match self.globals.get("cluster_name") {
+            Some(v) => { return v.text; }
+            None => { return self.nodeName; }
+        }
+    }
+    pub func log(level: string, text: string): void { self.host.log(level, text); }
+
+    ## Random bytes to hash a password with.
+    pub func salt(): bytes { return self.host.randomBytes(4); }
+
+    # ---- virtual hosts and what is set for all of them
+
+    ## A new virtual host, with what the configuration says new ones get; an old one gets the metadata.
+    pub safe modifier func addVhost(name: string, metadata: VHostMetadata): VHost {
+        match self.vhosts.get(name) {
+            Some(v) => {
+                v.describe(metadata);
+                return v;
+            }
+            None => {}
+        }
+        if (self.settings.vhostMax >= 0 and self.vhosts.length() >= self.settings.vhostMax) {
+            throw AdminError("cannot create vhost '" + name + "': vhost limit of " + self.settings.vhostMax.to_string()
+                + " is reached");
+        }
+        let v = VHost(name, self.host, self.store);
+        self.vhosts[name] = v;
+        v.describe(metadata);
+        let limits = limitsFor(self.settings, name);
+        if (limits.length() > 0) { v.setParameter(LIMITS, "limits", FieldValue.table(limits)); }
+        for (g in self.settings.vhostPolicies.all) {
+            if (g.matches("vhost_pattern", name)) {
+                let value = operatorPolicyOf(g);
+                v.setParameter(OPERATOR_POLICY, g.name, FieldValue.table(value));
+            }
+        }
+        let a = self.access;
+        for (g in self.settings.vhostUsers.all) {
+            if (g.matches("vhost_pattern", name)) {
+                if (a.user(g.name) == None) {
+                    var tags: list[string] = [];
+                    for (t in g.text("tags", "").split(",")) { if (t.trim() != "") { tags.push(t.trim()); } }
+                    match g.setting("password") {
+                        Some(p) => {
+                            let u = a.addUser(g.name, p.value, self.settings.hashing, tags, self.host.randomBytes(4));
+                        }
+                        None => {
+                            let nothing: list[int] = [];
+                            let u = a.putUser(g.name, self.settings.hashing, nothing, tags);
+                        }
+                    }
+                }
+                let was = a.setPermission(g.name, name, g.text("configure", ".*"), g.text("write", ".*"), g.text("read", ".*"));
+            }
+        }
+        self.log("info", "added vhost '" + name + "'");
+        return v;
+    }
+
+    pub safe modifier func deleteVhost(name: string): void {
+        let v = self.vhostOrFail(name);
+        if (v.metadata.isProtected) {
+            throw AdminError("Refusing to delete virtual host '" + name + "' because it is protected from deletion");
+        }
+        let a = self.access;
+        a.clearVhost(name);
+        self.closeConnections("", name, "vhost '" + name + "' is deleted");
+        v.destroy();
+        let gone = self.vhosts.remove(name);
+    }
+
+    pub func globalParameter(name: string): FieldValue? { return self.globals.get(name); }
+    pub safe modifier func setGlobal(name: string, value: FieldValue): void {
+        self.globals[name] = value;
+        let names = [name];
+        let texts = [name, jsonOf(value)];
+        let w = WireWriter(64);
+        writeTexts(edits: w, texts);
+        let s = self.store;
+        s.put(definitionKey(GLOBAL_PARAMETER_KEY, names), w.view());
+    }
+
+    # ---- users: what changes for one also ends connections
+
+    pub safe modifier func setPermission(user: string, vhost: string, configure: string, write: string, read: string): void {
+        let v = self.vhostOrFail(vhost);
+        let a = self.access;
+        if (a.setPermission(user, vhost, configure, write, read)) { self._permissionsChanged(user, vhost); }
+    }
+    pub safe modifier func clearPermission(user: string, vhost: string): void {
+        let v = self.vhostOrFail(vhost);
+        let a = self.access;
+        a.clearPermission(user, vhost);
+        self._permissionsChanged(user, vhost);
+    }
+    pub safe modifier func setTopicPermission(user: string, vhost: string, exchange: string, write: string, read: string): void {
+        let v = self.vhostOrFail(vhost);
+        let a = self.access;
+        if (a.setTopicPermission(user, vhost, exchange, write, read)) { self._permissionsChanged(user, vhost); }
+    }
+    pub safe modifier func deleteUser(name: string): void {
+        let a = self.access;
+        a.deleteUser(name);
+        self.closeConnections(name, "", "user '" + name + "' is deleted");
+    }
+    safe modifier func _permissionsChanged(user: string, vhost: string): void {
+        self.closeConnections(user, vhost, "permissions of user '" + user + "' in vhost '" + vhost + "' were changed");
+    }
+
+    # ---- connections
+
+    ## Closes the connections of a user, to a virtual host, or ("" for any) both.
+    pub safe modifier func closeConnections(user: string, vhost: string, why: string): void {
+        for (c in self.connections.values()) {
+            if (c.isOf(user, vhost)) {
+                c.terminate(why);
+                let o = c.out;
+                o.nudge();
+            }
+        }
+    }
+
+    func _count(user: string, vhost: string): int {
+        var n = 0;
+        for (c in self.connections.values()) { if (c.isOf(user, vhost)) { n = n + 1; } }
+        return n;
+    }
+
+    pub func checkConnectionLimits(user: User, vhost: string): void {
+        let most = self.settings.connectionMax;
+        if (most >= 0 and self._count("", "") >= most) {
+            throw AmqpError("not_allowed", "connection refused: node connection limit (" + most.to_string() + ") is reached");
+        }
+        match self.vhosts.get(vhost) {
+            Some(v) => {
+                if (v.maxConnections >= 0 and self._count("", vhost) >= v.maxConnections) {
+                    throw AmqpError("not_allowed", "access to vhost '" + vhost + "' refused for user '" + user.name
+                        + "': connection limit (" + v.maxConnections.to_string() + ") is reached");
+                }
+            }
+            None => {}
+        }
+        if (user.maxConnections >= 0 and self._count(user.name, "") >= user.maxConnections) {
+            throw AmqpError("not_allowed", "connection refused for user '" + user.name + "': user connection limit ("
+                + user.maxConnections.to_string() + ") is reached");
+        }
+    }
+
+    func _channels(user: string): int {
+        var n = 0;
+        for (c in self.connections.values()) { if (c.isOf(user, "")) { n = n + c.channelCount(); } }
+        return n;
+    }
+
+    pub func checkChannelLimits(user: User): void {
+        if (user.maxChannels >= 0 and self._channels(user.name) >= user.maxChannels) {
+            throw AmqpError("not_allowed", "number of channels opened for user '" + user.name
+                + "' has reached the maximum allowed user limit of " + user.maxChannels.to_string());
+        }
+        let most = self.settings.channelMaxPerNode;
+        if (most >= 0 and self._channels("") >= most) {
+            throw AmqpError("not_allowed", "number of channels opened on node '" + self.nodeName
+                + "' has reached the maximum allowed limit of " + most.to_string());
+        }
+    }
 
     pub safe modifier func connect(name: string, loopback: bool, waker: Waker): Connection {
         self.lastId = self.lastId + 1;
