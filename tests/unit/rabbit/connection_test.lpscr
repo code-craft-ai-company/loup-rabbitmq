@@ -15,8 +15,10 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (MethodRecord, AmqpMethod, a
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_reader import (Connection);
 from rabbit.rabbit_settings import (Settings);
+from rabbit_common.rabbit_json import (parseJson);
+from rabbit_common.rabbit_misc import (AdminError);
 from rabbit.rabbit_store import (Store);
-from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.rabbit_vhost import (BrokerHost, VHostMetadata);
 from rabbit.rabbit_writer import (Waker);
 
 class Clock implements BrokerHost {
@@ -267,4 +269,57 @@ safe func test_disconnect_gives_back(): void {
     let d = opened(b);
     send(d, 1, BasicGet(0, "q", false));
     same(heard(d), ["1 basic.get_ok", "1 header", "1 body one"], "it is back");
+}
+
+# ---- what an administrator does while clients are connected
+
+safe func test_changes_end_connections(): void {
+    let b = Broker(Clock(), "n", Store.off(), Settings());
+    let c = opened(b);
+    b.setPermission("guest", "/", ".*", ".*", ".*");
+    same(heard(c), [], "nothing changed");
+    b.setPermission("guest", "/", "^q", ".*", ".*");
+    same(heard(c), ["0 connection.close CONNECTION_FORCED - permissions of user 'guest' in vhost '/' were changed"], "changed");
+    b.disconnect(c);
+    let d = opened(b);
+    send(d, 1, QueueDeclare(0, "x", false, true, false, false, false, []));
+    same(heard(d), ["1 channel.close ACCESS_REFUSED - configure access to queue 'x' in vhost '/' refused for user 'guest'"],
+        "the new permissions");
+    b.deleteUser("guest");
+    same(heard(d), ["0 connection.close CONNECTION_FORCED - user 'guest' is deleted"], "no user");
+}
+
+safe func test_virtual_hosts(): void {
+    let b = Broker(Clock(), "n", Store.off(), Settings());
+    let c = opened(b);
+    send(c, 1, QueueDeclare(0, "q", false, true, false, false, false, []));
+    same(heard(c), ["1 queue.declare_ok"], "a queue");
+    let m = VHostMetadata();
+    m.protect(true);
+    let other = b.addVhost("other", m);
+    var why = "";
+    try { b.deleteVhost("other"); } catch (AdminError as e) { why = e.message; }
+    expectEq(why, "Refusing to delete virtual host 'other' because it is protected from deletion", "protected");
+    b.deleteVhost("/");
+    same(heard(c), ["0 connection.close CONNECTION_FORCED - vhost '/' is deleted"], "deleted");
+    same(b.vhostNames(), ["other"], "one left");
+}
+
+safe func test_policies_come_and_go(): void {
+    let b = Broker(Clock(), "n", Store.off(), Settings());
+    let c = opened(b);
+    let v = b.vhostOrFail("/");
+    send(c, 1, QueueDeclare(0, "q", false, true, false, false, false, []));
+    send(c, 1, ExchangeDeclare(0, "x", "direct", false, true, false, false, false, []));
+    let w = WireWriter(100);
+    for (i in ["1", "2", "3", "4"]) { publish(w, "", "q", i); }
+    let used = c.feed(w.view());
+    v.setParameter("policy", "p", parseJson("{\"pattern\":\"^q$\",\"definition\":{\"max-length\":2}}"));
+    expectEq(v.queueOrFail("q").messageCount(), 2, "shorter at once");
+    v.setParameter("policy", "a", parseJson("{\"pattern\":\".\",\"apply-to\":\"exchanges\",\"definition\":{\"alternate-exchange\":\"\"}}"));
+    v.clearParameter("policy", "p");
+    let more = WireWriter(100);
+    for (i in ["5", "6", "7"]) { publish(more, "", "q", i); }
+    let taken = c.feed(more.view());
+    expectEq(v.queueOrFail("q").messageCount(), 5, "as long as it likes again");
 }

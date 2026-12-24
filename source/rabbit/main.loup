@@ -10,7 +10,6 @@ from io.buffer import (Buffer);
 from io.fs import (DirRights, directory, exists, isDir, readText);
 from net.addressing import (IpAddr, SocketAddr);
 from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
-from sync.channel import (channel, Receiver, Sender);
 from system.text import (parseInt);
 from system.time import (monotonicNs, realtimeNs);
 from rabbit_common.rabbit_misc import (AdminError, textLess);
@@ -22,6 +21,7 @@ from rabbit.rabbit_settings import (ListenAddress, Settings);
 from rabbit.rabbit_store import (Store);
 from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
 from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.signal import (Signal, nextCall);
 from rabbit.rabbit_writer import (ConnOutput, Waker);
 
 const FIRST_ROOM: int = 16384;
@@ -47,12 +47,10 @@ class Machine implements BrokerHost {
 }
 
 class TaskWaker implements Waker {
-    pub let tx: Sender[int];
-    pub func constructor(tx: Sender[int]) { self.tx = tx; }
-    pub func wake(): void {
-        try { let sent = self.tx.trySend(1); } catch (Exception as e) {}
-    }
-    pub func close(): void { self.tx.close(); }
+    pub let signal: Signal;
+    pub func constructor(signal: Signal) { self.signal = signal; }
+    pub func wake(): void { self.signal.call(); }
+    pub func close(): void { self.signal.close(); }
 }
 
 # The sockets by connection, so that one whose client reads nothing any more can be shut.
@@ -94,18 +92,20 @@ safe func takeFrom(of: ConnOutput, spare: Buffer): Buffer {
 }
 
 # Sends what gathers for a client, and closes the socket when the connection is done.
-async func sendAll(s: Stream, of: Connection, rx: Receiver[int]): Task[void] {
+async func sendAll(s: Stream, of: Connection, signal: Signal): Task[void] {
     let c = of;
     var spare = Buffer.allocate(4096);
     var on = true;
     try {
         while (on) {
-            let woken = await rx.recvAsync();
-            if (woken == None) { on = false; }
+            on = await nextCall(signal);
             let o = c.out;
             while (o.ready() > 0) {
                 let full = takeFrom(o, spare);
-                await s.writeAll([full.filled()]);
+                # (bound first: a list literal of a new object given straight to a call leaks in Loup 1.36.1)
+                let whole = full.filled();
+                let parts = [whole];
+                await s.writeAll(parts);
                 if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
                 safe { c.drained(); }
             }
@@ -117,8 +117,8 @@ async func sendAll(s: Stream, of: Connection, rx: Receiver[int]): Task[void] {
 }
 
 async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int): Task[void] {
-    let ends: (Sender[int], Receiver[int]) = channel(1);
-    let waker = TaskWaker(ends.0);
+    let signal = Signal();
+    let waker = TaskWaker(signal);
     var peer = "?";
     var loopback = false;
     try {
@@ -137,7 +137,7 @@ async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int): Task[v
     let open = sockets;
     safe { open.add(c.id, s); }
     await group {
-        spawn sendAll(s, c, ends.1);
+        spawn sendAll(s, c, signal);
         spawn receiveAll(s, c, waker, broker);
     }
     safe {
@@ -365,9 +365,8 @@ async func main(): Task[void] {
             exit(1);
         }
     }
-    let calls: (Sender[int], Receiver[int]) = channel(1);
     await group {
-        spawn keepWriting(store, files, calls);
+        spawn keepWriting(store, files, Signal());
         spawn tickAll(broker, sockets);
         for (var i = 0; i < listeners.length(); i = i + 1) {
             spawn acceptAll(listeners[i], broker, sockets, settings.listeners[i].port);

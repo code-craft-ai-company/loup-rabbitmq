@@ -1,0 +1,127 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# What the configuration, definition files and an administrator can say.
+
+from debug.assert import (expect, expectEq);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.rabbit_misc import (AdminError, base64, base64Decode);
+from rabbit_common.rabbit_binary_parser import (TAG_DOUBLE);
+from rabbit.rabbit_cuttlefish import (Environment, Setting, bytesOf, durationOf, parseSettings);
+from rabbit.rabbit_password import (MD5, SHA256, SHA512, passwordMatches, saltedHash);
+from rabbit.rabbit_policies import (checkSettings, mergeSettings);
+from rabbit.rabbit_settings import (Settings);
+
+func same(got: list[string], want: list[string], what: string): void { expectEq(got.join("|"), want.join("|"), what); }
+
+safe func failure(text: string): string {
+    try { let v = parseJson(text); } catch (AdminError as e) { return e.message; }
+    return "";
+}
+
+safe func test_json(): void {
+    for (t in ["{\"a\":[1,-2,true,false,null,\"x\"],\"b\":{}}", "[]", "\"\"", "[2.5,1e3,0.1]", "\"é€\"", "\"a\\\"\\\\\\u000a\""]) {
+        expectEq(jsonOf(parseJson(t)), t, "there and back");
+    }
+    expectEq(parseJson(" \"\\u00e9\\ud83d\\ude00\\/\\n\" ").text, "é\u{1f600}/\n", "escapes");
+    let half = parseJson("[2.5, -0.1]");
+    expectEq(half.items[0].value.tag, TAG_DOUBLE, "a double");
+    expectEq(half.items[0].value.num, 0x4004000000000000, "2.5");
+    expectEq(half.items[1].value.num, (1 << 63) | 0x3fb999999999999a, "-0.1");
+    expectEq(failure("{\n\"a\" 1}"), "not_json: line 2: a colon was expected", "a colon");
+    for (t in ["", "[1,]", "{\"a\":1,}", "[1", "\"x", "nul", "1 2", "\"\\ud800\"", "\"\\x\"", "[1 2]", "-", "{1:2}"]) {
+        expect(failure(t).startsWith("not_json: "), "refused: " + t);
+    }
+    var deep = "";
+    for (var i = 0; i < 300; i = i + 1) { deep = deep + "["; }
+    expect(failure(deep).contains("too deeply"), "deep");
+}
+
+func test_base64(): void {
+    let data = [0, 255, 16, 131, 250];
+    expectEq(base64(bytesFromInts(data)), "AP8Qg/o=", "encoded");
+    match base64Decode("AP8Qg/o=") {
+        Some(x) => { expectEq(hex(x), hex(data), "decoded"); }
+        None => { expect(false, "decodes"); }
+    }
+    expect(base64Decode("a*b") == None, "not base64");
+}
+
+func hex(xs: list[int]): string {
+    var out = "";
+    for (x in xs) { out = out + "0123456789abcdef".substring(x >> 4, (x >> 4) + 1) + "0123456789abcdef".substring(x & 15, (x & 15) + 1); }
+    return out;
+}
+
+# (salt 1 2 3 4, password "test")
+func test_password_hashes(): void {
+    for (x in [(MD5, "cf50353182e4f6eecb8ac4ba19721082"), (SHA256, "a4eb377e8aa986f2d7967ed3e3e5a89275a6434a7e030070cdcce0f09ad7ee45"), (SHA512, "f3be2de584cb3049463ae4b592b4484acaca90952d90ae77e7b0b72b5cd9151466b6513c920ec79e2ebf81819bcc2f779620fd736e5b703946230b985fcdef23")]) {
+        let h = saltedHash(x.0, [1, 2, 3, 4], "test");
+        expectEq(hex(h), "01020304" + x.1, x.0);
+    }
+    let none: list[int] = [];
+    expect(not passwordMatches(SHA256, none, ""), "no password matches nothing");
+    expect(passwordMatches(MD5, saltedHash(MD5, [1, 2, 3, 4], "a"), "a"), "the same");
+    expect(not passwordMatches(MD5, saltedHash(MD5, [1, 2, 3, 4], "a"), "b"), "another");
+}
+
+func check(settings: string, operator_: bool): string { return checkSettings(parseJson(settings).items, operator_); }
+
+safe func test_policy_settings(): void {
+    expectEq(check("{\"max-length\":1,\"overflow\":\"drop-head\"}", false), "", "good");
+    expectEq(check("{}", false), "no policy provided", "none");
+    expectEq(check("{\"expires\":0}", false), "0 is not a valid queue expiry", "expiry");
+    expectEq(check("{\"overflow\":\"x\"}", false), "<<\"x\">> is not a valid overflow value", "overflow");
+    expectEq(check("{\"dead-letter-exchange\":\"x\"}", true),
+        "[{<<\"dead-letter-exchange\">>,<<\"x\">>}] are not recognised policy settings", "not for operators");
+    let own = parseJson("{\"max-length\":5,\"delivery-limit\":-1,\"overflow\":\"drop-head\",\"queue-mode\":\"lazy\",\"expires\":7}");
+    let operators = parseJson("{\"max-length\":9,\"delivery-limit\":4,\"overflow\":\"reject-publish\",\"expires\":3,\"message-ttl\":1}");
+    var out: list[string] = [];
+    for (e in mergeSettings(own.items, operators.items)) { out.push(e.key + "=" + jsonOf(e.value)); }
+    same(out, ["max-length=5", "delivery-limit=4", "overflow=\"reject-publish\"", "queue-mode=\"lazy\"", "expires=3",
+        "message-ttl=1"], "merged");
+}
+
+class Outside implements Environment {
+    pub func constructor() {}
+    pub func lookup(name: string): string? {
+        if (name == "HERE") { return Some("in#side"); }
+        return None;
+    }
+}
+func settingsIn(text: string): string {
+    var out: list[string] = [];
+    try {
+        for (s in parseSettings(text, Outside())) { out.push(s.words().join("/") + "=" + s.value); }
+    } catch (AdminError as e) { return e.message; }
+    return out.join("|");
+}
+
+func test_configuration_format(): void {
+    expectEq(settingsIn("# a\n\n a.b = 1 # c\r\nc='x # y' # z\nd\\.e.f = a b=c\ng = <$(HERE)>"),
+        "a/b=1|c=x # y|d.e/f=a b=c|g=<in#side>", "settings");
+    expectEq(settingsIn("a = 1\nb"), "line 2 is not of the form `key = value`", "no value");
+    expectEq(settingsIn("a = 'x"), "line 1: the quote is not closed", "a quote");
+    expectEq(settingsIn("a = $(GONE)"), "line 1: the environment variable GONE is not set", "a variable");
+    expectEq(bytesOf(Setting("k", "3MB", 1)), 3145728, "bytes");
+    expectEq(durationOf(Setting("k", "1h2m3s4ms", 1)), 3723004, "a duration");
+}
+
+safe func applied(text: string): string {
+    let s = Settings();
+    try { s.apply(parseSettings(text, Outside())); } catch (AdminError as e) { return e.message; }
+    var out = "";
+    for (l in s.listeners) { out = out + l.host + ":" + l.port.to_string() + " "; }
+    return out + s.mechanisms.join(",") + " " + s.loopbackUsers.join(",") + " " + s.warnings.length().to_string();
+}
+
+safe func test_settings(): void {
+    expectEq(applied(""), ":5672 PLAIN,AMQPLAIN,ANONYMOUS guest 0", "without any");
+    expectEq(applied("listeners.tcp.1 = 1\nlisteners.tcp.2 = ::1:2\nauth_mechanisms.2 = PLAIN\nauth_mechanisms.1 = AMQPLAIN\n"
+        + "loopback_users.a = true\nloopback_users.b = false\ndisk_free_limit.absolute = 1GB"),
+        ":1 ::1:2 AMQPLAIN,PLAIN a 1", "lists");
+    expectEq(applied("listeners.tcp = none\nloopback_users = none"), "PLAIN,AMQPLAIN,ANONYMOUS  0", "none");
+    expect(applied("heartbeats = 1").contains("no setting with that name"), "unknown");
+    expect(applied("max_message_size = 0").contains("between 0 and 512MB"), "too small");
+}

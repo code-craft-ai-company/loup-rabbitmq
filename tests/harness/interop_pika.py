@@ -51,6 +51,13 @@ def wait_for(cond, seconds=5):
     raise AssertionError("timed out")
 
 
+def listen(c, seconds):
+    """Handles what comes for this long (`process_data_events` alone comes back after the first of it)."""
+    end = time.time() + seconds
+    while time.time() < end:
+        c.process_data_events(max(0.01, end - time.time()))
+
+
 @test
 def hello(c):
     ch = c.channel()
@@ -213,13 +220,13 @@ def consume_prefetch_ack(c):
     ch.basic_consume("work", lambda ch, m, p, b: got.append((m.delivery_tag, b.decode(), m.redelivered)))
     for i in range(10):
         ch.basic_publish("", "work", str(i))
-    c.process_data_events(0.3)
+    listen(c, 0.3)
     assert got == [(1, "0", False), (2, "1", False), (3, "2", False)], got
     ch.basic_ack(2, multiple=True)
-    c.process_data_events(0.3)
+    listen(c, 0.3)
     assert [g[1] for g in got] == ["0", "1", "2", "3", "4"], got
     ch.basic_nack(3, requeue=True)
-    c.process_data_events(0.3)
+    listen(c, 0.3)
     assert got[-1][1:] == ("2", True), got
     ch.close()
     ch = c.channel()
