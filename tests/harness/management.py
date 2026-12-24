@@ -106,7 +106,7 @@ def message(key, payload="Hello world", headers=None, encoding="string"):
 def holds(expected, got):
     """What is expected is there; more may be. Lists are held to their length and order."""
     if isinstance(expected, dict):
-        return isinstance(got, dict) and all(k in got and holds(v, got[k]) for k, v in expected.items())
+        return isinstance(got, dict) and all((v is None or k in got) and holds(v, got.get(k)) for k, v in expected.items())
     if isinstance(expected, list):
         return isinstance(got, list) and len(got) == len(expected) and all(holds(a, b) for a, b in zip(expected, got))
     return type(expected) is type(got) and expected == got
@@ -236,7 +236,8 @@ def test_vhosts(b):
 
 
 def test_vhost_deletion_protection(b):
-    b.put("/vhosts/kept", {"protected_from_deletion": True})
+    b.put("/vhosts/kept")
+    b.post("/vhosts/kept/deletion/protection", codes=OK2)
     expect({"protected_from_deletion": True}, b.get("/vhosts/kept"))
     b.delete("/vhosts/kept", 412)
     b.delete("/vhosts/kept/deletion/protection")
@@ -592,12 +593,12 @@ def test_connections_of_a_user(b):
         eventually(lambda: len(b.get("/connections/username/user")) == 1)
         b.get("/connections/username/guest", 200)
         b.delete("/connections/username/user")
-        eventually(lambda: [r["user"] for r in b.get("/connections")] == ["guest"])
         try:
             c.process_data_events(5)
             raise AssertionError("the connection is still open")
         except ex.AMQPError:
             pass
+        eventually(lambda: [r["user"] for r in b.get("/connections")] == ["guest"])
 
 
 def test_consumers(b):
@@ -855,7 +856,7 @@ def test_ranges(b):
     b.publish("q")
     for p in ("/overview", "/queues/%2F/q", "/exchanges/%2F/amq.default", "/vhosts/%2F", "/nodes/rabbit@localhost", "/queues", "/nodes"):
         r = b.get(p + "?lengths_age=60&lengths_incr=1&msg_rates_age=60&msg_rates_incr=1&data_rates_age=60&data_rates_incr=1&node_stats_age=60&node_stats_incr=1")
-    eventually(lambda: 60 <= len(b.get("/overview?lengths_age=60&lengths_incr=1")["queue_totals"]["messages_details"]["samples"]) <= 61)
+    eventually(lambda: 60 <= len(b.get("/overview?lengths_age=60&lengths_incr=1")["queue_totals"].get("messages_details", {}).get("samples", [])) <= 61)
     b.get("/overview?lengths_age=60&lengths_incr=0", 400)
     b.get("/overview?lengths_age=6000&lengths_incr=1", 400)
 

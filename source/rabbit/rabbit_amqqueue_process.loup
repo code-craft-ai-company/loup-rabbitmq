@@ -9,6 +9,8 @@
 # A classic queue: its messages, its consumers, and who gets the next message.
 
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
+from core.math import (exp);
+from rabbit_common.rabbit_json import (floatOf);
 from rabbit_common.rabbit_misc import (AmqpError, rsQueue, assertBoolEquivalence, assertArgsEquivalence);
 from rabbit_common.terms import (ListOf, MapOf);
 from rabbit.mc import (Message, PERSISTENT, timestampOf);
@@ -72,6 +74,37 @@ pub interface QueueHost {
     func settlePlace(place: Place): void;
     func forgetPlace(place: Place): void;
     func deadLetter(q: ClassicQueue, m: Message, reason: string): void;
+}
+
+# How much of the time the consumers can take a message, what was lately counting the most.
+const HALF_LIFE: float = 1000.0;
+class Capacity {
+    var active: bool;
+    var since: int;
+    var worked: int;
+    var average: float;
+    pub func constructor(now: int) {
+        self.active = true;
+        self.since = now;
+        self.worked = 0;
+        self.average = 1.0;
+    }
+    func _with(worked: int, idle: int): float {
+        let time = worked + idle;
+        if (time <= 0) { return self.average; }
+        let old = exp((time as float) * -0.6931471805599453 / HALF_LIFE);
+        return (worked as float) / (time as float) * (1.0 - old) + self.average * old;
+    }
+    pub func at(now: int): float {
+        if (self.active) { return self._with(now - self.since, 0); }
+        return self._with(self.worked, now - self.since);
+    }
+    pub func differs(on: bool): bool { return self.active != on; }
+    pub safe modifier func turn(on: bool, now: int): void {
+        if (on) { self.average = self._with(self.worked, now - self.since); } else { self.worked = now - self.since; }
+        self.active = on;
+        self.since = now;
+    }
 }
 
 pub class Consumer {
@@ -210,6 +243,7 @@ pub class ClassicQueue {
     pub var consumers: list[Consumer];
     var ring: Consumer?;
     var active: Consumer?;
+    let capacity: Capacity;
     var hadConsumers: bool;
     var lastUsed: int;
     # Whether any message here may expire.
@@ -241,6 +275,7 @@ pub class ClassicQueue {
         self.consumers = [];
         self.ring = None;
         self.active = None;
+        self.capacity = Capacity(host.nowMs());
         self.hadConsumers = false;
         self.lastUsed = host.nowMs();
         self.expiring = false;
@@ -460,6 +495,15 @@ pub class ClassicQueue {
 
     # The consumer whose turn it is, out of the ring; consumers that can take nothing leave it.
     safe modifier func _nextConsumer(): Consumer? {
+        let next = self._ableConsumer();
+        if (next == None) { self._able(false); }
+        return next;
+    }
+    safe func _able(on: bool): void {
+        let c = self.capacity;
+        if (c.differs(on)) { c.turn(on, self.host.nowMs()); }
+    }
+    safe modifier func _ableConsumer(): Consumer? {
         if (self.settings.singleActive) {
             match self.active {
                 Some(a) => { if (a.canTake()) { return Some(a); } }
@@ -587,6 +631,7 @@ pub class ClassicQueue {
                 q.holder = None;
                 if (c.prefetch > 0) {
                     c.credit = c.credit + 1;
+                    self._able(true);
                     self._wait(c);
                 }
             }
@@ -664,6 +709,7 @@ pub class ClassicQueue {
                 None => { self.active = Some(c); }
             }
         }
+        self._able(true);
         self._wait(c);
     }
 
@@ -732,6 +778,7 @@ pub class ClassicQueue {
 
     ## A channel that was blocked can take messages again.
     pub safe modifier func resume(c: Consumer): void {
+        self._able(true);
         self._wait(c);
         self.run();
     }
@@ -770,6 +817,9 @@ pub class ClassicQueue {
         }
         if (stamp >= 0) { m.number("head_message_timestamp", stamp); }
         m.number("consumers", self.consumers.length());
+        for (k in ["consumer_utilisation", "consumer_capacity"]) {
+            if (self.consumers.length() == 0) { m.number(k, 0); } else { m.add(k, floatOf(self.capacity.at(self.host.nowMs()))); }
+        }
         m.number("memory", bytes + all * MESSAGE_COST);
         m.atom("state", "running");
         match self.active {
