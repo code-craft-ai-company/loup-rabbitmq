@@ -1,0 +1,310 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Links between nodes: who gets one and who does not. And how nodes without data find or begin a cluster.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_misc import (codesOf);
+from rabbit.rabbit_dist import (NodeHome, NodeLink, NodeLinks);
+from rabbit.rabbit_password_hashing_sha256 import (hmacSha256);
+from rabbit.rabbit_peer_discovery import (Discovery, DiscoveryHome);
+from rabbit.rabbit_writer import (Waker);
+
+class Nobody implements Waker {
+    pub func constructor() {}
+    pub func wake(): void {}
+}
+
+class Home implements NodeHome, DiscoveryHome {
+    pub var now: int;
+    pub var told: string;
+    pub var logged: string;
+    var nonces: int;
+    let name: string;
+    pub func constructor(name: string) {
+        self.now = 1000;
+        self.told = "";
+        self.logged = "";
+        self.nonces = 0;
+        self.name = name;
+    }
+    pub func nowMs(): int { return self.now; }
+    pub modifier func log(level: string, text: string): void { self.logged = self.logged + level + " " + text + "\n"; }
+    pub modifier func randomText(): string {
+        self.nonces = self.nonces + 1;
+        return self.name + self.nonces.to_string();
+    }
+    pub modifier func linkUp(node: string): void { self.told = self.told + "up " + node + ";"; }
+    pub modifier func linkDown(node: string): void { self.told = self.told + "down " + node + ";"; }
+    pub modifier func linkSays(node: string, kind: int, r: WireReader): void {
+        self.told = self.told + node + " " + kind.to_string() + " " + r.shortstr() + ";";
+    }
+    pub modifier func linkDrained(node: string): void {}
+    pub modifier func beginCluster(): void { self.told = self.told + "begin;"; }
+    pub modifier func askToJoin(node: string): void { self.told = self.told + "join " + node + ";"; }
+    pub modifier func pass(ms: int): void { self.now = self.now + ms; }
+    pub modifier func takeTold(): string {
+        let t = self.told;
+        self.told = "";
+        return t;
+    }
+}
+
+# What `from_` has to say goes to `to`, `step` bytes at a time.
+safe func carry(from_: NodeLink, to: NodeLink, step: int): bool {
+    if (from_.length() == 0) { return false; }
+    let a = from_;
+    let b = to;
+    let all = a.take(Buffer.allocate(64));
+    a.drained();
+    let left = Buffer.allocate(all.length() + 1);
+    let v = all.filled();
+    var at = 0;
+    while (at < v.length()) {
+        var end = at + step;
+        if (end > v.length()) { end = v.length(); }
+        left.append(v.slice(at, end));
+        at = end;
+        left.discard(b.feed(left.filled()));
+    }
+    return true;
+}
+safe func talk(a: NodeLink, b: NodeLink, step: int): void {
+    var on = true;
+    while (on) {
+        let x = carry(a, b, step);
+        let y = carry(b, a, step);
+        on = x or y;
+    }
+}
+safe func say(who: NodeLinks, to: string, text: string): void {
+    let l = who;
+    let w = l.frame(20);
+    w.shortstr(text);
+    l.post(to);
+}
+
+func hexOf(xs: list[int]): string {
+    let digits = "0123456789abcdef";
+    var out = "";
+    for (x in xs) { out = out + digits.substring(x >> 4, (x >> 4) + 1) + digits.substring(x & 15, (x & 15) + 1); }
+    return out;
+}
+
+# RFC 4231, cases 2 and 6
+func test_hmac(): void {
+    expectEq(hexOf(hmacSha256(codesOf("Jefe"), codesOf("what do ya want for nothing?"))),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "a short key");
+    var key: list[int] = [];
+    for (var i = 0; i < 131; i = i + 1) { key.push(170); }
+    expectEq(hexOf(hmacSha256(key, codesOf("Test Using Larger Than Block-Size Key - Hash Key First"))),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54", "a long key");
+}
+
+safe func test_two_nodes_meet(): void {
+    for (step in [1, 7, 100000]) {
+        let ha = Home("a");
+        let hb = Home("b");
+        let a = NodeLinks("a@x", "boot1", "secret", ha);
+        let b = NodeLinks("b@x", "boot2", "secret", hb);
+        let la = a.opened("b@x", Nobody());
+        let lb = b.accepted(Nobody());
+        expect(not a.isUp("b@x"), "not before they proved themselves");
+        talk(la, lb, step);
+        expectEq(ha.takeTold(), "up b@x;", "a knows");
+        expectEq(hb.takeTold(), "up a@x;", "b knows");
+        expectEq(a.bootOf("b@x"), "boot2", "which run it is");
+        say(a, "b@x", "hello");
+        say(a, "b@x", "world");
+        say(b, "a@x", "yes");
+        talk(la, lb, step);
+        expectEq(hb.takeTold(), "a@x 20 hello;a@x 20 world;", "in order");
+        expectEq(ha.takeTold(), "b@x 20 yes;", "both ways");
+        a.closed(la);
+        expectEq(ha.takeTold(), "down b@x;", "gone");
+        a.closed(la);
+        expectEq(ha.takeTold(), "", "only once");
+    }
+}
+
+safe func meets(a: NodeLinks, b: NodeLinks, to: string): bool {
+    let x = a;
+    let y = b;
+    let la = x.opened(to, Nobody());
+    let lb = y.accepted(Nobody());
+    talk(la, lb, 100000);
+    x.closed(la);
+    y.closed(lb);
+    return la.peer == to and x.node != "" and la.boot != "";
+}
+
+safe func test_who_is_refused(): void {
+    let ha = Home("a");
+    let hb = Home("b");
+    let a = NodeLinks("a@x", "1", "secret", ha);
+    let other = NodeLinks("b@x", "2", "another secret", hb);
+    expect(not meets(a, other, "b@x"), "another cookie");
+    expect(hb.logged.indexOf("the cookies are not the same") >= 0, "says why: " + hb.logged);
+    expect(hb.logged.indexOf("secret") < 0 and ha.logged.indexOf("secret") < 0, "a cookie is in no log");
+    expectEq(ha.told + hb.told, "", "nobody was up");
+    let b = NodeLinks("b@x", "2", "secret", hb);
+    expect(not meets(a, b, "c@x"), "it is not the one that was meant");
+    a.setCluster("one");
+    b.setCluster("two");
+    expect(not meets(a, b, "b@x"), "another cluster");
+    expect(hb.logged.indexOf("are in different clusters") >= 0, "says why: " + hb.logged);
+    expectEq(ha.told + hb.told, "", "nobody was up");
+    b.setCluster("one");
+    expect(meets(a, b, "b@x"), "the same cluster");
+}
+
+safe func test_what_is_no_node(): void {
+    let h = Home("a");
+    let a = NodeLinks("a@x", "1", "secret", h);
+    for (what in ["GET / HTTP/1.1\r\nHost: a\r\n\r\n", "\0\0\0\u{5}\u{14}\u{3}abc", "\0\0\0\u{1}\0"]) {
+        let l = a.accepted(Nobody());
+        let text = Buffer.allocate(100);
+        text.appendText(what);
+        let n = l.feed(text.filled());
+        expect(l.done, "it is sent away");
+    }
+    expectEq(h.told, "", "nothing of it got in");
+    let l = a.accepted(Nobody());
+    h.pass(4000);
+    a.tick();
+    expect(not l.done, "there is time");
+    h.pass(2000);
+    a.tick();
+    expect(l.done, "but not for ever");
+}
+
+# Both dial at once: one connection stays, whichever message comes first.
+safe func test_crossing(): void {
+    for (first in [0, 1]) {
+        let ha = Home("a");
+        let hb = Home("b");
+        let a = NodeLinks("a@x", "1", "secret", ha);
+        let b = NodeLinks("b@x", "2", "secret", hb);
+        a.know("b@x", 5);
+        b.know("a@x", 5);
+        expectEq(a.toDial().length() + b.toDial().length(), 2, "both dial");
+        let a1 = a.opened("b@x", Nobody());
+        let b1 = b.accepted(Nobody());
+        let b2 = b.opened("a@x", Nobody());
+        let a2 = a.accepted(Nobody());
+        if (first == 0) {
+            talk(a1, b1, 100000);
+            talk(b2, a2, 100000);
+        } else {
+            talk(b2, a2, 100000);
+            talk(a1, b1, 100000);
+        }
+        expect(a.isUp("b@x") and b.isUp("a@x"), "they are connected");
+        expectEq(ha.takeTold(), "up b@x;", "once");
+        expectEq(hb.takeTold(), "up a@x;", "once");
+        expect(not a1.done and not b1.done, "by what the first by name opened");
+        expect(a2.done and b2.done, "and only so");
+        expectEq(a.toDial().length() + b.toDial().length(), 0, "nobody dials");
+    }
+}
+
+safe func test_silence_and_new_start(): void {
+    let ha = Home("a");
+    let hb = Home("b");
+    let a = NodeLinks("a@x", "1", "secret", ha);
+    let b = NodeLinks("b@x", "2", "secret", hb);
+    a.know("b@x", 5);
+    let la = a.opened("b@x", Nobody());
+    let lb = b.accepted(Nobody());
+    talk(la, lb, 100000);
+    for (var i = 0; i < 20; i = i + 1) {
+        ha.pass(1000);
+        hb.pass(1000);
+        a.tick();
+        b.tick();
+        talk(la, lb, 100000);
+    }
+    expectEq(ha.takeTold(), "up b@x;", "as long as they say something");
+    # b starts anew, before a knows that it was gone
+    let again = NodeLinks("b@x", "3", "secret", hb);
+    let l2 = again.opened("a@x", Nobody());
+    let a2 = a.accepted(Nobody());
+    talk(l2, a2, 100000);
+    expectEq(ha.takeTold(), "down b@x;up b@x;", "the one before it is over");
+    expectEq(a.bootOf("b@x"), "3", "it is the new one");
+    expect(la.done, "closed");
+    ha.pass(7000);
+    a.tick();
+    expectEq(ha.takeTold(), "down b@x;", "it says nothing any more");
+    ha.pass(1000);
+    expectEq(a.toDial().length(), 1, "so it is looked for");
+}
+
+# ---- discovery
+
+safe func test_first_node_begins(): void {
+    let h = Home("a");
+    let d = Discovery("a@x", ["b@x", "c@x", "a@x"], 30, 1000, h);
+    d.tick();
+    expectEq(h.takeTold(), "", "it waits for the others");
+    d.hear("b@x", false);
+    d.tick();
+    expectEq(h.takeTold(), "", "for all of them");
+    d.hear("c@x", false);
+    d.tick();
+    expectEq(h.takeTold(), "begin;", "none is in a cluster");
+    h.pass(5000);
+    d.tick();
+    expectEq(h.takeTold(), "", "once");
+}
+
+safe func test_first_node_gives_up_waiting(): void {
+    let h = Home("a");
+    let d = Discovery("a@x", ["a@x", "b@x"], 3, 1000, h);
+    for (var i = 0; i < 3; i = i + 1) {
+        d.tick();
+        h.pass(1000);
+    }
+    expectEq(h.takeTold(), "", "three tries");
+    d.tick();
+    expectEq(h.takeTold(), "begin;", "that was the limit");
+    expect(h.logged.indexOf("without having heard from b@x") >= 0, h.logged);
+    let e = Discovery("a@x", ["a@x", "b@x"], -1, 1000, h);
+    for (var i = 0; i < 100; i = i + 1) {
+        e.tick();
+        h.pass(1000);
+    }
+    expectEq(h.takeTold(), "", "without a limit");
+}
+
+safe func test_others_join(): void {
+    let h = Home("b");
+    let d = Discovery("b@x", ["a@x", "b@x", "c@x"], 2, 1000, h);
+    for (var i = 0; i < 10; i = i + 1) {
+        d.tick();
+        h.pass(1000);
+    }
+    d.hear("a@x", false);
+    d.hear("c@x", false);
+    d.tick();
+    expectEq(h.takeTold(), "", "never begins one, however long it takes");
+    d.hear("c@x", true);
+    d.tick();
+    d.tick();
+    expectEq(h.takeTold(), "join c@x;", "any that is in one will do");
+    h.pass(1000);
+    d.tick();
+    expectEq(h.takeTold(), "join c@x;", "again until it is in");
+    d.finish();
+    h.pass(1000);
+    d.tick();
+    expectEq(h.takeTold(), "", "it is");
+    let f = Discovery("a@x", ["a@x", "b@x"], 2, 1000, h);
+    f.hear("b@x", true);
+    f.tick();
+    expectEq(h.takeTold(), "join b@x;", "the first joins too when there is a cluster");
+}

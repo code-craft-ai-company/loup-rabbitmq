@@ -486,6 +486,149 @@ def queues_are_spread():
 
 
 @test
+def dead_letters_between_nodes():
+    with Cluster() as c:
+        a, b, d = [n.connect() for n in c.nodes]
+        ca, cb, cd = a.channel(), b.channel(), d.channel()
+        ca.exchange_declare("dlx", "fanout", durable=True)
+        ca.queue_declare("classic dead", durable=True)
+        cb.queue_declare("quorum dead", durable=True, arguments=Q)
+        until(lambda: count(cd, "classic dead"), 0)
+        cd.queue_bind("classic dead", "dlx"); cd.queue_bind("quorum dead", "dlx")
+        dl = {"x-dead-letter-exchange": "dlx"}
+        cb.queue_declare("classic", durable=True, arguments=dict(dl, **{"x-message-ttl": 50}))
+        cb.queue_declare("quorum", durable=True, arguments=dict(dl, **Q, **{
+            "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish"}))
+        until(lambda: count(cd, "quorum"), 0)
+        for i in range(20):
+            cd.basic_publish("", "classic", b"c%d" % i)
+            cd.basic_publish("", "quorum", b"q%d" % i)
+        for i in range(20):
+            until(lambda: cd.basic_get("quorum")[0] is not None, True)
+        cd.basic_nack(0, multiple=True, requeue=False)
+        want = sorted(["c%d" % i for i in range(20)] + ["q%d" % i for i in range(20)])
+        for ch, q in ((ca, "quorum dead"), (cb, "classic dead")):
+            until(lambda: count(ch, q), 40)
+            assert sorted(bodies(ch, q)) == want
+
+
+@test
+def slow_consumer_on_another_node():
+    with Cluster() as c:
+        a, b = c.nodes[0].connect(), c.nodes[1].connect()
+        ca, cb = a.channel(), b.channel()
+        big = b"x" * 100000
+        for q in ("k", "q"):
+            ca.queue_declare(q, durable=True, arguments=Q if q == "q" else None)
+            for i in range(600):
+                ca.basic_publish("", q, b"%d " % i + big)
+            until(lambda: count(cb, q), 600)
+        for q in ("k", "q"):
+            con = c.nodes[1].connect(heartbeat=0); ch = con.channel()
+            got = []
+            ch.basic_consume(q, lambda ch, m, p, body: got.append(int(body.split()[0])), auto_ack=True)
+            time.sleep(1.5)
+            memory = [int(open("/proc/%d/statm" % n.process.pid).read().split()[1]) * 4 >> 10 for n in c.nodes]
+            # others are served meanwhile
+            at = time.time(); cb.queue_declare("other" + q, durable=True); assert time.time() - at < 1
+            end = time.time() + 20
+            while len(got) < 600 and time.time() < end:
+                con.process_data_events(0.1)
+            assert got == list(range(600))
+            print("   %s: %s MB while it did nothing" % (q, memory))
+
+
+@test
+def exclusive_and_named_users():
+    with Cluster() as c:
+        a, b = c.nodes[0].connect(), c.nodes[1].connect()
+        ca, cb = a.channel(), b.channel()
+        ca.queue_declare("mine", exclusive=True)
+        for f in (lambda ch: ch.queue_declare("mine", passive=True), lambda ch: ch.basic_consume("mine", print), lambda ch: ch.queue_delete("mine")):
+            time.sleep(0.05)
+            refused(405, "exclusive", lambda: f(b.channel()))
+        a.close()
+        time.sleep(0.2)
+        refused(404, "no queue 'mine'", lambda: b.channel().queue_declare("mine", passive=True))
+        # one connection's queue is known to all, and goes with its node
+        a = c.nodes[2].connect(); a.channel().queue_declare("other", exclusive=True)
+        c.nodes[2].kill()
+        time.sleep(0.3)
+        c.nodes[2].start()
+        until(lambda: gone(c.nodes[0], "other"), True)
+
+
+def gone(node, q):
+    con = node.connect()
+    try:
+        con.channel().queue_declare(q, passive=True)
+        return False
+    except ChannelClosedByBroker as e:
+        return e.reply_code == 404 and "no queue" in e.reply_text
+    finally:
+        con.close()
+
+
+@test
+def behind_by_a_snapshot():
+    with Cluster() as c:
+        ca = c.nodes[0].connect().channel()
+        ca.queue_declare("q", durable=True, arguments=Q)
+        until(lambda: count(c.nodes[2].connect().channel(), "q"), 0)
+        ca.confirm_delivery()
+        ca.basic_publish("", "q", b"first")
+        c.nodes[2].kill()
+        fast = c.nodes[0].connect().channel()
+        for i in range(30000):
+            fast.basic_publish("", "q", b"%d" % i, pika.BasicProperties(delivery_mode=2))
+            if i % 3 == 0:
+                fast.basic_get("q", auto_ack=True) if i % 300 == 0 else None
+        until(lambda: count(fast, "q") > 29000, True)
+        for i in range(2500):
+            fast.queue_declare("t", durable=True); fast.queue_delete("t")
+        fast.queue_declare("late", durable=True, arguments=Q)
+        fast.basic_publish("", "late", b"l")
+        left = count(ca, "q")
+        c.nodes[2].start()
+        cb = c.nodes[2].connect().channel()
+        until(lambda: count(cb, "late"), 1)
+        # it is as good as the others: without the first it leads or follows
+        time.sleep(1)
+        c.nodes[0].kill()
+        until(lambda: count(cb, "q"), left)
+        got = []
+        for m, p, b in cb.consume("q", auto_ack=True, inactivity_timeout=5):
+            if m is None:
+                break
+            got.append(b.decode())
+            if len(got) == left:
+                break
+        cb.cancel()
+        assert len(got) == left and got == [str(i) for i in range(30000 - left, 30000)], (len(got), left, got[:3], got[-3:])
+        assert bodies(cb, "late") == ["l"]
+
+
+@test
+def definitions_without_a_majority():
+    with Cluster(size=2) as c:
+        ch = c.nodes[0].connect().channel()
+        ch.queue_declare("q", durable=True)
+        c.nodes[1].kill()
+        # what is there still works
+        ch.confirm_delivery()
+        ch.basic_publish("", "q", b"x")
+        assert bodies(ch, "q") == ["x"]
+        at = time.time()
+        try:
+            ch.queue_declare("new", durable=True)
+            raise AssertionError("declared")
+        except (ChannelClosedByBroker, pika.exceptions.ConnectionClosedByBroker) as e:
+            print("   after %.0f s: %d %s" % (time.time() - at, e.reply_code, e.reply_text))
+        c.nodes[1].start()
+        until(lambda: c.nodes[0].connect().channel().queue_declare("new", durable=True).method.queue, "new")
+
+
+@test
 def nodes_are_killed_at_any_time():
     """Of three nodes one at a time is killed and started again. Nothing that was confirmed may be lost."""
     import random
@@ -551,6 +694,7 @@ def nodes_are_killed_at_any_time():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)
     args = sys.argv[1:]
     if args and os.path.isdir(args[0]):
         LOGS = args.pop(0)
