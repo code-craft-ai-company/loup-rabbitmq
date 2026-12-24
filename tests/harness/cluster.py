@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Clusters of several nodes on this machine, as pika sees them. Needs `pip install pika`; run tools/build.sh first."""
-import os, signal, socket, sys, threading, time, traceback
+import os, random, signal, socket, sys, threading, time, traceback
 import pika
 from pika.exceptions import AMQPError, ChannelClosedByBroker, NackError, UnroutableError
 from broker import Broker
@@ -22,10 +22,11 @@ def free_port():
 
 
 class Proxy:
-    """What goes from one node to another; `cut` drops it, as a broken network would, without closing anything."""
+    """What goes from one node to another; `cut` drops it, as a broken network would, without closing anything.
+    `hang_up` closes too, so that the nodes notice at once."""
 
     def __init__(self, to):
-        self.to, self.cut = to, False
+        self.to, self.cut, self.open = to, False, []
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen()
@@ -46,6 +47,7 @@ class Proxy:
             except OSError:
                 a.close()
                 continue
+            self.open = [s for s in self.open if s.fileno() >= 0] + [a, b]
             for x, y in ((a, b), (b, a)):
                 threading.Thread(target=self.pump, args=(x, y), daemon=True).start()
 
@@ -64,6 +66,15 @@ class Proxy:
                 s.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+
+    def hang_up(self):
+        self.cut = True
+        for s in self.open:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self.open = []
 
     def close(self):
         self.listener.close()
@@ -94,6 +105,10 @@ class Node(Broker):
 
     def connect(self, **kw):
         return pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", self.port, **kw))
+
+    def kill(self):
+        assert self.alive(), self.name + " stopped by itself"
+        super().kill()
 
     def pause(self):
         self.process.send_signal(signal.SIGSTOP)
@@ -127,10 +142,12 @@ class Cluster:
         for n in self.nodes:
             n.wait()
 
-    def cut(self, i):
+    def cut(self, i, hang_up=False):
         for (a, b), p in self.proxies.items():
             if i in (a, b):
                 p.cut = True
+                if hang_up:
+                    p.hang_up()
 
     def heal(self):
         for p in self.proxies.values():
@@ -628,69 +645,99 @@ def definitions_without_a_majority():
         until(lambda: c.nodes[0].connect().channel().queue_declare("new", durable=True).method.queue, "new")
 
 
+def nothing_is_lost(c, trouble, consumers=1):
+    """Three publishers and a consumer go from node to node while there is `trouble`. Nothing that was confirmed may be lost."""
+    ch = c.nodes[0].connect().channel()
+    ch.queue_declare("q", durable=True, arguments=dict(Q, **{"x-delivery-limit": -1}))
+    until(lambda: count(c.nodes[2].connect().channel(), "q"), 0)
+    stop, confirmed, seen, lock = threading.Event(), set(), {}, threading.Lock()
+    def publish(k):
+        i = 0
+        while not stop.is_set():
+            try:
+                ch = random.choice(c.nodes).connect(socket_timeout=2, blocked_connection_timeout=20).channel()
+                ch.confirm_delivery()
+                while not stop.is_set():
+                    i += 1
+                    ch.basic_publish("", "q", b"%d-%d" % (k, i), mandatory=True)
+                    confirmed.add("%d-%d" % (k, i))
+            except (AMQPError, OSError, UnroutableError, NackError):
+                time.sleep(0.05)
+    def consume():
+        while not stop.is_set():
+            try:
+                con = random.choice(c.nodes).connect(socket_timeout=2)
+                ch = con.channel()
+                ch.basic_qos(prefetch_count=50)
+                def take(ch, m, p, body):
+                    with lock:
+                        seen[body.decode()] = seen.get(body.decode(), 0) + 1
+                    ch.basic_ack(m.delivery_tag)
+                ch.basic_consume("q", take)
+                while not stop.is_set():
+                    con.process_data_events(0.2)
+                # (what it has and did not look at goes back)
+                con.close()
+            except (AMQPError, OSError):
+                time.sleep(0.05)
+    ts = [threading.Thread(target=publish, args=(k,), daemon=True) for k in range(3)] + [threading.Thread(target=consume, daemon=True) for _ in range(consumers)]
+    for t in ts:
+        t.start()
+    trouble()
+    time.sleep(1)
+    stop.set()
+    for t in ts:
+        t.join(30)
+    assert not any(t.is_alive() for t in ts), "someone hangs"
+    ch = c.nodes[0].connect().channel()
+    until(lambda: count(ch, "q") >= 0)
+    end = time.time() + 40
+    while confirmed - set(seen) and time.time() < end:
+        for m, p, b in ch.consume("q", auto_ack=True, inactivity_timeout=1):
+            if m is None:
+                break
+            seen[b.decode()] = seen.get(b.decode(), 0) + 1
+        ch.cancel()
+    missing = confirmed - set(seen)
+    print("   %d confirmed, %d of them seen more than once" % (len(confirmed), sum(1 for x in confirmed if seen.get(x, 0) > 1)))
+    assert not missing, (len(missing), sorted(missing)[:10])
+    assert len(confirmed) > 200
+    assert all(n.alive() for n in c.nodes), "a node stopped by itself"
+
+
 @test
 def nodes_are_killed_at_any_time():
-    """Of three nodes one at a time is killed and started again. Nothing that was confirmed may be lost."""
-    import random
+    """Of three nodes one at a time is killed and started again."""
     with Cluster() as c:
-        ch = c.nodes[0].connect().channel()
-        ch.queue_declare("q", durable=True, arguments=dict(Q, **{"x-delivery-limit": -1}))
-        until(lambda: count(c.nodes[2].connect().channel(), "q"), 0)
-        stop, confirmed, seen, lock = threading.Event(), set(), {}, threading.Lock()
-        def publish(k):
-            i = 0
-            while not stop.is_set():
-                try:
-                    ch = random.choice(c.nodes).connect(socket_timeout=2, blocked_connection_timeout=20).channel()
-                    ch.confirm_delivery()
-                    while not stop.is_set():
-                        i += 1
-                        ch.basic_publish("", "q", b"%d-%d" % (k, i), mandatory=True)
-                        confirmed.add("%d-%d" % (k, i))
-                except (AMQPError, OSError, UnroutableError, NackError):
-                    time.sleep(0.05)
-        def consume():
-            while not stop.is_set():
-                try:
-                    con = random.choice(c.nodes).connect(socket_timeout=2)
-                    ch = con.channel()
-                    ch.basic_qos(prefetch_count=50)
-                    def take(ch, m, p, body):
-                        with lock:
-                            seen[body.decode()] = seen.get(body.decode(), 0) + 1
-                        ch.basic_ack(m.delivery_tag)
-                    ch.basic_consume("q", take)
-                    while not stop.is_set():
-                        con.process_data_events(0.2)
-                    # (what it has and did not look at goes back)
-                    con.close()
-                except (AMQPError, OSError):
-                    time.sleep(0.05)
-        ts = [threading.Thread(target=publish, args=(k,), daemon=True) for k in range(3)] + [threading.Thread(target=consume, daemon=True)]
-        for t in ts:
-            t.start()
-        for round in range(8):
-            time.sleep(random.uniform(0.3, 1.5))
-            n = random.choice(c.nodes)
-            n.kill()
-            time.sleep(random.uniform(0, 1))
-            n.start()
-        time.sleep(1)
-        stop.set()
-        for t in ts:
-            t.join(30)
-        assert not any(t.is_alive() for t in ts), "someone hangs"
-        ch = c.nodes[0].connect().channel()
-        until(lambda: count(ch, "q") >= 0)
-        end = time.time() + 20
-        while confirmed - set(seen) and time.time() < end:
-            for b in bodies(ch, "q"):
-                seen[b] = seen.get(b, 0) + 1
-            time.sleep(0.2)
-        missing = confirmed - set(seen)
-        print("   %d confirmed, %d of them seen more than once" % (len(confirmed), sum(1 for x in confirmed if seen.get(x, 0) > 1)))
-        assert not missing, (len(missing), sorted(missing)[:10])
-        assert len(confirmed) > 200
+        def trouble():
+            for _ in range(8):
+                time.sleep(random.uniform(0.3, 1.5))
+                n = random.choice(c.nodes)
+                n.kill()
+                time.sleep(random.uniform(0, 1))
+                n.start()
+        nothing_is_lost(c, trouble)
+
+
+@test
+def nodes_are_cut_off_and_killed():
+    """One is cut off and falls behind. When it is back, one of the others is killed at once: it must not lead before it
+    has what the others confirmed."""
+    with Cluster(proxied=True) as c:
+        def trouble():
+            for _ in range(10):
+                behind, other = random.sample(range(3), 2)
+                c.cut(behind, hang_up=True)
+                time.sleep(random.uniform(0.3, 1.5))
+                if random.random() < 0.7:
+                    c.nodes[other].kill()
+                    c.heal()
+                    time.sleep(random.uniform(0.2, 1.5))
+                    c.nodes[other].start()
+                c.heal()
+                time.sleep(random.uniform(0, 1))
+        # (without a consumer, all of it has to be there in the end)
+        nothing_is_lost(c, trouble, consumers=0)
 
 
 if __name__ == "__main__":
