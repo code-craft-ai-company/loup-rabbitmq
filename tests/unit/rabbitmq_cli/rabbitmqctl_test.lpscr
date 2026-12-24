@@ -1,0 +1,208 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# Whole runs of the command line tools, with a node that is made up.
+
+from debug.assert import (expect, expectEq);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.terms import (fieldNamed, textOf);
+from rabbitmq_cli.formatters import (sortedJson);
+from rabbitmq_cli.outcome import (Got, Step, sayError, sayOk, sayResult, sayValue, sayWrong);
+from rabbitmq_cli.rabbitmqctl import (Surroundings, Tool);
+
+func same[T](got: T, want: T): void { expectEq(got, want, ""); }
+func holds(b: bool): void { expect(b, ""); }
+
+func toolAt(script: string, line: string): Tool {
+    let salt = [1, 2, 3, 4];
+    let s = Surroundings(script, "rabbit@localhost", "", "/root", false, salt);
+    var words: list[string] = [];
+    for (w in line.split(" ")) { words.push(w.replace("~", " ")); }
+    return Tool(s, words);
+}
+safe func tool(line: string): Tool { return toolAt("rabbitmqctl", line); }
+
+# The step after the node said that it runs.
+safe func running(of: Tool): Step {
+    let t = of;
+    let s = t.start();
+    same(s.kind, "ask");
+    same(s.text, "app_state");
+    return t.take(Got.answer(sayResult(textOf("running"))));
+}
+
+safe func test_help_and_what_is_no_command(): void {
+    let t = tool("frobnicate_the_whole_thing");
+    let s = t.start();
+    same(s.kind, "end");
+    same(t.code, 64);
+    holds(t.err.startsWith("\nCommand 'frobnicate_the_whole_thing' not found. \n"));
+    holds(t.err.indexOf("Available commands:") > 0);
+    let u = tool("list_queue");
+    let us = u.start();
+    same(u.err, "\nCommand 'list_queue' not found. \nDid you mean 'list_queues'? \n\n");
+    let h = tool("help add_user");
+    let hs = h.start();
+    same(h.code, 0);
+    holds(h.out.indexOf("rabbitmqctl [--node <node>] [--longnames] [--quiet] add_user <username>") > 0);
+    let v = tool("version");
+    let vs = v.start();
+    same(v.out, "4.4.2\n");
+}
+
+safe func test_arguments_are_checked_first(): void {
+    let t = tool("add_vhost");
+    let s = t.start();
+    same(t.code, 64);
+    holds(t.err.startsWith("Error (argument validation): not enough arguments.\nArguments given:\n\tadd_vhost\n\nUsage\n\n"));
+    let u = tool("add_vhost x --default-queue-type odd");
+    let us = u.start();
+    same(u.code, 65);
+    holds(u.err.startsWith("Error (argument validation): Bad argument: Default queue type must be one of: quorum, stream, "
+        + "classic. Provided: odd\n"));
+    let o = tool("add_vhost x --bogus 1");
+    let os = o.start();
+    same(o.code, 64);
+    holds(o.err.startsWith("Error (argument validation): Invalid options for this command:\n--bogus : "));
+    let k = tool("list_vhosts name,odd");
+    let ks = k.start();
+    holds(k.err.startsWith("Error (argument validation): Info key(s) odd are not supported\n"));
+}
+
+safe func test_a_command_for_the_node(): void {
+    let t = tool("-n rabbit@there add_vhost v1 --description a~b");
+    let s = running(t);
+    same(t.node, "rabbit@there");
+    same(t.takeOut(), "Adding vhost \"v1\" ...\n");
+    same(s.text, "add_vhost");
+    let asked = fieldNamed(s.value, "args")!;
+    same(jsonOf(asked), "[\"v1\"]");
+    same(fieldNamed(fieldNamed(s.value, "options")!, "description")!.text, "a b");
+    let e = t.take(Got.answer(sayOk()));
+    same(e.kind, "end");
+    same(t.code, 0);
+    same(t.takeOut(), "");
+}
+
+safe func test_the_app_is_stopped_or_the_node_is_down(): void {
+    let t = tool("list_users");
+    let s = t.start();
+    let e = t.take(Got.answer(sayResult(textOf("stopped"))));
+    same(t.code, 64);
+    holds(t.err.startsWith("Error: this command requires the 'rabbit' app to be running on the target node. Start it with "
+        + "'rabbitmqctl start_app'.\nArguments given:\n\tlist_users\n"));
+    let u = tool("list_users");
+    let us = u.start();
+    let ue = u.take(Got.said("down", "connect: refused"));
+    same(u.code, 69);
+    same(u.out, "");
+    holds(u.err.startsWith("Error: unable to perform an operation on node 'rabbit@localhost'. Please see"));
+    holds(u.err.indexOf("reason: refused") > 0);
+}
+
+safe func test_the_password_comes_from_the_terminal(): void {
+    let t = tool("add_user joe");
+    let s = running(t);
+    same(s.kind, "line");
+    same(s.text, "Password: ");
+    let q = t.take(Got.said("text", "s3cret\n"));
+    same(jsonOf(fieldNamed(q.value, "args")!), "[\"joe\",\"s3cret\"]");
+    let e = t.take(Got.answer(sayWrong("user_already_exists", "joe")));
+    same(t.code, 70);
+    same(t.err, "Error:\nUser \"joe\" already exists\n");
+    let n = tool("add_user joe");
+    let ns = running(n);
+    let ne = n.take(Got.said("eof", ""));
+    same(n.code, 65);
+}
+
+safe func test_errors_have_the_words_of_the_command(): void {
+    let t = tool("delete_user joe");
+    let s = running(t);
+    let e = t.take(Got.answer(sayWrong("no_such_user", "joe")));
+    same(t.code, 67);
+    same(t.err, "Error:\nUser \"joe\" does not exist\n");
+    let j = tool("set_permissions joe .* .* .* --formatter json");
+    let js = running(j);
+    let je = j.take(Got.answer(sayWrong("no_such_vhost", "v")));
+    same(j.code, 69);
+    same(j.err, "{\"message\":\"Virtual host v does not exist\",\"node\":\"rabbit@localhost\",\"result\":\"error\"}\n");
+    let l = tool("list_permissions -p v");
+    let ls = running(l);
+    let le = l.take(Got.answer(sayWrong("no_such_vhost", "v")));
+    same(l.code, 65);
+    same(l.err, "Virtual host 'v' does not exist\n");
+    let p = tool("set_policy a b {}");
+    let ps = running(p);
+    let pe = p.take(Got.answer(sayError(textOf("Validation failed\n\nno policy provided\n"))));
+    same(p.err, "Error:\nValidation failed\n\nno policy provided\n\n");
+    same(p.code, 69);
+}
+
+safe func test_lists(): void {
+    let rows = parseJson("[{\"name\":\"/\",\"tracing\":false,\"tags\":[]},{\"name\":\"v\",\"tracing\":true,\"tags\":[\"a\",\"b\"]}]");
+    let t = tool("list_vhosts tags name,tracing");
+    let s = running(t);
+    let e = t.take(Got.answer(sayResult(rows)));
+    same(t.out, "Listing vhosts ...\ntags\tname\ttracing\n[]\t/\tfalse\n[a, b]\tv\ttrue\n");
+    let j = tool("list_vhosts name --formatter json");
+    let js = running(j);
+    let je = j.take(Got.answer(sayResult(rows)));
+    same(j.out, "[\n{\"name\":\"/\"}\n,{\"name\":\"v\"}\n]\n");
+    let c = tool("list_vhosts name --formatter csv");
+    let cs = running(c);
+    let ce = c.take(Got.answer(sayResult(rows)));
+    same(c.out, "name\n/\nv\n");
+    let q = tool("-q list_vhosts --no-table-headers");
+    let qs = running(q);
+    let qe = q.take(Got.answer(sayResult(rows)));
+    same(q.out, "/\nv\n");
+}
+
+safe func test_definitions_go_to_files(): void {
+    let v = parseJson("{\"vhosts\":[],\"rabbit_version\":\"4.4.2\"}");
+    let t = tool("export_definitions /tmp/a/b.json");
+    let s = t.start();
+    same(s.kind, "exists");
+    same(s.path, "/tmp/a");
+    let a = t.take(Got.said("done", ""));
+    let x = t.take(Got.answer(sayResult(textOf("running"))));
+    let w = t.take(Got.answer(sayValue(v)));
+    same(w.kind, "write");
+    same(w.text, "{\"rabbit_version\":\"4.4.2\",\"vhosts\":[]}");
+    let e = t.take(Got.said("failed", "eacces"));
+    same(t.code, 65);
+    let p = tool("export_definitions -");
+    let ps = running(p);
+    let pe = p.take(Got.answer(sayValue(v)));
+    same(p.out, "{\"rabbit_version\":\"4.4.2\",\"vhosts\":[]}");
+    let i = tool("import_definitions f.json");
+    let i1 = i.start();
+    let i2 = i.take(Got.said("failed", "enoent"));
+    same(i.code, 65);
+    holds(i.err.startsWith("Error (argument validation): Bad argument: File f.json does not exist\n"));
+}
+
+safe func test_a_password_is_hashed_here(): void {
+    let t = tool("hash_password pw --hashing-algorithm md5");
+    let s = t.start();
+    same(s.kind, "end");
+    same(t.code, 0);
+    holds(t.out.indexOf("AQIDB") >= 0);
+}
+
+safe func test_aliases(): void {
+    let salt = [1, 2, 3, 4];
+    let words = ["-q", "lp", "-p", "v"];
+    let t = Tool(Surroundings("rabbitmqctl", "rabbit@h", "/etc/aliases", "/root", false, salt), words);
+    let s = t.start();
+    same(s.kind, "read");
+    let a = t.take(Got.said("text", "# mine\nlq = list_queues\nlp = list_permissions --formatter csv\n"));
+    same(a.text, "app_state");
+    let q = t.take(Got.answer(sayResult(textOf("running"))));
+    same(q.text, "list_permissions");
+    same(fieldNamed(fieldNamed(q.value, "options")!, "vhost")!.text, "v");
+    same(t.out, "");
+}

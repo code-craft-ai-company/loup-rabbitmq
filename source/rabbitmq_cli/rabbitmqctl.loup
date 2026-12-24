@@ -1,0 +1,397 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmqctl.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/help_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/version_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/autocomplete_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/alias.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/node_name.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/output.ex
+
+# One run of a command line tool. It says what it wants done (`Step`) and is told what came of it (`Got`); what it prints
+# gathers in `out` and `err`. The program around it (source/rabbit/tool.loup) does the rest.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (SERVER_VERSION);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, textAt, textOf);
+from rabbitmq_cli.command_data import (commandSpecs);
+from rabbitmq_cli.command_spec import (CommandSpec, Given);
+from rabbitmq_cli.core_parser import (Parsed, globalAliases, globalSwitches, parseGlobal, parseGlobalHead, parseWith, splitWords);
+from rabbitmq_cli.ctl_commands import (askNode, columnProblem, ctlBegin, ctlCarryOn, ctlNeeds, ctlProblem);
+from rabbitmq_cli.defaults import (mergeDefaults);
+from rabbitmq_cli.formatters import (formatOutput, formatStream, isFormatter, isMachineReadable);
+from rabbitmq_cli.help_command import (Commands);
+from rabbitmq_cli.outcome import (EXIT_DATAERR, EXIT_UNAVAILABLE, EXIT_USAGE, Got, Outcome, Step, isJson, timedOut);
+
+## What the tool knows of where it runs.
+pub class Surroundings {
+    ## Of the program: rabbitmqctl, rabbitmq-diagnostics and so on.
+    pub let script: string;
+    ## The node unless the command line names one.
+    pub let node: string;
+    pub let aliasesFile: string;
+    pub let home: string;
+    pub let terminal: bool;
+    ## Four random numbers below 256.
+    pub let salt: list[int];
+    pub func constructor(script: string, node: string, aliasesFile: string, home: string, terminal: bool, salt: list[int]) {
+        self.script = script;
+        self.node = node;
+        self.aliasesFile = aliasesFile;
+        self.home = home;
+        self.terminal = terminal;
+        self.salt = salt;
+    }
+}
+
+# These need Erlang's virtual machine, or are for what this broker does not have.
+const NOT_HERE: list[string] = ["eval", "eval_file", "exec", "remote_shell", "observer", "encode", "decode",
+    "encrypt_conf_value", "decrypt_conf_value", "force_standalone_khepri_boot"];
+
+const NODE_DOWN: string = "Please see diagnostics information and suggestions below.\n\nMost common reasons for this are:\n\n"
+    + " * Target node is unreachable (e.g. due to hostname resolution, TCP connection or firewall issues)\n"
+    + " * CLI tool fails to authenticate with the server (e.g. due to CLI tool's Erlang cookie not matching that of the server)\n"
+    + " * Target node is not running\n\nIn addition to the diagnostics info below:\n\n"
+    + " * See the CLI, clustering and networking guides on https://rabbitmq.com/documentation.html to learn more\n";
+
+func isNameHead(s: string): bool {
+    if (s == "") { return false; }
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i);
+        if (not (c >= 48 and c <= 57) and not (c >= 65 and c <= 90) and not (c >= 97 and c <= 122) and c != 95 and c != 45) {
+            return false;
+        }
+    }
+    return true;
+}
+## The node's whole name.
+pub func wholeNodeName(name: string, otherwise: string): string {
+    let at = otherwise.indexOf("@");
+    let host = otherwise.substring(at + 1, otherwise.length());
+    if (name.startsWith("@")) { return otherwise.substring(0, at) + name; }
+    if (name.indexOf("@") < 0) { return name + "@" + host; }
+    if (name.endsWith("@")) { return name + host; }
+    return name;
+}
+func hostOf(node: string): string { return node.substring(node.indexOf("@") + 1, node.length()); }
+
+pub class Tool {
+    let where_: Surroundings;
+    let words: list[string];
+    pub var out: string;
+    pub var err: string;
+    pub var code: int;
+    ## The node to ask, once a step wants that.
+    pub var node: string;
+    ## "" for the one in the environment.
+    pub var cookie: string;
+    var commands: Commands;
+    var command: string;
+    var spec: CommandSpec?;
+    var args: list[string];
+    var o: Given;
+    var phase: string;
+    var step: Step;
+
+    pub safe func constructor(where_: Surroundings, words: list[string]) {
+        self.where_ = where_;
+        self.words = words;
+        self.out = "";
+        self.err = "";
+        self.code = 0;
+        self.node = where_.node;
+        self.cookie = "";
+        self.command = "";
+        self.spec = None;
+        self.args = [];
+        self.phase = "";
+        self.step = Step.sleep(0);
+        let p = parseGlobal(words);
+        self.o = p.options;
+        var script = where_.script;
+        if (p.options.has("script_name")) { script = p.options.text("script_name"); }
+        self.commands = Commands(script, commandSpecs(), where_.terminal);
+    }
+
+    pub modifier func takeOut(): string {
+        let s = self.out;
+        self.out = "";
+        return s;
+    }
+    pub modifier func takeErr(): string {
+        let s = self.err;
+        self.err = "";
+        return s;
+    }
+    ## How long an answer may take, in milliseconds; -1 for as long as it likes.
+    pub func patience(): int { return self.o.number("timeout", -1); }
+
+    # ---- the end
+
+    modifier func _over(code: int, text: string): Step {
+        self.code = code;
+        if (text != "") { if (code == 0) { self.out = self.out + text + "\n"; } else { self.err = self.err + text + "\n"; } }
+        return Step.end(Outcome.silent(code));
+    }
+    modifier func _invalid(problem: string, code: int, how: string): Step {
+        let c = self.spec!;
+        return self._over(code, "Error" + how + ": " + problem + "\nArguments given:\n\t" + self.words.join(" ") + "\n"
+            + self.commands.baseUsage(c));
+    }
+    modifier func _invalidArguments(problem: string): Step {
+        var code = EXIT_USAGE;
+        if (problem.startsWith("Bad argument")) { code = EXIT_DATAERR; }
+        return self._invalid(problem, code, " (argument validation)");
+    }
+
+    # ---- which command it is
+
+    pub safe modifier func start(): Step {
+        var words = self.words;
+        if (words.length() == 1 and words[0] == "--auto-complete") { return self._over(0, ""); }
+        if (words.length() == 0) { return self._over(EXIT_USAGE, self.commands.allUsage()); }
+        if (words.length() == 1 and words[0] == "--help") { return self._over(0, self.commands.allUsage()); }
+        if (words.length() == 1 and words[0] == "--version") { words = ["version"]; }
+        if (words[0] == "--auto-complete" or words[0] == "autocomplete") {
+            var rest: list[string] = [];
+            for ((i, w) in words.enumerate()) { if (i > 0) { rest.push(w); } }
+            for (c in self.commands.completions(rest)) { self.out = self.out + c + "\n"; }
+            return self._over(0, "");
+        }
+        let p = parseGlobal(words);
+        if (p.args.length() == 0) { return self._over(EXIT_USAGE, self.commands.allUsage()); }
+        self.command = p.args[0];
+        match self.commands.named(self.command) {
+            Some(c) => { return self._known(c, words); }
+            None => {}
+        }
+        var aliases = p.options.text("aliases_file");
+        if (aliases == "") { aliases = self.where_.aliasesFile; }
+        if (aliases != "") {
+            self.phase = "aliases";
+            return Step.read(aliases);
+        }
+        return self._unknown();
+    }
+    modifier func _unknown(): Step {
+        let other = self.commands.suggested(self.command);
+        let text = "\nCommand '" + self.command + "' not found. \n";
+        if (other != "") { return self._over(EXIT_USAGE, text + "Did you mean '" + other + "'? \n"); }
+        return self._over(EXIT_USAGE, text + self.commands.allUsage());
+    }
+    # The command's own words are parsed as its switches say.
+    safe func _parse(c: CommandSpec, words: list[string]): Parsed {
+        var switches: list[string] = [];
+        var aliases: list[string] = [];
+        for (s in globalSwitches()) { switches.push(s); }
+        for (a in globalAliases()) { aliases.push(a); }
+        switches.push("table_headers:boolean");
+        switches.push("pad_to_header:boolean");
+        for (s in c.switches) { switches.push(s); }
+        for (a in c.aliases) { aliases.push(a); }
+        return parseWith(words, switches, aliases);
+    }
+    safe modifier func _known(c: CommandSpec, words: list[string]): Step {
+        self.spec = Some(c);
+        self.command = c.name;
+        let p = self._parse(c, words);
+        self.args = [];
+        for ((i, a) in p.args.enumerate()) { if (i > 0) { self.args.push(a); } }
+        return self._parsed(p);
+    }
+    # `name = the words it stands for`
+    safe modifier func _aliased(text: string): Step {
+        for (line in text.split("\n")) {
+            let i = line.indexOf("=");
+            if (i <= 0 or line.substring(0, i).trim() != self.command) { continue; }
+            let words = splitWords(line.substring(i + 1, line.length()).trim());
+            if (words.length() == 0) { return self._unknown(); }
+            match self.commands.named(words[0]) {
+                Some(c) => {
+                    # what comes after the command belongs to it, what comes before is for the tool
+                    let head = parseGlobalHead(self.words);
+                    var all: list[string] = [];
+                    for (w in words) { all.push(w); }
+                    for ((k, w) in head.args.enumerate()) { if (k > 0) { all.push(w); } }
+                    self.spec = Some(c);
+                    self.command = c.name;
+                    let p = self._parse(c, all);
+                    self.args = [];
+                    for ((k, a) in p.args.enumerate()) { if (k > 0) { self.args.push(a); } }
+                    let to = p.options;
+                    for (n in head.options.names()) { to.put(n, head.options.text(n)); }
+                    return self._parsed(p);
+                }
+                None => { return self._unknown(); }
+            }
+        }
+        return self._unknown();
+    }
+
+    # ---- whether it can be done
+
+    safe modifier func _parsed(p: Parsed): Step {
+        let c = self.spec!;
+        let o = p.options;
+        self.o = o;
+        if (p.invalid.length() > 0) {
+            return self._invalidArguments("Invalid options for this command:\n" + p.invalid.join("\n"));
+        }
+        if (o.on("help")) { return self._over(0, self.commands.commandUsage(c)); }
+        o.default("node", self.where_.node);
+        o.default("longnames", "false");
+        if (o.has("timeout")) { o.put("timeout", (o.number("timeout", 0) * 1000).to_string()); }
+        self.cookie = o.text("erlang_cookie");
+        self.args = mergeDefaults(self.command, self.args, o);
+        let node = wholeNodeName(o.text("node"), self.where_.node);
+        if (not isNameHead(node.substring(0, node.indexOf("@")))) {
+            return self._over(EXIT_DATAERR, "Unsupported node name: node name head (the part before the @) is invalid. Only "
+                + "alphanumerics, _ and - characters are allowed.\nIf using FQDN node names, use the -l / --longnames argument");
+        }
+        o.put("node", node);
+        self.node = node;
+        if (not o.has("formatter")) { o.put("formatter", c.formatter); }
+        if (not isFormatter(o.text("formatter"))) { o.put("formatter", c.formatter); }
+        if (not o.has("printer")) { o.put("printer", c.printer); }
+        let problem = self._problem(c);
+        if (problem != "") { return self._invalidArguments(problem); }
+        let needs = ctlNeeds(self.command, self.args);
+        if (needs.length() > 0) {
+            self.phase = "exists";
+            return Step.exists(needs[0]);
+        }
+        return self._checkNode();
+    }
+    func _problem(c: CommandSpec): string {
+        let n = self.args.length();
+        if (n < c.least) { return "not enough arguments."; }
+        if (c.most >= 0 and n > c.most) { return "too many arguments."; }
+        if (c.keys.length() > 0) {
+            let wrong = columnProblem(self.args, c.keys);
+            if (wrong != "") { return wrong; }
+        }
+        return ctlProblem(self.command, self.args, self.o);
+    }
+    safe modifier func _checkNode(): Step {
+        let c = self.spec!;
+        if (NOT_HERE.contains(self.command)) {
+            return self._over(EXIT_UNAVAILABLE, "Error:\nthis broker has no '" + self.command + "': it does not run on Erlang");
+        }
+        if (c.state == "") { return self._begin(); }
+        self.phase = "state";
+        let none: list[string] = [];
+        return askNode("app_state", none, self.o);
+    }
+
+    # ---- doing it
+
+    safe modifier func _begin(): Step {
+        let c = self.spec!;
+        let o = self.o;
+        self.phase = "run";
+        if (not o.on("quiet") and not o.on("silent") and not isMachineReadable(o.text("formatter"))) {
+            match c.banner(self.args, o) {
+                Some(b) => { self.out = self.out + b + "\n"; }
+                None => {}
+            }
+        }
+        if (o.on("dry_run")) { return self._end(Outcome.ok()); }
+        if (self.command == "help") { return self._help(); }
+        if (self.command == "version") { return self._version(); }
+        return self._next(ctlBegin(self.command, self.args, o, self.where_.salt));
+    }
+    safe modifier func _next(s: Step): Step {
+        if (s.kind == "end") { return self._end(s.outcome); }
+        self.step = s;
+        return s;
+    }
+
+    ## What came of the last step.
+    pub safe modifier func take(got: Got): Step {
+        if (self.phase == "aliases") { return self._aliased(got.text); }
+        if (self.phase == "exists") {
+            if (got.kind == "failed") { return self._invalidArguments(ctlNeeds(self.command, self.args)[1]); }
+            return self._checkNode();
+        }
+        if (got.kind == "down") { return self._over(EXIT_UNAVAILABLE, self._nodeDown(got.text)); }
+        if (got.kind == "timeout") { return self._end(timedOut(self.command, self.o)); }
+        if (self.phase == "state") {
+            let c = self.spec!;
+            let state = textAt(got.value, "result");
+            if (c.state == "running" and state != "running") {
+                return self._invalid("this command requires the 'rabbit' app to be running on the target node. Start it with "
+                    + "'rabbitmqctl start_app'.", EXIT_USAGE, "");
+            }
+            if (c.state == "stopped" and state == "running") {
+                return self._invalid("this command requires the 'rabbit' app to be stopped on the target node. Stop it with "
+                    + "'rabbitmqctl stop_app'.", EXIT_USAGE, "");
+            }
+            return self._begin();
+        }
+        return self._next(ctlCarryOn(self.command, self.args, self.o, self.step, got, self.where_.salt));
+    }
+
+    safe modifier func _end(x: Outcome): Step {
+        if (x.kind == "error") { return self._over(x.code, x.value.text); }
+        var lines: list[string] = [];
+        let formatter = self.o.text("formatter");
+        if (x.kind == "value") { lines = formatOutput(formatter, x.value, self.o); }
+        if (x.kind == "list") { lines = formatStream(formatter, x.value.items, self.o); }
+        for (l in lines) {
+            self.out = self.out + l;
+            if (self.o.text("printer") != "std_io_raw") { self.out = self.out + "\n"; }
+        }
+        self.code = 0;
+        return Step.end(x);
+    }
+
+    # ---- what needs no node
+
+    safe modifier func _help(): Step {
+        if (self.args.length() == 0) {
+            if (self.o.on("list_commands")) { return self._end(Outcome.text(self.commands.descriptions())); }
+            return self._end(Outcome.text(self.commands.allUsage()));
+        }
+        match self.commands.named(self.args[0]) {
+            Some(c) => { return self._end(Outcome.text(self.commands.commandUsage(c))); }
+            None => {}
+        }
+        let other = self.commands.suggested(self.args[0]);
+        let text = "\nCommand '" + self.args[0] + "' not found.";
+        if (other != "") { return self._end(Outcome.error(EXIT_USAGE, text + " \nDid you mean '" + other + "'? \n")); }
+        return self._end(Outcome.error(EXIT_USAGE, text));
+    }
+    safe modifier func _version(): Step {
+        let m = MapOf();
+        m.text("version", SERVER_VERSION);
+        if (isJson(self.o)) { return self._end(Outcome.value_(m.value())); }
+        if (self.o.text("formatter") == "csv") {
+            let l = ListOf();
+            l.add(m.value());
+            return self._end(Outcome.list_(l.value()));
+        }
+        return self._end(Outcome.text(SERVER_VERSION));
+    }
+
+    # ---- the node is not to be reached
+
+    func _nodeDown(why: string): string {
+        let node = self.node;
+        var out = "Error: unable to perform an operation on node '" + node + "'. " + NODE_DOWN
+            + " * Consult server logs on node " + node + "\n"
+            + " * If target node is configured to use long node names, don't forget to use --longnames with CLI tools\n"
+            + "\nDIAGNOSTICS\n===========\n\nattempted to contact: ['" + node + "']\n\n" + node + ":\n";
+        if (why.startsWith("connect: ")) {
+            out = out + "  * can't establish TCP connection to the target node, reason: " + why.substring(9, why.length())
+                + "\n  * suggestion: check if host '" + hostOf(node) + "' resolves, is reachable and its port for nodes and CLI tools "
+                + "(25672 unless RABBITMQ_DIST_PORT says another) is not blocked by firewall\n  * suggestion: start the node\n";
+        } else {
+            out = out + "  * TCP connection succeeded but the node did not let the CLI tool in, reason: " + why
+                + "\n  * suggestion: check if the Erlang cookie is identical for all server nodes and CLI tools\n"
+                + "  * suggestion: check if all server nodes and CLI tools use consistent hostnames when addressing each other\n";
+        }
+        return out + "\nCurrent node details:\n * effective user's home directory: " + self.where_.home + "\n";
+    }
+}

@@ -1,0 +1,335 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/add_user_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/add_vhost_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/authenticate_user_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/change_password_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/clear_permissions_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/delete_user_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/delete_vhost_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/export_definitions_command.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/hash_password_command.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/import_definitions_command.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/list_vhosts_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/set_permissions_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/set_topic_permissions_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/set_user_tags_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/update_vhost_metadata_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/info_keys.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/virtual_hosts.ex
+
+# The commands about users, permissions, virtual hosts, policies, parameters and definitions. Most of them are one
+# question to the node, whose answer is shown; here is what they do besides.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
+from rabbit_common.rabbit_json import (parseJson);
+from rabbit_common.rabbit_misc import (AdminError, base64, base64Decode);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isList, isMap, textAt, textOf);
+from rabbit.rabbit_password import (MD5, SHA256, SHA512, saltedHash);
+from rabbitmq_cli.command_spec import (Given);
+from rabbitmq_cli.formatters import (sortedJson, stringOrInspect);
+from rabbitmq_cli.outcome import (EXIT_DATAERR, EXIT_NOUSER, EXIT_SOFTWARE, EXIT_USAGE, Got, Outcome, Step, defaultOutcome,
+    errorArgument, errorIn, errorMap, errorTag, isJson, isQuiet);
+
+const ADDED: string = "Done. Don't forget to grant the user permissions to some virtual hosts! See 'rabbitmqctl help "
+    + "set_permissions' to learn more.";
+const PROTECTED: string = "Cannot delete this virtual host: it is protected from deletion. To lift the protection, inspect and update its metadata";
+const NO_PASSWORD: string = "Password is not provided via argument or stdin";
+const MOST_TAGS: int = 32;
+
+# ---- columns that are asked for
+
+## The words of arguments that are names of columns, with commas or without.
+pub func columns(args: list[string]): list[string] {
+    var out: list[string] = [];
+    for (a in args) {
+        for (k in a.split(",")) {
+            let name = k.trim();
+            if (name != "" and not out.contains(name)) { out.push(name); }
+        }
+    }
+    return out;
+}
+pub func columnProblem(args: list[string], known: list[string]): string {
+    var bad: list[string] = [];
+    for (k in columns(args)) { if (not known.contains(k)) { bad.push(k); } }
+    if (bad.length() == 0) { return ""; }
+    return "Info key(s) " + bad.join(",") + " are not supported";
+}
+## The rows with only the columns that were asked for, in that order.
+pub safe func onlyColumns(rows: FieldValue, args: list[string]): FieldValue {
+    let out = ListOf();
+    let names = columns(args);
+    for (r in rows.items) {
+        let m = MapOf();
+        for (n in names) {
+            match fieldNamed(r.value, n) {
+                Some(v) => { m.add(n, v); }
+                None => {}
+            }
+        }
+        out.add(m.value());
+    }
+    return out.value();
+}
+
+# ---- before the node is asked
+
+func hashingModule(name: string): string {
+    let n = name.to_lowercase();
+    if (n == "sha256" or n == "sha-256") { return SHA256; }
+    if (n == "sha512" or n == "sha-512") { return SHA512; }
+    if (n == "md5") { return MD5; }
+    return "";
+}
+func queueTypeProblem(o: Given): string {
+    if (not o.has("default_queue_type")) { return ""; }
+    let t = o.text("default_queue_type");
+    if (t == "") { return "Bad argument: Default queue type must not be an empty string"; }
+    if (t == "quorum" or t == "stream" or t == "classic") { return ""; }
+    return "Bad argument: Default queue type must be one of: quorum, stream, classic. Provided: " + t;
+}
+func isKnownFormat(o: Given): bool { return o.text("format") == "json"; }
+func directoryOf(path: string): string {
+    var at = -1;
+    for (var i = 0; i < path.length(); i = i + 1) { if (path.substring(i, i + 1) == "/") { at = i; } }
+    if (at < 0) { return "."; }
+    if (at == 0) { return "/"; }
+    return path.substring(0, at);
+}
+
+## What is wrong with the arguments, "" if nothing is; their number is right.
+pub func ctlProblem(command: string, args: list[string], o: Given): string {
+    if (command == "add_user" and args.length() == 2) {
+        if (args[0] == "") { return "Bad argument: user cannot be an empty string"; }
+        if (o.on("pre_hashed_password") and base64Decode(args[1]) == None) {
+            return "Bad argument: Could not Base64 decode provided password hash value";
+        }
+    }
+    if (command == "add_vhost") { return queueTypeProblem(o); }
+    if (command == "update_vhost_metadata") {
+        if (not o.has("description") and not o.has("tags") and not o.has("default_queue_type")
+                and not o.has("protected_from_deletion")) {
+            return "not enough arguments.";
+        }
+        return queueTypeProblem(o);
+    }
+    if (command == "set_user_tags" and args.length() - 1 > MOST_TAGS) {
+        return "Bad argument: A user can have at most 32 tags (received " + (args.length() - 1).to_string() + ")";
+    }
+    if (command == "hash_password") {
+        if (args.length() == 1 and args[0] == "") { return "Bad argument: password cannot be an empty string"; }
+        if (o.has("hashing_algorithm") and hashingModule(o.text("hashing_algorithm")) == "") {
+            return "Bad argument: unsupported hashing algorithm: " + o.text("hashing_algorithm");
+        }
+    }
+    if ((command == "export_definitions" or command == "import_definitions") and not isKnownFormat(o)) {
+        if (o.text("format") == "erlang") {
+            return "Bad argument: The Erlang term format is not supported, use json";
+        }
+        return "Bad argument: Format should be either json or erlang";
+    }
+    return "";
+}
+## A path that has to be there, "" if there is none, and what to say if it is not.
+pub func ctlNeeds(command: string, args: list[string]): list[string] {
+    if (command == "export_definitions" and args[0] != "-") {
+        let dir = directoryOf(args[0]);
+        return [dir, "Bad argument: Directory " + dir + " does not exist"];
+    }
+    if (command == "import_definitions" and args.length() == 1) {
+        return [args[0], "Bad argument: File " + args[0] + " does not exist"];
+    }
+    return [];
+}
+
+## What the node gets to know: the arguments, and the options but for those that are the tool's own.
+pub safe func request(args: list[string], o: Given): FieldValue {
+    let a = ListOf();
+    for (x in args) { a.text(x); }
+    let options = MapOf();
+    for (n in o.names()) {
+        if (n != "erlang_cookie" and n != "node" and n != "script_name" and n != "aliases_file") { options.text(n, o.text(n)); }
+    }
+    let m = MapOf();
+    m.add("args", a.value());
+    m.add("options", options.value());
+    return m.value();
+}
+pub safe func askNode(command: string, args: list[string], o: Given): Step { return Step.ask(command, request(args, o)); }
+
+func wantsPassword(command: string, args: list[string]): bool {
+    return ((command == "add_user" or command == "change_password" or command == "authenticate_user") and args.length() == 1)
+        or (command == "hash_password" and args.length() == 0);
+}
+
+pub safe func ctlBegin(command: string, args: list[string], o: Given, salt: list[int]): Step {
+    if (wantsPassword(command, args)) {
+        let s = Step.line("Password: ");
+        if (o.on("pre_hashed_password")) { return Step.line("Hashed and salted password: "); }
+        return s;
+    }
+    if (command == "hash_password") { return Step.end(hashed(args[0], o, salt)); }
+    if (command == "import_definitions") {
+        if (args.length() == 0) { return Step.stdin(); }
+        return Step.read(args[0]);
+    }
+    return askNode(command, args, o);
+}
+func hashed(password: string, o: Given, salt: list[int]): Outcome {
+    var algorithm = SHA256;
+    if (o.has("hashing_algorithm")) { algorithm = hashingModule(o.text("hashing_algorithm")); }
+    return Outcome.text(base64(bytesFromInts(saltedHash(algorithm, salt, password))));
+}
+
+pub safe func ctlCarryOn(command: string, args: list[string], o: Given, was: Step, got: Got, salt: list[int]): Step {
+    if (was.kind == "line") {
+        var code = EXIT_SOFTWARE;
+        if (command == "add_user") { code = EXIT_DATAERR; }
+        if (got.kind == "eof") { return Step.end(Outcome.error(code, NO_PASSWORD)); }
+        let secret = got.text.trim();
+        if (command == "hash_password") { return Step.end(hashed(secret, o, salt)); }
+        if (o.on("pre_hashed_password") and base64Decode(secret) == None) {
+            return Step.end(Outcome.error(EXIT_DATAERR, "Could not Base64 decode provided password hash value"));
+        }
+        let all = [args[0], secret];
+        return askNode(command, all, o);
+    }
+    if (command == "import_definitions" and got.kind != "answer") { return importNext(args, o, was, got); }
+    if (command == "export_definitions" and args[0] != "-") {
+        if (was.kind == "write") { return Step.end(written(args[0], got)); }
+        match fieldNamed(got.value, "value") {
+            Some(v) => { return Step.write(args[0], sortedJson(v)); }
+            None => {}
+        }
+    }
+    return Step.end(ctlOutcome(command, args, o, got.value));
+}
+
+safe func importNext(args: list[string], o: Given, was: Step, got: Got): Step {
+    if (got.kind == "eof" or (was.kind == "stdin" and got.text == "")) {
+        return Step.end(Outcome.failed(":not_enough_args"));
+    }
+    if (got.kind == "failed") { return Step.end(notRead(args[0], got.text)); }
+    if (got.text == "") { return Step.end(Outcome.error(EXIT_DATAERR, "File " + args[0] + " is zero-sized")); }
+    try {
+        let checked = parseJson(got.text);
+        if (not isMap(checked)) { throw AdminError("not an object"); }
+    } catch (AdminError as e) {
+        return Step.end(Outcome.error(EXIT_DATAERR, "Failed to deserialise input (format: JSON) (error: " + e.message + ")"));
+    }
+    let l = [got.text];
+    return askNode("import_definitions", l, o);
+}
+func notRead(path: string, why: string): Outcome {
+    var text = "Could not read from file " + path + ": " + why;
+    if (why == "enoent") { text = "Parent directory or file " + path + " does not exist"; }
+    if (why == "enotdir") { text = "Parent directory of file " + path + " is not a directory"; }
+    if (why == "eacces") { text = "No permissions to read from file " + path + " or its parent directory"; }
+    if (why == "eisdir") { text = "Path " + path + " is a directory"; }
+    return Outcome.error(EXIT_DATAERR, text);
+}
+func written(path: string, got: Got): Outcome {
+    if (got.kind == "done") { return Outcome.ok(); }
+    var text = "Could not write to file " + path + ": " + got.text;
+    if (got.text == "eexist") { text = "File " + path + " exists and could not be removed"; }
+    if (got.text == "enoent") { text = "Parent directory or file " + path + " does not exist"; }
+    if (got.text == "enotdir") { text = "Parent directory of file " + path + " is not a directory"; }
+    if (got.text == "enospc") { text = "No space left on device hosting " + path; }
+    if (got.text == "eacces") { text = "No permissions to write to file " + path + " or its parent directory"; }
+    if (got.text == "eisdir") { text = "Path " + path + " is a directory"; }
+    return Outcome.error(EXIT_DATAERR, text);
+}
+
+# ---- what is shown
+
+const DOES_NOT_EXISTS: list[string] = ["change_password", "delete_user", "set_user_tags"];
+const GRANTS: list[string] = ["set_permissions", "clear_permissions", "set_topic_permissions", "clear_topic_permissions",
+    "set_permissions_globally"];
+
+# The words that the command has for an error, if it has any.
+safe func ownError(command: string, e: FieldValue, o: Given): Outcome? {
+    let tag = errorTag(e);
+    let about = errorArgument(e, 1);
+    if (tag == "no_such_user" and DOES_NOT_EXISTS.contains(command)) {
+        if (isJson(o)) { return Some(Outcome.jsonError(errorMap(o, "User " + about + " does not exists"))); }
+        return Some(Outcome.error(EXIT_NOUSER, "User \"" + about + "\" does not exist"));
+    }
+    if (GRANTS.contains(command)) {
+        var text = "";
+        if (tag == "no_such_user") { text = "User " + about + " does not exist"; }
+        if (tag == "no_such_vhost") { text = "Virtual host " + about + " does not exist"; }
+        if (tag == "no_such_exchange") { text = "Exchange " + about + " does not exist"; }
+        if (text != "") {
+            if (isJson(o)) { return Some(Outcome.jsonError(errorMap(o, text))); }
+            if (tag == "no_such_user") { return Some(Outcome.error(EXIT_NOUSER, text)); }
+            return Some(Outcome.failed(text));
+        }
+    }
+    if (command == "add_user" and tag == "user_already_exists") {
+        if (isJson(o)) { return Some(Outcome.jsonError(errorMap(o, "User " + about + " already exists"))); }
+        return Some(Outcome.error(EXIT_SOFTWARE, "User \"" + about + "\" already exists"));
+    }
+    if (command == "add_vhost" and tag == "vhost_limit_exceeded") { return Some(Outcome.error(EXIT_USAGE, about)); }
+    if (command == "delete_vhost" and tag == "protected_from_deletion") {
+        if (not isJson(o)) { return Some(Outcome.error(EXIT_DATAERR, PROTECTED)); }
+        let m = MapOf();
+        m.text("result", "error");
+        m.text("node", o.text("node"));
+        m.text("reason", PROTECTED);
+        return Some(Outcome.jsonError(m.value()));
+    }
+    if (command == "set_vhost_tags" and tag == "no_such_vhost") {
+        if (isJson(o)) { return Some(Outcome.jsonError(errorMap(o, "Virtual host \"" + about + "\" does not exists"))); }
+        return Some(Outcome.error(EXIT_DATAERR, "Virtual host \"" + about + "\" does not exist"));
+    }
+    if (command == "authenticate_user" and tag == "refused") {
+        return Some(Outcome.error(EXIT_DATAERR, "Error: failed to authenticate user \"" + about + "\"\n" + errorArgument(e, 2)));
+    }
+    if (command == "delete_queue") {
+        var text = "";
+        if (tag == "protected") { text = "The queue is locked or protected from deletion"; }
+        if (tag == "not_found") { text = "No such queue was found"; }
+        if (tag == "not_empty") { text = "The queue is not empty"; }
+        if (tag == "in_use") { text = "The queue is in use"; }
+        if (text != "") { return Some(Outcome.error(EXIT_USAGE, text)); }
+    }
+    return None;
+}
+
+safe func ctlOutcome(command: string, args: list[string], o: Given, answer: FieldValue): Outcome {
+    match errorIn(answer) {
+        Some(e) => {
+            match ownError(command, e, o) {
+                Some(x) => { return x; }
+                None => { return defaultOutcome(command, answer, o); }
+            }
+        }
+        None => {}
+    }
+    if (command == "add_user") {
+        if (isJson(o)) {
+            let m = MapOf();
+            m.text("status", "ok");
+            m.text("node", o.text("node"));
+            m.text("message", ADDED);
+            return Outcome.value_(m.value());
+        }
+        if (isQuiet(o)) { return Outcome.ok(); }
+        return Outcome.text(ADDED);
+    }
+    if (command == "authenticate_user") { return Outcome.text("Success"); }
+    if (command == "delete_queue") {
+        return Outcome.text("Queue was successfully deleted with " + stringOrInspect(fieldNamed(answer, "value")!) + " ready messages");
+    }
+    if (command == "export_definitions") { return Outcome.text(sortedJson(fieldNamed(answer, "value")!)); }
+    if (command == "import_definitions" and not isJson(o)) {
+        if (isQuiet(o)) { return Outcome.ok(); }
+        return Outcome.text("Successfully started definition import. This process is asynchronous and can take some time. Watch "
+            + "target node logs for completion.\n");
+    }
+    if (command == "list_vhosts") { return Outcome.list_(onlyColumns(fieldNamed(answer, "result")!, args)); }
+    return defaultOutcome(command, answer, o);
+}

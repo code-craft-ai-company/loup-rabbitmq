@@ -1,0 +1,365 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/table.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/csv.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/json.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/json_stream.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/string.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/string_per_line.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/erlang.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/inspect.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/pretty_table.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/formatter_helpers.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/json.ex
+
+# How results are shown. Each text of a result is a line, or several, that is printed on its own.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_BOOL, TAG_LONGSTR, TAG_TABLE, TAG_VOID);
+from rabbit_common.rabbit_json import (jsonOf, jsonString);
+from rabbit_common.rabbit_misc import (sortFields);
+from rabbit_common.terms import (isAtom, isList, isMap, isText);
+from rabbitmq_cli.command_spec import (Given);
+
+const FORMATTERS: list[string] = ["table", "csv", "json", "json_stream", "string", "string_per_line", "erlang", "inspect",
+    "pretty_table", "report", "plugins", "encrypted_conf_value", "msacc", "formatter"];
+pub func isFormatter(name: string): bool { return FORMATTERS.contains(name); }
+## What it writes is for programs, so nothing else may be printed.
+pub func isMachineReadable(formatter: string): bool {
+    return formatter == "json" or formatter == "json_stream" or formatter == "csv";
+}
+
+# ---- terms as text
+
+func isPlainAtom(s: string): bool {
+    if (s == "") { return false; }
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i);
+        let low = c >= 97 and c <= 122;
+        if (i == 0 and not low) { return false; }
+        if (not low and not (c >= 65 and c <= 90) and not (c >= 48 and c <= 57) and c != 95 and c != 64) { return false; }
+    }
+    return true;
+}
+func escaped(s: string, quote: string): string {
+    return s.replace("\\", "\\\\").replace(quote, "\\" + quote).replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r");
+}
+func isAscii(s: string): bool {
+    for (var i = 0; i < s.byteLength(); i = i + 1) { if (s.byteAt(i) > 127) { return false; } }
+    return true;
+}
+pub func erlangAtom(s: string): string {
+    if (isPlainAtom(s)) { return s; }
+    return "'" + escaped(s, "'") + "'";
+}
+# `key, type, value`: an entry of an AMQP table.
+func isAmqpEntry(v: FieldValue): bool {
+    return isList(v) and v.items.length() == 3 and v.items[0].value.tag == TAG_LONGSTR and isAtom(v.items[1].value);
+}
+# As Erlang's ~p, but on one line.
+pub func erlangTerm(v: FieldValue, isProplist: bool): string {
+    if (v.tag == TAG_LONGSTR) {
+        if (isAscii(v.text)) { return "<<\"" + escaped(v.text, "\"") + "\">>"; }
+        return "<<\"" + escaped(v.text, "\"") + "\"/utf8>>";
+    }
+    if (v.tag == TAG_BOOL) { return jsonOf(v); }
+    if (v.tag == TAG_VOID) { return "undefined"; }
+    if (isAtom(v)) { return erlangAtom(v.text); }
+    if (isMap(v)) {
+        var parts: list[string] = [];
+        for (e in v.items) {
+            if (isProplist) {
+                parts.push("{" + erlangAtom(e.key) + "," + erlangTerm(e.value, false) + "}");
+            } else {
+                parts.push(erlangAtom(e.key) + " => " + erlangTerm(e.value, false));
+            }
+        }
+        if (isProplist) { return "[" + parts.join(",") + "]"; }
+        return "#{" + parts.join(",") + "}";
+    }
+    if (isList(v)) {
+        var parts: list[string] = [];
+        for (e in v.items) { parts.push(erlangTerm(e.value, isMap(e.value))); }
+        if (isAmqpEntry(v)) { return "{" + parts.join(",") + "}"; }
+        return "[" + parts.join(",") + "]";
+    }
+    return jsonOf(v);
+}
+## As Elixir's `inspect`. A list whose first is an atom is a tuple.
+pub func inspected(v: FieldValue): string {
+    if (v.tag == TAG_LONGSTR) { return "\"" + escaped(v.text, "\"") + "\""; }
+    if (v.tag == TAG_BOOL) { return jsonOf(v); }
+    if (v.tag == TAG_VOID) { return ":undefined"; }
+    if (isAtom(v)) {
+        if (isPlainAtom(v.text)) { return ":" + v.text; }
+        return ":\"" + escaped(v.text, "\"") + "\"";
+    }
+    if (isMap(v)) {
+        var parts: list[string] = [];
+        for (e in v.items) {
+            if (isPlainAtom(e.key)) { parts.push(e.key + ": " + inspected(e.value)); } else {
+                parts.push("\"" + e.key + "\": " + inspected(e.value));
+            }
+        }
+        return "[" + parts.join(", ") + "]";
+    }
+    if (isList(v)) {
+        var parts: list[string] = [];
+        for (e in v.items) { parts.push(inspected(e.value)); }
+        if (v.items.length() > 1 and isAtom(v.items[0].value)) { return "{" + parts.join(", ") + "}"; }
+        return "[" + parts.join(", ") + "]";
+    }
+    return jsonOf(v);
+}
+pub func stringOrInspect(v: FieldValue): string {
+    if (isText(v)) { return v.text; }
+    if (v.tag == TAG_VOID) { return ""; }
+    return inspected(v);
+}
+
+# What an AMQP table has, without the types.
+func amqpValue(type_: string, v: FieldValue): string {
+    if (type_ == "longstr") { return "\"" + escaped(v.text, "\"") + "\""; }
+    if (type_ == "table") { return amqpEntries(v); }
+    if (type_ == "array") {
+        var parts: list[string] = [];
+        for (e in v.items) { parts.push(amqpValue(e.value.items[0].value.text, e.value.items[1].value)); }
+        return "[" + parts.join(",") + "]";
+    }
+    return erlangTerm(v, false);
+}
+func amqpEntries(v: FieldValue): string {
+    var parts: list[string] = [];
+    for (e in v.items) {
+        let x = e.value.items;
+        parts.push("{\"" + escaped(x[0].value.text, "\"") + "\"," + amqpValue(x[1].value.text, x[2].value) + "}");
+    }
+    return "[" + parts.join(",") + "]";
+}
+## A value in a column.
+pub func infoItem(v: FieldValue): string {
+    if (isText(v)) { return v.text; }
+    if (v.tag == TAG_VOID) { return ""; }
+    if (isMap(v)) {
+        var parts: list[string] = [];
+        for (e in sortFields(v.items)) { parts.push(e.key + " => " + infoItem(e.value)); }
+        return "#{" + parts.join(", ") + "}";
+    }
+    if (isList(v)) {
+        if (v.items.length() > 0 and isAmqpEntry(v.items[0].value)) { return amqpEntries(v); }
+        var parts: list[string] = [];
+        for (e in v.items) { parts.push(infoItem(e.value)); }
+        return "[" + parts.join(", ") + "]";
+    }
+    return jsonOf(v);
+}
+
+# ---- JSON: objects by key, as Erlang's encoder has them
+
+pub func sortedJson(v: FieldValue): string {
+    if (isMap(v)) {
+        var parts: list[string] = [];
+        for (e in sortFields(v.items)) { parts.push(jsonString(e.key) + ":" + sortedJson(e.value)); }
+        return "{" + parts.join(",") + "}";
+    }
+    if (isList(v)) {
+        var parts: list[string] = [];
+        for (e in v.items) { parts.push(sortedJson(e.value)); }
+        return "[" + parts.join(",") + "]";
+    }
+    return jsonOf(v);
+}
+func jsonOutput(v: FieldValue): string {
+    if (isText(v)) { return "{\"message\":" + jsonString(v.text) + "}"; }
+    return sortedJson(v);
+}
+
+# ---- tables
+
+func widened(s: string, n: int): string {
+    var out = s;
+    while (out.length() < n) { out = out + " "; }
+    return out;
+}
+func tableLine(row: FieldValue, pad: bool): string {
+    if (isText(row)) { return row.text; }
+    if (not isMap(row)) {
+        if (isList(row) and row.items.length() == 0) { return ""; }
+        return inspected(row);
+    }
+    var parts: list[string] = [];
+    for (e in row.items) {
+        if (pad) { parts.push(widened(infoItem(e.value), e.key.length())); } else { parts.push(infoItem(e.value)); }
+    }
+    return parts.join("\t");
+}
+func keysOf(row: FieldValue): list[string] {
+    var out: list[string] = [];
+    if (isMap(row)) { for (e in row.items) { out.push(e.key); } }
+    return out;
+}
+func tableHeader(edits out: list[string], first: FieldValue, o: Given): void {
+    if (o.on("silent") or o.text("table_headers") == "false") { return; }
+    let keys = keysOf(first);
+    if (keys.length() > 0) { out.push(keys.join("\t")); }
+}
+
+func csvField(s: string): string {
+    if (s.indexOf(",") < 0 and s.indexOf("\"") < 0 and s.indexOf("\n") < 0 and s.indexOf("\r") < 0) { return s; }
+    return "\"" + s.replace("\"", "\"\"") + "\"";
+}
+func csvRow(row: FieldValue): string {
+    var parts: list[string] = [];
+    if (isMap(row) or isList(row)) { for (e in row.items) { parts.push(csvField(infoItem(e.value))); } } else {
+        parts.push(csvField(infoItem(row)));
+    }
+    return parts.join(",");
+}
+func csvHeader(row: FieldValue): string {
+    var parts: list[string] = [];
+    for (k in keysOf(row)) { parts.push(csvField(k)); }
+    return parts.join(",");
+}
+
+# How a value stands in a drawn table: a value that is not text as Erlang's ~p.
+func cellText(v: FieldValue): string {
+    if (isText(v)) { return v.text; }
+    return erlangTerm(v, false);
+}
+class Cells {
+    pub var lines: list[string];
+    pub func constructor(text: string) {
+        self.lines = [];
+        var rest = text;
+        while (true) {
+            let i = rest.indexOf("\n");
+            if (i < 0) { break; }
+            self.lines.push(rest.substring(0, i));
+            rest = rest.substring(i + 1, rest.length());
+        }
+        self.lines.push(rest);
+    }
+}
+class Drawn {
+    pub var cells: list[Cells];
+    pub func constructor() { self.cells = []; }
+    pub safe modifier func add(text: string): void { self.cells.push(Cells(text)); }
+    pub func height(): int {
+        var n = 1;
+        for (c in self.cells) { if (c.lines.length() > n) { n = c.lines.length(); } }
+        return n;
+    }
+}
+func border(widths: list[int], left: string, middle: string, right: string): string {
+    var out = left;
+    for ((i, w) in widths.enumerate()) {
+        if (i > 0) { out = out + middle; }
+        for (var k = 0; k < w + 2; k = k + 1) { out = out + "─"; }
+    }
+    return out + right + "\n";
+}
+func drawTable(rows: list[Drawn]): string {
+    var widths: list[int] = [];
+    for (r in rows) {
+        for ((i, c) in r.cells.enumerate()) {
+            if (i == widths.length()) { widths.push(0); }
+            for (l in c.lines) { if (l.length() > widths[i]) { widths[i] = l.length(); } }
+        }
+    }
+    var out = border(widths, "┌", "┬", "┐");
+    for ((n, r) in rows.enumerate()) {
+        if (n > 0) { out = out + border(widths, "├", "┼", "┤"); }
+        for (var k = 0; k < r.height(); k = k + 1) {
+            for ((i, w) in widths.enumerate()) {
+                var text = "";
+                if (i < r.cells.length() and k < r.cells[i].lines.length()) { text = r.cells[i].lines[k]; }
+                out = out + "│ " + widened(text, w) + " ";
+            }
+            out = out + "│\n";
+        }
+    }
+    return out + border(widths, "└", "┴", "┘");
+}
+safe func prettyRows(items: list[TableEntry]): string {
+    var rows: list[Drawn] = [];
+    let head = Drawn();
+    for (k in keysOf(items[0].value)) { head.add(k); }
+    rows.push(head);
+    for (e in items) {
+        let r = Drawn();
+        for (x in e.value.items) { r.add(cellText(x.value)); }
+        rows.push(r);
+    }
+    return drawTable(rows);
+}
+safe func prettyOne(v: FieldValue): string {
+    let head = Drawn();
+    head.add("Output");
+    let r = Drawn();
+    r.add(cellText(v));
+    let rows = [head, r];
+    return drawTable(rows);
+}
+
+# ---- results
+
+## A list of results.
+pub safe func formatStream(formatter: string, items: list[TableEntry], o: Given): list[string] {
+    var out: list[string] = [];
+    if (formatter == "table") {
+        for ((i, e) in items.enumerate()) {
+            if (i == 0) { tableHeader(edits: out, e.value, o); }
+            out.push(tableLine(e.value, o.on("pad_to_header")));
+        }
+    } else if (formatter == "csv") {
+        for ((i, e) in items.enumerate()) {
+            if (i == 0 and isMap(e.value)) { out.push(csvHeader(e.value)); }
+            out.push(csvRow(e.value));
+        }
+    } else if (formatter == "json") {
+        out.push("[");
+        for ((i, e) in items.enumerate()) {
+            if (i > 0) { out.push("," + jsonOutput(e.value)); } else { out.push(jsonOutput(e.value)); }
+        }
+        out.push("]");
+    } else if (formatter == "json_stream") {
+        for (e in items) { out.push(sortedJson(e.value) + "\n"); }
+    } else if (formatter == "erlang") {
+        out.push(erlangTerm(FieldValue.array(items), false));
+    } else if (formatter == "inspect") {
+        out.push("[");
+        for ((i, e) in items.enumerate()) {
+            if (i > 0) { out.push("," + stringOrInspect(e.value)); } else { out.push(stringOrInspect(e.value)); }
+        }
+        out.push("]");
+    } else if (formatter == "pretty_table") {
+        if (items.length() > 0) { out.push(prettyRows(items)); }
+    } else {
+        for (e in items) { out.push(stringOrInspect(e.value)); }
+    }
+    return out;
+}
+
+## One result.
+pub safe func formatOutput(formatter: string, v: FieldValue, o: Given): list[string] {
+    var out: list[string] = [];
+    if (formatter == "table") {
+        var row = v;
+        if (isMap(v)) { row = FieldValue.table(sortFields(v.items)); }
+        tableHeader(edits: out, row, o);
+        out.push(tableLine(row, o.on("pad_to_header")));
+    } else if (formatter == "csv") {
+        # (these lines end as the standard for CSV has it)
+        if (isMap(v)) { out.push(csvHeader(v) + "\r\n" + csvRow(v) + "\r\n"); } else { out.push(csvRow(v) + "\r\n"); }
+    } else if (formatter == "json" or formatter == "json_stream") {
+        out.push(jsonOutput(v));
+    } else if (formatter == "erlang") {
+        out.push(erlangTerm(v, false));
+    } else if (formatter == "pretty_table") {
+        out.push(prettyOne(v));
+    } else {
+        out.push(stringOrInspect(v));
+    }
+    return out;
+}

@@ -1,0 +1,262 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/help_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/auto_complete.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/command_modules.ex (partial)
+
+# Which commands a tool has, and what it says about them.
+
+from rabbit_common.rabbit_misc import (textLess);
+from rabbitmq_cli.command_spec import (CommandSpec, Given);
+from rabbitmq_cli.core_parser import (globalSwitches, parseGlobal);
+
+const JARO_LIMIT: float = 0.77;
+
+func scopeOf(script: string): string {
+    if (script == "rabbitmqctl") { return "ctl"; }
+    if (script.startsWith("rabbitmq-")) { return script.substring(9, script.length()); }
+    return "none";
+}
+
+func bright(text: string, terminal: bool): string {
+    if (terminal) { return "\u{1b}[1m" + text + "\u{1b}[0m"; }
+    return text;
+}
+
+func rankOf(section: string): int {
+    if (section == "help") { return 1; }
+    if (section == "node_management") { return 2; }
+    if (section == "cluster_management" or section == "replication") { return 3; }
+    if (section == "user_management") { return 4; }
+    if (section == "access_control") { return 5; }
+    if (section == "observability_and_health_checks") { return 6; }
+    if (section == "parameters") { return 7; }
+    if (section == "policies") { return 8; }
+    if (section == "virtual_hosts") { return 9; }
+    if (section == "deprecated") { return 999; }
+    if (section == "other") { return 100; }
+    return 98;
+}
+func headOf(section: string): string {
+    if (section == "user_management") { return "Users"; }
+    if (section == "cluster_management") { return "Cluster"; }
+    if (section == "node_management") { return "Nodes"; }
+    if (section == "observability_and_health_checks") { return "Monitoring, observability and health checks"; }
+    if (section == "virtual_hosts") { return "Virtual hosts"; }
+    if (section == "access_control") { return "Access Control"; }
+    if (section == "configuration") { return "Configuration and Environment"; }
+    if (section == "feature_flags") { return "Feature flags"; }
+    var out = "";
+    var up = true;
+    for (var i = 0; i < section.length(); i = i + 1) {
+        let c = section.substring(i, i + 1);
+        if (c == "_") {
+            out = out + " ";
+            up = true;
+        } else {
+            if (up) { out = out + c.to_uppercase(); } else { out = out + c; }
+            up = false;
+        }
+    }
+    return out;
+}
+func padded(s: string, n: int): string {
+    var out = s;
+    while (out.length() < n) { out = out + " "; }
+    return out;
+}
+
+# How alike two words are, from 0 to 1.
+pub func jaroDistance(a: string, b: string): float {
+    if (a == b) { return 1.0; }
+    let n = a.length();
+    let m = b.length();
+    if (n == 0 or m == 0) { return 0.0; }
+    var longest = n;
+    if (m > longest) { longest = m; }
+    var reach = longest / 2 - 1;
+    if (reach < 0) { reach = 0; }
+    var inA: list[bool] = [];
+    var inB: list[bool] = [];
+    for (var i = 0; i < n; i = i + 1) { inA.push(false); }
+    for (var i = 0; i < m; i = i + 1) { inB.push(false); }
+    var same = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        for (var j = i - reach; j <= i + reach; j = j + 1) {
+            if (j >= 0 and j < m and not inA[i] and not inB[j] and a.substring(i, i + 1) == b.substring(j, j + 1)) {
+                inA[i] = true;
+                inB[j] = true;
+                same = same + 1;
+            }
+        }
+    }
+    if (same == 0) { return 0.0; }
+    var crossed = 0;
+    var k = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        if (inA[i]) {
+            while (not inB[k]) { k = k + 1; }
+            if (a.substring(i, i + 1) != b.substring(k, k + 1)) { crossed = crossed + 1; }
+            k = k + 1;
+        }
+    }
+    let s = same as float;
+    return (s / (n as float) + s / (m as float) + (s - (crossed as float) / 2.0) / s) / 3.0;
+}
+
+const GENERAL: string = "
+
+The following options are accepted by most or all commands.
+
+short            | long          | description
+-----------------|---------------|--------------------------------
+-?               | --help        | displays command help
+-n <node>        | --node <node> | connect to node <node>
+-l               | --longnames   | use long host names
+-t               | --timeout <n> | for commands that support it, operation timeout in seconds
+-q               | --quiet       | suppress informational messages
+-s               | --silent      | suppress informational messages
+                                 | and table header row
+-p               | --vhost       | for commands that are scoped to a virtual host,
+                 |               | virtual host to use
+                 | --formatter   | alternative result formatter to use
+                                 | if supported: json, pretty_table, table, csv, erlang
+                                   not all commands support all (or any) alternative formatters.";
+
+## The commands of one tool.
+pub class Commands {
+    pub let script: string;
+    ## By name.
+    pub var all: list[CommandSpec];
+    # Whether what is said goes to a terminal.
+    let terminal: bool;
+    pub safe func constructor(script: string, from_: list[CommandSpec], terminal: bool) {
+        self.script = script;
+        self.all = [];
+        self.terminal = terminal;
+        let scope = scopeOf(script);
+        for (c in from_) {
+            for (s in c.scopes) { if (s == scope) { self._put(c); } }
+        }
+    }
+    modifier func _put(c: CommandSpec): void {
+        self.all.push(c);
+        var i = self.all.length() - 1;
+        while (i > 0 and textLess(c.name, self.all[i - 1].name)) {
+            self.all[i] = self.all[i - 1];
+            i = i - 1;
+        }
+        self.all[i] = c;
+    }
+    pub func named(name: string): CommandSpec? {
+        for (c in self.all) { if (c.name == name) { return Some(c); } }
+        return None;
+    }
+    ## The command that was probably meant, or "".
+    pub func suggested(name: string): string {
+        var best = "";
+        var most = 0.0;
+        for (c in self.all) {
+            let d = jaroDistance(c.name, name);
+            if (d > most) {
+                most = d;
+                best = c.name;
+            }
+        }
+        if (most >= JARO_LIMIT) { return best; }
+        return "";
+    }
+
+    # ---- what `help` says; each text is a line, or several, to be printed
+
+    pub func descriptions(): string {
+        var width = 0;
+        for (c in self.all) { if (c.name.length() > width) { width = c.name.length(); } }
+        var sections: list[string] = [];
+        for (c in self.all) {
+            var there = false;
+            for (s in sections) { if (s == c.section) { there = true; } }
+            if (not there) {
+                var i = sections.length();
+                sections.push(c.section);
+                while (i > 0 and (rankOf(c.section) < rankOf(sections[i - 1])
+                        or (rankOf(c.section) == rankOf(sections[i - 1]) and textLess(c.section, sections[i - 1])))) {
+                    sections[i] = sections[i - 1];
+                    i = i - 1;
+                }
+                sections[i] = c.section;
+            }
+        }
+        var out = "";
+        for (s in sections) {
+            out = out + "\n" + bright(headOf(s), self.terminal) + ":\n\n";
+            for (c in self.all) {
+                if (c.section == s) { out = out + "   " + padded(c.name, width) + "  " + c.about + "\n"; }
+            }
+        }
+        return out + "\n";
+    }
+    pub func allUsage(): string {
+        return "\n" + bright("Usage", self.terminal) + "\n\n" + self.script
+            + " [--node <node>] [--timeout <timeout>] [--longnames] [--quiet] <command> [<command options>]\n\nAvailable commands:\n"
+            + self.descriptions() + "Use '" + self.script + " help <command>' to learn more about a specific command";
+    }
+    pub func baseUsage(c: CommandSpec): string {
+        var out = "\n" + bright("Usage", self.terminal) + "\n\n" + self.script + " [--node <node>] [--longnames] [--quiet] ";
+        for ((i, line) in c.usage.enumerate()) {
+            if (i > 0) { out = out + "\n"; }
+            out = out + line;
+            if (c.hasSwitch("timeout")) { out = out + " [--timeout <timeout>]"; }
+        }
+        return out;
+    }
+    pub func commandUsage(c: CommandSpec): string {
+        var out = self.baseUsage(c);
+        if (c.about != "") { out = out + "\n\n" + c.about + ".\n"; }
+        if (c.extra.length() > 0) {
+            out = out + "\n\n" + bright("Arguments and Options", self.terminal) + "\n";
+            for (x in c.extra) { out = out + "\n" + x; }
+        }
+        if (c.docs.length() > 0) {
+            out = out + "\n\n" + bright("Relevant Doc Guides", self.terminal) + "\n";
+            for (x in c.docs) { out = out + "\n * " + x + "\n"; }
+        }
+        return out + "\n\n" + bright("General Options", self.terminal) + GENERAL + "\n";
+    }
+
+    # ---- for shells
+
+    ## What a word that is being typed may become.
+    pub safe func completions(words: list[string]): list[string] {
+        var out: list[string] = [];
+        let p = parseGlobal(words);
+        if (words.length() == 0) { return out; }
+        let last = words[words.length() - 1];
+        if (p.args.length() == 0) {
+            self._options(edits: out, globalSwitches(), last);
+            return out;
+        }
+        match self.named(p.args[0]) {
+            Some(c) => { if (last.startsWith("-")) { self._options(edits: out, c.switches, last); } }
+            None => { for (c in self.all) { if (c.name.startsWith(p.args[0])) { out.push(c.name); } } }
+        }
+        return out;
+    }
+    safe func _options(edits out: list[string], switches: list[string], typed: string): void {
+        for (s in switches) {
+            let name = "--" + s.substring(0, s.indexOf(":"));
+            if (name.startsWith(typed)) {
+                out.push(name.replace("_", "-"));
+                var i = out.length() - 1;
+                while (i > 0 and textLess(out[i], out[i - 1])) {
+                    let x = out[i];
+                    out[i] = out[i - 1];
+                    out[i - 1] = x;
+                    i = i - 1;
+                }
+            }
+        }
+    }
+}
