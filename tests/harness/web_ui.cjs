@@ -92,6 +92,28 @@ async function main(address, pictures) {
     await title('Queues');
     await until(async () => !(await text()).includes('from the ui/1'), 'the queue is gone');
 
+    // streams
+    const shows = async (hash, ...parts) => {
+        await page.goto(address + hash);
+        for (const p of parts) await until(async () => (await text()).includes(p), hash + ' shows ' + p);
+        if (pictures) await page.screenshot({ path: pictures + '/ui-' + hash.replace(/[^a-z]+/g, '-') + '.png', fullPage: true });
+        none(hash);
+    };
+    await shows('#/stream/connections', 'All stream connections (1)', 'guest', 'stream');
+    await page.locator('#main table.list a[href^="#/stream/connections/"]').first().click();
+    await until(async () => (await text()).includes('Publishers (1)') && (await text()).includes('Consumers (1)'), 'the stream connection');
+    none('stream connection');
+    await shows('#/queues/%2F/events', 'Stream publishers (1)', 'Consumers (1)');
+    await page.locator('h2', { hasText: 'Stream publishers' }).click();
+    await page.locator('h2', { hasText: 'Consumers (1)' }).click();
+    await until(async () => (await text()).includes('writer') && (await text()).includes('stream.subid-5'), 'the publisher and the consumer');
+    await shows('#/stream/super-streams', 'Add a new super stream');
+    f = await form('Add a new super stream');
+    await f.locator('input[name=name]').fill('invoices');
+    await f.locator('input[name=partitions]').fill('2');
+    await send(f);
+    await shows('#/queues', 'invoices-0', 'invoices-1');
+
     // a user, a virtual host, a policy and an exchange
     await go('#/users', 'Users');
     f = await form('Add a user');

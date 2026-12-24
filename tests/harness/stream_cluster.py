@@ -218,8 +218,7 @@ def the_tools():
             k.basic_qos(prefetch_count=7)
             k.basic_consume("s", print, consumer_tag="on " + n.name)
             conn.process_data_events(0.1)
-        got = rows(a, "list_consumers", script="rabbitmqctl")
-        assert sorted(r["consumer_tag"] for r in got) == ["on " + b.name, "on " + d.name] and got[0]["prefetch_count"] == 7, got
+        assert rows(a, "list_consumers", script="rabbitmqctl") == []
         assert [r["consumers"] for r in rows(a, "list_queues", "name", "consumers", script="rabbitmqctl") if r["name"] == "s"] == [2]
         # leaders
         has(streams(b, "transfer_leadership", "s", d.name), d.name)

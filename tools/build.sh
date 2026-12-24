@@ -9,6 +9,9 @@ loup build . --runtime libos -o build/loup-rabbitmq "$@"
 rm -rf build/www && mkdir -p build/www && cp -r source/rabbitmq_management/www build/www/rabbitmq_management
 loup run tools/precompile_ejs_templates.lpscr build/www/rabbitmq_management/js/management-ejs.js \
     source/rabbitmq_management/www/js/tmpl/*.ejs
+cp source/rabbitmq_stream_management/www/js/stream.js build/www/rabbitmq_management/js/
+loup run tools/precompile_ejs_templates.lpscr build/www/rabbitmq_management/js/stream_management-ejs.js \
+    source/rabbitmq_stream_management/www/js/tmpl/*.ejs
 # the command line tools are the same program under other names
 for t in rabbitmqctl rabbitmq-diagnostics rabbitmq-queues rabbitmq-plugins rabbitmq-upgrade rabbitmq-streams; do
     ln -sf loup-rabbitmq "build/$t"

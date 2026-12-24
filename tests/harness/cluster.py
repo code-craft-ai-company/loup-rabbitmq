@@ -99,13 +99,17 @@ class Node(Broker):
             if cluster.management:
                 self.management_port = free_port()
                 f.write("management.tcp.port = %d\nmanagement.tcp.ip = 127.0.0.1\n" % self.management_port)
+            if cluster.streams:
+                self.stream_port = free_port()
+                f.write("stream.listeners.tcp.1 = 127.0.0.1:%d\nstream.advertised_host = host-%d\n" % (self.stream_port, i))
         self.options = ["--config", conf]
 
     def environment(self):
         e = dict(os.environ)
         e.update(RABBITMQ_NODENAME=self.name, RABBITMQ_DIST_PORT=str(self.node_port), RABBITMQ_ERLANG_COOKIE=self.cluster.cookie)
-        if self.cluster.management:
-            e["RABBITMQ_ENABLED_PLUGINS"] = "rabbitmq_management"
+        plugins = ["rabbitmq_management"] * self.cluster.management + ["rabbitmq_stream"] * self.cluster.streams
+        if plugins:
+            e["RABBITMQ_ENABLED_PLUGINS"] = ",".join(plugins)
         return e
 
     def connect(self, **kw):
@@ -123,8 +127,8 @@ class Node(Broker):
 
 
 class Cluster:
-    def __init__(self, size=3, conf="", proxied=False, start=True, apart=False, management=False):
-        self.management = management
+    def __init__(self, size=3, conf="", proxied=False, start=True, apart=False, management=False, streams=False):
+        self.management, self.streams = management, streams
         # apart: each node begins as a cluster of its own
         self.apart = apart
         self.size, self.conf, self.cookie = size, conf, "a secret for tests"

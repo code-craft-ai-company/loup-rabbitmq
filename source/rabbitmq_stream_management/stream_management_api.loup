@@ -1,0 +1,274 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_stream_management/src/rabbit_stream_connections_mgmt.erl
+# Ports: deps/rabbitmq_stream_management/src/rabbit_stream_connections_vhost_mgmt.erl
+# Ports: deps/rabbitmq_stream_management/src/rabbit_stream_connection_mgmt.erl
+# Ports: deps/rabbitmq_stream_management/src/rabbit_stream_connection_consumers_mgmt.erl
+# Ports: deps/rabbitmq_stream_management/src/rabbit_stream_connection_publishers_mgmt.erl
+# Ports: deps/rabbitmq_stream_management/src/rabbit_stream_consumers_mgmt.erl
+# Ports: deps/rabbitmq_stream_management/src/rabbit_stream_publishers_mgmt.erl
+# Ports: deps/rabbitmq_stream_management/src/rabbit_stream_super_stream_mgmt.erl
+# Ports: deps/rabbitmq_stream_management/src/rabbit_stream_tracking_mgmt.erl
+# Ports: deps/rabbitmq_stream_management/src/rabbit_stream_management_utils.erl
+
+# The HTTP API of the stream protocol: its connections, consumers and publishers, super streams, and what streams keep track of.
+
+from system.text import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (isIntField);
+from rabbit_common.terms import (MapOf, fieldNamed, isMap, isText, numberAt, textAt, textList);
+from rabbit.rabbit_access_control import (CONFIGURE, READ);
+from rabbitmq_management.rabbit_mgmt_db import (allRows, connectionStats, questionFor, saidByNodes);
+from rabbitmq_management.rabbit_mgmt_util import (Call, CallStep, Worker, badRequest, halt, notAuthorised, notFound);
+from rabbitmq_management.rabbit_mgmt_wm_stats import (askNodes, checkOwner, closeReason, isWanted);
+from rabbitmq_management_agent.rabbit_mgmt_format import (stripPids);
+from rabbitmq_management_agent.rabbit_mgmt_metrics_collector import (Spans);
+from rabbitmq_stream.rabbit_stream_manager import (StreamWorkWaiter, SuperStreamCreation);
+from rabbitmq_stream.rabbit_stream_utils import (bindingKeysIn, correctName, mayManageSuperStream, routingKeysFor,
+    streamsFromBindingKeys, streamsFromPartitions);
+from rabbitmq_stream_common.rabbit_stream_core import (STREAM_ALREADY_EXISTS, STREAM_OK, STREAM_PRECONDITION_FAILED);
+
+## See `API` in rabbit_mgmt_dispatcher.loup.
+pub const STREAM_API: list[string] = [
+    "stream/connections|stream_connections|read|any|",
+    "stream/connections/:vhost|stream_connections_vhost|read|visible|",
+    "stream/connections/:vhost/:connection|stream_connection|HEAD,GET,DELETE,OPTIONS|any|",
+    "stream/connections/:vhost/:connection/consumers|stream_connection_consumers|read|any|",
+    "stream/connections/:vhost/:connection/publishers|stream_connection_publishers|read|any|",
+    "stream/consumers|stream_consumers|read|visible|",
+    "stream/consumers/:vhost|stream_consumers|read|visible|",
+    "stream/publishers|stream_publishers|read|visible|",
+    "stream/publishers/:vhost|stream_publishers|read|visible|",
+    "stream/publishers/:vhost/:queue|stream_publishers|read|visible|",
+    "stream/super-streams/:vhost/:name|stream_super|PUT,OPTIONS|vhost|json",
+    "stream/:vhost/:queue/tracking|stream_tracking|read|vhost|"];
+
+const NO_STREAM_STATS: string = "Stats in management UI are disabled on this node";
+const REFUSED: string = "Access refused.";
+const FROM_BY_NAME: list[string] = ["vhost", "name"];
+const UNSORTED: list[string] = [];
+
+pub safe func streamApi(call: Call): void {
+    let c = call;
+    let r = c.route;
+    let s = c.spans(true);
+    if (r == "stream_super") {
+        superStreamApi(c);
+    } else if (r == "stream_tracking") {
+        let v = c.vhost();
+        if (v.queue(c.id("queue")) == None) { throw notFound(); }
+        if (not c.who().may(READ, v.name, c.id("queue"))) { throw notAuthorised(REFUSED); }
+        if (c.statsOff()) { throw badRequest(NO_STREAM_STATS); }
+        let q = questionFor("stream_tracking", s);
+        q.text("vhost", v.name);
+        q.text("queue", c.id("queue"));
+        askNodes(c, StreamTrackingWork(c), 0, q);
+    } else if (r == "stream_consumers" or r == "stream_publishers") {
+        if (c.has("vhost")) {
+            let v = c.vhost();
+            if (c.has("queue") and v.queue(c.id("queue")) == None) { throw notFound(); }
+        }
+        if (c.statsOff()) {
+            if (r == "stream_consumers") { throw badRequest(NO_STREAM_STATS); }
+            c.replyList([], UNSORTED);
+            return;
+        }
+        let q = questionFor(r, s);
+        if (c.has("vhost")) { q.text("vhost", c.id("vhost")); }
+        if (c.has("queue")) { q.text("queue", c.id("queue")); }
+        askNodes(c, StreamEntities(c), 0, q);
+    } else {
+        if (r == "stream_connections_vhost") { let v = c.vhost(); }
+        let q = questionFor("connections", s);
+        if (c.has("connection")) { q.text("name", c.id("connection")); }
+        askNodes(c, StreamConnections(c, s), 0, q);
+    }
+}
+
+func ofStreams(rows: list[FieldValue]): list[FieldValue] {
+    var out: list[FieldValue] = [];
+    for (r in rows) { if (textAt(r, "protocol") == "stream") { out.push(r); } }
+    return out;
+}
+class StreamConnections implements Worker {
+    let call: Call;
+    let spans: Spans;
+    pub func constructor(call: Call, spans: Spans) {
+        self.call = call;
+        self.spans = spans;
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        # (after closing it)
+        if (step == 1) { c.done(); return; }
+        let all = allRows(v);
+        let rows = ofStreams(all);
+        if (c.has("connection")) { self._one(rows); return; }
+        var out: list[FieldValue] = [];
+        for (r in rows) { if (isWanted(c, r)) { out.push(stripPids(connectionStats(r, self.spans, c.statsOff()))); } }
+        if (c.route == "stream_connections_vhost") { c.replyList(out, FROM_BY_NAME); } else { c.replyRows(out, FROM_BY_NAME); }
+    }
+    safe func _one(rows: list[FieldValue]): void {
+        let c = self.call;
+        if (rows.length() == 0 or textAt(rows[0], "vhost") != c.id("vhost")) { checkOwner(c, ""); throw notFound(); }
+        let row = rows[0];
+        checkOwner(c, textAt(row, "user"));
+        if (c.is_("DELETE")) {
+            let m = MapOf();
+            m.add("args", textList([textAt(row, "pid"), closeReason(c)]));
+            c.ask("close_connection", m.value(), CallStep(c, self, 1));
+            return;
+        }
+        if (c.route != "stream_connection") {
+            var kind = "stream_consumers";
+            if (c.route == "stream_connection_publishers") { kind = "stream_publishers"; }
+            let q = questionFor(kind, self.spans);
+            q.text("pid", textAt(row, "pid"));
+            askNodes(c, StreamEntities(c), 0, q);
+            return;
+        }
+        if (c.statsOff()) {
+            let m = MapOf();
+            m.text("name", c.id("connection"));
+            c.reply(m.value());
+            return;
+        }
+        c.reply(stripPids(connectionStats(row, self.spans, false)));
+    }
+}
+
+## Consumers or publishers.
+class StreamEntities implements Worker {
+    let call: Call;
+    pub func constructor(call: Call) { self.call = call; }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        let all = allRows(v);
+        var out: list[FieldValue] = [];
+        for (r in all) {
+            if (c.isMonitor() or textAt(fieldNamed(r, "connection_details")!, "user") == c.who().name) { out.push(stripPids(r)); }
+        }
+        c.replyList(out, UNSORTED);
+    }
+}
+
+class StreamTrackingWork implements Worker {
+    let call: Call;
+    pub func constructor(call: Call) { self.call = call; }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        let said = saidByNodes(v);
+        for (n in said.items) {
+            match fieldNamed(n.value, "tracking") {
+                Some(all) => {
+                    let kind = c.param("type");
+                    let m = MapOf();
+                    if (kind != "writer") { m.add("offsets", trackedOf(all, "offset")); }
+                    if (kind != "offset") { m.add("writers", trackedOf(all, "sequence")); }
+                    c.reply(m.value());
+                    return;
+                }
+                None => {}
+            }
+        }
+        throw halt(503, "service_unavailable", "The stream leader is not available");
+    }
+}
+safe func trackedOf(all: FieldValue, kind: string): FieldValue {
+    let m = MapOf();
+    for (e in all.items) {
+        if (textAt(e.value, "type") == kind) { m.number(textAt(e.value, "reference"), numberAt(e.value, "value", 0)); }
+    }
+    return m.value();
+}
+
+# ---- super streams
+
+class SuperStreamAnswer implements StreamWorkWaiter {
+    let call: Call;
+    pub func constructor(call: Call) { self.call = call; }
+    pub safe func streamWorkDone(code: int, why: string): void {
+        let c = self.call;
+        if (code == STREAM_OK) { c.done(); return; }
+        var what = "{\"" + why + "\"}";
+        if (code == STREAM_ALREADY_EXISTS) { what = "{reference_already_exists,\"" + why + "\"}"; }
+        if (code == STREAM_PRECONDITION_FAILED) { what = "{validation_failed,\"" + why + "\"}"; }
+        c.fail(badRequest(what));
+    }
+}
+
+# Of a number or what is said to be one.
+func wholeNumber(v: FieldValue): int {
+    if (isIntField(v.tag)) { return v.num; }
+    if (isText(v)) {
+        match parseInt(v.text) {
+            Ok(n) => { return n; }
+            Err(e) => {}
+        }
+    }
+    throw badRequest("The partitions must be a number");
+}
+func plainText(v: FieldValue): string {
+    if (isIntField(v.tag)) { return v.num.to_string(); }
+    return v.text;
+}
+func argumentsOf(body: FieldValue): dict[string, string] {
+    var out: dict[string, string] = {};
+    match fieldNamed(body, "arguments") {
+        Some(a) => { if (isMap(a)) { for (e in a.items) { out[e.key] = plainText(e.value); } } }
+        None => {}
+    }
+    return out;
+}
+func checkNode(c: Call, body: FieldValue): void {
+    match fieldNamed(body, "node") {
+        Some(n) => {
+            if (not isText(n)) { throw badRequest("Invalid node name"); }
+            let b = c.stage.broker;
+            var isMember = n.text == b.nodeName;
+            for (x in b.realm.clusterNodes()) { if (x.host == n.text) { isMember = true; } }
+            if (not isMember) { throw badRequest("Node " + n.text + " is not a cluster member"); }
+        }
+        None => {}
+    }
+}
+safe func superStreamApi(call: Call): void {
+    let c = call;
+    let v = c.vhost();
+    let u = c.who();
+    let name = correctName(c.id("name"));
+    if (name == "") { throw badRequest("Invalid super stream name"); }
+    if (not u.may(CONFIGURE, v.name, name)) { throw notAuthorised(REFUSED); }
+    let body = c.decoded();
+    let b = c.stage.broker;
+    let most = b.settings.stream.maxPartitions;
+    let given = fieldNamed(body, "partitions");
+    var keys: list[string] = [];
+    var streams: list[string] = [];
+    match fieldNamed(body, "binding-keys") {
+        Some(k) => {
+            if (given != None) { throw badRequest("Specify partitions or binding keys, not both"); }
+            let text = plainText(k);
+            if (most >= 0 and text.split(",").length() > most) {
+                throw badRequest("The number of binding keys must not exceed " + most.to_string());
+            }
+            keys = bindingKeysIn(text);
+            if (keys.length() == 0) { throw badRequest("The number of binding keys must be greater than 0"); }
+            checkNode(c, body);
+            streams = streamsFromBindingKeys(name, keys);
+        }
+        None => {
+            if (given == None) { throw badRequest("Must specify partitions or binding keys"); }
+            checkNode(c, body);
+            let n = wholeNumber(given!);
+            if (n < 1) { throw badRequest("The partition number must be greater than 0"); }
+            if (most >= 0 and n > most) { throw badRequest("The partition number must not exceed " + most.to_string()); }
+            keys = routingKeysFor(n);
+            streams = streamsFromPartitions(name, n);
+        }
+    }
+    if (not mayManageSuperStream(u, v.name, name, streams)) { throw notAuthorised(REFUSED); }
+    b.administer(SuperStreamCreation(v.name, name, streams, keys, argumentsOf(body), u.name, SuperStreamAnswer(c)));
+}

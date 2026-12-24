@@ -1,8 +1,8 @@
 # Current work
 
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
-policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools and the
-management interface are done, but for what belongs to later parts.
+policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
+streams are done, but for what belongs to later parts. Next come AMQP 1.0 and then the other plugins.
 
 ## Works
 
@@ -23,6 +23,8 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
 - Quorum queues: replicated by Raft (`source/ra/`), with delivery limits, priorities, length and byte limits, TTL, single
   active consumer, dead lettering at most once and at least once, delayed retries. What of upstream's queue arguments and
   policy keys is not ported is refused.
+- Streams (`source/osiris/`): replicated logs with retention by size and age, bloom filters, offsets and single active consumers,
+  used as queues over AMQP or with the stream protocol (`rabbitmq-plugins enable rabbitmq_stream`), super streams included.
 - Clusters: definitions are kept by a Raft group of all nodes. Any queue can be used from any node, direct reply-to
   included. Quorum queues go on while more than half of their members are there. New queues are placed as
   `queue_leader_locator` and `x-queue-leader-locator` say.
@@ -31,7 +33,7 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
   known. One that does nothing here yet is logged as a warning; TLS, other authentication backends and what else would
   leave a node less safe than it looks stop the start.
 - The management interface (`rabbitmq-plugins enable rabbitmq_management`): see below.
-- `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-queues`, `rabbitmq-upgrade` and `rabbitmq-plugins` (`build/`, links to the broker's own program): see below.
+- `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-queues`, `rabbitmq-streams`, `rabbitmq-upgrade` and `rabbitmq-plugins` (`build/`, links to the broker's own program): see below.
 - Memory and disk alarms: publishers of every node are held back while one is short, and told with `connection.blocked`.
 
 Checked with unit tests (`tools/test.sh`, `tools/test-native.sh`) and real clients (`tests/harness/`). `cluster.py` kills nodes
@@ -83,7 +85,7 @@ Upstream's texts, columns, formats (`--formatter json|csv|pretty_table|erlang|..
 missing, always with an error where something is asked for that is not there:
 
 - Commands about the Erlang machine (`eval`, `remote_shell`, `erlang_version`, `observer`, ...).
-- Streams, tracing, `report`, `environment` and following the log.
+- Tracing, `report`, `environment` and following the log.
 - Definitions in Erlang's term format; passwords hashed with pbkdf2.
 - Titles are not bold, and the `erlang` formatter prints on one line.
 - The memory of queues is an estimate from the sizes of their messages.
@@ -93,15 +95,15 @@ missing, always with an error where something is asked for that is not there:
 ## Plugins and the management interface
 
 All plugins are in the program; `enabled_plugins` (`RABBITMQ_ENABLED_PLUGINS_FILE`, by default `/etc/rabbitmq/enabled_plugins`) or
-`RABBITMQ_ENABLED_PLUGINS` says which of them run. There are `rabbitmq_management`, `rabbitmq_management_agent` and
-`rabbitmq_web_dispatch`; one that is not ported yet is refused, a name that upstream does not know is ignored with a warning, as there.
+`RABBITMQ_ENABLED_PLUGINS` says which of them run. There are `rabbitmq_management`, `rabbitmq_management_agent`,
+`rabbitmq_web_dispatch`, `rabbitmq_stream`, `rabbitmq_stream_common` and `rabbitmq_stream_management`; one that is not ported yet is refused, a name that upstream does not know is ignored with a warning, as there.
 
 The API listens on port 15672 with upstream's paths, status codes, columns, paging, sorting and rates (`tests/harness/management.py`
 has most cases of upstream's own suite), and serves upstream's web pages; `tests/harness/web_ui.py` walks through them in a browser.
 Different or missing, each refused if it is configured or asked for:
 
 - TLS, OAuth 2 logins, and `management.credential_encryption_secret`.
-- The pages for streams, shovels and federation, which come with their plugins; moving messages needs the shovel plugin.
+- The pages for shovels and federation, which come with their plugins; moving messages needs the shovel plugin.
 - `rabbitmqadmin` for download. The version of Erlang is shown as `none`, the threads of the program as its processes.
 - The memory of a quorum queue is not known and shows as `?`.
 
@@ -112,8 +114,15 @@ Different or missing, each refused if it is configured or asked for:
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
-- Streams are refused; AMQP 1.0, MQTT and STOMP do not exist. Upstream's own test suites cannot run here yet: they need Erlang.
+- AMQP 1.0, MQTT and STOMP do not exist. Upstream's own test suites cannot run here yet: they need Erlang.
 - Deleting a queue or an exchange looks through all bindings of the exchanges it is bound to.
+
+## Streams
+
+- As upstream's, a stream's files are written but not synced before a message is confirmed: what protects it is that most
+  members have it. The files have a format of their own.
+- There is no TLS listener and no PROXY protocol for them yet.
+- Compressed batches go to clients of the stream protocol as they are; consumers over AMQP do not get them, as upstream.
 
 ## Loup 1.36.1 pitfalls met here (natively compiled code)
 
@@ -137,6 +146,9 @@ Each of these leaks memory; the code works around them.
 - A list variable that takes another list's place in a loop (`all = next`): the old one stays with all its objects.
 - An object with a list in it, in an optional field, and a list field that is given another list.
 - Each receive from a `sync.channel` (about 40 bytes); `source/rabbit/signal.loup` uses a semaphore.
+- `BufferView.of(bytes)` (73 bytes each time); `viewOf` in `rabbit_common/rabbit_binary_generator.loup` does without it.
+- `io.fs.exists` (198 bytes each time); on paths that are taken often, open the file and look why only if that fails.
+- An object made inside a closure and put into a list of an object that the closure captured (268 bytes each time).
 - Not worked around: a `bytes` value that passes through two returns (about 170 bytes for each connection of a client, 330 for each run of a tool).
 
 Also:

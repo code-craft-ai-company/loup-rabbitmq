@@ -297,7 +297,7 @@ def test_plugins():
                 return False
         all_ = ["rabbitmq_management", "rabbitmq_management_agent", "rabbitmq_web_dispatch"]
         file = n.b.plugins_file
-        assert tool("list", "management", "-m", "-s").split() == all_[:2]
+        assert tool("list", "management", "-m", "-s").split() == all_[:2] + ["rabbitmq_stream_management"]
         assert "running" in tool("list", "--formatter", "json") and not http()
         out = tool("enable", "rabbitmq_management")
         has(out, "Enabling plugins on node %s:\nrabbitmq_management\n" % LOCAL, "configured:\n  rabbitmq_management\n",
@@ -305,7 +305,7 @@ def test_plugins():
         assert open(file).read() == "[rabbitmq_management].\n"
         until(http)
         out = tool("list")
-        has(out, "[E*] rabbitmq_management       4.4.2\n", "[e*] rabbitmq_web_dispatch     4.4.2\n", " | Status: * = running on " + LOCAL)
+        has(out, "[E*] rabbitmq_management        4.4.2\n", "[e*] rabbitmq_web_dispatch      4.4.2\n", " | Status: * = running on " + LOCAL)
         has(tool("enable", "rabbitmq_web_dispatch"), "Plugin configuration unchanged.")
         assert tool("is_enabled", "rabbitmq_web_dispatch").endswith("Plugin rabbitmq_web_dispatch is enabled on node %s\n" % LOCAL)
         has(tool("is_enabled", "x", "--offline", code=69), "Plugin x is not enabled. Enabled plugins and dependencies: " + ", ".join(all_))
@@ -316,7 +316,7 @@ def test_plugins():
         # a node that runs does not look at the file by itself
         has(tool("set", "rabbitmq_web_dispatch", "--offline"), "set 1 plugins.")
         has(tool("list", "dispatch"), "[E ] rabbitmq_web_dispatch 4.4.2")
-        has(tool("enable", "--all", "--online"), "Enabling ALL plugins on node " + LOCAL, "started 3 plugins.")
+        has(tool("enable", "--all", "--online"), "Enabling ALL plugins on node " + LOCAL, "  rabbitmq_management\n", "\nstarted ")
         until(http)
         has(tool("enable", "rabbitmq_mqtt", code=65), "not ported")
         has(tool("enable", code=64), "not enough arguments")

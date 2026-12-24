@@ -13,6 +13,7 @@
 from io.buffer import (BufferView);
 from system.text import (parseInt);
 from osiris.osiris_log import (CHUNK_USER, Chunk);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_LONGSTR, TableEntry, WireError);
 from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED);
 from rabbit_common.rabbit_misc import (AmqpError, SERVER_VERSION, fieldIsTrue, sortedTexts);
@@ -91,23 +92,7 @@ class StreamPublisher {
     pub modifier func confirms(n: int): void { self.confirmed = self.confirmed + n; }
 }
 
-# A publish frame that is on its way.
-class SentFrame {
-    pub let number: int;
-    pub let publisher: int;
-    pub let serial: int;
-    pub let reference: string;
-    pub let ids: list[int];
-    pub func constructor(number: int, p: StreamPublisher, ids: list[int]) {
-        self.number = number;
-        self.publisher = p.id;
-        self.serial = p.serial;
-        self.reference = p.reference;
-        self.ids = ids;
-    }
-}
-
-# The way to the leader of a stream that this connection publishes to.
+# The way to the leader of a stream that this connection publishes to, and what is on it.
 class LeaderLink {
     pub let stream: string;
     pub let queue: AmqQueue;
@@ -115,37 +100,77 @@ class LeaderLink {
     ## What the broker calls it.
     pub var client: string;
     var number: int;
-    # Those before `head` are confirmed.
-    var frames: list[SentFrame];
+    # The publish frames whose messages are not confirmed yet, in a ring: for each its number, the id of the publisher, the
+    # serial of that, how many publishing ids there are, and these. (Numbers and no objects: they cost less, and in Loup
+    # 1.36.1 a list in a field that is given another one leaks.)
+    let cells: list[int];
     var head: int;
+    var used: int;
+    # Names of publishers by their serials.
+    let names: dict[int, string];
     pub func constructor(stream: string, queue: AmqQueue, node: string) {
         self.stream = stream;
         self.queue = queue;
         self.node = node;
         self.client = "";
         self.number = 0;
-        self.frames = [];
+        self.cells = [];
+        for (i in 0..64) { self.cells.push(0); }
         self.head = 0;
+        self.used = 0;
+        self.names = {};
     }
-    pub func lastNumber(): int { return self.number; }
     pub modifier func call(name: string): void { self.client = name; }
+    modifier func _put(n: int): void {
+        let size = self.cells.length();
+        if (self.used == size) {
+            # twice the room; what is before the head goes behind the end
+            for (i in 0..size) { self.cells.push(0); }
+            for (i in 0..self.head) { self.cells[size + i] = self.cells[i]; }
+        }
+        self.cells[(self.head + self.used) & (self.cells.length() - 1)] = n;
+        self.used = self.used + 1;
+    }
+    ## The number of a frame with these messages.
     pub modifier func add(p: StreamPublisher, ids: list[int]): int {
         self.number = self.number + 1;
-        self.frames.push(SentFrame(self.number, p, ids));
+        if (p.reference != "" and not self.names.contains(p.serial)) { self.names[p.serial] = p.reference; }
+        self._put(self.number);
+        self._put(p.id);
+        self._put(p.serial);
+        self._put(ids.length());
+        for (x in ids) { self._put(x); }
         return self.number;
     }
-    ## The next frame that is confirmed when all up to `number` are; it is not here any more then.
-    pub modifier func next(number: int): SentFrame? {
-        if (self.head >= self.frames.length() or self.frames[self.head].number > number) { return None; }
-        let f = self.frames[self.head];
-        self.head = self.head + 1;
-        if (self.head * 2 > self.frames.length()) {
-            var rest: list[SentFrame] = [];
-            for (var i = self.head; i < self.frames.length(); i = i + 1) { rest.push(self.frames[i]); }
-            self.frames = rest;
-            self.head = 0;
+    pub func isEmpty(): bool { return self.used == 0; }
+    pub func at(i: int): int { return self.cells[(self.head + i) & (self.cells.length() - 1)]; }
+    ## How much of the ring the next frames of one publisher take, as far as they are confirmed when all up to `number` are.
+    pub func confirmed(number: int): int {
+        var n = 0;
+        while (n < self.used and self.at(n) <= number and self.at(n + 2) == self.at(2)) { n = n + 4 + self.at(n + 3); }
+        return n;
+    }
+    pub modifier func drop(n: int): void {
+        self.head = (self.head + n) & (self.cells.length() - 1);
+        self.used = self.used - n;
+    }
+    pub func nameOf(serial: int): string {
+        match self.names.get(serial) {
+            Some(name) => { return name; }
+            None => { return ""; }
         }
-        return Some(f);
+    }
+    ## The publisher is no more; its name matters as long as it has something on its way.
+    pub modifier func forget(serial: int): void { if (self.used == 0) { let gone = self.names.remove(serial); } }
+    ## How many messages are on their way.
+    pub func waiting(): int {
+        var n = 0;
+        var i = 0;
+        while (i < self.used) {
+            n = n + self.at(i + 3);
+            i = i + 4 + self.at(i + 3);
+        }
+        return n;
     }
 }
 
@@ -293,7 +318,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         self.done = false;
         self.step = TCP_CONNECTED;
         self.deadline = host.nowMs() + STEP_MS;
-        self.lastWords = BufferView.of(b"");
+        self.lastWords = emptyView();
         self.isDeaf = false;
         self.clientProperties = {};
         self.mechanism = "";
@@ -338,6 +363,10 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     pub func isOf(user: string, vhost: string): bool {
         if (self.step != OPENED and self.step != CLOSE_SENT) { return false; }
         return (user == "" or self._userName() == user) and (vhost == "" or self.vhostName == vhost);
+    }
+    pub func openVhost(): string {
+        if (self.done or self.step != OPENED) { return ""; }
+        return self.vhostName;
     }
     pub func isDone(): bool { return self.done; }
     pub safe modifier func terminate(why: string): void {
@@ -640,7 +669,9 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     safe modifier func _closeSilently(kind: int, correlation: int, code: int): void {
         let f = self.frame;
         f.response(kind, correlation, code);
-        self.lastWords = BufferView.of(f.view().toBytes());
+        let kept = WireWriter(32);
+        kept.bytesOf(f.view());
+        self.lastWords = kept.view();
         self.step = SILENT_CLOSE;
         self.deadline = self.host.nowMs() + SILENT_CLOSE_MS;
     }
@@ -911,7 +942,11 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     }
     safe modifier func _dropPublisher(p: StreamPublisher): void {
         let gone = self.publishers.remove(p.id);
-        if (p.reference != "") { let its = self.references.remove(referenceKey(p.link.stream, p.reference)); }
+        if (p.reference != "") {
+            let its = self.references.remove(referenceKey(p.link.stream, p.reference));
+            let l = p.link;
+            l.forget(p.serial);
+        }
     }
     safe modifier func _deletePublisher(id: int): int {
         match self.publishers.get(id) {
@@ -930,13 +965,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let h = self.home;
         h.dropStreamClient(l.client);
         # what it had on its way is not in anybody's way any more
-        var on = true;
-        while (on) {
-            match l.next(l.lastNumber()) {
-                Some(x) => { self.credits = self.credits + x.ids.length(); }
-                None => { on = false; }
-            }
-        }
+        self.credits = self.credits + l.waiting();
         self._weigh();
     }
 
@@ -983,45 +1012,40 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     safe modifier func _confirm(of: LeaderLink, number: int): void {
         let l = of;
         # (those of one publisher that follow on each other go into one frame)
-        var some: list[SentFrame] = [];
-        var on = true;
-        while (on) {
-            match l.next(number) {
-                Some(x) => {
-                    if (some.length() > 0 and some[0].serial != x.serial) {
-                        self._confirmed(l, some);
-                        some = [];
-                    }
-                    some.push(x);
-                }
-                None => { on = false; }
-            }
+        var n = l.confirmed(number);
+        while (n > 0) {
+            self._confirmed(l, n);
+            l.drop(n);
+            n = l.confirmed(number);
         }
-        if (some.length() > 0) { self._confirmed(l, some); }
         self._weigh();
     }
-    safe modifier func _confirmed(l: LeaderLink, some: list[SentFrame]): void {
+    # `size` is what the frames take in the ring.
+    safe modifier func _confirmed(l: LeaderLink, size: int): void {
         var n = 0;
-        for (x in some) { n = n + x.ids.length(); }
+        for (var i = 0; i < size; i = i + 4 + l.at(i + 3)) { n = n + l.at(i + 3); }
         self.credits = self.credits + n;
-        let first = some[0];
-        var id = first.publisher;
-        if (first.reference != "") {
+        let serial = l.at(2);
+        let name = l.nameOf(serial);
+        var id = l.at(1);
+        if (name != "") {
             # (one that has the name now, if the one that published is no more)
-            match self.references.get(referenceKey(l.stream, first.reference)) {
+            match self.references.get(referenceKey(l.stream, name)) {
                 Some(now) => { id = now; }
                 None => { return; }
             }
         }
         match self.publishers.get(id) {
             Some(p) => {
-                if (first.reference == "" and p.serial != first.serial) { return; }
+                if (name == "" and p.serial != serial) { return; }
                 p.confirms(n);
                 let f = self.frame;
                 f.command(PUBLISH_CONFIRM, 1);
                 f.u8(id);
                 f.u32(n);
-                for (x in some) { for (y in x.ids) { f.u64(y); } }
+                for (var i = 0; i < size; i = i + 4 + l.at(i + 3)) {
+                    for (j in 0..l.at(i + 3)) { f.u64(l.at(i + 4 + j)); }
+                }
                 self._send();
             }
             None => {}
@@ -1107,7 +1131,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let s = StreamSubscription(c.id, c.name, m, c.offsetType - 1, c.offset, c.number, c.properties, self);
         if (not s.isSingle) {
             self.subscriptions[c.id] = s;
-            s.begin();
+            s.begin(pidOfKey(self.key, 0));
             self._respond(SUBSCRIBE, c.correlation, STREAM_OK);
             s.open(s.from_, s.value);
             return;
@@ -1245,7 +1269,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             return;
         }
         self.subscriptions[s.id] = s;
-        s.begin();
+        s.begin(pidOfKey(self.key, 0));
         self._respond(SUBSCRIBE, correlation, STREAM_OK);
     }
 

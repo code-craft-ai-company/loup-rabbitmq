@@ -13,9 +13,11 @@ from rabbit.amqqueue import (AmqQueue);
 from rabbit.desk import (NodeFacts, Statistics);
 from rabbit.info import (localChannels, localConnections, localConsumers, localQueue);
 from rabbit.rabbit import (Broker);
+from rabbit.rabbit_plugins import (PLUGINS);
 from rabbit_common.rabbit_misc import (SERVER_VERSION);
-from rabbitmq_management_agent.exometer_slide import (Span, noSpan);
+from rabbitmq_management_agent.exometer_slide import (Picked, Span, noSpan);
 from rabbitmq_management_agent.rabbit_mgmt_metrics_collector import (Collector, Spans);
+from rabbitmq_stream_management.rabbit_stream_mgmt_db import (streamRowsOf, streamTracking);
 
 # (there is no Erlang here)
 pub const ERLANG_VERSION: string = "none";
@@ -74,6 +76,9 @@ pub class MgmtData implements Statistics {
         if (kind == "channels") { return self._channels(r, s); }
         if (kind == "consumers") { return self._consumers(r); }
         if (kind == "pids") { return self._pids(r); }
+        if (kind == "stream_consumers") { return streamRowsOf(self.broker, "consumers", r); }
+        if (kind == "stream_publishers") { return streamRowsOf(self.broker, "publishers", r); }
+        if (kind == "stream_tracking") { return streamTracking(self.broker, r); }
         return ListOf().value();
     }
 
@@ -91,6 +96,7 @@ pub class MgmtData implements Statistics {
                 channels = channels + c.channelCount();
             }
         }
+        for (x in b.otherConnections()) { if (user == "" or x.connection.isOf(user, "")) { connections = connections + 1; } }
         m.number("connections", connections);
         m.number("channels", channels);
         var consumers = 0;
@@ -110,7 +116,12 @@ pub class MgmtData implements Statistics {
             None => {
                 match self.broker.member(q.id) {
                     Some(m) => { if (m.leading_) { return m.fifo.consumerCount(); } }
-                    None => {}
+                    None => {
+                        match self.broker.streamMember(q.id) {
+                            Some(m) => { return m.consumerCount(); }
+                            None => {}
+                        }
+                    }
                 }
             }
         }
@@ -252,30 +263,26 @@ pub class MgmtData implements Statistics {
         let name = textAt(r, "name");
         for (c in self.broker.allConnections()) {
             let info = c.info();
-            if (name == "" or textAt(info, "name") == name) {
-                let m = MapOf();
-                for (e in info.items) { m.add(e.key, e.value); }
-                m.atom("node", self.broker.nodeName);
-                m.text("stats", self.collector.connectionText(c.id, p));
-                out.add(m.value());
-            }
+            if (name == "" or textAt(info, "name") == name) { out.add(self._connection(info, c.id, p)); }
+        }
+        for (x in self.broker.otherConnections()) {
+            let info = x.connection.info();
+            if (name == "" or textAt(info, "name") == name) { out.add(self._connection(info, x.id, p)); }
         }
         return out.value();
+    }
+    safe func _connection(info: FieldValue, id: int, p: Picked): FieldValue {
+        let m = MapOf();
+        for (e in info.items) { m.add(e.key, e.value); }
+        m.atom("node", self.broker.nodeName);
+        m.text("stats", self.collector.connectionText(id, p));
+        return m.value();
     }
     # By the connections' pids: what channels say of their connection.
     safe func _peers(): dict[string, FieldValue] {
         var out: dict[string, FieldValue] = {};
         let all = localConnections(self.broker);
-        for (e in all.items) {
-            let m = MapOf();
-            for (k in ["name", "peer_port", "peer_host"]) {
-                match fieldNamed(e.value, k) {
-                    Some(x) => { m.add(k, x); }
-                    None => {}
-                }
-            }
-            out[textAt(e.value, "pid")] = m.value();
-        }
+        for (e in all.items) { out[textAt(e.value, "pid")] = someOf(e.value, ["name", "peer_port", "peer_host"]).value(); }
         return out;
     }
     safe func _channels(r: FieldValue, s: Spans): FieldValue {
@@ -302,7 +309,7 @@ pub class MgmtData implements Statistics {
         return out.value();
     }
     safe func _consumers(r: FieldValue): FieldValue {
-        let rows = localConsumers(self.broker, textAt(r, "vhost"));
+        let rows = localConsumers(self.broker, textAt(r, "vhost"), true);
         let queue = textAt(r, "queue");
         let channel = textAt(r, "channel");
         if (queue == "" and channel == "") { return rows; }
@@ -324,17 +331,23 @@ pub class MgmtData implements Statistics {
         }
         let peers = self._peers();
         for (p in peers.keys()) { if (wanted.contains(p)) { out.add(p, peers[p]); } }
+        # (consumers of a protocol without channels are those of its connection)
+        for (x in self.broker.otherConnections()) {
+            let info = x.connection.info();
+            let pid = textAt(info, "pid");
+            if (wanted.contains(pid)) {
+                let m = someOf(info, ["pid", "user", "peer_port", "peer_host"]);
+                m.text("name", "");
+                m.number("number", 0);
+                m.text("connection_name", textAt(info, "name"));
+                out.add(pid, m.value());
+            }
+        }
         let rows = localChannels(self.broker);
         for (e in rows.items) {
             let pid = textAt(e.value, "pid");
             if (wanted.contains(pid)) {
-                let m = MapOf();
-                for (k in ["name", "pid", "number", "user"]) {
-                    match fieldNamed(e.value, k) {
-                        Some(x) => { m.add(k, x); }
-                        None => {}
-                    }
-                }
+                let m = someOf(e.value, ["name", "pid", "number", "user"]);
                 match peers.get(textAt(e.value, "connection")) {
                     Some(p) => {
                         for (f in p.items) { if (f.key == "name") { m.add("connection_name", f.value); } else { m.add(f.key, f.value); } }
@@ -346,6 +359,17 @@ pub class MgmtData implements Statistics {
         }
         return out.value();
     }
+}
+
+safe func someOf(row: FieldValue, keys: list[string]): MapOf {
+    let m = MapOf();
+    for (k in keys) {
+        match fieldNamed(row, k) {
+            Some(x) => { m.add(k, x); }
+            None => {}
+        }
+    }
+    return m;
 }
 
 const EXCHANGE_TYPES: list[list[string]] = [["direct", "AMQP direct exchange, as per the AMQP specification"],
@@ -372,15 +396,13 @@ safe func mechanisms(used: list[string]): FieldValue {
     l.add(named("PLAIN", "SASL PLAIN authentication mechanism", "enabled", boolOf(used.contains("PLAIN"))));
     return l.value();
 }
-const ABOUT: list[list[string]] = [["rabbitmq_management", "RabbitMQ Management Console"],
-    ["rabbitmq_management_agent", "RabbitMQ Management Agent"], ["rabbitmq_web_dispatch", "RabbitMQ Web Dispatcher"]];
 safe func applications(plugins: list[string]): FieldValue {
     let l = ListOf();
     l.add(named("rabbit", "RabbitMQ", "version", textOf(SERVER_VERSION)));
     l.add(named("rabbit_common", "Modules shared by rabbitmq-server and rabbitmq-erlang-client", "version", textOf(SERVER_VERSION)));
     for (p in plugins) {
         var about = p;
-        for (a in ABOUT) { if (a[0] == p) { about = a[1]; } }
+        for (a in PLUGINS) { if (a[0] == p) { about = a[1]; } }
         l.add(named(p, about, "version", textOf(SERVER_VERSION)));
     }
     return l.value();

@@ -6,10 +6,11 @@
 import os, subprocess, sys
 import pika
 from broker import Broker
+from stream_client import FIRST, StreamClient
 
 LOGS = sys.argv[1] if len(sys.argv) > 1 else None
 
-b = Broker(os.path.join(LOGS, "web-ui.log") if LOGS else None, plugins=["rabbitmq_management"])
+b = Broker(os.path.join(LOGS, "web-ui.log") if LOGS else None, plugins=["rabbitmq_stream_management"])
 try:
     c = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", b.port, heartbeat=0))
     h = c.channel()
@@ -20,6 +21,13 @@ try:
         h.basic_publish("", "orders", b"1")
         h.basic_publish("", "quorum", b"2")
     c.process_data_events(0.5)
+    s = StreamClient(b.stream_port)
+    s.create("events")
+    s.declare(1, "events", "writer")
+    s.publish(1, [b"e"] * 50)
+    s.confirmed(50)
+    s.subscribe(5, "events", FIRST, 10)
+    s.messages(50)
     r = subprocess.run(["node", os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_ui.cjs"),
                         "http://127.0.0.1:%d/" % b.management_port] + ([LOGS] if LOGS else []), timeout=200)
 finally:

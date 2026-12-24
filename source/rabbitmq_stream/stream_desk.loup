@@ -1,0 +1,233 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_stream/src/rabbit_stream.erl (partial)
+# Ports: deps/rabbitmq_stream/src/Elixir.RabbitMQ.CLI.Ctl.Commands.AddSuperStreamCommand.erl (partial)
+# Ports: deps/rabbitmq_stream/src/Elixir.RabbitMQ.CLI.Ctl.Commands.ListStreamTrackingCommand.erl (partial)
+
+# What a node does and says when the tools ask about streams.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, intOf, numberAt, sayError, sayOk, sayResult, sayWrong, textAt, textOf);
+from system.text import (parseInt);
+from rabbit.amqqueue import (AmqQueue);
+from rabbit.desk import (Asker);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_alarm import (informationUnit);
+from rabbit.rabbit_ctl import (Request);
+from rabbit.rabbit_khepri import (OpWaiter, consumerGroupOp);
+from rabbit.rabbit_stream_msg import (streamTrackCommand);
+from rabbit.rabbit_stream_sac_coordinator import (activateCommand);
+from rabbitmq_cli.stream_commands import (durationSeconds, isOfStreams);
+from rabbitmq_stream.rabbit_stream_manager import (StreamWorkWaiter, SuperStreamCreation, SuperStreamDeletion, findStream);
+from rabbitmq_stream.rabbit_stream_utils import (bindingKeysIn, routingKeysFor, streamsFromBindingKeys, streamsFromPartitions);
+from rabbitmq_stream_common.rabbit_stream_core import (STREAM_ALREADY_EXISTS, STREAM_DOES_NOT_EXIST, STREAM_OK, STREAM_PRECONDITION_FAILED);
+
+## The connections, consumers and publishers of a node, and what a leader keeps, asked of all nodes: `command` and what.
+pub const STREAM_GATHERED: list[string] = ["list_stream_connections local_stream_connections",
+    "list_stream_consumers local_stream_consumers", "list_stream_publishers local_stream_publishers",
+    "list_stream_tracking local_stream", "reset_offset local_stream"];
+
+# Names that the tools have for what a connection says otherwise.
+const RENAMED: list[string] = ["conn_name name", "connection_state state", "heartbeat timeout"];
+const NAMED_ALIKE: list[string] = ["pid", "port", "peer_port", "host", "peer_host", "user", "vhost", "subscriptions", "ssl",
+    "auth_mechanism", "frame_max", "client_properties", "connected_at"];
+const NUMBERS: list[string] = ["stream_initial_offset stream-initial-offset", "initial_cluster_size initial-cluster-size"];
+const SIZES: list[string] = ["max_length_bytes max-length-bytes", "stream_max_segment_size_bytes stream-max-segment-size-bytes"];
+
+## Tells a tool how work on a super stream went.
+class SuperStreamAsker implements StreamWorkWaiter {
+    let by: Asker;
+    pub func constructor(by: Asker) { self.by = by; }
+    pub safe func streamWorkDone(code: int, why: string): void {
+        let b = self.by;
+        if (code == STREAM_OK) { b.answer(sayOk()); return; }
+        if (code == STREAM_DOES_NOT_EXIST) { b.answer(sayError(atomOf("stream_not_found"))); return; }
+        if (code == STREAM_ALREADY_EXISTS) { b.answer(sayWrong("reference_already_exists", why)); return; }
+        if (code == STREAM_PRECONDITION_FAILED) { b.answer(sayWrong("validation_failed", why)); return; }
+        b.answer(sayError(textOf(why)));
+    }
+}
+class ActivationAsker implements OpWaiter {
+    let by: Asker;
+    pub func constructor(by: Asker) { self.by = by; }
+    pub safe func opDone(number: int, name: string, explanation: string): void {
+        let b = self.by;
+        if (name == "") { b.answer(sayOk()); } else { b.answer(sayError(atomOf(name))); }
+    }
+}
+
+func given(r: Request): dict[string, string] {
+    var out: dict[string, string] = {};
+    for (k in NUMBERS) {
+        let names = k.split(" ");
+        if (r.has(names[0])) { out[names[1]] = r.option(names[0]); }
+    }
+    for (k in SIZES) {
+        let names = k.split(" ");
+        if (r.has(names[0])) { out[names[1]] = informationUnit(r.option(names[0])).to_string(); }
+    }
+    if (r.has("max_age")) { out["max-age"] = durationSeconds(r.option("max_age")).to_string() + "s"; }
+    if (r.has("leader_locator")) { out["queue-leader-locator"] = r.option("leader_locator"); }
+    return out;
+}
+
+## Does what is not about all nodes and says how it went, or will; false for other commands.
+pub safe func askStreams(on: Broker, command: string, r: Request, by: Asker): bool {
+    let b = on;
+    let to = by;
+    if (not isOfStreams(command)) { return false; }
+    if (not b.settings.management.plugins.contains("rabbitmq_stream")) {
+        let l = ListOf();
+        l.atom("no_plugin");
+        l.text("rabbitmq_stream is not enabled on node " + b.nodeName);
+        to.answer(sayError(l.value()));
+        return true;
+    }
+    match b.realm.vhostNamed(r.vhost()) {
+        Some(v) => {}
+        None => {
+            to.answer(sayWrong("no_such_vhost", r.vhost()));
+            return true;
+        }
+    }
+    if (command == "add_super_stream") {
+        let name = r.arg(0);
+        var keys = bindingKeysIn(r.option("binding_keys"));
+        var streams = streamsFromBindingKeys(name, keys);
+        match parseInt(r.option("partitions")) {
+            Ok(n) => {
+                keys = routingKeysFor(n);
+                streams = streamsFromPartitions(name, n);
+            }
+            Err(e) => {}
+        }
+        b.administer(SuperStreamCreation(r.vhost(), name, streams, keys, given(r), "rmq-cli", SuperStreamAsker(by)));
+        return true;
+    }
+    if (command == "delete_super_stream") {
+        b.administer(SuperStreamDeletion(r.vhost(), r.arg(0), SuperStreamAsker(by)));
+        return true;
+    }
+    if (command == "activate_stream_consumer") {
+        let op = consumerGroupOp(r.vhost(), r.arg(0), r.arg(1), activateCommand(b.wallMs()));
+        let n = b.submit(op, ActivationAsker(by));
+        return true;
+    }
+    if (command == "list_stream_consumer_groups") {
+        to.answer(sayResult(groupRows(b, r.vhost())));
+        return true;
+    }
+    if (command == "list_stream_group_consumers") {
+        match b.groups.group(r.vhost(), r.arg(0), r.arg(1)) {
+            Some(g) => {
+                let out = ListOf();
+                for (c in g.consumers) {
+                    let m = MapOf();
+                    m.number("subscription_id", c.subscription);
+                    m.text("connection_name", c.owner);
+                    m.text("state", c.state());
+                    out.add(m.value());
+                }
+                to.answer(sayResult(out.value()));
+            }
+            None => { to.answer(sayError(atomOf("not_found"))); }
+        }
+        return true;
+    }
+    if (command == "list_stream_tracking" or command == "reset_offset") {
+        if (findStream(b.realm.vhostNamed(r.vhost())!, r.arg(0)) == None) {
+            to.answer(sayError(atomOf("not_found")));
+            return true;
+        }
+    }
+    return false;
+}
+safe func groupRows(b: Broker, vhost: string): FieldValue {
+    let out = ListOf();
+    for (g in b.groups.groups()) {
+        if (g.vhost != vhost) { continue; }
+        let m = MapOf();
+        m.text("stream", g.stream);
+        m.text("reference", g.name);
+        m.number("partition_index", g.partition);
+        m.number("consumers", g.consumers.length());
+        out.add(m.value());
+    }
+    return out.value();
+}
+
+## What this node has: `connections`, `consumers` or `publishers`, those of one virtual host unless that is "".
+pub safe func localStreams(b: Broker, what: string, vhost: string): FieldValue {
+    let out = ListOf();
+    for (x in b.otherConnections()) {
+        let c = x.connection;
+        if (c.protocolName() != "stream") { continue; }
+        if (what != "connections") {
+            let rows = ListOf();
+            c.rows(what, rows);
+            for (e in rows.items) { if (vhost == "" or textAt(e.value, "vhost") == vhost) { out.add(e.value); } }
+            continue;
+        }
+        let all = c.info();
+        let m = MapOf();
+        m.atom("node", b.nodeName);
+        for (k in RENAMED) {
+            let names = k.split(" ");
+            m.add(names[0], fieldNamed(all, names[1])!);
+        }
+        for (k in NAMED_ALIKE) {
+            match fieldNamed(all, k) {
+                Some(v) => { m.add(k, v); }
+                None => {}
+            }
+        }
+        out.add(m.value());
+    }
+    return out.value();
+}
+
+## What the nodes said of the stream (`localStream`), for `list_stream_tracking` and `reset_offset`.
+pub safe func trackingSaid(on: Broker, command: string, r: Request, answers: MapOf): FieldValue {
+    let b = on;
+    for (a in answers.items) {
+        match fieldNamed(a.value, "tracking") {
+            Some(l) => {
+                if (command == "reset_offset") { return resetOffset(b, r, l); }
+                return sayResult(trackingRows(r, l));
+            }
+            None => {}
+        }
+    }
+    return sayError(atomOf("not_available"));
+}
+safe func trackingRows(r: Request, all: FieldValue): FieldValue {
+    let out = ListOf();
+    for (e in all.items) {
+        var kind = textAt(e.value, "type");
+        if (kind == "sequence") { kind = "writer"; }
+        if (kind == "timestamp" or not (r.on("all") or r.on(kind))) { continue; }
+        let m = MapOf();
+        m.atom("type", kind);
+        m.text("name", textAt(e.value, "reference"));
+        m.number("tracking_value", numberAt(e.value, "value", 0));
+        out.add(m.value());
+    }
+    return out.value();
+}
+safe func resetOffset(on: Broker, r: Request, all: FieldValue): FieldValue {
+    let b = on;
+    for (e in all.items) {
+        if (textAt(e.value, "type") == "offset" and textAt(e.value, "reference") == r.arg(1)) {
+            match findStream(b.realm.vhostNamed(r.vhost())!, r.arg(0)) {
+                Some(q) => {
+                    b.sendFifo(q.id, b.fifoLeader(q), "", streamTrackCommand(r.arg(1), 0));
+                    return sayOk();
+                }
+                None => { return sayError(atomOf("not_found")); }
+            }
+        }
+    }
+    return sayError(atomOf("no_reference"));
+}
