@@ -15,6 +15,7 @@ from rabbit_common.rabbit_binary_parser import (WireReader);
 
 const A: int = 1;
 const MOST_ANSWER: int = 65535;
+const HOSTS_MS: int = 10000;
 
 # (word by word, as lists from `split` leak natively in Loup 1.36.1)
 func wordsOf(line: string): list[string] {
@@ -58,19 +59,45 @@ func parsed(text: string): IpAddr? {
     try { return Some(IpAddr.parse(text)); } catch (Exception as e) { return None; }
 }
 
-func fromHosts(name: string): IpAddr? {
-    let lines = Lines("/etc/hosts");
-    var other: IpAddr? = None;
+func addressIn(lines: Lines, name: string): string {
+    var v4 = "";
+    var v6 = "";
+    let wanted = name.to_lowercase();
     for (l in lines.all) {
         for (var i = 1; i < l.all.length(); i = i + 1) {
-            if (l.all[i].to_lowercase() == name.to_lowercase()) {
-                # IPv4 first, as the node port listens there
-                if (l.all[0].indexOf(":") < 0) { return parsed(l.all[0]); }
-                other = parsed(l.all[0]);
+            if (l.all[i].to_lowercase() == wanted) {
+                if (l.all[0].indexOf(":") < 0) {
+                    if (v4 == "") { v4 = l.all[0]; }
+                } else if (v6 == "") {
+                    v6 = l.all[0];
+                }
             }
         }
     }
-    return other;
+    # IPv4 first, as the node port listens there
+    if (v4 != "") { return v4; }
+    return v6;
+}
+## What this machine knows without asking. /etc/hosts is read again after ten seconds, not each time: `readText` never
+## releases 150 bytes, natively in Loup 1.36.1, and a node that is down is looked up twice a second.
+pub class KnownHosts {
+    var lines: Lines;
+    var readAt: int;
+    pub func constructor(now: int) {
+        self.lines = Lines("/etc/hosts");
+        self.readAt = now;
+    }
+    ## The address of a host, as text, "" if it is not known here.
+    pub modifier func address(name: string, now: int): string {
+        if (parsed(name) != None) { return name; }
+        if (now - self.readAt > HOSTS_MS) {
+            self.lines = Lines("/etc/hosts");
+            self.readAt = now;
+        }
+        let text = addressIn(self.lines, name);
+        if (text == "" and name == "localhost") { return "127.0.0.1"; }
+        return text;
+    }
 }
 
 safe func question(name: string): WireWriter {
@@ -108,7 +135,7 @@ func skipName(r: WireReader): void {
         let part = r.slice(n);
     }
 }
-func answerIn(r: WireReader): IpAddr? {
+func answerIn(r: WireReader): string {
     let head = r.slice(4);
     let questions = r.u16();
     let answers = r.u16();
@@ -124,15 +151,16 @@ func answerIn(r: WireReader): IpAddr? {
         let ttl = r.u32();
         let data = r.slice(r.u16());
         if (kind == A and data.length() == 4) {
-            return Some(IpAddr.v4(data.byteAt(0), data.byteAt(1), data.byteAt(2), data.byteAt(3)));
+            return data.byteAt(0).to_string() + "." + data.byteAt(1).to_string() + "." + data.byteAt(2).to_string() + "."
+                + data.byteAt(3).to_string();
         }
     }
-    return None;
+    return "";
 }
 
-async func ask(server: IpAddr, name: string): Task[IpAddr?] {
+async func ask(server: IpAddr, name: string): Task[string] {
     let s = await connectTo(Endpoint.Tcp(SocketAddr(server, 53)));
-    var found: IpAddr? = None;
+    var found = "";
     try {
         var said: WireWriter? = None;
         safe { said = Some(question(name)); }
@@ -159,17 +187,8 @@ async func ask(server: IpAddr, name: string): Task[IpAddr?] {
     return found;
 }
 
-## The address of a host; throws if there is none.
-pub async func addressOfHost(name: string): Task[IpAddr] {
-    match parsed(name) {
-        Some(a) => { return a; }
-        None => {}
-    }
-    match fromHosts(name) {
-        Some(a) => { return a; }
-        None => {}
-    }
-    if (name == "localhost") { return IpAddr.v4(127, 0, 0, 1); }
+## The address of a host, as text, from the name servers; throws if they have none.
+pub async func askedAddress(name: string): Task[string] {
     let config = Lines("/etc/resolv.conf");
     var tried: list[string] = [];
     if (name.indexOf(".") >= 0) { tried.push(name); }
@@ -179,23 +198,20 @@ pub async func addressOfHost(name: string): Task[IpAddr] {
         }
     }
     if (name.indexOf(".") < 0) { tried.push(name); }
+    var found = "";
     var why = "";
     for (l in config.all) {
-        if (l.all[0] == "nameserver" and l.all.length() > 1) {
+        if (found == "" and l.all[0] == "nameserver" and l.all.length() > 1) {
             match parsed(l.all[1]) {
                 Some(server) => {
                     try {
-                        for (t in tried) {
-                            match await ask(server, t) {
-                                Some(a) => { return a; }
-                                None => {}
-                            }
-                        }
+                        for (t in tried) { if (found == "") { found = await ask(server, t); } }
                     } catch (Exception as e) { why = " (" + e.message + ")"; }
                 }
                 None => {}
             }
         }
     }
-    throw Exception("there is no address for host " + name + why);
+    if (found == "") { throw Exception("there is no address for host " + name + why); }
+    return found;
 }
