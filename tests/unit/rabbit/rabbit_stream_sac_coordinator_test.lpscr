@@ -1,0 +1,243 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# deps/rabbit/test/rabbit_stream_sac_coordinator_SUITE.erl: groups before and after a command, and who hears what.
+# A consumer is its connection (a letter) and number, then `c`onnected, `d`isconnected or `p`resumed down, and `a`ctive,
+# `w`aiting or `d`eactivating. In the news "+" is for one that is to begin, "-" for one that is to stop.
+
+from debug.assert import (expect, expectEq);
+from system.text import (parseInt);
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_misc import (AmqpError);
+from rabbit.rabbit_db import (Definitions);
+from rabbit.rabbit_stream_sac_coordinator import (SAC_CUT_OFF, SAC_DOWN, SAC_EVALUATE, SAC_PRESUME_DOWN, SAC_PURGE_NODES,
+    SAC_RECONNECTED, SacConsumer, SacCoordinator, SacGroup, activateCommand, presumedAt, registerCommand, sacCommand,
+    unregisterCommand);
+
+const NOW: int = 1000;
+
+# Name, partition, group before, command, group after, news.
+const ONE_STEP: list[string] = [
+    "handle_connection_down_sac_active_does_not_change|-1|a0:ca b1:cw b2:cw|down b|a0:ca|",
+    "handle_connection_down_sac_no_more_consumers|-1|a0:ca a1:cw|down a||",
+    "handle_connection_down_sac_no_consumers_in_down_connection|-1|a0:ca a1:cw|down b|a0:ca a1:cw|",
+    "handle_connection_down_super_stream_active_stays|1|a0:cw a1:ca b2:cw b3:cw|down b|a0:cw a1:ca|",
+    "handle_connection_down_super_stream_active_changes|1|a0:cw b1:ca a2:cw b3:cw|down a|b1:cd b3:cw|b1-",
+    "handle_connection_down_super_stream_activate_in_remaining_connection|1|a0:cw a1:ca b2:cw b3:cw|down a|b2:cw b3:ca|b3+",
+    "handle_connection_down_super_stream_no_active_removed_or_present|1|a0:cw a1:cw b2:cw b3:cw|down a|b2:cw b3:cw|",
+    "handle_connection_node_disconnected|1|a0:cw b1:ca c2:cw|cut b|a0:cw b1:da c2:cw|",
+    "connection_reconnected_simple_disconnected_becomes_connected|-1|a0:da b1:cw c2:cw|reconnected a|a0:ca b1:cw c2:cw|",
+    "connection_reconnected_simple_active_should_be_first|-1|a0:dw b1:ca c2:cw|reconnected a|b1:ca a0:cw c2:cw|",
+    "connection_reconnected_super_disconnected_becomes_connected|1|a0:dw b1:cw c2:ca|reconnected a|a0:cw b1:cw c2:cd|c2-",
+    "presume_conn_down_simple_disconnected_becomes_presumed_down|-1|a0:da b1:cw c2:cw|presume a|a0:pa b1:ca c2:cw|b1+",
+    "presume_conn_down_super_stream_disconnected_becomes_presumed_down|1|a0:cw b1:da c2:cw|presume b|a0:cw b1:pa c2:ca|c2+",
+    "presume_conn_down_simple_connected_does_not_become_presumed_down|-1|a0:ca b1:cw c2:cw|presume b|a0:ca b1:cw c2:cw|",
+    "presume_conn_down_super_stream_connected_does_not_become_presumed_down|1|a0:cw b1:ca c2:cw|presume b|a0:cw b1:ca c2:cw|",
+    "register_consumer_simple_disconn_active_block_rebalancing|-1|a0:cw b1:da a2:cw|register a 3 -1|a0:cw b1:da a2:cw a3:cw|",
+    "register_consumer_super_stream_disconn_active_block_rebalancing|1|a0:cw b1:da a2:cw|register a 3 1|a0:cw b1:da a2:cw a3:cw|",
+    "unregister_active_consumer_should_not_select_disconnected_consumer|-1|a0:ca a1:dw|unregister a 0|a1:dw|",
+    "unregister_consumer_simple_disconn_active_block_rebalancing|-1|a0:cw b1:da a2:cw|unregister a 2|a0:cw b1:da|",
+    "unregister_consumer_super_stream_disconn_active_block_rebalancing|1|a0:cw b1:da a2:cw|unregister a 0|b1:da a2:cw|",
+    "activate_consumer_simple_disconn_active_block_rebalancing|-1|a0:cw b1:da a2:cw|activate|a0:cw b1:da a2:cw|",
+    "active_consumer_super_stream_disconn_active_block_rebalancing|1|a0:cw b1:da a2:cw|activate|a0:cw b1:da a2:cw|",
+    "activate_consumer_simple_unblock_all_waiting|-1|a0:cw a1:cw a2:cw|activate|a0:ca a1:cw a2:cw|a0+",
+    "activate_consumer_simple_unblock_ignore_disconnected|-1|a0:dw a1:cw a2:cw a3:cw|activate|a0:dw a1:ca a2:cw a3:cw|a1+",
+    "activate_consumer_super_stream_unblock_all_waiting|1|a0:cw a1:cw a2:cw|activate|a0:cw a1:ca a2:cw|a1+",
+    "activate_consumer_super_stream_unblock_ignore_disconnected|1|a0:dw a1:cw a2:cw a3:cw|activate|a0:dw a1:cw a2:ca a3:cw|a2+",
+    "handle_connection_down_simple_disconn_active_block_rebalancing|-1|a0:cw b0:da c0:cw|down c|a0:cw b0:da|",
+    "handle_connection_down_super_stream_disconn_active_block_rebalancing|1|a0:cw b0:da c0:cw|down a|b0:da c0:cw|",
+    "handle_connection_node_disconnected_simple_disconn_active_block_rebalancing|-1|a0:cw b0:da c0:cw|cut c|a0:cw b0:da c0:dw|",
+    "handle_connection_node_disconnected_super_stream_disconn_active_block_rebalancing|1|a0:cw b0:da c0:cw|cut a|a0:dw b0:da c0:cw|",
+    "handle_connection_node_disconnected_deactivating_triggers_rebalance|1|a0:cw b1:cd c2:cw|cut b|a0:cw b1:dw c2:ca|c2+",
+    "handle_connection_node_disconnected_simple_deactivating_triggers_rebalance|-1|a0:cw b1:cd c2:cw|cut b|a0:ca b1:dw c2:cw|a0+",
+    "handle_connection_down_deactivating_triggers_rebalance|1|a0:cw b1:cd c2:cw|down b|a0:cw c2:ca|c2+",
+    "handle_connection_node_disconnected_multiple_one_deactivating|1|a0:cd a1:cw b2:cw|cut a|a0:dw a1:dw b2:ca|b2+",
+    "connection_reconnected_simple_disconn_active_blocks_rebalancing|-1|a0:dw b0:da c0:cw|reconnected a|b0:da a0:cw c0:cw|",
+    "connection_reconnected_simple_forg_act_disconn_active_blocks_rebalancing|-1|a0:pa b0:da c0:cw|reconnected a|a0:cw b0:da c0:cw|a0-",
+    "connection_reconnected_super_stream_disconn_active_blocks_rebalancing|1|a0:da b0:dw c0:cw|reconnected b|a0:da b0:cw c0:cw|",
+    "connection_reconnected_super_stream_forg_act_disconn_active_blocks_rebalancing|1|a0:pa b0:da c0:cw|reconnected a|a0:cw b0:da c0:cw|a0-",
+    "presume_conn_down_simple_disconn_active_blocks_rebalancing|-1|a0:dw b0:cw c0:da|presume a|c0:da a0:pw b0:cw|",
+    "presume_conn_down_super_stream_disconn_active_block_rebalancing|1|a0:dw b0:cw c0:da|presume a|a0:pw b0:cw c0:da|",
+    "presume_conn_down_simple_deactivating_triggers_rebalance|-1|a0:cw b1:dd c2:cw|presume b|a0:ca b1:pw c2:cw|a0+",
+    "presume_conn_down_super_stream_deactivating_triggers_rebalance|1|a0:cw b1:dd c2:cw|presume b|a0:cw b1:pw c2:ca|c2+",
+    "evaluate_group_all_connected_no_dead_pids|-1|a0:ca b1:cw|evaluate|a0:ca b1:cw|",
+    "evaluate_group_remove_dead_pid_consumers|-1|a0:ca b1:cw|evaluate a|b1:ca|b1+",
+    "evaluate_group_remove_disconnected_consumers|-1|a0:ca b1:dw c2:cw|evaluate|a0:ca c2:cw|",
+    "evaluate_group_remove_presumed_down_consumers|-1|a0:cw b1:pa c2:cw|evaluate|a0:ca c2:cw|a0+",
+    "evaluate_group_mix_dead_and_disconnected|-1|a0:ca b1:dw c2:cw d3:cw|evaluate c|a0:ca d3:cw|",
+    "evaluate_group_empty_after_cleanup|-1|a0:da|evaluate||",
+    "evaluate_group_super_stream_rebalance|1|a0:cw b1:ca c2:cw|evaluate a|b1:cd c2:cw|b1-",
+    "evaluate_group_super_stream_active_removed|1|a0:da b1:cw|evaluate|b1:ca|b1+"
+];
+# Name, partition, group before, and then commands with the group after them and the news.
+const STEPS: list[string] = [
+    "simple_sac;-1;;register a 0 -1|a0:ca|a0+;register a 1 -1|a0:ca a1:cw|;register a 2 -1|a0:ca a1:cw a2:cw|;unregister a 0|a1:ca a2:cw|a1+;unregister a 1|a2:ca|a2+;unregister a 2||",
+    "super_stream_partition_sac;1;;register a 0 1|a0:ca|a0+;register a 1 1|a0:cd a1:cw|a0-;activate|a0:cw a1:ca|a1+;register a 2 1|a0:cw a1:ca a2:cw|;unregister a 0|a1:cd a2:cw|a1-;activate|a1:cw a2:ca|a2+;unregister a 1|a2:ca|;unregister a 2||",
+    "super_stream_partition_sac_re_notifies_stepping_down_consumer_re_selected_as_active;3;;register a 0 3|a0:ca|a0+;register a 1 3|a0:cd a1:cw|a0-;register a 2 3|a0:cd a1:cw a2:cw|;activate|a0:ca a1:cw a2:cw|a0+",
+    "handle_connection_down_sac_should_get_activated;-1;a0:ca b1:cw a2:cw;down a|b1:ca|b1+;down b||",
+    "handle_connection_down_consumers_from_dead_connection_should_be_filtered_out;1;a0:cw b1:ca c2:cw;down a|b1:cd c2:cw|b1-;down b|c2:ca|c2+",
+    "handle_connection_node_disconnected_deactivating_then_reconnect;1;a0:cw b1:cd c2:cw;cut b|a0:cw b1:dw c2:ca|c2+;reconnected b|a0:cw b1:cw c2:cd|c2-;activate|a0:cw b1:ca c2:cw|b1+",
+    "connection_reconnected_simple_forg_act_should_trigger_rebalancing;-1;a0:pa b0:ca c0:cw;reconnected a|a0:cw b0:cw c0:cw|a0- b0-;activate|a0:ca b0:cw c0:cw|a0+;activate|a0:ca b0:cw c0:cw|",
+    "connection_reconnected_super_stream_forg_act_should_trigger_rebalancing;1;a0:pa b0:cw c0:ca;reconnected a|a0:cw b0:cw c0:cw|a0- c0-;activate|a0:cw b0:ca c0:cw|b0+;activate|a0:cw b0:ca c0:cw|"
+];
+
+func number(text: string): int {
+    match parseInt(text) {
+        Ok(n) => { return n; }
+        Err(e) => { return -1; }
+    }
+}
+# What is there is an own copy of the definitions each time.
+func groupText(c: SacCoordinator, stream: string): string {
+    var out: list[string] = [];
+    match c.group("/", stream, "app") {
+        Some(g) => {
+            for (x in g.consumers) {
+                out.push(x.pid.substring(x.pid.length() - 1, x.pid.length()) + x.subscription.to_string() + ":"
+                    + "cdp".substring(x.connectivity, x.connectivity + 1) + "awd".substring(x.activity, x.activity + 1));
+            }
+        }
+        None => {}
+    }
+    return out.join(" ");
+}
+safe func setUp(at: SacCoordinator, stream: string, partition: int, text: string): void {
+    let c = at;
+    let g = SacGroup("/", stream, "app", partition);
+    if (text != "") {
+        for (x in text.split(" ")) {
+            let how = x.substring(3, 5);
+            g.add(SacConsumer("n/1." + x.substring(0, 1), number(x.substring(1, 2)), "owner", "cdp".indexOf(how.substring(0, 1)),
+                "awd".indexOf(how.substring(1, 2)), 0));
+        }
+    }
+    c.put(g);
+}
+safe func does(at: SacCoordinator, text: string): string {
+    let c = at;
+    let words = text.split(" ");
+    let what = words[0];
+    var pid = "";
+    if (words.length() > 1) { pid = "n/1." + words[1]; }
+    var whom: list[string] = [];
+    if (pid != "") { whom.push(pid); }
+    var data = activateCommand(NOW);
+    if (what == "register") { data = registerCommand(number(words[3].replace("-1", "x")), pid, number(words[2]), "owner", NOW); }
+    if (what == "unregister") { data = unregisterCommand(pid, number(words[2]), NOW); }
+    if (what == "evaluate") { data = sacCommand(SAC_EVALUATE, whom, NOW); }
+    if (what == "down") { data = sacCommand(SAC_DOWN, whom, NOW); }
+    if (what == "cut") { data = sacCommand(SAC_CUT_OFF, whom, NOW); }
+    if (what == "presume") { data = sacCommand(SAC_PRESUME_DOWN, whom, NOW); }
+    if (what == "reconnected") { data = sacCommand(SAC_RECONNECTED, whom, NOW); }
+    c.apply("/", "s", "app", WireReader(data));
+    return newsText(c);
+}
+safe func newsText(at: SacCoordinator): string {
+    let c = at;
+    var out: list[string] = [];
+    for (n in c.takeNews()) {
+        var sign = "-";
+        if (n.active) { sign = "+"; }
+        out.push(n.pid.substring(n.pid.length() - 1, n.pid.length()) + n.subscription.to_string() + sign);
+        expectEq(n.steppingDown, not n.active, "stepping down");
+    }
+    return out.join(" ");
+}
+
+safe func test_one_step(): void {
+    for (row in ONE_STEP) {
+        let x = row.split("|");
+        let c = SacCoordinator(Definitions());
+        setUp(c, "s", number(x[1].replace("-1", "x")), x[2]);
+        let news = does(c, x[3]);
+        expectEq(groupText(c, "s"), x[4], x[0]);
+        expectEq(news, x[5], x[0]);
+    }
+}
+safe func test_steps(): void {
+    for (row in STEPS) {
+        let x = row.split(";");
+        let c = SacCoordinator(Definitions());
+        setUp(c, "s", number(x[1].replace("-1", "x")), x[2]);
+        for (var i = 3; i < x.length(); i = i + 1) {
+            let step = x[i].split("|");
+            let news = does(c, step[0]);
+            expectEq(groupText(c, "s"), step[1], x[0] + ": " + step[0]);
+            expectEq(news, step[2], x[0] + ": " + step[0]);
+        }
+        # (a group with nobody left in it goes)
+        expectEq(c.isEmpty(), groupText(c, "s") == "", x[0]);
+    }
+}
+safe func failure(at: SacCoordinator, text: string): string {
+    try {
+        let news = does(at, text);
+    } catch (AmqpError as e) {
+        return e.name;
+    }
+    return "";
+}
+safe func test_register_consumer_with_different_partition_index_should_return_error(): void {
+    let c = SacCoordinator(Definitions());
+    let news = does(c, "register a 0 -1");
+    expectEq(failure(c, "register a 1 1"), "partition_index_conflict", "failure");
+    expectEq(groupText(c, "s"), "a0:ca", "groupText");
+}
+safe func test_a_group_that_is_not_there(): void {
+    let c = SacCoordinator(Definitions());
+    expectEq(failure(c, "evaluate"), "not_found", "failure");
+    expectEq(failure(c, "activate"), "not_found", "failure");
+    expectEq(failure(c, "unregister a 0"), "", "failure");
+}
+safe func addTo(at: SacGroup, pid: string, connectivity: int, activity: int): void {
+    let g = at;
+    g.add(SacConsumer(pid, 0, "owner", connectivity, activity, 0));
+}
+safe func test_purge_nodes(): void {
+    let c = SacCoordinator(Definitions());
+    let g0 = SacGroup("/", "s0", "app", -1);
+    addTo(g0, "n1/1.a", 1, 0);
+    addTo(g0, "n0/1.b", 0, 1);
+    addTo(g0, "n0/1.c", 0, 1);
+    c.put(g0);
+    let g1 = SacGroup("/", "s1", "app", 1);
+    addTo(g1, "n1/1.d", 1, 1);
+    addTo(g1, "n1/1.e", 1, 0);
+    addTo(g1, "n0/1.f", 0, 1);
+    c.put(g1);
+    let g2 = SacGroup("/", "s2", "app", -1);
+    addTo(g2, "n0/1.f", 0, 0);
+    addTo(g2, "n0/1.b", 0, 1);
+    c.put(g2);
+    let nodes = ["n1"];
+    c.apply("", "", "", WireReader(sacCommand(SAC_PURGE_NODES, nodes, NOW)));
+    expectEq(groupText(c, "s0"), "b0:ca c0:cw", "groupText");
+    expectEq(groupText(c, "s1"), "f0:ca", "groupText");
+    expectEq(groupText(c, "s2"), "f0:ca b0:cw", "groupText");
+    expectEq(newsText(c), "b0+ f0+", "newsText");
+    expectEq(c.groups().length(), 3, "c.groups");
+}
+safe func test_what_is_known_after_a_start(): void {
+    let d = Definitions();
+    let c = SacCoordinator(d);
+    let news = does(c, "register a 0 -1");
+    let again = SacCoordinator(d);
+    expect(again.isEmpty(), "again.isEmpty");
+    again.reload();
+    expect(not again.isEmpty(), "not again.isEmpty");
+    let g = again.group("/", "s", "app")!;
+    expectEq(g.partition, -1, "g.partition");
+    expectEq(g.consumers[0].state(), "active (connected)", "g.consumers[0].state");
+    expectEq(g.consumers[0].since, NOW, "g.consumers[0].since");
+    expectEq(g.consumers[0].owner, "owner", "g.consumers[0].owner");
+}
+# state_enter_disconnected_timer_*_test
+safe func test_when_one_is_presumed_down(): void {
+    expectEq(presumedAt(100000, 100000, 5), 60005, "presumedAt");
+    expectEq(presumedAt(80000, 100000, 0), 40000, "presumedAt");
+    expectEq(presumedAt(10000, 100000, 0), 10000, "presumedAt");
+    expectEq(presumedAt(200000, 100000, 0), 60000, "a clock that is ahead");
+}

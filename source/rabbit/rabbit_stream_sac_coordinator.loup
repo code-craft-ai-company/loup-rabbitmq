@@ -1,0 +1,535 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_stream_sac_coordinator.erl (partial)
+
+# Groups of single active consumers of streams: which of a group's consumers is the active one. The groups are among the
+# definitions, so that all nodes know them. Commands come through the metadata store and do the same on every node; each
+# node then tells those of its own connections that are concerned.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (AmqpError, sortedTexts);
+from rabbit.rabbit_db import (Definitions, SAC_KEY, definitionKey);
+from rabbit.rabbit_fifo_msg import (nodeOf);
+
+pub const SAC_REGISTER: int = 1;
+pub const SAC_UNREGISTER: int = 2;
+pub const SAC_ACTIVATE: int = 3;
+## A connection is there, though its consumers were thought to be cut off.
+pub const SAC_RECONNECTED: int = 4;
+pub const SAC_EVALUATE: int = 5;
+pub const SAC_PURGE_NODES: int = 6;
+## A connection is gone.
+pub const SAC_DOWN: int = 7;
+## A connection's node cannot be reached.
+pub const SAC_CUT_OFF: int = 8;
+## ... and that for too long.
+pub const SAC_PRESUME_DOWN: int = 9;
+
+const CONNECTED: int = 0;
+const DISCONNECTED: int = 1;
+const PRESUMED_DOWN: int = 2;
+
+const ACTIVE: int = 0;
+const WAITING: int = 1;
+const DEACTIVATING: int = 2;
+
+## So long may a node be away before another consumer takes over from one there.
+pub const SAC_DISCONNECTED_TIMEOUT_MS: int = 60000;
+const LEAST_WAIT_MS: int = 10000;
+
+pub class SacConsumer {
+    ## Of its connection, as the metadata store names it.
+    pub let pid: string;
+    pub let subscription: int;
+    ## What the connection is called.
+    pub let owner: string;
+    pub var connectivity: int;
+    pub var activity: int;
+    ## Since when, by a wall clock.
+    pub var since: int;
+    pub func constructor(pid: string, subscription: int, owner: string, connectivity: int, activity: int, since: int) {
+        self.pid = pid;
+        self.subscription = subscription;
+        self.owner = owner;
+        self.connectivity = connectivity;
+        self.activity = activity;
+        self.since = since;
+    }
+    pub modifier func become(connectivity: int, activity: int, now: int): void {
+        self.connectivity = connectivity;
+        self.activity = activity;
+        self.since = now;
+    }
+    pub func has(connectivity: int, activity: int): bool {
+        return self.connectivity == connectivity and self.activity == activity;
+    }
+    ## It reads, or has yet to say that it does so no more.
+    pub func isActive(): bool { return self.connectivity != PRESUMED_DOWN and self.activity != WAITING; }
+    pub func isConnected(): bool { return self.connectivity == CONNECTED; }
+    pub func isCutOff(): bool { return self.connectivity == DISCONNECTED; }
+    ## As the tools show it.
+    pub func state(): string {
+        let does = ["active", "waiting", "deactivating"];
+        let is_ = ["connected", "disconnected", "presumed down"];
+        return does[self.activity] + " (" + is_[self.connectivity] + ")";
+    }
+}
+
+## What a connection is to be told: that a consumer of its is the active one now, or no more.
+pub class SacNews {
+    pub let pid: string;
+    pub let subscription: int;
+    pub let stream: string;
+    pub let name: string;
+    pub let active: bool;
+    ## It is to say when it has stopped, and then another one takes over.
+    pub let steppingDown: bool;
+    pub func constructor(pid: string, subscription: int, stream: string, name: string, active: bool, steppingDown: bool) {
+        self.pid = pid;
+        self.subscription = subscription;
+        self.stream = stream;
+        self.name = name;
+        self.active = active;
+        self.steppingDown = steppingDown;
+    }
+}
+
+pub class SacGroup {
+    pub let vhost: string;
+    pub let stream: string;
+    pub let name: string;
+    ## Which partition of a super stream the stream is, -1 if it is none.
+    pub let partition: int;
+    pub var consumers: list[SacConsumer];
+    var news: list[SacNews];
+    pub func constructor(vhost: string, stream: string, name: string, partition: int) {
+        self.vhost = vhost;
+        self.stream = stream;
+        self.name = name;
+        self.partition = partition;
+        self.consumers = [];
+        self.news = [];
+    }
+    pub modifier func add(c: SacConsumer): void { self.consumers.push(c); }
+    pub modifier func takeNews(): list[SacNews] {
+        let all = self.news;
+        self.news = [];
+        return all;
+    }
+    modifier func _tell(c: SacConsumer, active: bool): void {
+        self.news.push(SacNews(c.pid, c.subscription, self.stream, self.name, active, not active));
+    }
+    pub func find(pid: string, subscription: int): int {
+        for ((i, c) in self.consumers.enumerate()) { if (c.pid == pid and c.subscription == subscription) { return i; } }
+        return -1;
+    }
+    func _with(connectivity: int, activity: int): int {
+        for ((i, c) in self.consumers.enumerate()) { if (c.has(connectivity, activity)) { return i; } }
+        return -1;
+    }
+    # The first that is active, -1 if none.
+    func _active(): int {
+        for ((i, c) in self.consumers.enumerate()) { if (c.isActive()) { return i; } }
+        return -1;
+    }
+    # The one that should be active, -1 if none can be.
+    func _evaluate(): int {
+        let cutOff = self._with(DISCONNECTED, ACTIVE);
+        if (cutOff >= 0) { return cutOff; }
+        if (self.partition < -1) { return -1; }
+        var eligible: list[int] = [];
+        for ((i, c) in self.consumers.enumerate()) { if (c.isConnected()) { eligible.push(i); } }
+        if (eligible.length() == 0) { return -1; }
+        if (self.partition == -1) { return eligible[0]; }
+        return eligible[self.partition % eligible.length()];
+    }
+    safe modifier func _set(at: int, connectivity: int, activity: int, now: int): void {
+        let c = self.consumers[at];
+        c.become(connectivity, activity, now);
+    }
+    # Of a simple stream: the first that is connected.
+    safe modifier func _computeActive(now: int): void {
+        if (self._with(DISCONNECTED, ACTIVE) >= 0) { return; }
+        let chosen = self._evaluate();
+        if (chosen < 0) { return; }
+        for ((i, c) in self.consumers.enumerate()) {
+            if (i == chosen) {
+                c.become(CONNECTED, ACTIVE, now);
+            } else if (c.isConnected()) {
+                c.become(CONNECTED, WAITING, now);
+            }
+        }
+    }
+    safe modifier func _tellActive(): void {
+        let at = self._active();
+        if (at >= 0) { self._tell(self.consumers[at], true); }
+    }
+    # The active one steps down if another should be that.
+    safe modifier func _moveFrom(active: int, now: int): void {
+        let should = self._evaluate();
+        if (should < 0 or should == active) { return; }
+        self._set(active, CONNECTED, DEACTIVATING, now);
+        self._tell(self.consumers[active], false);
+    }
+    safe modifier func _activateBest(now: int): void {
+        let should = self._evaluate();
+        if (should < 0) { return; }
+        self._set(should, CONNECTED, ACTIVE, now);
+        self._tell(self.consumers[should], true);
+    }
+
+    pub safe modifier func rebalance(now: int): void {
+        if (self.partition < -1 or self.consumers.length() == 0) { return; }
+        let active = self._active();
+        if (self.partition == -1) {
+            if (active >= 0) {
+                var left = [self.consumers[active]];
+                for ((i, c) in self.consumers.enumerate()) { if (i != active) { left.push(c); } }
+                self.consumers = left;
+                return;
+            }
+            self._computeActive(now);
+            self._tellActive();
+            return;
+        }
+        if (active >= 0) {
+            self._moveFrom(active, now);
+        } else if (self._with(CONNECTED, DEACTIVATING) < 0) {
+            self._activateBest(now);
+        }
+    }
+    ## After consumers were taken away.
+    safe modifier func _removed(wasActive: bool, now: int): void {
+        if (self.consumers.length() == 0) { return; }
+        if (self.partition == -1) {
+            if (wasActive) {
+                self._computeActive(now);
+                self._tellActive();
+            }
+            return;
+        }
+        let active = self._active();
+        if (active >= 0) { self._moveFrom(active, now); } else if (wasActive) { self._activateBest(now); }
+    }
+
+    ## Whether the new one is active.
+    pub safe modifier func register(pid: string, subscription: int, owner: string, now: int): bool {
+        var known = self.find(pid, subscription);
+        if (self.partition == -1) {
+            var does = WAITING;
+            if (self._active() < 0) { does = ACTIVE; }
+            let c = SacConsumer(pid, subscription, owner, CONNECTED, does, now);
+            if (known < 0) { self.consumers.push(c); }
+            if (does == ACTIVE) { self._tell(c, true); }
+            return does == ACTIVE;
+        }
+        if (self.consumers.length() == 0) {
+            let c = SacConsumer(pid, subscription, owner, CONNECTED, ACTIVE, now);
+            self.consumers.push(c);
+            self._tell(c, true);
+            return true;
+        }
+        if (known < 0) {
+            known = self.consumers.length();
+            self.consumers.push(SacConsumer(pid, subscription, owner, CONNECTED, WAITING, now));
+        }
+        self.rebalance(now);
+        return self.consumers[known].isActive();
+    }
+    pub safe modifier func unregister(pid: string, subscription: int, now: int): void {
+        let at = self.find(pid, subscription);
+        if (at < 0) { return; }
+        let wasActive = self.consumers[at].isActive();
+        var left: list[SacConsumer] = [];
+        for ((i, c) in self.consumers.enumerate()) { if (i != at) { left.push(c); } }
+        self.consumers = left;
+        self._removed(wasActive, now);
+    }
+    ## The one that stepped down has stopped.
+    pub safe modifier func activate(now: int): void {
+        let before = self._active();
+        var wasOn = false;
+        if (before >= 0) { wasOn = self.consumers[before].has(CONNECTED, ACTIVE); }
+        for (c in self.consumers) { if (c.isConnected()) { c.become(CONNECTED, WAITING, now); } }
+        let should = self._evaluate();
+        if (should < 0) { return; }
+        if (not self.consumers[should].isConnected()) { return; }
+        self._set(should, CONNECTED, ACTIVE, now);
+        if (should != before or not wasOn) { self._tell(self.consumers[should], true); }
+    }
+    pub safe modifier func reconnected(pid: string, now: int): void {
+        var wasReplaced = false;
+        for (c in self.consumers) { if (c.pid == pid and c.has(PRESUMED_DOWN, ACTIVE)) { wasReplaced = true; } }
+        if (wasReplaced) {
+            # it may still read: it stops, and so does whoever took over, and then one is chosen
+            let otherIsOff = self._with(DISCONNECTED, ACTIVE) >= 0;
+            for (c in self.consumers) {
+                if ((c.pid == pid and c.has(PRESUMED_DOWN, ACTIVE)) or (not otherIsOff and c.has(CONNECTED, ACTIVE))) {
+                    c.become(CONNECTED, WAITING, now);
+                    self.news.push(SacNews(c.pid, c.subscription, self.stream, self.name, false, true));
+                } else if (not otherIsOff and c.pid == pid and c.connectivity == PRESUMED_DOWN) {
+                    c.become(CONNECTED, WAITING, now);
+                }
+            }
+            return;
+        }
+        var changed = false;
+        for (c in self.consumers) {
+            if (c.pid == pid) {
+                c.become(CONNECTED, c.activity, now);
+                changed = true;
+            }
+        }
+        if (changed) { self.rebalance(now); }
+    }
+    ## Those of connections that are gone or cannot be reached go.
+    pub safe modifier func evaluate(dead: list[string], now: int): void {
+        var left: list[SacConsumer] = [];
+        for (c in self.consumers) { if (c.isConnected() and not dead.contains(c.pid)) { left.push(c); } }
+        self.consumers = left;
+        self.rebalance(now);
+    }
+    pub safe modifier func down(pid: string, now: int): void {
+        var left: list[SacConsumer] = [];
+        var wasActive = false;
+        for (c in self.consumers) { if (c.pid != pid) { left.push(c); } else if (c.isActive()) { wasActive = true; } }
+        if (left.length() == self.consumers.length()) { return; }
+        self.consumers = left;
+        self._removed(wasActive, now);
+    }
+    pub safe modifier func cutOff(pid: string, now: int): void {
+        var steppedDown = false;
+        for (c in self.consumers) {
+            if (c.pid == pid) {
+                if (c.activity == DEACTIVATING) {
+                    c.become(DISCONNECTED, WAITING, now);
+                    steppedDown = true;
+                } else {
+                    c.become(DISCONNECTED, c.activity, now);
+                }
+            }
+        }
+        if (steppedDown) { self.rebalance(now); }
+    }
+    pub safe modifier func presumeDown(pid: string, now: int): void {
+        var changed = false;
+        for (c in self.consumers) {
+            if (c.pid == pid and c.isCutOff()) {
+                var does = c.activity;
+                if (does == DEACTIVATING) { does = WAITING; }
+                c.become(PRESUMED_DOWN, does, now);
+                changed = true;
+            }
+        }
+        if (changed) { self.rebalance(now); }
+    }
+
+    pub func key(): string {
+        let names = [self.vhost, self.stream, self.name];
+        return definitionKey(SAC_KEY, names);
+    }
+    pub safe func value(): BufferView {
+        let w = WireWriter(256);
+        w.longstr(self.vhost);
+        w.longstr(self.stream);
+        w.longstr(self.name);
+        w.u32(self.partition + 1);
+        w.u32(self.consumers.length());
+        for (c in self.consumers) {
+            w.longstr(c.pid);
+            w.u8(c.subscription);
+            w.longstr(c.owner);
+            w.u8(c.connectivity);
+            w.u8(c.activity);
+            w.u64(c.since);
+        }
+        return w.view();
+    }
+}
+pub safe func readSacGroup(v: BufferView): SacGroup {
+    let r = WireReader(v);
+    let vhost = r.longstr();
+    let stream = r.longstr();
+    let name = r.longstr();
+    let g = SacGroup(vhost, stream, name, r.u32() - 1);
+    let n = r.u32();
+    for (var i = 0; i < n; i = i + 1) {
+        let pid = r.longstr();
+        let subscription = r.u8();
+        let owner = r.longstr();
+        let connectivity = r.u8();
+        let activity = r.u8();
+        g.add(SacConsumer(pid, subscription, owner, connectivity, activity, r.u64()));
+    }
+    return g;
+}
+
+# ---- commands. The clock of whoever asks counts, so that all nodes write down the same.
+
+safe func command(kind: int, now: int): WireWriter {
+    let w = WireWriter(256);
+    w.u8(kind);
+    w.u64(now);
+    return w;
+}
+pub safe func registerCommand(partition: int, pid: string, subscription: int, owner: string, now: int): BufferView {
+    let w = command(SAC_REGISTER, now);
+    w.u32(partition + 1);
+    w.longstr(pid);
+    w.u8(subscription);
+    w.longstr(owner);
+    return w.view();
+}
+pub safe func unregisterCommand(pid: string, subscription: int, now: int): BufferView {
+    let w = command(SAC_UNREGISTER, now);
+    w.longstr(pid);
+    w.u8(subscription);
+    return w.view();
+}
+pub safe func activateCommand(now: int): BufferView {
+    let w = command(SAC_ACTIVATE, now);
+    return w.view();
+}
+## SAC_EVALUATE with the connections that are gone, SAC_PURGE_NODES with nodes, or one of the rest with connections.
+pub safe func sacCommand(kind: int, whom: list[string], now: int): BufferView {
+    let w = command(kind, now);
+    w.u32(whom.length());
+    for (x in whom) { w.longstr(x); }
+    return w.view();
+}
+
+# ---- all groups
+
+pub class SacCoordinator {
+    let definitions: Definitions;
+    # The keys of the groups there are.
+    var known: dict[string, bool];
+    var news: list[SacNews];
+    pub func constructor(definitions: Definitions) {
+        self.definitions = definitions;
+        self.known = {};
+        self.news = [];
+    }
+    ## The definitions are others.
+    pub modifier func reload(): void {
+        self.known = {};
+        for (k in self.definitions.keys()) { if (k.startsWith(SAC_KEY)) { self.known[k] = true; } }
+    }
+    ## What connections are to hear.
+    pub modifier func takeNews(): list[SacNews] {
+        let all = self.news;
+        self.news = [];
+        return all;
+    }
+    pub func hasNews(): bool { return self.news.length() > 0; }
+    pub func isEmpty(): bool { return self.known.length() == 0; }
+
+    pub func group(vhost: string, stream: string, name: string): SacGroup? {
+        let names = [vhost, stream, name];
+        match self.definitions.value(definitionKey(SAC_KEY, names)) {
+            Some(v) => { return Some(readSacGroup(v)); }
+            None => { return None; }
+        }
+    }
+    ## By their streams' and their own names.
+    pub func groups(): list[SacGroup] {
+        var byName: dict[string, string] = {};
+        var names: list[string] = [];
+        for (k in self.known.keys()) {
+            let g = readSacGroup(self.definitions.value(k)!);
+            let parts = [g.vhost, g.stream, g.name];
+            let name = parts.join("\u{0}");
+            byName[name] = k;
+            names.push(name);
+        }
+        var out: list[SacGroup] = [];
+        for (n in sortedTexts(names)) { out.push(readSacGroup(self.definitions.value(byName[n])!)); }
+        return out;
+    }
+    pub safe modifier func put(g: SacGroup): void {
+        let d = self.definitions;
+        let k = g.key();
+        if (g.consumers.length() == 0) {
+            if (self.known.contains(k)) {
+                d.drop(k);
+                let gone = self.known.remove(k);
+            }
+        } else {
+            d.put(k, g.value());
+            self.known[k] = true;
+        }
+        let all = g;
+        for (n in all.takeNews()) { self.news.push(n); }
+    }
+
+    ## Carries out a command; throws what is wrong with it.
+    pub safe modifier func apply(vhost: string, stream: string, name: string, r: WireReader): void {
+        let kind = r.u8();
+        let now = r.u64();
+        if (kind <= SAC_ACTIVATE or kind == SAC_EVALUATE) {
+            let found = self.group(vhost, stream, name);
+            if (kind == SAC_REGISTER) {
+                let partition = r.u32() - 1;
+                var g = SacGroup(vhost, stream, name, partition);
+                match found {
+                    Some(x) => { g = x; }
+                    None => {}
+                }
+                if (g.partition != partition) { throw AmqpError("partition_index_conflict", ""); }
+                let pid = r.longstr();
+                let subscription = r.u8();
+                let active = g.register(pid, subscription, r.longstr(), now);
+                self.put(g);
+                return;
+            }
+            match found {
+                Some(g) => {
+                    if (kind == SAC_UNREGISTER) {
+                        let pid = r.longstr();
+                        g.unregister(pid, r.u8(), now);
+                    } else if (kind == SAC_ACTIVATE) {
+                        g.activate(now);
+                    } else {
+                        g.evaluate(namesIn(r), now);
+                    }
+                    self.put(g);
+                }
+                None => { if (kind != SAC_UNREGISTER) { throw AmqpError("not_found", ""); } }
+            }
+            return;
+        }
+        let whom = namesIn(r);
+        for (g in self.groups()) {
+            for (x in whom) {
+                if (kind == SAC_RECONNECTED) { g.reconnected(x, now); }
+                if (kind == SAC_DOWN) { g.down(x, now); }
+                if (kind == SAC_CUT_OFF) { g.cutOff(x, now); }
+                if (kind == SAC_PRESUME_DOWN) { g.presumeDown(x, now); }
+                if (kind == SAC_PURGE_NODES) {
+                    var pids: list[string] = [];
+                    for (c in g.consumers) { if (nodeOf(c.pid) == x and not pids.contains(c.pid)) { pids.push(c.pid); } }
+                    for (p in pids) { g.down(p, now); }
+                }
+            }
+            self.put(g);
+        }
+    }
+}
+func namesIn(r: WireReader): list[string] {
+    var out: list[string] = [];
+    let n = r.u32();
+    for (var i = 0; i < n; i = i + 1) { out.push(r.longstr()); }
+    return out;
+}
+
+## When a consumer that is cut off since then is taken for gone.
+pub func presumedAt(since: int, wallMs: int, now: int): int {
+    var wait = SAC_DISCONNECTED_TIMEOUT_MS - (wallMs - since);
+    if (wait > SAC_DISCONNECTED_TIMEOUT_MS) { wait = SAC_DISCONNECTED_TIMEOUT_MS; }
+    if (wait < LEAST_WAIT_MS) { wait = LEAST_WAIT_MS; }
+    return now + wait;
+}

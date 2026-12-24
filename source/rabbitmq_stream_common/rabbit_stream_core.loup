@@ -1,0 +1,365 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_stream_common/src/rabbit_stream_core.erl
+
+# The stream protocol's frames. A client's frame is read into a `StreamCommand`; the broker's frames are written with a
+# `StreamFrame`, which puts the length in front of what was written.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (WireError, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+
+pub const DECLARE_PUBLISHER: int = 1;
+pub const PUBLISH: int = 2;
+pub const PUBLISH_CONFIRM: int = 3;
+pub const PUBLISH_ERROR: int = 4;
+pub const QUERY_PUBLISHER_SEQUENCE: int = 5;
+pub const DELETE_PUBLISHER: int = 6;
+pub const SUBSCRIBE: int = 7;
+pub const DELIVER: int = 8;
+pub const CREDIT: int = 9;
+pub const STORE_OFFSET: int = 10;
+pub const QUERY_OFFSET: int = 11;
+pub const UNSUBSCRIBE: int = 12;
+pub const CREATE_STREAM: int = 13;
+pub const DELETE_STREAM: int = 14;
+pub const METADATA: int = 15;
+pub const METADATA_UPDATE: int = 16;
+pub const PEER_PROPERTIES: int = 17;
+pub const SASL_HANDSHAKE: int = 18;
+pub const SASL_AUTHENTICATE: int = 19;
+pub const TUNE: int = 20;
+pub const OPEN: int = 21;
+pub const CLOSE: int = 22;
+pub const HEARTBEAT: int = 23;
+pub const ROUTE: int = 24;
+pub const PARTITIONS: int = 25;
+pub const CONSUMER_UPDATE: int = 26;
+pub const EXCHANGE_COMMAND_VERSIONS: int = 27;
+pub const STREAM_STATS: int = 28;
+pub const CREATE_SUPER_STREAM: int = 29;
+pub const DELETE_SUPER_STREAM: int = 30;
+pub const RESOLVE_OFFSET_SPEC: int = 31;
+
+## Not one that can be understood.
+pub const UNKNOWN: int = 0;
+
+pub const STREAM_OK: int = 1;
+pub const STREAM_DOES_NOT_EXIST: int = 2;
+pub const SUBSCRIPTION_ID_ALREADY_EXISTS: int = 3;
+pub const SUBSCRIPTION_ID_DOES_NOT_EXIST: int = 4;
+pub const STREAM_ALREADY_EXISTS: int = 5;
+pub const STREAM_NOT_AVAILABLE: int = 6;
+pub const SASL_MECHANISM_NOT_SUPPORTED: int = 7;
+pub const AUTHENTICATION_FAILURE: int = 8;
+pub const SASL_ERROR: int = 9;
+pub const SASL_CHALLENGE: int = 10;
+pub const AUTHENTICATION_FAILURE_LOOPBACK: int = 11;
+pub const VHOST_ACCESS_FAILURE: int = 12;
+pub const UNKNOWN_FRAME: int = 13;
+pub const FRAME_TOO_LARGE: int = 14;
+pub const STREAM_INTERNAL_ERROR: int = 15;
+pub const STREAM_ACCESS_REFUSED: int = 16;
+pub const STREAM_PRECONDITION_FAILED: int = 17;
+pub const PUBLISHER_DOES_NOT_EXIST: int = 18;
+pub const NO_OFFSET: int = 19;
+pub const CANNOT_CHANGE_MECHANISM: int = 20;
+pub const CANNOT_CHANGE_USERNAME: int = 21;
+
+pub const OFFSET_NONE: int = 0;
+pub const OFFSET_FIRST: int = 1;
+pub const OFFSET_LAST: int = 2;
+pub const OFFSET_NEXT: int = 3;
+pub const OFFSET_OFFSET: int = 4;
+pub const OFFSET_TIMESTAMP: int = 5;
+
+const RESPONSE: int = 32768;
+
+## The commands a client may use, and up to which version.
+pub func commandVersions(): list[int] {
+    return [DECLARE_PUBLISHER, PUBLISH, QUERY_PUBLISHER_SEQUENCE, DELETE_PUBLISHER, SUBSCRIBE, CREDIT, STORE_OFFSET,
+        QUERY_OFFSET, UNSUBSCRIBE, CREATE_STREAM, DELETE_STREAM, METADATA, CLOSE, HEARTBEAT, ROUTE, PARTITIONS,
+        STREAM_STATS, CREATE_SUPER_STREAM, DELETE_SUPER_STREAM, RESOLVE_OFFSET_SPEC];
+}
+pub func highestVersion(command: int): int {
+    if (command == PUBLISH) { return 2; }
+    return 1;
+}
+
+## A client's frame. Which fields say something depends on the command.
+pub class StreamCommand {
+    ## One of the commands above, or UNKNOWN.
+    pub var kind: int;
+    pub var version: int;
+    pub var isResponse: bool;
+    pub var correlation: int;
+    ## A response's.
+    pub var code: int;
+    ## Of a publisher or a subscription.
+    pub var id: int;
+    ## A credit, or the frame size of `tune`, or how many messages there are.
+    pub var number: int;
+    ## The heartbeat of `tune`.
+    pub var heartbeat: int;
+    ## The stream, the super stream, the virtual host or the SASL mechanism.
+    pub var name: string;
+    ## A publisher's or a consumer's name, a routing key, or why the client closes.
+    pub var reference: string;
+    pub var offsetType: int;
+    pub var offset: int;
+    ## Streams, partitions.
+    pub var names: list[string];
+    pub var bindingKeys: list[string];
+    pub var properties: dict[string, string];
+    ## The highest version of `deliver` that the client knows, of `exchange_command_versions`; 0 if it does not say.
+    pub var deliver: int;
+    ## Messages, or what the SASL mechanism says.
+    pub var data: BufferView;
+    pub func constructor(kind: int, data: BufferView) {
+        self.kind = kind;
+        self.version = 1;
+        self.isResponse = false;
+        self.correlation = 0;
+        self.code = 0;
+        self.id = 0;
+        self.number = 0;
+        self.heartbeat = 0;
+        self.name = "";
+        self.reference = "";
+        self.offsetType = OFFSET_NONE;
+        self.offset = 0;
+        self.names = [];
+        self.bindingKeys = [];
+        self.properties = {};
+        self.deliver = 0;
+        self.data = data;
+    }
+    modifier func _offsetSpec(r: WireReader): void {
+        let t = r.u16();
+        if (t < OFFSET_FIRST or t > OFFSET_TIMESTAMP) { throw WireError("no such offset type"); }
+        self.offsetType = t;
+        if (t >= OFFSET_OFFSET) { self.offset = r.u64(); }
+    }
+    modifier func _map(r: WireReader): void {
+        while (r.left() > 0) {
+            let key = textOf(r);
+            self.properties[key] = textOf(r);
+        }
+    }
+    # (A count of its own, and all that is left after it.)
+    modifier func _countedMap(r: WireReader): void {
+        let n = r.u32();
+        self._map(r);
+    }
+    modifier func _optionalMap(r: WireReader): void { if (r.left() > 0) { self._countedMap(r); } }
+
+    modifier func _request(r: WireReader): void {
+        let k = self.kind;
+        if (k == PUBLISH) {
+            self.id = r.u8();
+            self.number = r.u32();
+            self.data = r.slice(r.left());
+            return;
+        }
+        if (k == CREDIT) {
+            self.id = r.u8();
+            self.number = signed16(r.u16());
+            return;
+        }
+        if (k == HEARTBEAT) { return; }
+        if (k == STORE_OFFSET) {
+            self.reference = textOf(r);
+            self.name = textOf(r);
+            self.offset = r.u64();
+            return;
+        }
+        if (k == TUNE) {
+            self.number = r.u32();
+            self.heartbeat = r.u32();
+            return;
+        }
+        self.correlation = r.u32();
+        if (k == DECLARE_PUBLISHER) {
+            self.id = r.u8();
+            self.reference = textOf(r);
+            self.name = textOf(r);
+        } else if (k == QUERY_PUBLISHER_SEQUENCE or k == QUERY_OFFSET or k == ROUTE) {
+            self.reference = textOf(r);
+            self.name = textOf(r);
+        } else if (k == DELETE_PUBLISHER or k == UNSUBSCRIBE) {
+            self.id = r.u8();
+        } else if (k == SUBSCRIBE) {
+            self.id = r.u8();
+            self.name = textOf(r);
+            self._offsetSpec(r);
+            self.number = r.u16();
+            self._optionalMap(r);
+        } else if (k == CREATE_STREAM) {
+            self.name = textOf(r);
+            self._countedMap(r);
+        } else if (k == DELETE_STREAM or k == OPEN or k == PARTITIONS or k == STREAM_STATS or k == DELETE_SUPER_STREAM) {
+            self.name = textOf(r);
+        } else if (k == METADATA) {
+            let n = r.u32();
+            while (r.left() > 0) { self.names.push(textOf(r)); }
+        } else if (k == PEER_PROPERTIES) {
+            self._countedMap(r);
+        } else if (k == SASL_HANDSHAKE) {
+            return;
+        } else if (k == SASL_AUTHENTICATE) {
+            self.name = textOf(r);
+            let n = r.u32();
+            if (n != 4294967295) { self.data = r.slice(n); }
+        } else if (k == CLOSE) {
+            self.code = r.u16();
+            self.reference = textOf(r);
+        } else if (k == EXCHANGE_COMMAND_VERSIONS) {
+            let n = r.u32();
+            while (r.left() > 0) {
+                let command = r.u16();
+                let least = r.u16();
+                let most = r.u16();
+                if (command == DELIVER) { self.deliver = most; }
+            }
+        } else if (k == CREATE_SUPER_STREAM) {
+            self.name = textOf(r);
+            let partitions = r.u32();
+            for (i in 0..partitions) { self.names.push(textOf(r)); }
+            let keys = r.u32();
+            for (i in 0..keys) { self.bindingKeys.push(textOf(r)); }
+            self._countedMap(r);
+        } else if (k == RESOLVE_OFFSET_SPEC) {
+            self.name = textOf(r);
+            self._offsetSpec(r);
+            self._optionalMap(r);
+        } else {
+            throw WireError("no such command");
+        }
+    }
+    # The few that a client sends.
+    modifier func _response(r: WireReader): void {
+        let k = self.kind;
+        self.isResponse = true;
+        if (k == TUNE) {
+            self.number = r.u32();
+            self.heartbeat = r.u32();
+            return;
+        }
+        self.correlation = r.u32();
+        self.code = r.u16();
+        if (k == CONSUMER_UPDATE and r.left() > 0) {
+            if (r.view.byteAt(r.position()) == 0 and r.view.byteAt(r.position() + 1) == OFFSET_NONE) {
+                r.skip(2);
+            } else {
+                self._offsetSpec(r);
+            }
+        }
+    }
+    modifier func take(r: WireReader): void {
+        let key = r.u16();
+        self.kind = key & (RESPONSE - 1);
+        self.version = r.u16();
+        if (self.version != 1 and not (self.version == 2 and self.kind == PUBLISH)) { throw WireError("no such version"); }
+        if (key >= RESPONSE) { self._response(r); } else { self._request(r); }
+        if (r.left() > 0) { throw WireError("there is more in the frame than belongs there"); }
+    }
+}
+
+func textOf(r: WireReader): string {
+    let v = r.slice(r.u16());
+    try {
+        return v.toText();
+    } catch (ValueError as e) {
+        throw WireError("a string is not UTF-8");
+    }
+}
+func signed16(n: int): int {
+    if (n >= 32768) { return n - 65536; }
+    return n;
+}
+
+## What is in a frame, whose length was before it.
+pub func readCommand(frame: BufferView): StreamCommand {
+    let c = StreamCommand(UNKNOWN, frame);
+    safe {
+        try {
+            c.take(WireReader(frame));
+        } catch (WireError as e) {
+            return StreamCommand(UNKNOWN, frame);
+        }
+    }
+    return c;
+}
+
+## The broker's frames, one after the other; each begins with `request`, `response` or `command`, and `end` ends it.
+pub class StreamFrame {
+    let w: WireWriter;
+    pub func constructor() { self.w = WireWriter(512); }
+    ## One without a correlation id.
+    pub safe modifier func command(kind: int, version: int): void {
+        let w = self.w;
+        w.reset();
+        w.u16(kind);
+        w.u16(version);
+    }
+    pub safe modifier func request(kind: int, correlation: int): void {
+        self.command(kind, 1);
+        self.u32(correlation);
+    }
+    pub safe modifier func response(kind: int, correlation: int, code: int): void {
+        self.command(kind | RESPONSE, 1);
+        self.u32(correlation);
+        self.u16(code);
+    }
+    ## (That of `credit` tells no correlation id.)
+    pub safe modifier func creditResponse(code: int, subscription: int): void {
+        self.command(CREDIT | RESPONSE, 1);
+        self.u16(code);
+        self.u8(subscription);
+    }
+    ## (That of `metadata` has no code.)
+    pub safe modifier func metadataResponse(correlation: int): void {
+        self.command(METADATA | RESPONSE, 1);
+        self.u32(correlation);
+    }
+    pub safe modifier func u8(n: int): void {
+        let w = self.w;
+        w.u8(n);
+    }
+    pub safe modifier func u16(n: int): void {
+        let w = self.w;
+        w.u16(n);
+    }
+    pub safe modifier func u32(n: int): void {
+        let w = self.w;
+        w.u32(n);
+    }
+    pub safe modifier func u64(n: int): void {
+        let w = self.w;
+        w.u64(n);
+    }
+    pub safe modifier func text(s: string): void {
+        let w = self.w;
+        w.u16(s.byteLength());
+        w.text(s);
+    }
+    pub safe modifier func texts(all: list[string]): void {
+        self.u32(all.length());
+        for (s in all) { self.text(s); }
+    }
+    ## By their names' order.
+    pub safe modifier func properties(names: list[string], values: list[string]): void {
+        self.u32(names.length());
+        for ((i, name) in names.enumerate()) {
+            self.text(name);
+            self.text(values[i]);
+        }
+    }
+    ## The frame, without its length.
+    pub func view(): BufferView {
+        let w = self.w;
+        return w.view();
+    }
+}
