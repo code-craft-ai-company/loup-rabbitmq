@@ -14,7 +14,7 @@ from rabbit_common.rabbit_misc import (AdminError);
 from rabbit_common.terms import (ListOf, MapOf, atomOf, intOf, isList, numberAt, sayError, sayOk, sayResult, sayValue, textAt, textOf);
 from ra.ra_msg import (NON_VOTER, PROMOTABLE, VOTER);
 from ra.ra_server import (CANDIDATE, FOLLOWER, LEADER, RaServer, roleName);
-from rabbit.amqqueue import (AmqQueue, JOINING, LEAVING, QUORUM, QueuePlace);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, JOINING, LEAVING, QUORUM, QueuePlace, STREAM);
 from rabbit.desk import (Asker);
 from rabbit.mc import (propertyList);
 from rabbit.rabbit import (Broker);
@@ -43,19 +43,25 @@ pub func statusNamed(name: string): int {
 class Change1 implements OpWaiter {
     pub let queue: AmqQueue;
     pub let node: string;
+    pub let status: int;
     pub let joins: bool;
     ## How many nodes the queue was on.
     pub let size: int;
     pub var isDone: bool;
     pub var problem: string;
-    pub func constructor(queue: AmqQueue, node: string, joins: bool) {
+    ## Another change of the same stream comes first.
+    pub var waits: bool;
+    pub func constructor(queue: AmqQueue, node: string, status: int, joins: bool) {
+        self.status = status;
         self.queue = queue;
         self.node = node;
         self.joins = joins;
         self.size = queue.nodes.length();
         self.isDone = false;
         self.problem = "";
+        self.waits = false;
     }
+    pub modifier func wait(on: bool): void { self.waits = on; }
     pub modifier func failed(why: string): void {
         self.isDone = true;
         self.problem = why;
@@ -66,7 +72,8 @@ class Change1 implements OpWaiter {
     pub modifier func look(): void {
         if (self.isDone) { return; }
         match self.queue.place(self.node) {
-            Some(p) => { self.isDone = self.joins and p.state != JOINING; }
+            # (streams can be long: it is there once it is to be, and has what the others have in its own time)
+            Some(p) => { self.isDone = self.joins and (p.state != JOINING or self.queue.kind == STREAM); }
             None => { self.isDone = not self.joins; }
         }
         if (self.queue.closed) { self.failed("not_found"); }
@@ -100,14 +107,21 @@ pub class MemberJob implements Job {
         self.changes = [];
     }
     pub safe modifier func add(q: AmqQueue, node: string, status: int): void {
-        let c = Change1(q, node, self.joins);
+        let c = Change1(q, node, status, self.joins);
         self.changes.push(c);
         if (q.isChanging()) {
             if (q.place(node) == None or not self.joins) {
-                c.failed("{error,non_stable_members}");
+                if (q.kind == STREAM) { c.wait(true); } else { c.failed("{error,non_stable_members}"); }
                 return;
             }
         }
+        self._submit(c);
+    }
+    safe modifier func _submit(what: Change1): void {
+        let c = what;
+        let q = c.queue;
+        let node = c.node;
+        let status = c.status;
         let b = self.broker;
         var state = LEAVING;
         if (self.joins) { state = JOINING; }
@@ -116,6 +130,15 @@ pub class MemberJob implements Job {
     pub safe modifier func look(): bool {
         let late = self.broker.nowMs() >= self.until;
         for (c in self.changes) {
+            if (c.waits) {
+                if (late) {
+                    c.wait(false);
+                    c.failed("cluster_change_not_permitted");
+                } else if (not c.queue.isChanging()) {
+                    c.wait(false);
+                    self._submit(c);
+                }
+            }
             c.look();
             if (not c.isDone) {
                 if (not late) { return false; }
@@ -123,7 +146,7 @@ pub class MemberJob implements Job {
                 # it may come true yet, unless it is taken back
                 if (self.joins) {
                     let b = self.broker;
-                    let back = Change1(c.queue, c.node, false);
+                    let back = Change1(c.queue, c.node, PROMOTABLE, false);
                     let n = b.submit(queuePlaceOp(c.queue, QueuePlace(c.node, PROMOTABLE, 0, LEAVING)), back);
                 }
             }
@@ -144,34 +167,40 @@ pub class MemberJob implements Job {
                 m.text("vhost", c.queue.vhost);
                 m.text("name", c.queue.name);
                 if (c.problem == "timeout") { m.text("size", "?"); } else { m.number("size", c.sizeNow()); }
-                m.text("result", resultText(c.problem));
+                m.text("result", resultText(c.problem, c.queue.kind));
                 out.add(m.value());
             }
         }
         return out.value();
     }
 }
-func resultText(problem: string): string {
+func resultText(problem: string, kind: int): string {
     if (problem == "") { return "ok"; }
+    if (problem == "last_node" and kind == STREAM) { return "error: the last replica cannot be removed"; }
     if (problem == "last_node") { return "error: the last node cannot be removed"; }
     if (problem == "timeout") { return "error: the operation timed out and may not have been completed"; }
     return "error: " + problem;
 }
 
-## The quorum queues that the patterns fit.
-pub safe func matchingQueues(b: Broker, r: Request): list[AmqQueue] {
+## The queues of these kinds that the patterns fit.
+pub safe func matchingQueues(b: Broker, r: Request, kinds: list[int]): list[AmqQueue] {
     let vhosts = patternOf(patternIn(r, "vhost_pattern"));
     let queues = patternOf(patternIn(r, "queue_pattern"));
     var out: list[AmqQueue] = [];
     for (v in b.realm.allVhosts()) {
-        if (vhosts.coversQueue(v.name, true)) {
+        if (vhosts.fits(v.name)) {
             for (n in v.queueNames()) {
                 let q = v.queue(n)!;
-                if (q.kind == QUORUM and queues.coversQueue(n, true)) { out.push(q); }
+                if (kinds.contains(q.kind) and queues.fits(n)) { out.push(q); }
             }
         }
     }
     return out;
+}
+## Streams for rabbitmq-streams, quorum queues otherwise.
+pub func kindsOf(r: Request): list[int] {
+    if (r.on("streams")) { return [STREAM]; }
+    return [QUORUM];
 }
 func patternIn(r: Request, name: string): string {
     if (r.has(name)) { return r.option(name); }
@@ -181,15 +210,16 @@ func fitsStrategy(q: AmqQueue, strategy: string): bool { return strategy != "eve
 
 pub safe func growJob(b: Broker, r: Request, by: Asker): MemberJob {
     let j = MemberJob(b, by, true, true, r.on("errors_only"), 0);
-    for (q in matchingQueues(b, r)) {
+    let kinds = kindsOf(r);
+    for (q in matchingQueues(b, r, kinds)) {
         if (q.place(r.arg(0)) == None and fitsStrategy(q, r.arg(1))) { j.add(q, r.arg(0), statusNamed(r.option("membership"))); }
     }
     return j;
 }
-pub safe func shrinkJob(b: Broker, node: string, errorsOnly: bool, by: Asker): MemberJob {
+pub safe func shrinkJob(b: Broker, node: string, kind: int, errorsOnly: bool, by: Asker): MemberJob {
     let j = MemberJob(b, by, false, true, errorsOnly, 0);
     for (v in b.realm.allVhosts()) {
-        for (q in v.allQueues()) { if (q.kind == QUORUM and q.nodes.contains(node)) { j.add(q, node, PROMOTABLE); } }
+        for (q in v.allQueues()) { if (q.kind == kind and q.nodes.contains(node)) { j.add(q, node, PROMOTABLE); } }
     }
     return j;
 }
@@ -202,7 +232,8 @@ pub safe func countJob(b: Broker, r: Request, wanted: int, up: list[string], by:
     for (v in b.realm.allVhosts()) {
         for (q in v.allQueues()) { if (q.kind == QUORUM) { for (n in q.nodes) { if (has.contains(n)) { has[n] = has[n] + 1; } } } }
     }
-    for (q in matchingQueues(b, r)) {
+    let kinds = [QUORUM];
+    for (q in matchingQueues(b, r, kinds)) {
         var size = q.nodes.length();
         var free: list[string] = [];
         for (n in up) { if (q.place(n) == None) { free.push(n); } }
@@ -265,7 +296,17 @@ pub safe func localReplicas(b: Broker): FieldValue {
                     row.text("state", m.standing(b.nodeName));
                     out.add(row.value());
                 }
-                None => {}
+                None => {
+                    match b.streamMember(q.id) {
+                        Some(s) => {
+                            let row = MapOf();
+                            row.number("id", q.id);
+                            if (s.loading) { row.text("state", "loading"); } else { row.text("state", "follower"); }
+                            out.add(row.value());
+                        }
+                        None => {}
+                    }
+                }
             }
         }
     }
@@ -374,7 +415,7 @@ pub safe func criticalRows(b: Broker, states: MapOf, up: int): FieldValue {
     for (v in b.realm.allVhosts()) {
         for (n in v.queueNames()) {
             let q = v.queue(n)!;
-            if (q.kind == QUORUM and q.nodes.contains(b.nodeName)) {
+            if (q.kind != CLASSIC and q.nodes.contains(b.nodeName)) {
                 var alive = 0;
                 match there.get(q.id) {
                     Some(k) => { alive = k; }
@@ -399,7 +440,7 @@ pub safe func printable(q: AmqQueue): FieldValue {
     m.text("readable_name", q.rs());
     m.text("name", q.name);
     m.text("virtual_host", q.vhost);
-    m.atom("type", "rabbit_quorum_queue");
+    if (q.kind == STREAM) { m.atom("type", "rabbit_stream_queue"); } else { m.atom("type", "rabbit_quorum_queue"); }
     return m.value();
 }
 ## Quorum queues whose member here has yet to catch up.

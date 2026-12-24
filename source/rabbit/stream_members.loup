@@ -1,0 +1,124 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_stream_queue.erl (partial)
+
+# What administrators see of the members of streams, and how they have a stream led by another one. (How members come and go
+# is the same as with quorum queues: see queue_members.)
+
+from osiris.osiris_tracking import (TRACK_OFFSET, TRACK_SEQUENCE, TRACK_TIMESTAMP);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (sortedTexts);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, sayError, sayValue, textAt, textOf);
+from rabbit.amqqueue import (AmqQueue);
+from rabbit.desk import (Asker);
+from rabbit.queue_members import (Job);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_stream_queue import (STREAM_LEADS);
+
+const RESTART_MS: int = 15000;
+const AGAIN_MS: int = 2000;
+const SHOWN: list[string] = ["role", "node", "epoch", "offset", "committed_offset", "committed_chunk_id", "first_offset",
+    "readers", "segments"];
+
+## Has the stream choose a leader, `to` if that can be ("" for any), and answers which one it is.
+pub class StreamRestart implements Job {
+    let broker: Broker;
+    let by: Asker;
+    let queue: AmqQueue;
+    let to: string;
+    let epoch: int;
+    let until: int;
+    var askAt: int;
+    pub func constructor(broker: Broker, queue: AmqQueue, to: string, by: Asker) {
+        self.broker = broker;
+        self.by = by;
+        self.queue = queue;
+        self.to = to;
+        self.epoch = queue.epoch;
+        self.until = broker.nowMs() + RESTART_MS;
+        self.askAt = 0;
+    }
+    pub safe modifier func look(): bool {
+        let b = self.broker;
+        let by = self.by;
+        let q = self.queue;
+        if (q.closed) {
+            by.answer(sayError(atomOf("not_found")));
+            return true;
+        }
+        let now = b.nowMs();
+        if (q.epoch > self.epoch) {
+            let leader = b.fifoLeader(q);
+            if (leader != "") {
+                by.answer(sayValue(atomOf(leader)));
+                return true;
+            }
+        } else if (now >= self.askAt) {
+            self.askAt = now + AGAIN_MS;
+            b.askForLeader(q, self.to);
+        }
+        if (now < self.until) { return false; }
+        by.answer(sayError(atomOf("timeout")));
+        return true;
+    }
+}
+
+## What this node knows of the stream: `status` of its own member, `tracking` if that leads.
+pub safe func localStream(b: Broker, q: AmqQueue): FieldValue {
+    let m = MapOf();
+    match b.streamMember(q.id) {
+        Some(s) => {
+            let row = MapOf();
+            let all = s.status();
+            for (k in SHOWN) { row.add(k, fieldNamed(all, k)!); }
+            m.add("status", row.value());
+            if (s.role == STREAM_LEADS) {
+                let l = ListOf();
+                addTracked(l, s.log.tracking.ids(TRACK_TIMESTAMP), "timestamp", TRACK_TIMESTAMP, b, q);
+                addTracked(l, s.log.tracking.ids(TRACK_SEQUENCE), "sequence", TRACK_SEQUENCE, b, q);
+                addTracked(l, s.log.tracking.ids(TRACK_OFFSET), "offset", TRACK_OFFSET, b, q);
+                m.add("tracking", l.value());
+            }
+        }
+        None => {}
+    }
+    return m.value();
+}
+safe func addTracked(to: ListOf, ids: list[string], name: string, kind: int, b: Broker, q: AmqQueue): void {
+    let out = to;
+    let s = b.streamMember(q.id)!;
+    for (id in sortedTexts(ids)) {
+        let row = MapOf();
+        row.atom("type", name);
+        row.text("reference", id);
+        row.number("value", s.log.tracking.value(kind, id));
+        out.add(row.value());
+    }
+}
+
+## What `stream_status` shows of what the nodes said, by node; with `tracking` what the leader knows of publishers and
+## consumers.
+pub safe func streamRows(answers: MapOf, tracking: bool): FieldValue {
+    let out = ListOf();
+    var names: list[string] = [];
+    for (a in answers.items) { names.push(a.key); }
+    for (n in sortedTexts(names)) {
+        for (a in answers.items) {
+            if (a.key != n) { continue; }
+            if (tracking) {
+                match fieldNamed(a.value, "tracking") {
+                    Some(l) => { for (e in l.items) { out.add(e.value); } }
+                    None => {}
+                }
+            } else {
+                match fieldNamed(a.value, "status") {
+                    Some(row) => { out.add(row); }
+                    None => {}
+                }
+            }
+        }
+    }
+    return out.value();
+}

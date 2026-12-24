@@ -9,7 +9,7 @@
 
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONGSTR, TAG_BOOL);
 from rabbit.mc import (Message);
-from rabbit_common.rabbit_misc import (AmqpError, lookupField, setField, isIntField, fieldTypeName);
+from rabbit_common.rabbit_misc import (AmqpError, lookupField, setField, isIntField, fieldTypeName, formatFieldTerm);
 
 const MAX_EXPIRY_MS: int = 315360000000;
 const MAX_PRIORITY: int = 255;
@@ -30,12 +30,25 @@ const QUORUM_ARGS: list[string] = ["x-dead-letter-exchange", "x-dead-letter-rout
 const NOT_QUORUM_ARGS: list[string] = ["x-max-priority", "x-queue-mode", "x-queue-version", "x-queue-master-locator",
     "x-max-age", "x-stream-max-segment-size-bytes", "x-stream-filter-size-bytes", "x-stream-initial-offset",
     "x-initial-cluster-size"];
+const STREAM_ARGS: list[string] = ["x-max-length-bytes", "x-queue-type", "x-max-age", "x-stream-max-segment-size-bytes",
+    "x-stream-filter-size-bytes", "x-stream-initial-offset", "x-initial-cluster-size", "x-queue-leader-locator"];
+const NOT_STREAM_ARGS: list[string] = ["x-expires", "x-message-ttl", "x-dead-letter-exchange", "x-dead-letter-routing-key",
+    "x-dead-letter-strategy", "x-max-length", "x-max-in-memory-length", "x-max-in-memory-bytes", "x-max-priority",
+    "x-overflow", "x-queue-mode", "x-queue-version", "x-single-active-consumer", "x-queue-master-locator",
+    "x-quorum-initial-group-size", "x-member-placement-tag", "x-delivery-limit", "x-consumer-disconnected-timeout",
+    "x-consumer-timeout", "x-delayed-retry-type", "x-delayed-retry-min", "x-delayed-retry-max"];
+const NOT_STREAM_CONSUMER_ARGS: list[string] = ["x-priority", "x-consumer-timeout"];
+const LARGEST_SEGMENT: int = 3000000000;
+const SMALLEST_SEGMENT: int = 4096;
+const LAST_INITIAL_OFFSET: int = 4611686018427387903;
 const NOT_QUORUM_CONSUMER_ARGS: list[string] = ["x-stream-offset", "x-stream-filter", "x-stream-match-unfiltered"];
 const OTHER_CONSUMER_ARGS: list[string] = ["x-consumer-timeout", "x-stream-offset", "x-stream-filter",
     "x-stream-match-unfiltered"];
 
 pub func classicQueueArgs(): list[string] { return CLASSIC_ARGS; }
 pub func quorumQueueArgs(): list[string] { return QUORUM_ARGS; }
+
+pub func streamQueueArgs(): list[string] { return STREAM_ARGS; }
 
 pub const OVERFLOW_DROP_HEAD: int = 0;
 pub const OVERFLOW_REJECT: int = 1;
@@ -88,12 +101,39 @@ pub func textSetting(args: list[TableEntry], policy: list[TableEntry], name: str
     return textArg(policy, name);
 }
 
-## How many members a quorum queue is to begin with, 0 if its arguments do not say.
+## How many members a quorum queue or a stream is to begin with, 0 if its arguments do not say.
 pub func groupSizeIn(args: list[TableEntry]): int {
-    match lookupField(args, "x-quorum-initial-group-size") {
-        Some(v) => { return v.num; }
-        None => { return 0; }
+    for (key in ["x-quorum-initial-group-size", "x-initial-cluster-size"]) {
+        match lookupField(args, key) {
+            Some(v) => { return v.num; }
+            None => {}
+        }
     }
+    return 0;
+}
+
+## An age as "7D" gives it, a number of years, months, days, hours, minutes or seconds, in milliseconds; -1 if it is none.
+pub func ageMs(age: string): int {
+    var i = 0;
+    while (i < age.byteLength() and age.byteAt(i) == 48) { i = i + 1; }
+    if (age.byteLength() - i > 255) { return -1; }
+    var n = 0;
+    while (i < age.byteLength() and age.byteAt(i) >= 48 and age.byteAt(i) <= 57) {
+        if (n > 1000000000000) { return -1; }
+        n = n * 10 + age.byteAt(i) - 48;
+        i = i + 1;
+    }
+    if (n == 0 or i != age.byteLength() - 1) { return -1; }
+    let unit = age.byteAt(i);
+    var seconds = 0;
+    if (unit == 89) { seconds = 31536000; }
+    if (unit == 77) { seconds = 2592000; }
+    if (unit == 68) { seconds = 86400; }
+    if (unit == 104) { seconds = 3600; }
+    if (unit == 109) { seconds = 60; }
+    if (unit == 115) { seconds = 1; }
+    if (seconds == 0) { return -1; }
+    return n * seconds * 1000;
 }
 
 pub func hasArg(args: list[TableEntry], key: string): bool {
@@ -160,14 +200,20 @@ func checkDeclareArg(key: string, v: FieldValue, args: list[TableEntry]): string
         if (v.text == "at-most-once" or v.text == "at-least-once") { return ""; }
         return "invalid_dlx_strategy";
     }
-    if (key == "x-quorum-initial-group-size") {
+    if (key == "x-quorum-initial-group-size" or key == "x-initial-cluster-size") {
         if (isIntField(v.tag) and v.num == 0) { return "{value_zero,0}"; }
         return checkNonNegative(v);
     }
     if (key == "x-delivery-limit" or key == "x-delayed-retry-min" or key == "x-delayed-retry-max") { return checkInt(v); }
     if (key == "x-max-length" or key == "x-max-length-bytes" or key == "x-max-in-memory-length"
-            or key == "x-max-in-memory-bytes" or key == "x-consumer-timeout" or key == "x-consumer-disconnected-timeout") {
+            or key == "x-max-in-memory-bytes" or key == "x-consumer-timeout" or key == "x-consumer-disconnected-timeout"
+            or key == "x-stream-max-segment-size-bytes" or key == "x-stream-filter-size-bytes" or key == "x-stream-initial-offset") {
         return checkNonNegative(v);
+    }
+    if (key == "x-max-age") {
+        if (v.tag != TAG_LONGSTR) { return badType(v); }
+        if (ageMs(v.text) < 0) { return "invalid_max_age"; }
+        return "";
     }
     if (key == "x-max-priority") {
         let e = checkNonNegative(v);
@@ -213,20 +259,22 @@ pub func checkDeclareArguments(rs: string, args: list[TableEntry]): void {
     match lookupField(args, "x-queue-type") {
         Some(v) => {
             if (v.tag != TAG_LONGSTR) { throw invalidArg("x-queue-type", rs, badType(v)); }
-            if (v.text == "stream") {
-                throw AmqpError("not_implemented", "queue type '" + v.text + "' is not ported to loup-rabbitmq yet");
-            }
-            if (v.text != "classic" and v.text != "quorum") {
+            if (v.text != "classic" and v.text != "quorum" and v.text != "stream") {
                 throw invalidArg("x-queue-type", rs, "\"unsupported queue type '" + v.text + "'\"");
             }
         }
         None => {}
     }
+    # what queues of this type do not have at all is not looked into
+    var others = OTHER_ARGS;
+    if (isQuorum(args)) { others = NOT_QUORUM_ARGS; } else if (isStream(args)) { others = NOT_STREAM_ARGS; }
     for (key in ["x-expires", "x-message-ttl", "x-dead-letter-exchange", "x-dead-letter-routing-key",
             "x-dead-letter-strategy", "x-max-length", "x-max-length-bytes", "x-max-in-memory-length",
             "x-max-in-memory-bytes", "x-max-priority", "x-overflow", "x-queue-version", "x-single-active-consumer",
-            "x-consumer-timeout", "x-consumer-disconnected-timeout", "x-quorum-initial-group-size",
-            "x-queue-leader-locator", "x-delivery-limit", "x-delayed-retry-min", "x-delayed-retry-max"]) {
+            "x-consumer-timeout", "x-consumer-disconnected-timeout", "x-quorum-initial-group-size", "x-max-age",
+            "x-stream-max-segment-size-bytes", "x-stream-filter-size-bytes", "x-stream-initial-offset",
+            "x-initial-cluster-size", "x-queue-leader-locator", "x-delivery-limit", "x-delayed-retry-min", "x-delayed-retry-max"]) {
+        if (others.contains(key)) { continue; }
         match lookupField(args, key) {
             Some(v) => {
                 let why = checkDeclareArg(key, v, args);
@@ -240,6 +288,8 @@ pub func checkDeclareArguments(rs: string, args: list[TableEntry]): void {
         if (hasArg(args, "x-member-placement-tag")) {
             throw AmqpError("not_implemented", "placing queue members by tag is not ported to loup-rabbitmq yet");
         }
+    } else if (isStream(args)) {
+        refuseOthers(rs, args, NOT_STREAM_ARGS, "rabbit_stream_queue");
     } else {
         refuseOthers(rs, args, OTHER_ARGS, "rabbit_classic_queue");
     }
@@ -257,7 +307,28 @@ pub func deliveryTime(m: Message): int {
 
 pub func isQuorum(args: list[TableEntry]): bool { return textArg(args, "x-queue-type") == "quorum"; }
 
-## A quorum queue lasts: it is durable, belongs to no connection and does not delete itself.
+pub func isStream(args: list[TableEntry]): bool { return textArg(args, "x-queue-type") == "stream"; }
+
+## The numbers a stream is declared with are not out of all bounds.
+pub func checkStreamFits(args: list[TableEntry]): void {
+    let segment = numberArg(args, "x-stream-max-segment-size-bytes");
+    if (segment > LARGEST_SEGMENT) {
+        throw AmqpError("precondition_failed", "Exceeded max value for x-stream-max-segment-size-bytes");
+    }
+    if (segment >= 0 and segment < SMALLEST_SEGMENT) {
+        throw AmqpError("precondition_failed", "Value for x-stream-max-segment-size-bytes is below the minimum of "
+            + SMALLEST_SEGMENT.to_string());
+    }
+    let filter = numberArg(args, "x-stream-filter-size-bytes");
+    if (filter > 255 or (filter >= 0 and filter < 16)) {
+        throw AmqpError("precondition_failed", "Invalid value for x-stream-filter-size-bytes");
+    }
+    if (numberArg(args, "x-stream-initial-offset") > LAST_INITIAL_OFFSET) {
+        throw AmqpError("precondition_failed", "Exceeded max value for x-stream-initial-offset");
+    }
+}
+
+## A quorum queue or a stream lasts: it is durable, belongs to no connection and does not delete itself.
 pub func checkQuorumFits(rs: string, durable: bool, exclusive: bool, autoDelete: bool): void {
     var what = "";
     if (not durable) { what = "non-durable"; }
@@ -276,7 +347,8 @@ func refuseOthers(rs: string, args: list[TableEntry], others: list[string], type
     }
 }
 
-pub func checkConsumeArguments(rs: string, args: list[TableEntry], quorum: bool): void {
+## `own`: what the queue was declared with.
+pub func checkConsumeArguments(rs: string, args: list[TableEntry], own: list[TableEntry]): void {
     for (key in ["x-priority", "x-consumer-timeout"]) {
         match lookupField(args, key) {
             Some(v) => {
@@ -287,7 +359,17 @@ pub func checkConsumeArguments(rs: string, args: list[TableEntry], quorum: bool)
             None => {}
         }
     }
-    if (quorum) {
+    match lookupField(args, "x-stream-offset") {
+        Some(v) => {
+            if (isStream(own) and v.tag == TAG_LONGSTR and v.text != "first" and v.text != "last" and v.text != "next" and ageMs(v.text) < 0) {
+                throw invalidArg("x-stream-offset", rs, "{invalid_stream_offset_arg,{longstr," + formatFieldTerm(v) + "}}");
+            }
+        }
+        None => {}
+    }
+    if (isStream(own)) {
+        refuseOthers(rs, args, NOT_STREAM_CONSUMER_ARGS, "rabbit_stream_queue");
+    } else if (isQuorum(own)) {
         refuseOthers(rs, args, NOT_QUORUM_CONSUMER_ARGS, "rabbit_quorum_queue");
     } else {
         refuseOthers(rs, args, OTHER_CONSUMER_ARGS, "rabbit_classic_queue");

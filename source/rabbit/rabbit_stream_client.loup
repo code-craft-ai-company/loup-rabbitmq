@@ -1,0 +1,216 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_stream_queue.erl (partial)
+
+# A channel's consumer of a stream. It reads what this node has, and hands on one message for each that it has credit
+# for: as many as the prefetch count to begin with, and one more for each that is acknowledged.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (TAG_ARRAY, TAG_BOOL, TAG_LONGSTR, TAG_TIMESTAMP, TableEntry, WireReader);
+from rabbit_common.rabbit_misc import (lookupField);
+from osiris.osiris_bloom import (FilterMatcher);
+from osiris.osiris_reader import (FROM_FIRST, FROM_LAST, FROM_NEXT, FROM_OFFSET, FROM_TIMESTAMP, READ_END, READ_FILE,
+    StreamReader);
+from rabbit.mc import (Message);
+from rabbit.rabbit_amqqueue import (ageMs);
+from rabbit.rabbit_stream_msg import (messageFromStream);
+from rabbit.rabbit_stream_queue import (StreamListener, StreamMember, StreamReadWaiter);
+
+pub interface StreamUser {
+    ## No more messages now; the user calls `feed` later.
+    func streamIsBlocked(): bool;
+    func streamDelivers(c: StreamConsumer, offset: int, m: Message): void;
+    ## The stream is deleted, or this node has it no longer.
+    func streamEnded(c: StreamConsumer): void;
+    ## That was all for now.
+    func fifoHasNews(): void;
+}
+
+## Where a consumer starts.
+pub class StreamStart {
+    pub let from_: int;
+    pub let value: int;
+    pub func constructor(from_: int, value: int) {
+        self.from_ = from_;
+        self.value = value;
+    }
+}
+## Of the arguments of `basic.consume`, which are checked already.
+pub func streamStart(args: list[TableEntry], wallMs: int): StreamStart {
+    match lookupField(args, "x-stream-offset") {
+        Some(v) => {
+            if (v.tag == TAG_LONGSTR) {
+                if (v.text == "first") { return StreamStart(FROM_FIRST, 0); }
+                if (v.text == "last") { return StreamStart(FROM_LAST, 0); }
+                if (v.text == "next") { return StreamStart(FROM_NEXT, 0); }
+                return StreamStart(FROM_TIMESTAMP, wallMs - ageMs(v.text));
+            }
+            if (v.tag == TAG_TIMESTAMP) { return StreamStart(FROM_TIMESTAMP, v.num * 1000); }
+            return StreamStart(FROM_OFFSET, v.num);
+        }
+        None => { return StreamStart(FROM_NEXT, 0); }
+    }
+}
+pub func streamMatcher(args: list[TableEntry]): FilterMatcher {
+    var values: list[string] = [];
+    var isAsked = false;
+    match lookupField(args, "x-stream-filter") {
+        Some(v) => {
+            if (v.tag == TAG_LONGSTR) {
+                values.push(v.text);
+                isAsked = true;
+            }
+            if (v.tag == TAG_ARRAY) {
+                for (e in v.items) { if (e.value.tag == TAG_LONGSTR) { values.push(e.value.text); } }
+                isAsked = true;
+            }
+        }
+        None => {}
+    }
+    var unfiltered = not isAsked;
+    match lookupField(args, "x-stream-match-unfiltered") {
+        Some(v) => { if (isAsked and v.tag == TAG_BOOL) { unfiltered = v.num != 0; } }
+        None => {}
+    }
+    return FilterMatcher(values, unfiltered);
+}
+
+pub class StreamConsumer implements StreamListener, StreamReadWaiter {
+    pub let tag: string;
+    pub let member: StreamMember;
+    let user: StreamUser;
+    let from_: StreamStart;
+    let reader: StreamReader;
+    ## Which of the member's listeners it is.
+    pub var number: int;
+    pub var credit: int;
+    var begun: bool;
+    var isReading: bool;
+    var pauses: bool;
+    # The rest of a chunk, and the offset of its first message.
+    var rest: BufferView;
+    var at: int;
+    # Messages before this one are not handed on.
+    var since: int;
+    pub var closed: bool;
+
+    pub func constructor(member: StreamMember, user: StreamUser, tag: string, credit: int, start: StreamStart,
+            matcher: FilterMatcher) {
+        self.member = member;
+        self.user = user;
+        self.tag = tag;
+        self.credit = credit;
+        self.from_ = start;
+        self.reader = StreamReader(matcher, false);
+        self.number = 0;
+        self.begun = false;
+        self.isReading = false;
+        self.pauses = false;
+        self.rest = BufferView.of(b"");
+        self.at = 0;
+        self.since = 0;
+        self.closed = false;
+    }
+    ## After the constructor.
+    pub safe modifier func begin(): void {
+        let m = self.member;
+        self.number = m.listen(self);
+        self.feed();
+    }
+    pub safe modifier func close(): void {
+        if (self.closed) { return; }
+        self.closed = true;
+        let m = self.member;
+        m.unlisten(self.number);
+        self.rest = BufferView.of(b"");
+    }
+
+    pub safe modifier func give(n: int): void {
+        self.credit = self.credit + n;
+        self.feed();
+    }
+
+    ## Hands on what there is and may be.
+    pub safe modifier func feed(): void {
+        let m = self.member;
+        if (self.closed or self.isReading or not m.isKnown()) { return; }
+        let log = m.log;
+        let r = self.reader;
+        if (not self.begun) {
+            self.begun = true;
+            r.start(log, self.from_.from_, self.from_.value, m.committed);
+            if (self.from_.from_ == FROM_OFFSET) { self.since = self.from_.value; }
+        }
+        let u = self.user;
+        while (not self.closed and self.credit > 0 and not u.streamIsBlocked()) {
+            if (self.rest.length() > 0) {
+                self._next();
+                continue;
+            }
+            let what = r.next(log, m.committed);
+            if (what == READ_END) { return; }
+            if (what == READ_FILE) {
+                self.isReading = true;
+                m.read(r.file(), r.position, r.amount, self);
+                return;
+            }
+            let c = r.chunk!;
+            self.at = c.id;
+            self.rest = c.data();
+        }
+    }
+    safe modifier func _next(): void {
+        let r = WireReader(self.rest);
+        let kind = r.view.byteAt(0) as int;
+        var n = 1;
+        if (kind >= 128) {
+            # several in one, which only the stream protocol's publishers send
+            r.skip(1);
+            n = r.u16();
+            r.skip(4);
+            let some = r.slice(r.u32());
+            if (kind == 128) {
+                let inner = WireReader(some);
+                var offset = self.at;
+                while (inner.left() > 0) {
+                    self._deliver(offset, inner.slice(inner.u32()));
+                    offset = offset + 1;
+                }
+            }
+        } else {
+            self._deliver(self.at, r.slice(r.u32()));
+        }
+        self.at = self.at + n;
+        self.rest = r.slice(r.left());
+    }
+    safe modifier func _deliver(offset: int, entry: BufferView): void {
+        if (offset < self.since or self.closed) { return; }
+        self.credit = self.credit - 1;
+        let u = self.user;
+        u.streamDelivers(self, offset, messageFromStream(entry, self.member.queue.name, offset));
+    }
+
+    pub safe modifier func readDone(view: BufferView): void {
+        self.isReading = false;
+        if (self.closed) { return; }
+        let r = self.reader;
+        if (r.took(view)) {
+            self.feed();
+        } else {
+            # the file went, or is not that long yet
+            r.reset();
+            let m = self.member;
+            m.callLater(self.number);
+        }
+        let u = self.user;
+        u.fifoHasNews();
+    }
+    pub safe modifier func streamMoved(): void {
+        if (self.closed) { return; }
+        let u = self.user;
+        if (self.member.ended) { u.streamEnded(self); } else { self.feed(); }
+        u.fifoHasNews();
+    }
+}

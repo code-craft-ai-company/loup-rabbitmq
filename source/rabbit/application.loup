@@ -30,8 +30,10 @@ from rabbit.rabbit_ctl import (Request);
 from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, GUEST, NodeHome, NodeLink, NodeLinks, NodePeer);
 from rabbit.rabbit_plugins import (enabledText, pluginsFor);
 from rabbit.rabbit_settings import (ListenAddress, Settings, joinTarget);
-from rabbit.rabbit_store import (Store);
+from rabbit.rabbit_store import (Store, StoreWaiter);
 from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
+from rabbit.rabbit_stream_queue import (isStreamKey);
+from rabbit.rabbit_stream_files import (StreamFiles, keepStreams, readStreams);
 from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.signal import (Signal, nextCall);
 from rabbit.tool import (Line, NodePlace, askFor, connect);
@@ -474,7 +476,8 @@ async func startUp(of: Application, broker: Broker, life: Life, settings: Settin
 }
 
 # Until something ends the run; then ends it in good order.
-async func watch(of: Application, broker: Broker, life: Life, machine: Machine, sockets: Sockets, written: Signal): Task[void] {
+async func watch(of: Application, broker: Broker, life: Life, machine: Machine, sockets: Sockets, written: Signal,
+        diskCalls: DiskCalls): Task[void] {
     let app = of;
     let l = life;
     let b = broker;
@@ -528,15 +531,31 @@ async func watch(of: Application, broker: Broker, life: Life, machine: Machine, 
         l.end();
     }
     machine.work.close();
+    diskCalls.jobs.close();
+    diskCalls.looks.close();
     written.close();
 }
 
 # Definitions used to be in the log one by one.
 func isFromBefore(s: Store): bool {
-    for (k in s.keys()) { if (not isRaKey(k) and not isPlaceKey(k)) { return true; } }
+    for (k in s.keys()) { if (not isRaKey(k) and not isPlaceKey(k) and not isStreamKey(k)) { return true; } }
     return false;
 }
 
+
+# The streams' files are looked after by two tasks.
+class DiskCalls implements StoreWaiter {
+    pub let jobs: Signal;
+    pub let looks: Signal;
+    pub func constructor() {
+        self.jobs = Signal();
+        self.looks = Signal();
+    }
+    pub func storeCalls(): void {
+        self.jobs.call();
+        self.looks.call();
+    }
+}
 
 # Runs the application until something ends that; what went wrong, "" if nothing did.
 async func runOnce(of: Application): Task[string] {
@@ -575,6 +594,8 @@ async func runOnce(of: Application): Task[string] {
     let sockets = Sockets();
     let life = Life(broker);
     let written = Signal();
+    let diskCalls = DiskCalls();
+    let streams = StreamFiles(app.options.data);
     var shown: Pages? = None;
     safe {
         let desk = ControlDesk(broker, app.facts);
@@ -583,15 +604,19 @@ async func runOnce(of: Application): Task[string] {
         desk.knows(MgmtData(broker, app.facts, made_.collector));
         shown = Some(made_);
         broker.setDesk(front);
+        let d = broker.disk;
+        d.setWriter(diskCalls);
     }
     let pages: Pages = shown!;
     await group {
         spawn keepWriting(filled!, app.files, written);
+        spawn keepStreams(broker.disk, streams, diskCalls.jobs);
+        spawn readStreams(broker.disk, streams, diskCalls.looks);
         spawn runAll(broker, machine);
         spawn tickAll(broker, sockets, app.facts, life, pages);
         spawn showPages(app, pages, life, settings, machine);
         spawn startUp(app, broker, life, settings, machine, sockets);
-        spawn watch(app, broker, life, machine, sockets, written);
+        spawn watch(app, broker, life, machine, sockets, written, diskCalls);
     }
     let f = app.files;
     let b = broker;

@@ -1,0 +1,1172 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_stream_queue.erl (partial)
+
+# A stream's member on this node: the log, and either the leader's side of it or a follower's.
+#
+# The members agree by epochs. Before an epoch gets a leader, a majority of the members promise to have nothing to do
+# with earlier ones and say what they have; the one that has most is chosen (rabbit_stream_coordinator.loup) and the
+# metadata store told, from which all members learn it. A follower first makes its log the same as the leader's, by
+# dropping what the leader does not have, and then takes what comes. Once it has all that the leader began with, it
+# adopts the epoch: from then on its log is the start of that leader's. "Has most" means: the latest epoch adopted, and
+# of those with the same, the longest log. What a majority has in the leader's epoch is committed, and nothing else is
+# shown to readers; it is in the log of every later leader.
+#
+# (Upstream compares the epoch of the last chunk instead; the two differ only for a leader that failed before it wrote.)
+#
+# Nothing here touches files: a member asks for that with `StreamJob`s, and the epochs promised and adopted are in the
+# broker's store. Like upstream, the log itself is not synced: a machine that loses its power may lose the end of it.
+
+from io.buffer import (BufferView);
+from system.text import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.terms import (ListOf, MapOf);
+from osiris.osiris_bloom import (FilterMatcher, LEAST_FILTER_SIZE);
+from osiris.osiris_log import (EpochRange, FileWork, LogLimits, LogStart, StreamLog, chunkAt, segmentName);
+from osiris.osiris_reader import (FROM_OFFSET, READ_CHUNK, READ_END, READ_FILE, StreamReader);
+from osiris.osiris_tracking import (TRACK_SEQUENCE);
+from osiris.osiris_writer import (StreamWriter);
+from rabbit.amqqueue import (AmqQueue, IN, JOINING, LEAVING, QueuePlace);
+from rabbit.rabbit_amqqueue import (ageMs, hasArg, numberArg, textArg);
+from rabbit.rabbit_fifo_msg import (ASK_COUNTS, COUNTS, DONE, DOWN, FAILED, FifoEvent, NOT_LEADER, NOT_TAKEN, nodeOf);
+from rabbit.rabbit_khepri import (GONE);
+from rabbit.rabbit_store import (Store, StoreWaiter);
+from rabbit.rabbit_stream_msg import (STREAM_CHUNK, STREAM_COMMITTED, STREAM_ELECT, STREAM_FOLLOW, STREAM_FROM, STREAM_HAVE,
+    STREAM_READY, STREAM_STOP, STREAM_STOPPED, STREAM_TAKE, STREAM_WRITE, readRanges, streamFrame, writeRanges);
+
+# In the store: what a member promised and adopted.
+const EPOCH_KEY: string = "S";
+pub func isStreamKey(key: string): bool { return key.startsWith(EPOCH_KEY); }
+## Whose it is, 0 if that cannot be told.
+pub func streamOfKey(key: string): int {
+    match parseInt(key.substring(1, key.length())) {
+        Ok(n) => { return n; }
+        Err(e) => { return 0; }
+    }
+}
+func epochKey(stream: int): string { return EPOCH_KEY + stream.to_string(); }
+
+## Removes all there is of the stream, `JOB_LIST` says what segments there are, `JOB_WRITE` does what the log wants done.
+pub const JOB_WIPE: int = 1;
+pub const JOB_LIST: int = 2;
+pub const JOB_WRITE: int = 3;
+pub const JOB_READ: int = 4;
+## Only the streams of `StreamDisk.keep` are to be left.
+pub const JOB_SWEEP: int = 5;
+
+## Who gets what is read. `view` is shorter than what was asked for only when the file ends there.
+pub interface StreamReadWaiter {
+    func readDone(view: BufferView): void;
+}
+
+## Something to be done to the files of a stream, one after the other but for reading.
+pub class StreamJob {
+    pub let kind: int;
+    pub let stream: int;
+    ## None for JOB_SWEEP.
+    pub let member: StreamMember?;
+    ## JOB_READ:
+    pub let file: string;
+    pub let position: int;
+    pub let amount: int;
+    pub let reader: StreamReadWaiter;
+    pub func constructor(kind: int, stream: int, member: StreamMember?, file: string, position: int, amount: int,
+            reader: StreamReadWaiter) {
+        self.kind = kind;
+        self.stream = stream;
+        self.member = member;
+        self.file = file;
+        self.position = position;
+        self.amount = amount;
+        self.reader = reader;
+    }
+}
+
+class NoReader implements StreamReadWaiter {
+    pub func constructor() {}
+    pub func readDone(view: BufferView): void {}
+}
+## What the streams' files are waiting for.
+pub class StreamDisk {
+    var jobs: list[StreamJob];
+    var at: int;
+    var looks: list[StreamJob];
+    var readAt_: int;
+    var kept: dict[int, bool];
+    var writer: DiskWaker?;
+    pub func constructor() {
+        self.jobs = [];
+        self.at = 0;
+        self.looks = [];
+        self.readAt_ = 0;
+        self.kept = {};
+        self.writer = None;
+    }
+    ## Who is called when there is something to do.
+    pub modifier func setWriter(w: StoreWaiter): void { self.writer = Some(DiskWaker(w)); }
+    pub modifier func letGo(): void {
+        self.jobs = [];
+        self.at = 0;
+        self.looks = [];
+        self.readAt_ = 0;
+        self.writer = None;
+    }
+    pub safe modifier func add(j: StreamJob): void {
+        if (j.kind == JOB_READ) { self.looks.push(j); } else { self.jobs.push(j); }
+        match self.writer {
+            Some(w) => {
+                let to = w.to;
+                to.storeCalls();
+            }
+            None => {}
+        }
+    }
+    ## Streams that are none of these go.
+    pub safe modifier func keep(ids: dict[int, bool]): void {
+        self.kept = ids;
+        self.add(StreamJob(JOB_SWEEP, 0, None, "", 0, 0, NoReader()));
+    }
+    pub func isKept(id: int): bool { return self.kept.contains(id); }
+    ## The next that is not to read, in their order.
+    pub modifier func take(): StreamJob? {
+        if (self.at == self.jobs.length()) {
+            if (self.at > 0) { self.jobs = []; }
+            self.at = 0;
+            return None;
+        }
+        self.at = self.at + 1;
+        return Some(self.jobs[self.at - 1]);
+    }
+    pub modifier func takeRead(): StreamJob? {
+        if (self.readAt_ == self.looks.length()) {
+            if (self.readAt_ > 0) { self.looks = []; }
+            self.readAt_ = 0;
+            return None;
+        }
+        self.readAt_ = self.readAt_ + 1;
+        return Some(self.looks[self.readAt_ - 1]);
+    }
+}
+class DiskWaker {
+    pub let to: StoreWaiter;
+    pub func constructor(to: StoreWaiter) { self.to = to; }
+}
+
+## A segment's file.
+pub class FoundSegment {
+    pub let first: int;
+    pub let size: int;
+    pub let index: BufferView;
+    ## Its first `FOUND_HEAD` bytes.
+    pub let head: BufferView;
+    pub func constructor(first: int, size: int, index: BufferView, head: BufferView) {
+        self.first = first;
+        self.size = size;
+        self.index = index;
+        self.head = head;
+    }
+}
+## Ascending.
+pub class FoundSegments {
+    pub let all: list[FoundSegment];
+    pub func constructor() { self.all = []; }
+    pub modifier func add(s: FoundSegment): void { self.all.push(s); }
+}
+
+## What a member needs from its node.
+pub interface StreamHome {
+    func nowMs(): int;
+    func wallMs(): int;
+    func log(level: string, text: string): void;
+    ## There is something to do: `run` is to be called.
+    func streamWakes(m: StreamMember): void;
+    ## Says something to the stream's member on that node, or to the coordinator there.
+    func sendStream(node: string, stream: int, data: BufferView): void;
+    func isHeld(node: string): bool;
+    func isNodeUp(node: string): bool;
+    func bootOfNode(node: string): string;
+    ## Where the coordinator is, "" if nobody knows.
+    func coordinatorNode(): string;
+    func streamJob(j: StreamJob): void;
+    func fifoTells(queue: int, e: FifoEvent): void;
+    func fifoTook(queue: int, client: string, number: int): void;
+    func clientPrefix(node: string): string;
+    func placeChanged(q: AmqQueue, p: QueuePlace): void;
+}
+
+## Who reads the stream here.
+pub interface StreamListener {
+    ## More is committed, or the stream is not where it was.
+    func streamMoved(): void;
+}
+class ListenerBox {
+    pub let to: StreamListener;
+    pub func constructor(to: StreamListener) { self.to = to; }
+}
+
+## What a stream is to do, of a policy and the stream's own arguments the policy's.
+func streamNumber(q: AmqQueue, name: string): int {
+    if (hasArg(q.policy, name)) { return numberArg(q.policy, name); }
+    return numberArg(q.args, "x-" + name);
+}
+pub func streamMaxAge(q: AmqQueue): int {
+    if (hasArg(q.policy, "max-age")) { return ageMs(textArg(q.policy, "max-age")); }
+    return ageMs(textArg(q.args, "x-max-age"));
+}
+
+pub const STREAM_LOADING: int = 0;
+pub const STREAM_IS_STOPPED: int = 1;
+pub const STREAM_LEADS: int = 2;
+pub const STREAM_FOLLOWS: int = 3;
+
+# How far a follower is.
+const TO_ASK: int = 0;
+const HAS_ASKED: int = 1;
+const CUTS_BACK: int = 2;
+const IS_ON: int = 3;
+
+const ASK_AGAIN_MS: int = 1000;
+# A member that promised more than the metadata store says about has something come of it after so long.
+const STUCK_MS: int = 3000;
+# What a member without messages takes, about.
+const MEMBER_BYTES: int = 10000;
+const ARRANGE_MS: int = 500;
+const RETAIN_MS: int = 60000;
+# So much may be on its way to a follower.
+const FEED_WINDOW: int = 4194304;
+
+# What the leader does for a member that follows.
+class StreamFeed implements StreamReadWaiter {
+    pub let node: string;
+    let member: StreamMember;
+    let reader: StreamReader;
+    var sent: int;
+    var acked: int;
+    pub var saidCommitted: int;
+    pub var isReading: bool;
+    ## The end of what it has, and whether that counts.
+    pub var next: int;
+    pub var adopted: bool;
+    pub var closed: bool;
+    # Nothing came of the last read: not at once again.
+    var pauseUntil: int;
+    pub func constructor(member: StreamMember, node: string) {
+        self.member = member;
+        self.node = node;
+        self.reader = StreamReader(FilterMatcher([], true), true);
+        self.sent = 0;
+        self.acked = 0;
+        self.saidCommitted = -1;
+        self.isReading = false;
+        self.next = 0;
+        self.adopted = false;
+        self.closed = false;
+        self.pauseUntil = 0;
+    }
+    pub modifier func close(): void { self.closed = true; }
+    pub safe modifier func begin(log: StreamLog, next: int): void {
+        self.next = next;
+        let r = self.reader;
+        r.start(log, FROM_OFFSET, next, log.next);
+    }
+    pub modifier func has(next: int, bytes: int, adopted: bool): void {
+        self.next = next;
+        self.acked = bytes;
+        self.adopted = adopted;
+    }
+    pub safe modifier func pump(home: StreamHome): void {
+        let h = home;
+        let m = self.member;
+        let r = self.reader;
+        let log = m.log;
+        while (not self.closed and not self.isReading and self.sent - self.acked < FEED_WINDOW and not h.isHeld(self.node)
+                and h.nowMs() >= self.pauseUntil) {
+            let what = r.next(log, log.next);
+            if (what == READ_END) { break; }
+            if (what == READ_FILE) {
+                self.isReading = true;
+                h.streamJob(m.readJob(r.file(), r.position, r.amount, self));
+                break;
+            }
+            let c = r.chunk!;
+            let w = streamFrame(STREAM_CHUNK, m.epoch, c.view.length() + 8);
+            self.saidCommitted = m.committed;
+            w.u64(m.committed + 1);
+            w.bytesOf(c.view);
+            self.sent = self.sent + c.view.length();
+            h.sendStream(self.node, m.queue.id, w.view());
+        }
+        if (not self.closed and self.saidCommitted != m.committed) {
+            self.saidCommitted = m.committed;
+            let w = streamFrame(STREAM_COMMITTED, m.epoch, 8);
+            w.u64(m.committed + 1);
+            h.sendStream(self.node, m.queue.id, w.view());
+        }
+    }
+    pub safe modifier func readDone(view: BufferView): void {
+        self.isReading = false;
+        if (self.closed) { return; }
+        let r = self.reader;
+        if (not r.took(view)) {
+            r.reset();
+            self.pauseUntil = self.member.now() + 100;
+        }
+        let m = self.member;
+        m.touch();
+    }
+}
+
+# A publisher's message on its way.
+class Unanswered {
+    pub let offset: int;
+    pub let client: string;
+    pub let number: int;
+    pub func constructor(offset: int, client: string, number: int) {
+        self.offset = offset;
+        self.client = client;
+        self.number = number;
+    }
+}
+
+pub class StreamMember implements StoreWaiter, StreamReadWaiter {
+    pub let queue: AmqQueue;
+    let home: StreamHome;
+    let node: string;
+    let boot: string;
+    let store: Store;
+    pub var role: int;
+    ## The epoch it leads or follows in.
+    pub var epoch: int;
+    var promised: int;
+    var adopted: int;
+    # Where in the store the last of that is.
+    var savedAt: int;
+    let limits: LogLimits;
+    ## While it is `loading` this is what was there before.
+    pub var log: StreamLog;
+    pub var loading: bool;
+    var load: LogStart?;
+    # Its files are being written, or this is about to be.
+    var isWriting: bool;
+    ## The end of what is known to be committed, -1 if nothing is known yet.
+    pub var committed: int;
+    # A coordinator awaits what this member has.
+    var askedBy: string;
+    var stoppedAt: int;
+    # As leader:
+    var writer: StreamWriter?;
+    var began: int;
+    var feeds: dict[string, StreamFeed];
+    # The next number of every publisher.
+    var expected: dict[string, int];
+    var unanswered: list[Unanswered];
+    var firstUnanswered: int;
+    var arrangedAt: int;
+    # This node is to have the stream no longer: another member should lead.
+    var resigns: bool;
+    # As follower:
+    var stage: int;
+    var askedAt: int;
+    var leaderBegan: int;
+    var received: int;
+    var saidNext: int;
+    var saidBytes: int;
+    var saidAdopted: bool;
+    # Both:
+    var retainedAt: int;
+    var segmentsSeen: int;
+    var listeners: dict[int, ListenerBox];
+    # What `list_consumers` shows of them, of those that are consumers of queues.
+    var consumers: dict[int, FieldValue];
+    var lastListener: int;
+    var late: list[int];
+    var toldCommitted: int;
+    pub var ended: bool;
+
+    pub safe func constructor(queue: AmqQueue, home: StreamHome, node: string, boot: string, store: Store) {
+        self.queue = queue;
+        self.home = home;
+        self.node = node;
+        self.boot = boot;
+        self.store = store;
+        self.role = STREAM_LOADING;
+        self.epoch = 0;
+        self.promised = 0;
+        self.adopted = 0;
+        self.savedAt = 0;
+        self.limits = LogLimits();
+        self.log = StreamLog(self.limits, 0);
+        self.loading = true;
+        self.load = None;
+        self.isWriting = false;
+        self.committed = -1;
+        self.askedBy = "";
+        self.stoppedAt = 0;
+        self.writer = None;
+        self.began = 0;
+        self.feeds = {};
+        self.expected = {};
+        self.unanswered = [];
+        self.firstUnanswered = 0;
+        self.arrangedAt = 0;
+        self.resigns = false;
+        self.stage = TO_ASK;
+        self.askedAt = 0;
+        self.leaderBegan = 0;
+        self.received = 0;
+        self.saidNext = -1;
+        self.saidBytes = 0;
+        self.saidAdopted = false;
+        self.retainedAt = 0;
+        self.segmentsSeen = 1;
+        self.consumers = {};
+        self.listeners = {};
+        self.lastListener = 0;
+        self.late = [];
+        self.toldCommitted = -1;
+        self.ended = false;
+        self._readSettings();
+    }
+
+    safe modifier func _readSettings(): void {
+        let l = self.limits;
+        l.set(streamNumber(self.queue, "stream-max-segment-size-bytes"), streamNumber(self.queue, "max-length-bytes"),
+            streamMaxAge(self.queue));
+    }
+    pub func now(): int { return self.home.nowMs(); }
+    pub safe func touch(): void {
+        let h = self.home;
+        h.streamWakes(self);
+    }
+
+    # ---- starting
+
+    ## After the constructor.
+    pub safe modifier func start(): void {
+        match self.store.value(epochKey(self.queue.id)) {
+            Some(v) => {
+                let r = WireReader(v);
+                self.promised = r.u64();
+                self.adopted = r.u64();
+            }
+            None => {
+                # what may be there is of another stream that had this number
+                self._job(JOB_WIPE);
+                self._save();
+            }
+        }
+        self._load(-1);
+    }
+    safe modifier func _save(): void {
+        let w = WireWriter(16);
+        w.u64(self.promised);
+        w.u64(self.adopted);
+        let s = self.store;
+        s.put(epochKey(self.queue.id), w.view());
+        self.savedAt = s.lsn;
+        s.callWhenSynced(self);
+    }
+    func _isSaved(): bool { return self.store.synced >= self.savedAt; }
+    pub safe modifier func storeCalls(): void {
+        if (self.ended) { return; }
+        if (not self._isSaved()) {
+            let s = self.store;
+            s.callWhenSynced(self);
+            return;
+        }
+        self.touch();
+    }
+    safe func _job(kind: int): void {
+        let h = self.home;
+        h.streamJob(StreamJob(kind, self.queue.id, Some(self), "", 0, 0, self));
+    }
+    pub func readJob(file: string, position: int, amount: int, to: StreamReadWaiter): StreamJob {
+        return StreamJob(JOB_READ, self.queue.id, Some(self), file, position, amount, to);
+    }
+    ## For a reader of the stream.
+    pub safe func read(file: string, position: int, amount: int, to: StreamReadWaiter): void {
+        let h = self.home;
+        h.streamJob(self.readJob(file, position, amount, to));
+    }
+
+    # Reads the log that is there, up to and with the chunk `limit` (-1: all of it).
+    safe modifier func _load(limit: int): void {
+        self.loading = true;
+        self.load = Some(LogStart(self.limits, limit));
+        self._job(JOB_LIST);
+    }
+    ## What came of `JOB_LIST`.
+    pub safe modifier func listed(found: FoundSegments): void {
+        if (self.ended or self.load == None) { return; }
+        let l: LogStart = self.load!;
+        for (s in found.all) { l.found(s.first, s.size, s.index, s.head); }
+        l.begin();
+        self._scan();
+        self.touch();
+    }
+    safe modifier func _scan(): void {
+        let l: LogStart = self.load!;
+        if (l.wants()) {
+            let h = self.home;
+            h.streamJob(self.readJob(segmentName(l.segment()), l.at(), l.amount(), self));
+            return;
+        }
+        if (l.damage != "") {
+            let h = self.home;
+            h.log("warning", self.queue.rs() + ": " + l.damage + ": the rest was never completely written and is dropped");
+        }
+        self.load = None;
+        let log = l.result();
+        if (log.isEmpty() and log.next == 0) {
+            let first = numberArg(self.queue.args, "x-stream-initial-offset");
+            if (first > 0) { self.log = StreamLog(self.limits, first); } else { self.log = log; }
+        } else {
+            self.log = log;
+        }
+        self.loading = false;
+        if (self.stage != CUTS_BACK) { self.role = STREAM_IS_STOPPED; }
+        if (self.role == STREAM_FOLLOWS and self.epoch == self.queue.epoch) {
+            self._agrees();
+            return;
+        }
+        self.leaderChanged();
+    }
+    pub safe modifier func readDone(view: BufferView): void {
+        if (self.ended or self.load == None) { return; }
+        let l: LogStart = self.load!;
+        l.scanned(view, view.length() < l.amount());
+        self._scan();
+        self.touch();
+    }
+
+    ## What the files are to be told next, the end of this if there is nothing.
+    pub modifier func nextWork(): FileWork? {
+        if (self.ended or not self.log.hasWork()) {
+            self.isWriting = false;
+            return None;
+        }
+        return Some(self.log.nextWork());
+    }
+    ## Puts what is to be appended to one file into `w`, `most` bytes or a little more; how many of them those are.
+    pub safe modifier func gather(edits w: WireWriter, most: int): int {
+        let l = self.log;
+        return l.gather(edits: w, most);
+    }
+    ## So many of them are done.
+    pub safe modifier func didWork(n: int): void {
+        let l = self.log;
+        for (var i = 0; i < n; i = i + 1) { let moved = l.didWork(); }
+        l.shorten();
+        self.touch();
+    }
+
+    ## The queue is deleted, or its node lets go of it. Everything that is kept goes.
+    pub safe modifier func destroy(): void {
+        let s = self.store;
+        s.drop(epochKey(self.queue.id));
+        self._job(JOB_WIPE);
+        self.end();
+    }
+    ## Nobody is to hear of it any more.
+    pub safe modifier func end(): void {
+        self.ended = true;
+        self._stop();
+        let all = self.listeners;
+        self.listeners = {};
+        for (l in all.values()) {
+            let to = l.to;
+            to.streamMoved();
+        }
+        self.load = None;
+    }
+
+    # ---- epochs
+
+    # Neither leads nor follows.
+    safe modifier func _stop(): void {
+        for (f in self.feeds.values()) { f.close(); }
+        self.feeds = {};
+        self.writer = None;
+        self.expected = {};
+        self.unanswered = [];
+        self.firstUnanswered = 0;
+        self.resigns = false;
+        self.stage = TO_ASK;
+        self.role = STREAM_IS_STOPPED;
+        self.stoppedAt = self.home.nowMs();
+    }
+    safe modifier func _promise(epoch: int): void {
+        self.promised = epoch;
+        self._save();
+    }
+
+    ## The metadata store knows another leader, perhaps.
+    pub safe modifier func leaderChanged(): void {
+        let q = self.queue;
+        if (self.ended or self.loading or q.epoch == 0 or q.epoch < self.promised) { return; }
+        if (q.epoch == self.epoch and (self.role == STREAM_LEADS or self.role == STREAM_FOLLOWS)) { return; }
+        if (q.epoch > self.promised) { self._promise(q.epoch); }
+        self.askedBy = "";
+        if (self.role != STREAM_IS_STOPPED) { self._stop(); }
+        if (q.leader == self.node) {
+            # (if it was another run of this node, the coordinator sees to that)
+            if (q.leaderBoot != self.boot or self.log.hasWork()) { return; }
+            self._lead();
+        } else {
+            self.epoch = q.epoch;
+            self.role = STREAM_FOLLOWS;
+        }
+        self.touch();
+    }
+    func _voters(): list[string] {
+        var out: list[string] = [];
+        for (p in self.queue.places) { if (p.state != JOINING and p.node != self.node) { out.push(p.node); } }
+        return out;
+    }
+    safe modifier func _lead(): void {
+        self.epoch = self.queue.epoch;
+        self.role = STREAM_LEADS;
+        self.adopted = self.epoch;
+        self._save();
+        var filterSize = streamNumber(self.queue, "stream-filter-size-bytes");
+        if (filterSize < LEAST_FILTER_SIZE) { filterSize = LEAST_FILTER_SIZE; }
+        let voters = self._voters();
+        self.writer = Some(StreamWriter(self.log, self.epoch, voters, filterSize));
+        self.began = self.log.next;
+        self.arrangedAt = 0;
+    }
+
+    ## A member, or the coordinator on that node, says something.
+    pub safe modifier func hears(node: string, r: WireReader): void {
+        if (self.ended) { return; }
+        let kind = r.u8();
+        let epoch = r.u64();
+        if (kind == STREAM_STOP) {
+            self._mustStop(node, epoch);
+        } else if (epoch != self.epoch) {
+            return;
+        } else if (self.role == STREAM_LEADS) {
+            if (kind == STREAM_FOLLOW) { self._compare(node, r); }
+            if (kind == STREAM_READY) { self._feed(node, r.u64()); }
+            if (kind == STREAM_HAVE) { self._has(node, r); }
+        } else if (self.role == STREAM_FOLLOWS and node == self.queue.leader) {
+            if (kind == STREAM_TAKE) { self._cutBack(r); }
+            if (kind == STREAM_CHUNK and self.stage == IS_ON) { self._take(r); }
+            if (kind == STREAM_COMMITTED and self.stage == IS_ON) { self._knowCommitted(r.u64() - 1); }
+        }
+        self.touch();
+    }
+
+    safe modifier func _mustStop(node: string, epoch: int): void {
+        if (epoch < self.promised) {
+            let w = streamFrame(STREAM_STOPPED, epoch, 24);
+            w.u64(self.promised);
+            w.u64(0);
+            w.u64(0);
+            let h = self.home;
+            h.sendStream(node, self.queue.id, w.view());
+            return;
+        }
+        # the choice was made, and the coordinator has yet to learn that
+        if (epoch == self.epoch and (self.role == STREAM_LEADS or self.role == STREAM_FOLLOWS)) { return; }
+        if (epoch > self.promised) { self._promise(epoch); }
+        if (not self.loading) { self._stop(); } else { self.stage = TO_ASK; }
+        self.stoppedAt = self.home.nowMs();
+        self.askedBy = node;
+    }
+    # Once all is where it stays.
+    safe modifier func _sayStopped(): void {
+        if (self.askedBy == "" or self.loading or not self._isSaved() or self.log.hasWork()) { return; }
+        let w = streamFrame(STREAM_STOPPED, self.promised, 24);
+        w.u64(self.promised);
+        w.u64(self.adopted);
+        w.u64(self.log.next);
+        let h = self.home;
+        h.sendStream(self.askedBy, self.queue.id, w.view());
+        self.askedBy = "";
+    }
+
+    # ---- the leader and its followers
+
+    safe modifier func _compare(node: string, r: WireReader): void {
+        if (self.queue.place(node) == None) { return; }
+        let l = self.log;
+        var common = l.commonWith(readRanges(r));
+        if (common < l.firstOffset()) { common = -1; }
+        let w = streamFrame(STREAM_TAKE, self.epoch, 24);
+        w.u64(common + 1);
+        w.u64(l.firstOffset());
+        w.u64(self.began);
+        let h = self.home;
+        h.sendStream(node, self.queue.id, w.view());
+    }
+    safe modifier func _feed(node: string, next: int): void {
+        if (self.queue.place(node) == None) { return; }
+        self._dropFeed(node);
+        let f = StreamFeed(self, node);
+        f.begin(self.log, next);
+        self.feeds[node] = f;
+    }
+    safe modifier func _dropFeed(node: string): void {
+        match self.feeds.remove(node) {
+            Some(f) => { f.close(); }
+            None => {}
+        }
+    }
+    safe modifier func _has(node: string, r: WireReader): void {
+        match self.feeds.get(node) {
+            Some(f) => {
+                let next = r.u64();
+                let bytes = r.u64();
+                let counts = r.u8() == 1;
+                f.has(next, bytes, counts);
+                if (counts) {
+                    let w: StreamWriter = self.writer!;
+                    w.has(node, next);
+                }
+            }
+            None => {}
+        }
+    }
+    ## The stream is on other nodes than before.
+    pub safe modifier func placesChanged(): void {
+        if (self.ended) { return; }
+        if (self.role == STREAM_LEADS) {
+            let voters = self._voters();
+            let w: StreamWriter = self.writer!;
+            w.setOthers(voters);
+            for (n in self.feeds.keys()) { if (self.queue.place(n) == None) { self._dropFeed(n); } }
+            for (f in self.feeds.values()) { if (f.adopted) { w.has(f.node, f.next); } }
+            self.arrangedAt = 0;
+        }
+        self.leaderChanged();
+        self.touch();
+    }
+    ## Policies changed.
+    pub safe modifier func settingsChanged(): void {
+        self._readSettings();
+        self.retainedAt = 0;
+        self.touch();
+    }
+    pub safe modifier func nodeChanged(node: string, isUp: bool): void {
+        if (self.ended) { return; }
+        if (self.role == STREAM_LEADS) {
+            if (isUp) {
+                # publishers of an earlier run of that node do not come back
+                let prefix = self.home.clientPrefix(node);
+                for (c in self.expected.keys()) {
+                    if (nodeOf(c) == node and not c.startsWith(prefix)) { let gone = self.expected.remove(c); }
+                }
+            } else {
+                self._dropFeed(node);
+            }
+        }
+        if (self.role == STREAM_FOLLOWS and node == self.queue.leader and self.stage != CUTS_BACK) { self.stage = TO_ASK; }
+        self.touch();
+    }
+
+    # The stream's places become what they are to be, one at a time: the leader knows when another member has all.
+    safe modifier func _arrange(): void {
+        let q = self.queue;
+        let h = self.home;
+        for (p in q.places) {
+            if (p.state == LEAVING and p.node == self.node and q.nodes.length() > 0) {
+                # whoever has everything can take over: until then nothing is to be added to that
+                self.resigns = true;
+                for (f in self.feeds.values()) {
+                    match q.place(f.node) {
+                        Some(o) => {
+                            if (o.state == IN and f.adopted and f.next == self.log.next) {
+                                self.electOther(f.node);
+                                return;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            } else if (p.state == LEAVING) {
+                h.placeChanged(q, p.to(GONE));
+                return;
+            } else if (p.state == JOINING) {
+                match self.feeds.get(p.node) {
+                    Some(f) => {
+                        if (f.adopted and f.next >= self.committed) {
+                            h.placeChanged(q, p.to(IN));
+                            return;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    ## Asks the coordinator for another leader, that one if it can be.
+    pub safe func electOther(node: string): void {
+        let h = self.home;
+        let to = h.coordinatorNode();
+        if (to == "") { return; }
+        let w = streamFrame(STREAM_ELECT, self.promised, 64);
+        w.shortstr(node);
+        h.sendStream(to, self.queue.id, w.view());
+    }
+
+    # ---- the follower
+
+    safe modifier func _ask(): void {
+        let h = self.home;
+        if (self.log.hasWork() or not h.isNodeUp(self.queue.leader)) { return; }
+        self.stage = HAS_ASKED;
+        self.askedAt = h.nowMs();
+        let w = streamFrame(STREAM_FOLLOW, self.epoch, 64);
+        writeRanges(edits: w, self.log.epochs);
+        h.sendStream(self.queue.leader, self.queue.id, w.view());
+    }
+    safe modifier func _cutBack(r: WireReader): void {
+        if (self.stage != HAS_ASKED) { return; }
+        let common = r.u64() - 1;
+        let first = r.u64();
+        self.leaderBegan = r.u64();
+        let old = self.log;
+        if (common >= 0 and common != old.lastChunk) {
+            self.stage = CUTS_BACK;
+            self._load(common);
+            return;
+        }
+        if (common < 0 and (not old.isEmpty() or old.next != first)) {
+            let made = StreamLog(self.limits, first);
+            if (not old.isEmpty()) { for (s in old.segments) { made.remove(s.first); } }
+            self.log = made;
+        }
+        self._agrees();
+    }
+    # The log is the start of the leader's.
+    safe modifier func _agrees(): void {
+        self.stage = IS_ON;
+        self.received = 0;
+        self.saidNext = -1;
+        let w = streamFrame(STREAM_READY, self.epoch, 8);
+        w.u64(self.log.next);
+        let h = self.home;
+        h.sendStream(self.queue.leader, self.queue.id, w.view());
+    }
+    safe modifier func _take(r: WireReader): void {
+        let committed = r.u64() - 1;
+        let v = r.slice(r.left());
+        var good = false;
+        try {
+            let c = chunkAt(v, 0, v.length());
+            if (c.id == self.log.next and c.isWhole()) {
+                let l = self.log;
+                l.append(c);
+                good = true;
+            }
+        } catch (Exception as e) {}
+        if (not good) {
+            self.stage = TO_ASK;
+            return;
+        }
+        self.received = self.received + v.length();
+        self._knowCommitted(committed);
+    }
+    modifier func _knowCommitted(end: int): void {
+        var n = end;
+        if (n > self.log.next) { n = self.log.next; }
+        if (n > self.committed) { self.committed = n; }
+    }
+    safe modifier func _report(): void {
+        let l = self.log;
+        if (self.adopted != self.epoch and l.written >= self.leaderBegan) {
+            self.adopted = self.epoch;
+            self._save();
+        }
+        let counts = self.adopted == self.epoch and self._isSaved();
+        var bytes = self.received - l.waiting;
+        if (bytes < 0) { bytes = 0; }
+        if (l.written == self.saidNext and bytes == self.saidBytes and counts == self.saidAdopted) { return; }
+        self.saidNext = l.written;
+        self.saidBytes = bytes;
+        self.saidAdopted = counts;
+        let w = streamFrame(STREAM_HAVE, self.epoch, 24);
+        w.u64(l.written);
+        w.u64(bytes);
+        if (counts) { w.u8(1); } else { w.u8(0); }
+        let h = self.home;
+        h.sendStream(self.queue.leader, self.queue.id, w.view());
+    }
+
+    # ---- publishers
+
+    ## A command of a client: a message, or that the client goes.
+    pub safe modifier func clientSays(data: BufferView): void {
+        let r = WireReader(data);
+        let kind = r.u8();
+        let client = r.shortstr();
+        let number = r.u64();
+        if (self.role != STREAM_LEADS or self.resigns) {
+            self.sayNotLeader(client);
+            return;
+        }
+        if (kind == STREAM_FROM) {
+            if (number > self._expected(client)) { self.expected[client] = number; }
+        } else if (kind == STREAM_WRITE) {
+            let value = r.longstr();
+            self._write(client, number, value, r.slice(r.left()));
+        } else if (kind == DOWN) {
+            let gone = self.expected.remove(client);
+            let h = self.home;
+            h.fifoTells(self.queue.id, FifoEvent(DONE, client, number));
+        } else {
+            let e = FifoEvent(FAILED, client, number);
+            e.say("not_supported", false, 0, 0);
+            let h = self.home;
+            h.fifoTells(self.queue.id, e);
+        }
+    }
+    modifier func _expected(client: string): int {
+        match self.expected.get(client) {
+            Some(n) => { return n; }
+            None => {}
+        }
+        var n = self.log.tracking.value(TRACK_SEQUENCE, client) + 1;
+        if (n == 0) { n = 1; }
+        self.expected[client] = n;
+        return n;
+    }
+    safe modifier func _write(client: string, number: int, value: string, message: BufferView): void {
+        let w: StreamWriter = self.writer!;
+        let now = self.home.wallMs();
+        if (client == "") {
+            let at = w.write(message, value, "", 0, now);
+            self.touch();
+            return;
+        }
+        let next = self._expected(client);
+        if (number > next) {
+            let e = FifoEvent(NOT_TAKEN, client, number);
+            e.say("", false, next, 0);
+            let h = self.home;
+            h.fifoTells(self.queue.id, e);
+            return;
+        }
+        if (number < next) {
+            # it came before, and may or may not be committed
+            let end = w.end();
+            if (end <= self.committed) {
+                let h = self.home;
+                h.fifoTook(self.queue.id, client, next - 1);
+            } else {
+                self.unanswered.push(Unanswered(end - 1, client, next - 1));
+            }
+            return;
+        }
+        let at = w.write(message, value, client, number, now);
+        self.expected[client] = number + 1;
+        self.unanswered.push(Unanswered(at, client, number));
+        self.touch();
+    }
+    ## The stream protocol's publishers and the offsets that consumers store go this way; none if this is no leader.
+    pub func leadersWriter(): StreamWriter? {
+        if (self.role != STREAM_LEADS or self.resigns) { return None; }
+        return self.writer;
+    }
+
+    ## What a client asks beside the log.
+    pub safe func answer(client: string, kind: int, number: int): void {
+        if (self.role != STREAM_LEADS) {
+            self.sayNotLeader(client);
+            return;
+        }
+        if (kind != ASK_COUNTS) { return; }
+        let e = FifoEvent(COUNTS, client, number);
+        e.say("", true, self.messageCount(), 0);
+        let h = self.home;
+        h.fifoTells(self.queue.id, e);
+    }
+    pub safe func sayNotLeader(client: string): void {
+        if (client == "") { return; }
+        let e = FifoEvent(NOT_LEADER, client, 0);
+        var who = "";
+        if (self.queue.leader != self.node) { who = self.queue.leader; }
+        e.say(who, false, 0, 0);
+        let h = self.home;
+        h.fifoTells(self.queue.id, e);
+    }
+
+    # ---- readers
+
+    ## Tells `who` when there is more; the number to take it back with.
+    pub modifier func listen(who: StreamListener): int {
+        self.lastListener = self.lastListener + 1;
+        self.listeners[self.lastListener] = ListenerBox(who);
+        return self.lastListener;
+    }
+    pub modifier func unlisten(number: int): void {
+        let gone = self.listeners.remove(number);
+        let none = self.consumers.remove(number);
+    }
+    pub modifier func describe(number: int, consumer: FieldValue): void { self.consumers[number] = consumer; }
+    pub safe func consumerInfo(to: ListOf): void {
+        let out = to;
+        for (c in self.consumers.values()) { out.add(c); }
+    }
+    pub func consumerCount(): int { return self.consumers.length(); }
+    ## That one is told once more, in a while.
+    pub modifier func callLater(number: int): void { self.late.push(number); }
+    pub func readerCount(): int { return self.listeners.length(); }
+    ## Whether it is known what there is to read.
+    pub func isKnown(): bool { return self.committed >= 0 and not self.loading; }
+    pub func messageCount(): int {
+        let n = self.committed - self.log.firstOffset();
+        if (n < 0) { return 0; }
+        return n;
+    }
+
+    # ---- what there is to do
+
+    pub safe modifier func run(): void {
+        if (self.ended) { return; }
+        if (self.role == STREAM_LEADS) { self._runLeader(); }
+        if (self.role == STREAM_FOLLOWS and not self.loading) {
+            if (self.stage == TO_ASK) { self._ask(); }
+            if (self.stage == IS_ON) { self._report(); }
+        }
+        self._retain();
+        if (self.log.hasWork() and not self.isWriting and not self.loading) {
+            self.isWriting = true;
+            self._job(JOB_WRITE);
+        }
+        self._sayStopped();
+        if (self.role == STREAM_IS_STOPPED and self.askedBy == "" and not self.loading) { self.leaderChanged(); }
+        if (self.toldCommitted != self.committed) {
+            self.toldCommitted = self.committed;
+            for (l in self.listeners.values()) {
+                let to = l.to;
+                to.streamMoved();
+            }
+        }
+    }
+    safe modifier func _runLeader(): void {
+        let w: StreamWriter = self.writer!;
+        let h = self.home;
+        if (w.hasBatch()) { w.flush(h.wallMs()); }
+        if (self._isSaved() and w.commit()) {
+            if (w.committed > self.committed) { self.committed = w.committed; }
+            self._confirm();
+        }
+        for (f in self.feeds.values()) { f.pump(h); }
+    }
+    safe modifier func _confirm(): void {
+        let h = self.home;
+        while (self.firstUnanswered < self.unanswered.length() and self.unanswered[self.firstUnanswered].offset < self.committed) {
+            let u = self.unanswered[self.firstUnanswered];
+            h.fifoTook(self.queue.id, u.client, u.number);
+            self.firstUnanswered = self.firstUnanswered + 1;
+        }
+        if (self.firstUnanswered > 512 and self.firstUnanswered * 2 > self.unanswered.length()) {
+            var left: list[Unanswered] = [];
+            for (var i = self.firstUnanswered; i < self.unanswered.length(); i = i + 1) { left.push(self.unanswered[i]); }
+            self.unanswered = left;
+            self.firstUnanswered = 0;
+        } else if (self.firstUnanswered > 0 and self.firstUnanswered == self.unanswered.length()) {
+            self.unanswered = [];
+            self.firstUnanswered = 0;
+        }
+    }
+    safe modifier func _retain(): void {
+        if (self.loading or (self.role != STREAM_LEADS and self.role != STREAM_FOLLOWS)) { return; }
+        let now = self.home.nowMs();
+        let n = self.log.segments.length();
+        if (n <= self.segmentsSeen and self.retainedAt > 0 and now - self.retainedAt < RETAIN_MS) { return; }
+        self.retainedAt = now;
+        let l = self.log;
+        l.retain(self.home.wallMs());
+        self.segmentsSeen = l.segments.length();
+    }
+
+    ## Time passed.
+    pub safe modifier func tick(): void {
+        if (self.ended or self.loading) { return; }
+        if (self.late.length() > 0) {
+            let some = self.late;
+            self.late = [];
+            for (n in some) {
+                match self.listeners.get(n) {
+                    Some(l) => {
+                        let to = l.to;
+                        to.streamMoved();
+                    }
+                    None => {}
+                }
+            }
+        }
+        let now = self.home.nowMs();
+        if (self.role == STREAM_LEADS) {
+            if (now - self.arrangedAt >= ARRANGE_MS) {
+                self.arrangedAt = now;
+                if (self.queue.isChanging()) { self._arrange(); }
+            }
+            for (f in self.feeds.values()) { if (not f.isReading) { f.pump(self.home); } }
+        } else if (self.role == STREAM_FOLLOWS) {
+            if (self.stage == TO_ASK or (self.stage == HAS_ASKED and now - self.askedAt >= ASK_AGAIN_MS)) {
+                self.stage = TO_ASK;
+                self.touch();
+            }
+        } else if (self.promised > self.queue.epoch and now - self.stoppedAt >= STUCK_MS) {
+            self.stoppedAt = now;
+            self.electOther("");
+        }
+        if (now - self.retainedAt >= RETAIN_MS) { self.touch(); }
+    }
+
+    # ---- what others want to know
+
+    ## A row of `stream_status`.
+    pub safe func status(): FieldValue {
+        let m = MapOf();
+        let l = self.log;
+        var role = "replica";
+        if (self.role == STREAM_LEADS) { role = "writer"; }
+        if (self.role == STREAM_IS_STOPPED or self.role == STREAM_LOADING) { role = "undefined"; }
+        m.atom("role", role);
+        m.atom("node", self.node);
+        m.number("epoch", self.epoch);
+        m.number("offset", l.next - 1);
+        m.number("committed_offset", self.committed - 1);
+        m.number("committed_chunk_id", self.committedChunk());
+        m.number("first_offset", l.firstOffset());
+        m.number("first_timestamp", l.firstTimestamp());
+        m.number("readers", self.readerCount());
+        m.number("segments", l.segments.length());
+        return m.value();
+    }
+    ## The last chunk that is committed, -1 if there is none.
+    pub func committedChunk(): int {
+        if (self.committed >= self.log.next) { return self.log.lastChunk; }
+        if (self.committed <= 0) { return -1; }
+        match self.log.inMemory(self.committed - 1) {
+            Some(c) => { return c.id; }
+            None => { return self.committed - 1; }
+        }
+    }
+    pub func bytes(): int { return self.log.bytes(); }
+    ## Of what is in memory, about.
+    pub func memory(): int { return MEMBER_BYTES + self.log.memory(); }
+    ## Of the leader.
+    pub safe func info(): FieldValue {
+        let m = MapOf();
+        let n = self.messageCount();
+        m.atom("state", "running");
+        m.number("messages", n);
+        m.number("messages_ready", n);
+        m.number("messages_unacknowledged", 0);
+        m.number("committed_offset", self.committed - 1);
+        m.number("committed_chunk_id", self.committedChunk());
+        m.number("segments", self.log.segments.length());
+        m.number("first_timestamp", self.log.firstTimestamp());
+        m.number("memory", self.memory());
+        return m.value();
+    }
+}

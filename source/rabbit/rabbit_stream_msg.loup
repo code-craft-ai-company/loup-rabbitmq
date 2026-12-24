@@ -1,0 +1,169 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_stream_queue.erl (partial)
+
+# Messages as a stream has them, which is as AMQP 1.0 does, and what goes between the members of a stream, its
+# coordinator and those who publish to it.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY, TAG_LONG, TAG_LONGSTR, TableEntry, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (lookupField);
+from amqp10_common.amqp10_binary_parser import (SECTION_MESSAGE_ANNOTATIONS, V_LIST, V_MAP, V_SYMBOL, V_TIMESTAMP, V_UINT, V_ULONG,
+    V_UTF8, Value10, array10, map10, noValues, number10, symbol10, text10, utf810);
+from osiris.osiris_log import (EpochRange);
+from rabbit.mc import (Death, Message);
+from rabbit.mc_amqp import (annotation, readMessage10, writeHeader10, writeMapSection);
+from rabbit.mc_amqpl import (fromAmqp10, toAmqp10);
+
+# ---- messages
+
+func deathValue(d: Death): Value10 {
+    let items = noValues();
+    if (d.ttl >= 0) {
+        items.push(symbol10("ttl"));
+        items.push(number10(V_UINT, d.ttl));
+    }
+    let keys = noValues();
+    for (k in d.routingKeys) { keys.push(utf810(k)); }
+    items.push(symbol10("queue"));
+    items.push(utf810(d.queue));
+    items.push(symbol10("reason"));
+    items.push(symbol10(d.reason));
+    items.push(symbol10("count"));
+    items.push(number10(V_ULONG, d.count));
+    items.push(symbol10("first-time"));
+    items.push(number10(V_TIMESTAMP, d.firstTimeMs));
+    items.push(symbol10("last-time"));
+    items.push(number10(V_TIMESTAMP, d.firstTimeMs));
+    items.push(symbol10("exchange"));
+    items.push(utf810(d.exchange));
+    items.push(symbol10("routing-keys"));
+    items.push(array10(V_UTF8, keys));
+    return map10(items);
+}
+
+## A message as the stream keeps it.
+pub safe func streamEntry(m: Message): BufferView {
+    let c = toAmqp10(m);
+    let notes = noValues();
+    for ((i, k) in c.annotations.enumerate()) {
+        if (i % 2 == 0 and k.text != "x-exchange" and k.text != "x-routing-key" and k.text != "x-opt-deaths") {
+            notes.push(k);
+            notes.push(c.annotations[i + 1]);
+        }
+    }
+    notes.push(symbol10("x-exchange"));
+    notes.push(utf810(m.exchange));
+    notes.push(symbol10("x-routing-key"));
+    notes.push(utf810(m.routingKey()));
+    if (m.deaths.length() > 0) {
+        let all = noValues();
+        for (d in m.deaths) { all.push(deathValue(d)); }
+        notes.push(symbol10("x-opt-deaths"));
+        notes.push(array10(V_MAP, all));
+    }
+    let w = WireWriter(c.bare.length() + 256);
+    writeHeader10(edits: w, c.header, m.deaths.length() == 0, 0);
+    writeMapSection(edits: w, SECTION_MESSAGE_ANNOTATIONS, notes);
+    w.bytesOf(c.bare);
+    return w.view();
+}
+
+## What readers of the stream can filter the message by, "" for nothing.
+pub func filterValueOf(m: Message): string {
+    if (not m.parsed.hasHeaders) { return ""; }
+    match lookupField(m.parsed.headers, "x-stream-filter-value") {
+        Some(v) => { if (v.tag == TAG_LONGSTR and v.text.byteLength() <= 65535) { return v.text; } }
+        None => {}
+    }
+    return "";
+}
+
+## The message that the stream `queue` has at `offset`.
+pub safe func messageFromStream(entry: BufferView, queue: string, offset: int): Message {
+    let m = readMessage10(entry, false);
+    var exchange = "";
+    var keys: list[string] = [];
+    var others: list[string] = [];
+    for ((i, k) in m.annotations.enumerate()) {
+        if (i % 2 == 0 and k.kind == V_SYMBOL) {
+            let v = m.annotations[i + 1];
+            if (k.text == "x-exchange" and v.kind == V_UTF8) { exchange = v.text; }
+            if (k.text == "x-routing-key" and v.kind == V_UTF8) { keys.push(v.text); }
+            if (k.text == "x-cc" and v.kind == V_LIST) { for (x in v.items) { others.push(x.text); } }
+        }
+    }
+    if (keys.length() == 0 and others.length() == 0) { keys.push(queue); }
+    for (o in others) { keys.push(o); }
+    let more = [TableEntry("x-stream-offset", FieldValue.number(TAG_LONG, offset))];
+    return fromAmqp10(m, exchange, keys, more);
+}
+
+# ---- from those who publish (beside what rabbit_fifo_msg.loup has)
+
+## A message for a stream. Its number is that of the client's messages.
+pub const STREAM_WRITE: int = 40;
+## The client sends again what it has, and this is the number of the first.
+pub const STREAM_FROM: int = 41;
+
+pub safe func streamWriteCommand(client: string, number: int, m: Message): BufferView {
+    let entry = streamEntry(m);
+    let w = WireWriter(64 + client.byteLength() + entry.length());
+    w.u8(STREAM_WRITE);
+    w.shortstr(client);
+    w.u64(number);
+    w.longstr(filterValueOf(m));
+    w.bytesOf(entry);
+    return w.view();
+}
+
+# ---- between members, and between them and the coordinator
+
+## The coordinator chooses a leader for the epoch: nobody is to write, or take from an earlier leader, any more.
+pub const STREAM_STOP: int = 1;
+## What a member has, now that it stopped.
+pub const STREAM_STOPPED: int = 2;
+## A member asks the leader for what comes next.
+pub const STREAM_FOLLOW: int = 3;
+## How far the leader and that member agree.
+pub const STREAM_TAKE: int = 4;
+## The member has that, and nothing else.
+pub const STREAM_READY: int = 5;
+pub const STREAM_CHUNK: int = 6;
+pub const STREAM_COMMITTED: int = 7;
+## What a member has got.
+pub const STREAM_HAVE: int = 8;
+## A member wants another leader to be chosen.
+pub const STREAM_ELECT: int = 9;
+
+## To the coordinator, not to a member.
+pub func isForCoordinator(kind: int): bool { return kind == STREAM_STOPPED or kind == STREAM_ELECT; }
+
+## `kind` and the epoch it is about.
+pub safe func streamFrame(kind: int, epoch: int, room: int): WireWriter {
+    let w = WireWriter(room + 9);
+    w.u8(kind);
+    w.u64(epoch);
+    return w;
+}
+pub safe func writeRanges(edits w: WireWriter, all: list[EpochRange]): void {
+    w.u32(all.length());
+    for (e in all) {
+        w.u64(e.epoch);
+        w.u64(e.first);
+        w.u64(e.last);
+    }
+}
+pub func readRanges(r: WireReader): list[EpochRange] {
+    var out: list[EpochRange] = [];
+    let n = r.u32();
+    for (var i = 0; i < n; i = i + 1) {
+        let epoch = r.u64();
+        let first = r.u64();
+        out.push(EpochRange(epoch, first, r.u64()));
+    }
+    return out;
+}

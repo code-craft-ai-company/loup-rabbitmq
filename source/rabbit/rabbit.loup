@@ -19,7 +19,10 @@ from ra.ra_msg import (Member, PROMOTABLE, RaMessage, VOTER);
 from ra.ra_server import (RaServer, isRaKey);
 from ra.ra_system import (RaHost, RaLinks, RaSystem);
 from rabbit_common.rabbit_core_metrics import (CoreMetrics, QUEUE_DELETED);
-from rabbit.amqqueue import (AmqQueue, CLASSIC, IN, JOINING, LEAVING, NodeNames, QUORUM, QueuePlace, readQueue);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, IN, JOINING, LEAVING, NodeNames, QUORUM, QueuePlace, STREAM, readQueue);
+from rabbit.rabbit_stream_coordinator import (CoordinatorHome, StreamCoordinator);
+from rabbit.rabbit_stream_msg import (STREAM_ELECT, isForCoordinator, streamFrame, streamWriteCommand);
+from rabbit.rabbit_stream_queue import (STREAM_LEADS, StreamDisk, StreamHome, StreamJob, StreamMember, isStreamKey, streamOfKey);
 from rabbit.mc import (Message);
 from rabbit.rabbit_amqqueue import (QueueSettings, deliveryTime, textArg);
 from rabbit.rabbit_channel import (nodeDown);
@@ -31,11 +34,11 @@ from rabbit.rabbit_dist import (NodeHome, NodeLink, NodeLinks);
 from rabbit.rabbit_db import (Pairs, readBinding, readExchange);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoPost, FifoUser);
 from rabbit.rabbit_fifo_dlx_worker import (DeadLetterHome, DeadLetterWorker);
-from rabbit.rabbit_fifo_msg import (ENDED, FOUND, FifoEvent, FifoParcel, NOT_LEADER, TAKEN, enqueueCommand, nodeOf);
+from rabbit.rabbit_fifo_msg import (ENDED, FOUND, FifoEvent, FifoParcel, NEW_LEADER, NOT_LEADER, TAKEN, enqueueCommand, nodeOf);
 from rabbit.rabbit_peer_discovery import (Discovery, DiscoveryHome);
 from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, MetadataStore, OP_BIND, OP_CHANGE, OP_EXCHANGE_ADD,
-    OP_EXCHANGE_DELETE, OP_NODE_FORGOTTEN, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OP_QUEUE_PLACE, OpWaiter, changeOp,
-    nodeStartedOp, ownerGoneOp, queueDeleteOp, queuePlaceOp);
+    OP_EXCHANGE_DELETE, OP_NODE_FORGOTTEN, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OP_QUEUE_PLACE, OP_STREAM_LEADER,
+    OpWaiter, changeOp, streamLeaderOp, nodeStartedOp, ownerGoneOp, queueDeleteOp, queuePlaceOp);
 from rabbit.rabbit_quorum_queue import (QuorumHome, QuorumMember);
 from rabbit.rabbit_alarm import (Alarms, ResourceMonitor, sourcesOf);
 from rabbit.rabbit_reader import (Connection, ConnectionHome);
@@ -193,6 +196,7 @@ const SAYS_EVENT: int = 24;
 const SAYS_REPLY: int = 25;
 const SAYS_ALARMS: int = 26;
 const SAYS_GONE: int = 27;
+const SAYS_STREAM: int = 28;
 
 # How often a leader looks whether nodes that are no members think they are.
 const STRANGERS_MS: int = 1000;
@@ -259,6 +263,16 @@ class Letter {
     }
 }
 
+# What a stream's member, or the coordinator of streams, on this node says to another one here.
+class Mail {
+    pub let stream: int;
+    pub let data: BufferView;
+    pub func constructor(stream: int, data: BufferView) {
+        self.stream = stream;
+        self.data = data;
+    }
+}
+
 # The clients of one queue.
 class ClientList {
     pub var all: dict[string, FifoClient];
@@ -271,7 +285,7 @@ class ClientList {
 const CLIENT_TICK_MS: int = 100;
 
 pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWaiter, QueueLinks, QuorumHome, FifoPost, DeadLetterHome,
-        NodeHome, DiscoveryHome, VisitorHome, StoreWaiter {
+        NodeHome, DiscoveryHome, VisitorHome, StoreWaiter, StreamHome, CoordinatorHome {
     let host: BrokerHost;
     pub let nodeName: string;
     ## Which run of the node this is.
@@ -303,6 +317,14 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     # What quorum queues say, until `run` hands it out: which messages they took, by client, and the rest.
     var taken: dict[string, Letter];
     var letters: list[Letter];
+    # Streams, by number: all there are, this node's members, and those of them that have something to do.
+    var streamQueues: dict[int, AmqQueue];
+    var streams: dict[int, StreamMember];
+    var busy: dict[int, StreamMember];
+    var mail: list[Mail];
+    let coordinator: StreamCoordinator;
+    ## What is to be done with their files.
+    pub let disk: StreamDisk;
     # Classic queues here, by number, and the channels of other nodes that use them.
     var classics: dict[int, AmqQueue];
     var visitors: dict[string, ClassicVisitor];
@@ -351,6 +373,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.taken = {};
         self.letters = [];
         self.classics = {};
+        self.streamQueues = {};
+        self.streams = {};
+        self.busy = {};
+        self.mail = [];
+        self.coordinator = StreamCoordinator(self);
+        self.disk = StreamDisk();
         self.visitors = {};
         self.held = [];
         self.early = [];
@@ -383,6 +411,15 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     ## let go for the memory to be free.
     pub safe modifier func letGo(): void {
         for (m in self.members.values()) { m.end(); }
+        for (m in self.streams.values()) { m.end(); }
+        self.streams = {};
+        self.busy = {};
+        self.streamQueues = {};
+        self.mail = [];
+        let sc = self.coordinator;
+        sc.letGo();
+        let sd = self.disk;
+        sd.letGo();
         self.members = {};
         self.workers = {};
         self.workersByName = {};
@@ -530,6 +567,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.membersStart = true;
         for (v in self.realm.allVhosts()) { for (q in v.allQueues()) { if (q.kind == QUORUM and q.isOn(self.nodeName)) { self._startMember(q); } } }
         s.releaseLogs();
+        self._startStreams();
         self._dropOldGroups();
         for (v in self.realm.allVhosts()) { v.settle(); }
         self.administer(FirstWork(self));
@@ -551,6 +589,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             ra.run();
             meta.sendPending();
             self._doEarly();
+            self._runStreams();
             self._handOut();
             match self.desk {
                 Some(d) => {
@@ -567,7 +606,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 w.opDone(x.number, x.name, x.explanation);
             }
             on = self.results.length() > 0 or self.letters.length() > 0 or self.taken.length() > 0 or self.unsettled.length() > 0
-                or realm.closings.length() > 0 or ra.hasWork();
+                or self.busy.length() > 0 or self.mail.length() > 0 or realm.closings.length() > 0 or ra.hasWork();
         }
     }
 
@@ -593,6 +632,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         meta.tick();
         self._tickMembers();
         for (m in self.members.values()) { m.tick(); }
+        self._tickStreams();
         for (w in self.workers.values()) { w.tick(); }
         let now = self.nowMs();
         if (now - self.clientsTickAt >= CLIENT_TICK_MS) {
@@ -632,23 +672,164 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                     Err(e) => {}
                 }
             }
+            if (isStreamKey(k) and not self.streams.contains(streamOfKey(k))) { s.drop(k); }
         }
+    }
+
+    # ---- streams
+
+    safe modifier func _startStreams(): void {
+        var ids: dict[int, bool] = {};
+        for (q in self.streamQueues.values()) { if (q.isOn(self.nodeName)) { ids[q.id] = true; } }
+        let d = self.disk;
+        d.keep(ids);
+        for (q in self.streamQueues.values()) { self._startStream(q); }
+    }
+    safe modifier func _startStream(q: AmqQueue): void {
+        if (not q.isOn(self.nodeName) or self.streams.contains(q.id)) { return; }
+        let m = StreamMember(q, self, self.nodeName, self.boot, self.store);
+        self.streams[q.id] = m;
+        m.start();
+        self.wake();
+    }
+    safe modifier func _stopStream(id: int): void {
+        match self.streams.remove(id) {
+            Some(m) => {
+                let last = self.busy.remove(id);
+                m.destroy();
+            }
+            None => {}
+        }
+    }
+    safe modifier func _streamMoved(q: AmqQueue): void {
+        if (not self.membersStart) { return; }
+        let c = self.coordinator;
+        c.decided(q);
+        match self.streams.get(q.id) {
+            Some(m) => { if (q.isOn(self.nodeName)) { m.placesChanged(); } else { self._stopStream(q.id); } }
+            None => { self._startStream(q); }
+        }
+        self.wake();
+    }
+    # Its clients here go on with that one.
+    safe modifier func _tellOfLeader(q: AmqQueue): void {
+        match self.clientsOf.get(q.id) {
+            Some(cs) => { for (c in cs.all.values()) { self.letters.push(Letter(q.id, q.leader, FifoEvent(NEW_LEADER, c.name, 0))); } }
+            None => {}
+        }
+    }
+    safe modifier func _runStreams(): void {
+        let some = self.mail;
+        self.mail = [];
+        for (x in some) { self._streamSays(self.nodeName, x.stream, WireReader(x.data)); }
+        if (self.busy.length() == 0) { return; }
+        let all = self.busy;
+        self.busy = {};
+        for (m in all.values()) { m.run(); }
+    }
+    safe modifier func _streamSays(node: string, stream: int, r: WireReader): void {
+        if (r.left() == 0) { return; }
+        if (isForCoordinator(r.view.byteAt(r.position()) as int)) {
+            match self.streamQueues.get(stream) {
+                Some(q) => {
+                    let c = self.coordinator;
+                    c.hears(node, q, r);
+                }
+                None => {}
+            }
+            return;
+        }
+        match self.streams.get(stream) {
+            Some(m) => { m.hears(node, r); }
+            None => {}
+        }
+    }
+    safe modifier func _tickStreams(): void {
+        for (m in self.streams.values()) { m.tick(); }
+        let c = self.coordinator;
+        c.tick(self.membersStart and self.meta.leader() == self.nodeName, self.streamQueues);
+    }
+    pub safe modifier func streamWakes(m: StreamMember): void {
+        if (m.ended) { return; }
+        self.busy[m.queue.id] = m;
+        self.wake();
+    }
+    pub safe modifier func sendStream(node: string, stream: int, data: BufferView): void {
+        if (node == self.nodeName) {
+            self.mail.push(Mail(stream, data));
+            self.wake();
+            return;
+        }
+        let l = self.links;
+        let w = l.frame(SAYS_STREAM);
+        w.u64(stream);
+        w.u64(self.meta.applied());
+        w.bytesOf(data);
+        l.post(node);
+    }
+    pub safe modifier func isHeld(node: string): bool {
+        let l = self.links;
+        return l.isFull(node);
+    }
+    pub func bootOfNode(node: string): string {
+        if (node == self.nodeName) { return self.boot; }
+        return self.links.bootOf(node);
+    }
+    pub func coordinatorNode(): string { return self.meta.leader(); }
+    pub func isDrainedNode(node: string): bool { return self.realm.isDrained(node); }
+    pub func isInCluster(node: string): bool {
+        for (n in self.realm.clusterNodes()) { if (n.host == node) { return true; } }
+        return false;
+    }
+    pub safe modifier func streamJob(j: StreamJob): void {
+        let d = self.disk;
+        d.add(j);
+    }
+    pub safe modifier func streamLeads(q: AmqQueue, epoch: int, node: string, boot: string): void {
+        let n = self.submit(streamLeaderOp(q, epoch, node, boot), NoWaiter());
+    }
+    ## This node's member of a stream.
+    pub func streamMember(queue: int): StreamMember? { return self.streams.get(queue); }
+    ## Asks whoever coordinates the streams for another leader, `preferred` if that can be.
+    pub safe modifier func askForLeader(q: AmqQueue, preferred: string): void {
+        let to = self.coordinatorNode();
+        if (to == "") { return; }
+        let w = streamFrame(STREAM_ELECT, q.epoch, 64);
+        w.shortstr(preferred);
+        self.sendStream(to, q.id, w.view());
+    }
+    ## Another leader is to be chosen, this one if it can be. False if there are too few members to ask.
+    pub safe modifier func electStream(q: AmqQueue, preferred: string): bool {
+        let c = self.coordinator;
+        return c.elect(q, preferred);
     }
 
     func _isLedHere(q: AmqQueue): bool {
         if (q.classic != None) { return true; }
+        if (q.kind == STREAM) { return q.leader == self.nodeName; }
         match self.members.get(q.id) {
             Some(m) => { return m.leading_; }
             None => { return false; }
         }
     }
     pub safe modifier func queueHere(q: AmqQueue): void {
+        if (q.kind == STREAM) {
+            self.streamQueues[q.id] = q;
+            if (self.membersStart) { self._startStream(q); }
+            return;
+        }
         if (q.kind == CLASSIC) { self.classics[q.id] = q; } else if (self.membersStart) { self._startMember(q); }
     }
     pub safe modifier func queueGone(q: AmqQueue): void {
         if (self._isLedHere(q)) {
             let n = self.metrics;
             n.count(QUEUE_DELETED);
+        }
+        if (q.kind == STREAM) {
+            let last = self.streamQueues.remove(q.id);
+            let sc = self.coordinator;
+            sc.forget(q.id);
+            self._stopStream(q.id);
         }
         self._stopMember(q.id);
         match self.classics.remove(q.id) {
@@ -662,6 +843,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.wake();
     }
     pub safe modifier func queueMoved(q: AmqQueue): void {
+        if (q.kind == STREAM) { self._streamMoved(q); }
         if (q.kind != QUORUM or not self.membersStart) { return; }
         if (q.isOn(self.nodeName)) { self._startMember(q); } else { self._stopMember(q.id); }
         self.wake();
@@ -685,10 +867,19 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             Some(m) => { m.settingsChanged(); }
             None => {}
         }
+        match self.streams.get(q.id) {
+            Some(m) => { m.settingsChanged(); }
+            None => {}
+        }
     }
     pub safe modifier func passOn(q: AmqQueue, m: Message): void {
         let to = self.fifoLeader(q);
-        if (to != "") { self.sendFifo(q.id, to, "", enqueueCommand("", 0, m, deliveryTime(m))); }
+        if (to == "") { return; }
+        if (q.kind == STREAM) {
+            self.sendFifo(q.id, to, "", streamWriteCommand("", 0, m));
+        } else {
+            self.sendFifo(q.id, to, "", enqueueCommand("", 0, m, deliveryTime(m)));
+        }
     }
 
     # What members want.
@@ -795,6 +986,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         if (last) { let none = self.clientsOf.remove(c.queue.id); }
     }
     pub func fifoLeader(q: AmqQueue): string {
+        if (q.kind == STREAM) {
+            if (q.epoch > 0 and self.isUp(q.leader) and self.bootOfNode(q.leader) == q.leaderBoot) { return q.leader; }
+            return "";
+        }
         match self.members.get(q.id) {
             Some(m) => {
                 let n = m.leader();
@@ -819,7 +1014,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
         match self.members.get(queue) {
             Some(m) => { if (not m.propose(data)) { m.sayNotLeader(client); } }
-            None => { self._sayNoMember(queue, client); }
+            None => {
+                match self.streams.get(queue) {
+                    Some(s) => { s.clientSays(data); }
+                    None => { self._sayNoMember(queue, client); }
+                }
+            }
         }
     }
     pub safe modifier func askFifo(queue: int, node: string, client: string, kind: int, number: int, tag: string,
@@ -839,7 +1039,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
         match self.members.get(queue) {
             Some(m) => { m.answer(client, kind, number, tag, last); }
-            None => { self._sayNoMember(queue, client); }
+            None => {
+                match self.streams.get(queue) {
+                    Some(s) => { s.answer(client, kind, number); }
+                    None => { self._sayNoMember(queue, client); }
+                }
+            }
         }
     }
     # The queue has no member here, any more or yet: the client should ask another node.
@@ -903,6 +1108,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             if (size == 0) { wanted = self.settings.quorumSize; }
         }
         let all = self.clusterMembers();
+        if (kind == STREAM) {
+            wanted = size;
+            if (size == 0) { wanted = all.length(); }
+        }
         if (all.length() <= 1 or (wanted == 1 and how == "client-local")) { return NodeNames([self.nodeName]); }
         # how many of these queues each has, and how many it leads
         var has: dict[string, int] = {};
@@ -921,7 +1130,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             }
         }
         var chosen: list[string] = [];
-        if (kind == QUORUM) { chosen.push(self.nodeName); }
+        if (kind != CLASSIC) { chosen.push(self.nodeName); }
         while (chosen.length() < wanted and chosen.length() < all.length()) {
             chosen.push(self._least(all, chosen, has));
         }
@@ -960,6 +1169,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             }
             None => {}
         }
+        if (q.leader != "") { return q.leader; }
         return q.nodes[0];
     }
     pub func clusterMembers(): list[string] {
@@ -1108,6 +1318,19 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                         let status = r.u8();
                         let since = r.u64();
                         self._place(v, q, QueuePlace(node, status, since, r.u8()), index);
+                    }
+                }
+                None => {}
+            }
+        } else if (kind == OP_STREAM_LEADER) {
+            match v.queue(name) {
+                Some(q) => {
+                    let id = r.u64();
+                    let epoch = r.u64();
+                    let node = r.shortstr();
+                    if (q.id == id and epoch > q.epoch) {
+                        v.putLeader(q, epoch, node, r.shortstr());
+                        self._tellOfLeader(q);
                     }
                 }
                 None => {}
@@ -1271,6 +1494,15 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 }
             }
         }
+        for (m in self.streams.values()) {
+            if (m.role == STREAM_LEADS) {
+                let heir = self._heir(m.queue.nodes, m.queue.id / ID_ROOM);
+                if (heir != "") {
+                    left = left + 1;
+                    m.electOther(heir);
+                }
+            }
+        }
         return left;
     }
 
@@ -1358,6 +1590,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     safe modifier func _nodeChanged(node: string, isUp: bool): void {
         for (m in self.members.values()) { m.nodeChanged(node); }
+        for (m in self.streams.values()) { m.nodeChanged(node, isUp); }
         for (c in self.clients.values()) {
             c.nodeChanged(node, isUp);
             let u = c.user;
@@ -1367,6 +1600,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     pub safe modifier func linkDrained(node: string): void {
         for (v in self.visitors.values()) { if (nodeOf(v.name) == node) { v.resume(); } }
+        for (m in self.streams.values()) { m.touch(); }
         self.wake();
     }
 
@@ -1391,20 +1625,20 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         } else if (kind == SAYS_EVENT) {
             let queue = r.u64();
             self.letters.push(Letter(queue, node, FifoEvent.read(r)));
-        } else if (kind == SAYS_COMMAND or kind == SAYS_ASK) {
+        } else if (kind == SAYS_COMMAND or kind == SAYS_ASK or kind == SAYS_STREAM) {
             let queue = r.u64();
             let applied = r.u64();
             let rest = r.slice(r.left());
             # (what came before goes first)
             self._doEarly();
-            if (applied > self.meta.applied() and not self._knowsQueue(queue)) {
+            if (applied > self.meta.applied() and not self._isSettled(queue)) {
                 let w = WireWriter(rest.length() + 16);
                 w.u64(queue);
                 w.bytesOf(rest);
                 self.early.push(Early(node, kind, applied, w.view()));
                 return;
             }
-            self._clientSays(kind, queue, WireReader(rest));
+            self._remoteSays(node, kind, queue, WireReader(rest));
         } else if (kind == SAYS_OP) {
             let meta = self.meta;
             let ok = meta.propose(r.slice(r.left()));
@@ -1589,7 +1823,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     # ---- channels of other nodes
 
-    func _knowsQueue(queue: int): bool { return self.classics.contains(queue) or self.members.contains(queue); }
+    # Of a stream it matters who its leader is, too.
+    func _isSettled(queue: int): bool { return self.classics.contains(queue) or self.members.contains(queue); }
+    safe modifier func _remoteSays(node: string, kind: int, queue: int, r: WireReader): void {
+        if (kind == SAYS_STREAM) { self._streamSays(node, queue, r); } else { self._clientSays(kind, queue, r); }
+    }
     safe modifier func _doEarly(): void {
         if (self.early.length() == 0) { return; }
         let applied = self.meta.applied();
@@ -1598,8 +1836,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         for (e in all) {
             let r = WireReader(e.data);
             let queue = r.u64();
-            if (e.applied <= applied or self._knowsQueue(queue)) {
-                self._clientSays(e.kind, queue, r);
+            if (e.applied <= applied or self._isSettled(queue)) {
+                self._remoteSays(e.node, e.kind, queue, r);
             } else {
                 self.early.push(e);
             }
@@ -1726,7 +1964,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
         var quorum = 0;
         for (m in self.members.values()) { quorum = quorum + numberAt(m.info(), "memory", 0); }
-        return [classic, quorum];
+        var streams = 0;
+        for (m in self.streams.values()) { streams = streams + m.memory(); }
+        return [classic, quorum, streams];
     }
     pub func connectionCount(): int { return self.connections.length(); }
 

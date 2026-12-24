@@ -24,9 +24,11 @@ from rabbit.pid import (pidOfKey);
 from rabbit.mc import (Message, Properties, decodeProperties, newMessage, rebuildProperties);
 from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkResourceAccess, checkTopicAccess, checkAnyResourceAccess,
     checkUserId);
-from rabbit.rabbit_amqqueue import (groupSizeIn, augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments, checkQuorumFits,
-    deliveryTime, isQuorum, textArg);
-from rabbit.amqqueue import (AmqQueue, NodeNames, QUORUM, kindFor);
+from rabbit.rabbit_amqqueue import (groupSizeIn, augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments, checkQuorumFits, checkStreamFits,
+    deliveryTime, isQuorum, isStream, textArg);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, NodeNames, QUORUM, STREAM, kindFor);
+from rabbit.rabbit_stream_client import (StreamConsumer, StreamUser, streamMatcher, streamStart);
+from rabbit.rabbit_stream_queue import (StreamMember);
 from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, QueueClient, QueuedMessage);
 from rabbit.rabbit_db import (exchangeValue);
 from rabbit.rabbit_exchange import (Binding, Exchange, isExchangeType);
@@ -63,23 +65,28 @@ class PendingAck {
     pub let fifo: FifoClient?;
     pub let wireTag: string;
     pub let id: int;
+    # From a stream.
+    pub let stream: StreamConsumer?;
     pub var next: PendingAck?;
-    pub func constructor(tag: int, queue: ClassicQueue?, item: QueuedMessage?, fifo: FifoClient?, wireTag: string, id: int) {
+    pub func constructor(tag: int, queue: ClassicQueue?, item: QueuedMessage?, fifo: FifoClient?, wireTag: string, id: int,
+            stream: StreamConsumer?) {
         self.tag = tag;
         self.queue = queue;
         self.item = item;
         self.fifo = fifo;
         self.wireTag = wireTag;
         self.id = id;
+        self.stream = stream;
         self.next = None;
     }
 }
 func classicAck(tag: int, queue: ClassicQueue, item: QueuedMessage): PendingAck {
-    return PendingAck(tag, Some(queue), Some(item), None, "", 0);
+    return PendingAck(tag, Some(queue), Some(item), None, "", 0, None);
 }
 func quorumAck(tag: int, c: FifoClient, wireTag: string, id: int): PendingAck {
-    return PendingAck(tag, None, None, Some(c), wireTag, id);
+    return PendingAck(tag, None, None, Some(c), wireTag, id, None);
 }
+func streamAck(tag: int, c: StreamConsumer): PendingAck { return PendingAck(tag, None, None, None, "", 0, Some(c)); }
 
 # What the client has, by ascending delivery tag. Like upstream's this is a chain and not a map: clients acknowledge
 # the oldest first, or nearly so.
@@ -206,22 +213,45 @@ class PendingAcks {
 
 class Subscription {
     pub let tag: string;
-    # At a classic queue, or at a quorum queue.
+    # At a classic queue, at a quorum queue or one on another node, or of a stream.
     pub let queue: ClassicQueue?;
     pub let consumer: Consumer?;
     pub let fifo: FifoClient?;
     pub let to: FifoSubscription?;
+    pub let stream: StreamConsumer?;
     ## By when a client that was told to must have cancelled it, -1 if it was not.
     pub var deadline: int;
-    pub func constructor(tag: string, queue: ClassicQueue?, consumer: Consumer?, fifo: FifoClient?, to: FifoSubscription?) {
+    pub func constructor(tag: string, queue: ClassicQueue?, consumer: Consumer?, fifo: FifoClient?, to: FifoSubscription?,
+            stream: StreamConsumer?) {
         self.tag = tag;
         self.queue = queue;
         self.consumer = consumer;
         self.fifo = fifo;
         self.to = to;
+        self.stream = stream;
         self.deadline = -1;
     }
     pub modifier func setDeadline(at: int): void { self.deadline = at; }
+}
+
+# How many messages consumers of streams may have now.
+class StreamCredits {
+    pub let whom: list[StreamConsumer];
+    pub let much: list[int];
+    pub func constructor() {
+        self.whom = [];
+        self.much = [];
+    }
+    pub modifier func add(c: StreamConsumer): void {
+        for ((i, x) in self.whom.enumerate()) {
+            if (x.number == c.number and x.member.queue.id == c.member.queue.id) {
+                self.much[i] = self.much[i] + 1;
+                return;
+            }
+        }
+        self.whom.push(c);
+        self.much.push(1);
+    }
 }
 
 class TxPublish {
@@ -265,6 +295,8 @@ pub interface ChannelHome {
     func isNodeUp(node: string): bool;
     ## The channel's side of a quorum queue, or of a classic one on another node. Throws if that node is down.
     func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient;
+    ## This node's member of a stream.
+    func streamMember(queue: int): StreamMember?;
     ## The nodes for a new queue, the first of which is to lead it.
     func placeQueue(kind: int, size: int, locator: string): NodeNames;
     ## The channel has something to say that no method of the client's led to.
@@ -298,7 +330,7 @@ const FOR_QUEUES: int = -1;
 # So long has a client to cancel a consumer that took too long.
 const CANCEL_OK_TIMEOUT_MS: int = 10000;
 
-pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
+pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, StreamUser {
     pub let number: int;
     # The connection's number, and its name in the definitions.
     let connection: int;
@@ -502,6 +534,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
                 Some(q) => { q.resume(s.consumer!); }
                 None => {}
             }
+            match s.stream {
+                Some(c) => { c.feed(); }
+                None => {}
+            }
         }
         for (f in self.fifos.values()) { f.resume(); }
     }
@@ -570,6 +606,23 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         self._delivered(c.queue.id, c.queue.name, to.ack, d.acquired > 0);
         let o = self.out;
         o.deliver(self.number, to.tag, tag, d.acquired > 0, messageOf(c.queue, d));
+    }
+
+    pub safe func streamIsBlocked(): bool { return self.isBlocked(); }
+    pub safe modifier func streamDelivers(c: StreamConsumer, offset: int, m: Message): void {
+        let tag = self.nextTag;
+        self.nextTag = tag + 1;
+        let u = self.unacked;
+        u.push(streamAck(tag, c));
+        let q = c.member.queue;
+        self._delivered(q.id, q.name, true, false);
+        let o = self.out;
+        o.deliver(self.number, c.tag, tag, false, m);
+    }
+    pub safe modifier func streamEnded(c: StreamConsumer): void {
+        let x = c;
+        x.close();
+        self.consumerCancelled(c.tag);
     }
 
     safe modifier func _isReady(): void {
@@ -915,6 +968,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
                 self._allow(READ, "queue", name);
                 let r = self.vhost.queueOrFail(name);
                 r.checkExclusiveAccess(self.key, false);
+                if (r.kind == STREAM) {
+                    throw AmqpError("not_implemented", "queue.purge not supported by stream queues " + r.rs());
+                }
                 if (r.isApart()) {
                     let f = self._fifo(r);
                     self._await(f, f.purge(), THEN_PURGE);
@@ -982,6 +1038,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         for (s in subs) {
             match s.queue {
                 Some(q) => { if (q.cancel(s.consumer!)) { self._deleteUnused(q); } }
+                None => {}
+            }
+            match s.stream {
+                Some(c) => { c.close(); }
                 None => {}
             }
         }
@@ -1069,9 +1129,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
     safe modifier func _enqueue(m: Message, to: Route, u: Unconfirmed?): void {
         let due = deliveryTime(m);
         for (q in to.queues) {
-            if (q.kind == QUORUM) {
+            if (q.kind != CLASSIC) {
                 let f = self._fifo(q);
-                f.enqueue(m, due, rejectsWhenFull(q), u);
+                f.enqueue(m, due, q.kind == QUORUM and rejectsWhenFull(q), u);
             } else if (q.isApart()) {
                 self._enqueueAway(m, due, q, u);
             }
@@ -1196,6 +1256,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         }
         var queues: dict[int, ClassicQueue] = {};
         var batches: dict[int, Batch] = {};
+        let credits = StreamCredits();
         for (a in acks) {
             match a.queue {
                 Some(q) => {
@@ -1208,6 +1269,13 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
                     b.add(a.item!);
                 }
                 None => {
+                    if (a.stream != None) {
+                        # (whatever it is that the client says of it, it may have another one)
+                        let s: StreamConsumer = a.stream!;
+                        self._ackedOne(op, s.member.queue.id, s.member.queue.name);
+                        if (self.state == CHANNEL_RUNNING) { credits.add(s); }
+                        continue;
+                    }
                     let f: FifoClient = a.fifo!;
                     self._ackedOne(op, f.queue.id, f.queue.name);
                     if (self.state == CHANNEL_RUNNING) {
@@ -1227,6 +1295,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
             let b = batches[id];
             self._performOn(q, op, b.items);
         }
+        for ((i, s) in credits.whom.enumerate()) { s.give(credits.much[i]); }
     }
 
     safe modifier func _ackedOne(op: int, queue: int, name: string): void {
@@ -1255,6 +1324,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         self._allow(READ, "queue", name);
         let r = self.vhost.queueOrFail(name);
         r.checkExclusiveAccess(self.key, false);
+        if (r.kind == STREAM) {
+            throw AmqpError("not_implemented", "basic.get not supported by stream queues " + r.rs());
+        }
         if (r.isApart()) {
             let none: list[TableEntry] = [];
             let f = self._fifo(r);
@@ -1303,18 +1375,22 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         if (tag == "") { tag = guidName("amq.ctag", self.host.randomBytes(16)); }
         let r = self.vhost.queueOrFail(name);
         r.checkExclusiveAccess(self.key, false);
-        checkConsumeArguments(r.rs(), x.arguments, r.kind == QUORUM);
+        checkConsumeArguments(r.rs(), x.arguments, r.args);
         var priority = 0;
         match lookupField(x.arguments, "x-priority") {
             Some(v) => { priority = v.num; }
             None => {}
+        }
+        if (r.kind == STREAM) {
+            self._consumeStream(x, tag, r);
+            return;
         }
         if (r.isApart()) {
             let f = self._fifo(r);
             if (r.kind == QUORUM) { self._reply(x.nowait, BasicConsumeOk(tag)); }
             let spec = ConsumerSpec(not x.noAck, self.prefetch, priority, consumerTimeout(r, x.arguments, self.settings),
                 x.exclusive, self.user.name, x.arguments);
-            self.consumers[tag] = Subscription(tag, None, None, Some(f), Some(f.subscribe(tag, spec)));
+            self.consumers[tag] = Subscription(tag, None, None, Some(f), Some(f.subscribe(tag, spec)), None);
             if (r.kind != QUORUM) {
                 self._await(f, f.awaitLast(), THEN_CONSUME);
                 self.askedQueue = Some(r);
@@ -1326,9 +1402,35 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         let q = here(r);
         let c = Consumer(self, tag, not x.noAck, self.prefetch, priority, x.exclusive, x.arguments);
         q.addConsumer(c);
-        self.consumers[tag] = Subscription(tag, Some(q), Some(c), None, None);
+        self.consumers[tag] = Subscription(tag, Some(q), Some(c), None, None, None);
         self._reply(x.nowait, BasicConsumeOk(tag));
         q.run();
+    }
+
+    safe modifier func _consumeStream(x: BasicConsume, tag: string, q: AmqQueue): void {
+        if (self.prefetch == 0) { throw refused("consumer prefetch count is not set for stream " + q.rs()); }
+        if (x.noAck) { throw AmqpError("not_implemented", "automatic acknowledgement not supported by stream " + q.rs()); }
+        match self.home.streamMember(q.id) {
+            Some(m) => {
+                let c = StreamConsumer(m, self, tag, self.prefetch, streamStart(x.arguments, self.host.wallMs()),
+                    streamMatcher(x.arguments));
+                self.consumers[tag] = Subscription(tag, None, None, None, None, Some(c));
+                self._reply(x.nowait, BasicConsumeOk(tag));
+                c.begin();
+                let about = MapOf();
+                about.text("queue_name", q.name);
+                about.atom("channel_pid", self.pid());
+                about.text("consumer_tag", tag);
+                about.flag("ack_required", true);
+                about.number("prefetch_count", self.prefetch);
+                about.flag("active", true);
+                about.atom("activity_status", "up");
+                about.add("arguments", FieldValue.table(x.arguments));
+                about.flag("exclusive", false);
+                m.describe(c.number, about.value());
+            }
+            None => { throw refused("stream " + q.rs() + " does not have a running replica on the local node"); }
+        }
     }
 
     # The queue on another node did not take the consumer, or did not answer.
@@ -1380,10 +1482,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
                 Some(s) => {
                     match s.queue {
                         Some(q) => { if (q.cancel(s.consumer!)) { gone = self.vhost.queue(q.name); } else { q.run(); } }
-                        None => {
-                            let f: FifoClient = s.fifo!;
-                            f.unsubscribe(s.to!);
-                        }
+                        None => { self._leave(s); }
                     }
                 }
                 None => {}
@@ -1401,6 +1500,17 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         self._reply(nowait, BasicCancelOk(tag));
     }
 
+    # A consumer of a stream, a quorum queue or a queue on another node goes.
+    safe modifier func _leave(s: Subscription): void {
+        match s.stream {
+            Some(c) => { c.close(); }
+            None => {
+                let f: FifoClient = s.fifo!;
+                f.unsubscribe(s.to!);
+            }
+        }
+    }
+
     # The client knows that a consumer is no more that took too long.
     safe modifier func _cancelOk(tag: string): void {
         match self.consumers.get(tag) {
@@ -1410,10 +1520,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
     }
     safe modifier func _drop(tag: string): void {
         match self.consumers.remove(tag) {
-            Some(s) => {
-                let f: FifoClient = s.fifo!;
-                f.unsubscribe(s.to!);
-            }
+            Some(s) => { self._leave(s); }
             None => {}
         }
     }
@@ -1470,6 +1577,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
         let args = augmentDeclareArgs(given, self._defaultQueueType(), durable and not x.autoDelete);
         if (name == "") {
             if (isQuorum(args)) { throw refused("Cannot declare a server-named queue for type rabbit_quorum_queue"); }
+            if (isStream(args)) { throw refused("Cannot declare a server-named queue for type rabbit_stream_queue"); }
             name = guidName(self._namePrefix(x.arguments), self.host.randomBytes(16));
         } else if (v.queue(name) == None) {
             checkReservedName("queue", name);
@@ -1516,7 +1624,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
                 + ") is reached");
         }
         let kind = kindFor(args);
-        if (kind == QUORUM) { checkQuorumFits(rs, x.durable, x.exclusive, x.autoDelete); }
+        if (kind != CLASSIC) { checkQuorumFits(rs, x.durable, x.exclusive, x.autoDelete); }
+        if (kind == STREAM) { checkStreamFits(args); }
         let nodes = self._nodesFor(kind, args, owner);
         let q = AmqQueue(v.name, name, durable, x.autoDelete, owner, args, kind, 0, nodes.all);
         q.by(self.user.name);
@@ -1586,8 +1695,15 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
                 r.checkExclusiveAccess(self.key, false);
                 self.ifUnused = x.ifUnused;
                 self.ifEmpty = x.ifEmpty;
-                if (r.kind != QUORUM and r.isApart()) {
+                if (r.kind == CLASSIC and r.isApart()) {
                     self._queueCounts(r, x.nowait, THEN_DELETE);
+                    return;
+                }
+                if (r.kind == STREAM) {
+                    # (as upstream, which takes no notice of `if-unused` and `if-empty` here)
+                    self.ifUnused = false;
+                    self.ifEmpty = false;
+                    self._changeThenReply(queueDeleteOp(v.name, name, r.id), QUEUE_DELETION_TIMED_OUT, x.nowait, QueueDeleteOk(0));
                     return;
                 }
                 if (r.kind == QUORUM) {

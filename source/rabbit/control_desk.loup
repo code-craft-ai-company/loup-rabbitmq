@@ -17,7 +17,7 @@ from rabbit_common.rabbit_misc import (AdminError, SERVER_VERSION, lookupField, 
 from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, intOf, isList, isOn, numberAt, sayError, sayOk, sayResult,
     sayValue, sayWrong, textAt, textOf, textList);
 from system.text import (parseInt);
-from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM, STREAM);
 from rabbit.desk import (Asker, Desk, NodeFacts, Statistics);
 from rabbit.feature_flags import (FEATURE_FLAGS);
 from rabbit.info import (LiveQueues, bindingRows, exchangeRow, localChannels, localConnections, localConsumers, localMetadata,
@@ -27,10 +27,12 @@ from rabbit.rabbit_alarm import (Limit, informationUnit, shareOf);
 from rabbit.rabbit_ctl import (CHANGES, Change, LISTS, Lister, Request);
 from rabbit.rabbit_definitions import (exportDefinitions);
 from rabbit.rabbit_direct import (Directs, OneMethod, directOutcome);
+from ra.ra_msg import (PROMOTABLE);
+from rabbit.stream_members import (StreamRestart, localStream, streamRows);
 from rabbit.rabbit_fifo_msg import (PURGE, plainCommand);
 from rabbit.rabbit_khepri import (OpWaiter, queueDeleteOp);
 from rabbit.rabbit_policy import (patternOf);
-from rabbit.queue_members import (HandOver, Job, MemberJob, countJob, criticalRows, growJob, localPeek, localReplicas,
+from rabbit.queue_members import (HandOver, Job, MemberJob, countJob, criticalRows, growJob, kindsOf, localPeek, localReplicas,
     matchingQueues, missingRow, promotableRows, raftRow, shrinkJob, statusNamed);
 from rabbit.rabbit_maintenance import (Drain, Forget, Revive);
 from rabbit.rabbit_vhost import (VHost);
@@ -43,10 +45,11 @@ const GATHERED: list[string] = ["list_queues local_queues", "delete_queue local_
     "close_all_user_connections local_close", "list_channels local_channels", "list_consumers local_consumers",
     "cluster_status local_status", "metadata_store_status local_metadata", "check_for_quorum_queues_without_an_elected_leader local_queues",
     "quorum_status local_raft", "peek local_peek", "force_checkpoint local_checkpoint", "transfer_leadership local_transfer",
-    "mgmt local_mgmt", "rebalance local_queues", "check_if_node_is_quorum_critical local_replicas"];
+    "mgmt local_mgmt", "stream_status local_stream", "coordinator_status local_metadata", "rebalance local_queues", "check_if_node_is_quorum_critical local_replicas"];
 # What is about one queue, which must be a quorum queue.
 const OF_QUORUM_QUEUE: list[string] = ["quorum_status", "peek", "reclaim_quorum_memory", "add_member", "delete_member",
     "transfer_leadership"];
+const OF_STREAM: list[string] = ["stream_status", "add_replica", "delete_replica", "restart_stream"];
 
 func gathered(command: string): string {
     for (g in GATHERED) { if (g.startsWith(command + " ")) { return g.substring(command.length() + 1, g.length()); } }
@@ -249,6 +252,15 @@ pub class ControlDesk implements Desk {
     # What is about the members of quorum queues, or none if it is not, or has to be asked of all nodes.
     safe modifier func _ofMembers(command: string, r: Request, by: Asker): Said? {
         let b = self.broker;
+        if (OF_STREAM.contains(command) or (command == "transfer_leadership" and r.on("streams"))) {
+            match self._queue(r) {
+                Some(q) => { return self._ofStream(command, q, r, by); }
+                None => { return Some(Said(Some(sayError(atomOf("not_found"))))); }
+            }
+        }
+        if (command == "coordinator_status" and not self._hasStreams()) {
+            return Some(Said(Some(sayError(atomOf("coordinator_not_started_or_available")))));
+        }
         if (OF_QUORUM_QUEUE.contains(command)) {
             match self._queue(r) {
                 Some(q) => {
@@ -271,7 +283,7 @@ pub class ControlDesk implements Desk {
                 return Some(Said(Some(sayWrong("not_a_cluster_member", node))));
             }
             if (not self._up().contains(node)) { return Some(Said(Some(sayError(notRunning(node))))); }
-            if (command == "grow") { self.begin(growJob(b, r, by)); } else { self.begin(shrinkJob(b, node, r.on("errors_only"), by)); }
+            if (command == "grow") { self.begin(growJob(b, r, by)); } else { self.begin(shrinkJob(b, node, kindsOf(r)[0], r.on("errors_only"), by)); }
             return Some(Said(None));
         }
         if (command == "grow_to_count") {
@@ -325,6 +337,37 @@ pub class ControlDesk implements Desk {
         }
         return None;
     }
+    func _hasStreams(): bool {
+        for (v in self.broker.realm.allVhosts()) { for (q in v.allQueues()) { if (q.kind == STREAM) { return true; } } }
+        return false;
+    }
+    # What is about one stream; none if all nodes have to be asked.
+    safe modifier func _ofStream(command: string, q: AmqQueue, r: Request, by: Asker): Said? {
+        let b = self.broker;
+        if (q.kind == CLASSIC) { return Some(Said(Some(sayError(atomOf("classic_queue_not_supported"))))); }
+        if (q.kind == QUORUM) { return Some(Said(Some(sayError(atomOf("quorum_queue_not_supported"))))); }
+        if (command == "stream_status") { return None; }
+        if (command == "restart_stream") {
+            self.begin(StreamRestart(b, q, r.option("preferred_leader_node"), by));
+            return Some(Said(None));
+        }
+        let node = r.arg(1);
+        if (command == "transfer_leadership") {
+            self.begin(StreamRestart(b, q, node, by));
+            return Some(Said(None));
+        }
+        if (command == "add_replica") {
+            if (not self._up().contains(node)) { return Some(Said(Some(sayError(atomOf("node_not_running"))))); }
+            if (q.place(node) != None) { return Some(Said(Some(sayOk()))); }
+        } else {
+            if (not q.nodes.contains(node)) { return Some(Said(Some(sayOk()))); }
+            if (q.nodes.length() == 1) { return Some(Said(Some(sayError(atomOf("last_stream_member"))))); }
+        }
+        let j = MemberJob(b, by, command == "add_replica", false, false, 0);
+        j.add(q, node, PROMOTABLE);
+        self.begin(j);
+        return Some(Said(None));
+    }
     safe modifier func _member(command: string, q: AmqQueue, r: Request, by: Asker): FieldValue? {
         let b = self.broker;
         let node = r.arg(1);
@@ -371,6 +414,10 @@ pub class ControlDesk implements Desk {
     }
     ## Has the queue led from another node; `by` gets the node that leads then.
     pub safe modifier func transfer(q: AmqQueue, node: string, by: Asker): void {
+        if (q.kind == STREAM) {
+            self.begin(StreamRestart(self.broker, q, node, by));
+            return;
+        }
         let args = [q.name, node];
         let a = ListOf();
         for (x in args) { a.text(x); }
@@ -422,15 +469,15 @@ pub class ControlDesk implements Desk {
         let out = ListOf();
         let name = r.arg(0);
         let ofExchange = r.option("object_type") == "exchange";
-        var quorum = false;
+        var kind = CLASSIC;
         if (not ofExchange) {
             match v.queue(name) {
-                Some(q) => { quorum = q.kind == QUORUM; }
+                Some(q) => { kind = q.kind; }
                 None => { return sayError(atomOf("not_found")); }
             }
         }
         for (p in v.policiesOf("policy")) {
-            if ((ofExchange and p.coversExchange(name)) or (not ofExchange and p.coversQueue(name, quorum))) {
+            if ((ofExchange and p.coversExchange(name)) or (not ofExchange and p.coversQueue(name, kind))) {
                 let m = MapOf();
                 m.text("vhost", v.name);
                 m.text("name", p.name);
@@ -465,7 +512,7 @@ pub class ControlDesk implements Desk {
         if (command == "local_consumers") { return localConsumers(b, r.arg(0)); }
         if (command == "local_metadata") { return localMetadata(b); }
         if (command == "local_replicas") { return localReplicas(b); }
-        if (command == "local_raft" or command == "local_peek" or command == "local_checkpoint") {
+        if (command == "local_raft" or command == "local_peek" or command == "local_checkpoint" or command == "local_stream") {
             return self._ofQueue(command, r);
         }
         if (command == "local_purge") {
@@ -485,7 +532,8 @@ pub class ControlDesk implements Desk {
     safe func _ofQueue(command: string, r: Request): FieldValue {
         let b = self.broker;
         if (command == "local_checkpoint") {
-            for (q in matchingQueues(b, r)) {
+            let kinds = [QUORUM];
+            for (q in matchingQueues(b, r, kinds)) {
                 match b.member(q.id) {
                     Some(m) => {
                         match m.raft() {
@@ -500,6 +548,7 @@ pub class ControlDesk implements Desk {
         }
         match self._queue(Request(purgeRequest(r))) {
             Some(q) => {
+                if (command == "local_stream") { return localStream(b, q); }
                 if (command == "local_raft") {
                     match b.member(q.id) {
                         Some(m) => { return raftRow(b.nodeName, m.raft(), 0); }
@@ -576,7 +625,8 @@ pub class ControlDesk implements Desk {
         let queues_ = b.queueMemory();
         memory.number("queue_procs", queues_[0]);
         memory.number("quorum_queue_procs", queues_[1]);
-        memory.number("other_system", used - queues_[0] - queues_[1]);
+        memory.number("stream_queue_procs", queues_[2]);
+        memory.number("other_system", used - queues_[0] - queues_[1] - queues_[2]);
         memory.atom("strategy", "rss");
         memory.add("total", total.value());
         m.add("memory", memory.value());
@@ -611,7 +661,7 @@ pub class ControlDesk implements Desk {
         var args = [""];
         if (what == "local_queues" or what == "local_consumers") { args = [r.vhost()]; }
         if (command.startsWith("check_for_quorum") and r.on("across_all_vhosts")) { args = [""]; }
-        if (what == "local_purge" or what == "local_raft") { args = [r.vhost(), r.arg(0)]; }
+        if (what == "local_purge" or what == "local_raft" or what == "local_stream") { args = [r.vhost(), r.arg(0)]; }
         if (what == "local_peek" or what == "local_transfer") { args = [r.vhost(), r.arg(0), r.arg(1)]; }
         if (command == "close_connection") { args = [r.arg(1), "", r.arg(0)]; }
         if (command == "close_all_user_connections") { args = [r.arg(1), r.arg(0)]; }
@@ -755,14 +805,21 @@ pub class ControlDesk implements Desk {
         if (c == "check_for_quorum_queues_without_an_elected_leader") { return Some(self._leaderless(g)); }
         if (c == "delete_queue") { return self._deleteQueue(g); }
         if (c == "quorum_status") { return Some(sayResult(self._quorumStatus(g))); }
+        if (c == "stream_status") { return Some(sayResult(streamRows(g.answers, r.on("tracking")))); }
         if (c == "transfer_leadership") { return Some(transferred(g)); }
         if (c == "peek") { return Some(peeked(g)); }
-        if (c == "force_checkpoint") { return Some(sayResult(checkpointRows(matchingQueues(self.broker, r)))); }
+        if (c == "force_checkpoint") {
+            let kinds = [QUORUM];
+            return Some(sayResult(checkpointRows(matchingQueues(self.broker, r, kinds))));
+        }
         if (c == "check_if_node_is_quorum_critical") {
             return Some(sayValue(criticalRows(self.broker, g.answers, self._up().length())));
         }
         if (c == "rebalance") {
-            let work = Rebalance(self, self.broker, g.by, matchingQueues(self.broker, r), self._live(g), self._up());
+            var kinds = [QUORUM, STREAM];
+            if (r.arg(0) == "quorum") { kinds = [QUORUM]; }
+            if (r.arg(0) == "stream") { kinds = [STREAM]; }
+            let work = Rebalance(self, self.broker, g.by, matchingQueues(self.broker, r, kinds), self._live(g), self._up());
             work.next();
             return None;
         }
@@ -827,7 +884,7 @@ pub class ControlDesk implements Desk {
             if (g.r.on("across_all_vhosts") or v.name == g.r.vhost()) {
                 for (n in v.queueNames()) {
                     let q = v.queue(n)!;
-                    if (q.kind == QUORUM and p.coversQueue(n, true) and live.of(q) == None) {
+                    if (q.kind == QUORUM and p.coversQueue(n, QUORUM) and live.of(q) == None) {
                         let m = MapOf();
                         m.text("readable_name", q.rs());
                         m.text("name", n);
@@ -1048,11 +1105,14 @@ class Rebalance implements Asker {
         d.rebalanced();
         let out = ListOf();
         for (n in self.nodes) {
+            var quorum = 0;
+            for (m in self.all) { if (m.leader == n and m.queue.kind == QUORUM) { quorum = quorum + 1; } }
             let count = self._led(n);
             if (count > 0) {
                 let row = MapOf();
                 row.atom("Node name", n);
-                row.number("Number of quorum queues", count);
+                if (quorum > 0) { row.number("Number of quorum queues", quorum); }
+                if (count > quorum) { row.number("Number of streams", count - quorum); }
                 out.add(row.value());
             }
         }

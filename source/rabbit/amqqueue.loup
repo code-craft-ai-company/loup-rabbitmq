@@ -12,19 +12,22 @@ from ra.ra_msg import (VOTER);
 from rabbit_common.rabbit_binary_parser import (TableEntry, WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit_common.rabbit_misc import (AmqpError, assertArgsEquivalence, assertBoolEquivalence, rsQueue);
-from rabbit.rabbit_amqqueue import (classicQueueArgs, isQuorum, quorumQueueArgs, textArg);
+from rabbit.rabbit_amqqueue import (classicQueueArgs, isQuorum, isStream, quorumQueueArgs, streamQueueArgs, textArg);
 from rabbit.rabbit_amqqueue_process import (ClassicQueue);
 
 pub const CLASSIC: int = 0;
 pub const QUORUM: int = 1;
+pub const STREAM: int = 2;
 
 ## The type of a queue with these arguments.
 pub func kindName(kind: int): string {
     if (kind == QUORUM) { return "quorum"; }
+    if (kind == STREAM) { return "stream"; }
     return "classic";
 }
 pub func kindFor(args: list[TableEntry]): int {
     if (isQuorum(args)) { return QUORUM; }
+    if (isStream(args)) { return STREAM; }
     return CLASSIC;
 }
 
@@ -45,7 +48,7 @@ pub const JOINING: int = 1;
 ## The queue's group has yet to let go of it: until then it keeps what it has.
 pub const LEAVING: int = 2;
 
-## A node that a quorum queue is on, or is to be on.
+## A node that a quorum queue or a stream is on, or is to be on.
 pub class QueuePlace {
     pub let node: string;
     ## PROMOTABLE, VOTER or NON_VOTER: what it is, or begins as.
@@ -84,6 +87,10 @@ pub class AmqQueue {
     pub var creator: string;
     ## What policies say of it.
     pub var policy: list[TableEntry];
+    ## Of a stream: how often a leader was chosen, on which node the last one is, and which run of that node it was.
+    pub var epoch: int;
+    pub var leader: string;
+    pub var leaderBoot: string;
     ## The queue itself, if it is on this node.
     pub var classic: ClassicQueue?;
 
@@ -106,8 +113,16 @@ pub class AmqQueue {
         self.creator = "";
         self.policy = [];
         self.classic = None;
+        self.epoch = 0;
+        self.leader = "";
+        self.leaderBoot = "";
     }
     pub func rs(): string { return rsQueue(self.vhost, self.name); }
+    pub modifier func ledBy(epoch: int, leader: string, boot: string): void {
+        self.epoch = epoch;
+        self.leader = leader;
+        self.leaderBoot = boot;
+    }
     pub modifier func setSeen(run: int): void { self.seen = run; }
     pub modifier func setId(id: int): void { self.id = id; }
     pub modifier func by(user: string): void { self.creator = user; }
@@ -133,8 +148,8 @@ pub class AmqQueue {
         for (p in self.places) { if (p.node == node) { return true; } }
         return false;
     }
-    ## Channels here reach it by a `FifoClient`: it is a quorum queue, or on another node.
-    pub func isApart(): bool { return self.kind == QUORUM or self.classic == None; }
+    ## Channels here reach it by a `FifoClient`: it is no classic queue, or on another node.
+    pub func isApart(): bool { return self.kind != CLASSIC or self.classic == None; }
     pub modifier func close(): void { self.closed = true; }
 
     pub func checkExclusiveAccess(connection: string, strict: bool): void {
@@ -155,6 +170,8 @@ pub class AmqQueue {
         assertBoolEquivalence(self.autoDelete, autoDelete, rs, "auto_delete");
         if (self.kind == QUORUM) {
             assertArgsEquivalence(self.args, args, rs, quorumQueueArgs());
+        } else if (self.kind == STREAM) {
+            assertArgsEquivalence(self.args, args, rs, streamQueueArgs());
         } else {
             assertArgsEquivalence(self.args, args, rs, classicQueueArgs());
         }
@@ -171,6 +188,7 @@ pub class AmqQueue {
         if (self.durable) { flags = flags + 1; }
         if (self.autoDelete) { flags = flags + 2; }
         if (self.creator != "") { flags = flags + 4; }
+        if (self.epoch > 0) { flags = flags + 8; }
         w.u8(flags);
         w.longstr(self.owner);
         w.table(self.args);
@@ -181,6 +199,11 @@ pub class AmqQueue {
             if (p.status != VOTER or p.since > 0 or p.state != IN) { changed = true; }
         }
         if (self.creator != "") { w.longstr(self.creator); }
+        if (self.epoch > 0) {
+            w.u64(self.epoch);
+            w.shortstr(self.leader);
+            w.shortstr(self.leaderBoot);
+        }
         if (changed) {
             for (p in self.places) {
                 w.u8(p.status);
@@ -205,6 +228,11 @@ pub safe func readQueue(r: WireReader): AmqQueue {
     for (var i = 0; i < n; i = i + 1) { nodes.push(r.shortstr()); }
     let q = AmqQueue(vhost, name, flags % 2 == 1, flags / 2 % 2 == 1, owner, args, kind, id, nodes);
     if (flags / 4 % 2 == 1) { q.by(r.longstr()); }
+    if (flags / 8 % 2 == 1) {
+        let epoch = r.u64();
+        let leader = r.shortstr();
+        q.ledBy(epoch, leader, r.shortstr());
+    }
     if (r.left() > 0) {
         var places: list[QueuePlace] = [];
         for (node in nodes) {

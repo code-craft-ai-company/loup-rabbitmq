@@ -12,11 +12,12 @@
 
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
 from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, numberAt, textAt, textList, textOf);
-from rabbit.amqqueue import (AmqQueue, QUORUM, kindName);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM, STREAM, kindName);
 from rabbit.queue_members import (raftRow);
 from rabbit.pid import (pidOfKey, pidText);
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_exchange import (Exchange);
+from rabbit.rabbit_stream_queue import (STREAM_LEADS);
 from rabbit.rabbit_vhost import (VHost);
 
 safe func atomList(xs: list[string]): FieldValue {
@@ -27,7 +28,8 @@ safe func atomList(xs: list[string]): FieldValue {
 
 # ---- what only this node knows
 
-## Queues of the virtual host ("" for all) that are here or led from here, with `id`, their number.
+## Queues of the virtual host ("" for all) that are here or led from here, with `id`, their number. Of a stream that is led from
+## elsewhere only how many consumers it has here (see `LiveQueues`).
 pub safe func localQueues(b: Broker, vhost: string): FieldValue {
     let out = ListOf();
     for (v in b.realm.allVhosts()) {
@@ -44,6 +46,7 @@ pub safe func localQueues(b: Broker, vhost: string): FieldValue {
 }
 ## None if it is not here nor led from here.
 pub safe func localQueue(b: Broker, q: AmqQueue): FieldValue? {
+    if (q.kind == STREAM) { return localStreamQueue(b, q); }
     var said: FieldValue? = None;
     match q.classic {
         Some(c) => { said = Some(c.info()); }
@@ -61,6 +64,25 @@ pub safe func localQueue(b: Broker, q: AmqQueue): FieldValue? {
             m.atom("node", b.nodeName);
             m.atom("pid", pidText(b.connectionPrefix(), q.id, 0));
             for (e in x.items) { m.add(e.key, e.value); }
+            return Some(m.value());
+        }
+        None => { return None; }
+    }
+}
+safe func localStreamQueue(b: Broker, q: AmqQueue): FieldValue? {
+    match b.streamMember(q.id) {
+        Some(s) => {
+            let m = MapOf();
+            m.number("id", q.id);
+            m.number("consumers", s.consumerCount());
+            if (s.role != STREAM_LEADS) {
+                if (s.consumerCount() == 0) { return None; }
+                return Some(m.value());
+            }
+            m.atom("node", b.nodeName);
+            m.atom("pid", pidText(b.connectionPrefix(), q.id, 0));
+            let its = s.info();
+            for (e in its.items) { m.add(e.key, e.value); }
             return Some(m.value());
         }
         None => { return None; }
@@ -94,7 +116,12 @@ pub safe func localConsumers(b: Broker, vhost: string): FieldValue {
                     None => {
                         match b.member(q.id) {
                             Some(m) => { if (m.leading_) { m.fifo.consumerInfo(q.name, some); } }
-                            None => {}
+                            None => {
+                                match b.streamMember(q.id) {
+                                    Some(s) => { s.consumerInfo(some); }
+                                    None => {}
+                                }
+                            }
                         }
                     }
                 }
@@ -122,12 +149,40 @@ pub safe func localMetadata(b: Broker): FieldValue {
 
 # ---- rows
 
+safe func withConsumers(row: FieldValue, n: int): FieldValue {
+    let m = MapOf();
+    for (e in row.items) { if (e.key == "consumers") { m.number("consumers", n); } else { m.add(e.key, e.value); } }
+    return m.value();
+}
 ## Local rows of all nodes by the queues' numbers.
 pub class LiveQueues {
     var rows: dict[int, FieldValue];
-    pub func constructor() { self.rows = {}; }
-    pub modifier func add(rows: FieldValue): void {
-        for (e in rows.items) { self.rows[numberAt(e.value, "id", 0)] = e.value; }
+    # Consumers of streams, on all nodes.
+    var consumers: dict[int, int];
+    pub func constructor() {
+        self.rows = {};
+        self.consumers = {};
+    }
+    pub safe modifier func add(rows: FieldValue): void {
+        for (e in rows.items) {
+            let id = numberAt(e.value, "id", 0);
+            if (fieldNamed(e.value, "committed_offset") == None and fieldNamed(e.value, "node") != None) {
+                self.rows[id] = e.value;
+                continue;
+            }
+            var n = numberAt(e.value, "consumers", 0);
+            match self.consumers.get(id) {
+                Some(k) => { n = n + k; }
+                None => {}
+            }
+            self.consumers[id] = n;
+            var row: FieldValue? = self.rows.get(id);
+            if (fieldNamed(e.value, "node") != None) { row = Some(e.value); }
+            match row {
+                Some(x) => { self.rows[id] = withConsumers(x, n); }
+                None => {}
+            }
+        }
     }
     pub func of(q: AmqQueue): FieldValue? { return self.rows.get(q.id); }
 }
@@ -157,9 +212,9 @@ pub safe func queueRow(v: VHost, q: AmqQueue, live: FieldValue?, up: list[string
         }
         None => {
             m.atom("leader", "");
-            if (q.kind != QUORUM) { m.atom("node", q.nodes[0]); }
+            if (q.kind == CLASSIC) { m.atom("node", q.nodes[0]); }
             var state = "down";
-            if (q.kind == QUORUM and online.length() > 0 and online.length() * 2 <= q.nodes.length()) { state = "minority"; }
+            if (q.kind != CLASSIC and online.length() > 0 and online.length() * 2 <= q.nodes.length()) { state = "minority"; }
             m.atom("state", state);
         }
     }

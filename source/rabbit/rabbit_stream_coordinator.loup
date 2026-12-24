@@ -1,0 +1,287 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_stream_coordinator.erl (partial)
+
+# Sees to it that every stream has a leader. It works on the node that leads the metadata store, and keeps nothing: what
+# it decides becomes an operation of that store. (Upstream's is a Raft group of its own.) What an epoch is, and why a
+# majority has to be asked, is in rabbit_stream_queue.loup. Two coordinators at once, while the metadata store changes
+# its leader, do no harm: of two decisions for one epoch the store takes the first.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit.amqqueue import (AmqQueue, IN, JOINING, LEAVING);
+from rabbit.rabbit_stream_msg import (STREAM_ELECT, STREAM_STOP, STREAM_STOPPED, streamFrame);
+
+const ASK_AGAIN_MS: int = 500;
+# With a majority there, the others get so long to say that they have more.
+const GRACE_MS: int = 200;
+const GIVE_UP_MS: int = 10000;
+# A coordinator that just began may not have heard of all nodes that are there.
+const SETTLE_MS: int = 500;
+
+## What the coordinator needs from its node.
+pub interface CoordinatorHome {
+    func nowMs(): int;
+    func log(level: string, text: string): void;
+    func isNodeUp(node: string): bool;
+    ## Which run of the node this is, "" if it cannot be reached.
+    func bootOfNode(node: string): string;
+    func isDrainedNode(node: string): bool;
+    func isInCluster(node: string): bool;
+    func sendStream(node: string, stream: int, data: BufferView): void;
+    ## The stream is to have this leader in this epoch.
+    func streamLeads(q: AmqQueue, epoch: int, node: string, boot: string): void;
+}
+
+# What a member has.
+class StoppedMember {
+    pub let node: string;
+    pub let adopted: int;
+    pub let next: int;
+    pub func constructor(node: string, adopted: int, next: int) {
+        self.node = node;
+        self.adopted = adopted;
+        self.next = next;
+    }
+    pub func hasMoreThan(o: StoppedMember): bool {
+        return self.adopted > o.adopted or (self.adopted == o.adopted and self.next > o.next);
+    }
+    pub func hasAsMuchAs(o: StoppedMember): bool { return self.adopted == o.adopted and self.next == o.next; }
+}
+
+class StreamElection {
+    pub let queue: AmqQueue;
+    pub let epoch: int;
+    ## Who should lead, if it can be; "" for anybody.
+    pub let preferred: string;
+    pub let since: int;
+    pub var askedAt: int;
+    pub var enoughAt: int;
+    pub var decided: bool;
+    pub var answers: dict[string, StoppedMember];
+    pub func constructor(queue: AmqQueue, epoch: int, preferred: string, now: int) {
+        self.queue = queue;
+        self.epoch = epoch;
+        self.preferred = preferred;
+        self.since = now;
+        self.askedAt = now;
+        self.enoughAt = -1;
+        self.decided = false;
+        self.answers = {};
+    }
+    pub modifier func answered(m: StoppedMember): void { self.answers[m.node] = m; }
+    pub modifier func asked(now: int): void { self.askedAt = now; }
+    pub modifier func isEnough(now: int): void { if (self.enoughAt < 0) { self.enoughAt = now; } }
+    pub modifier func decide(): void { self.decided = true; }
+}
+
+pub class StreamCoordinator {
+    let home: CoordinatorHome;
+    var on: bool;
+    var since: int;
+    var elections: dict[int, StreamElection];
+    # The last epoch tried, by stream, when that is beyond what the metadata store says.
+    var tried: dict[int, int];
+    pub func constructor(home: CoordinatorHome) {
+        self.home = home;
+        self.on = false;
+        self.since = 0;
+        self.elections = {};
+        self.tried = {};
+    }
+    pub modifier func letGo(): void {
+        self.elections = {};
+        self.tried = {};
+        self.on = false;
+    }
+
+    func _isVoter(q: AmqQueue, node: string): bool {
+        match q.place(node) {
+            Some(p) => {
+                if (p.state == JOINING) { return false; }
+                # (a node that left the cluster while it was down cannot be asked, and has no say any more)
+                return p.state != LEAVING or self.home.isInCluster(node);
+            }
+            None => { return false; }
+        }
+    }
+    func _voters(q: AmqQueue): list[string] {
+        var out: list[string] = [];
+        for (p in q.places) { if (self._isVoter(q, p.node)) { out.push(p.node); } }
+        return out;
+    }
+    ## Whether the stream has the leader that the metadata store says it has.
+    pub func isLed(q: AmqQueue): bool {
+        return q.epoch > 0 and self.home.isNodeUp(q.leader) and self.home.bootOfNode(q.leader) == q.leaderBoot
+            and q.place(q.leader) != None;
+    }
+
+    ## Has a leader chosen, `preferred` if possible, whether there is one or not. False if there are too few members to
+    ## ask.
+    pub safe modifier func elect(q: AmqQueue, preferred: string): bool {
+        let voters = self._voters(q);
+        var up = 0;
+        for (n in voters) { if (self.home.isNodeUp(n)) { up = up + 1; } }
+        if (up * 2 <= voters.length()) { return false; }
+        var epoch = q.epoch;
+        match self.tried.get(q.id) {
+            Some(n) => { if (n > epoch) { epoch = n; } }
+            None => {}
+        }
+        epoch = epoch + 1;
+        self.tried[q.id] = epoch;
+        let e = StreamElection(q, epoch, preferred, self.home.nowMs());
+        self.elections[q.id] = e;
+        self._ask(e);
+        return true;
+    }
+    safe func _ask(what: StreamElection): void {
+        let e = what;
+        e.asked(self.home.nowMs());
+        let h = self.home;
+        for (n in self._voters(e.queue)) {
+            if (not e.answers.contains(n) and h.isNodeUp(n)) {
+                h.sendStream(n, e.queue.id, streamFrame(STREAM_STOP, e.epoch, 0).view());
+            }
+        }
+    }
+
+    ## What a member said that is for the coordinator.
+    pub safe modifier func hears(node: string, q: AmqQueue, r: WireReader): void {
+        let kind = r.u8();
+        let epoch = r.u64();
+        if (kind == STREAM_ELECT) {
+            if (not self.on) { return; }
+            match self.elections.get(q.id) {
+                Some(e) => { if (e.epoch > epoch) { return; } }
+                None => {}
+            }
+            self._mind(q.id, epoch);
+            let began = self.elect(q, r.shortstr());
+            return;
+        }
+        if (kind != STREAM_STOPPED) { return; }
+        let promised = r.u64();
+        let adopted = r.u64();
+        let next = r.u64();
+        match self.elections.get(q.id) {
+            Some(x) => {
+                let e = x;
+                if (epoch != e.epoch or e.decided) { return; }
+                if (promised > epoch) {
+                    # another coordinator was further
+                    self._mind(q.id, promised);
+                    let began = self.elect(q, e.preferred);
+                    return;
+                }
+                e.answered(StoppedMember(node, adopted, next));
+                self._choose(e);
+            }
+            None => {}
+        }
+    }
+    modifier func _mind(stream: int, epoch: int): void {
+        var known = 0;
+        match self.tried.get(stream) {
+            Some(n) => { known = n; }
+            None => {}
+        }
+        if (epoch > known) { self.tried[stream] = epoch; }
+    }
+
+    safe func _choose(what: StreamElection): void {
+        let e = what;
+        if (e.decided) { return; }
+        let voters = self._voters(e.queue);
+        var there = 0;
+        var missing = false;
+        var best: StoppedMember? = None;
+        for (n in voters) {
+            match e.answers.get(n) {
+                Some(m) => {
+                    there = there + 1;
+                    if (best == None or m.hasMoreThan(best!)) { best = Some(m); }
+                }
+                None => { if (self.home.isNodeUp(n)) { missing = true; } }
+            }
+        }
+        if (there * 2 <= voters.length()) { return; }
+        let now = self.home.nowMs();
+        e.isEnough(now);
+        if (missing and now - e.enoughAt < GRACE_MS) { return; }
+        let most: StoppedMember = best!;
+        # among those that have as much
+        var choice = "";
+        var points = -1;
+        for (n in e.queue.nodes) {
+            match e.answers.get(n) {
+                Some(m) => {
+                    if (m.hasAsMuchAs(most) and self.home.isNodeUp(n)) {
+                        var p = 0;
+                        if (n == e.preferred) { p = 4; }
+                        if (not self.home.isDrainedNode(n)) { p = p + 2; }
+                        if (p > points) {
+                            points = p;
+                            choice = n;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if (choice == "") { choice = most.node; }
+        if (not self.home.isNodeUp(choice)) { return; }
+        e.decide();
+        let h = self.home;
+        h.streamLeads(e.queue, e.epoch, choice, h.bootOfNode(choice));
+    }
+
+    ## The metadata store has it now.
+    pub modifier func decided(q: AmqQueue): void {
+        match self.elections.get(q.id) {
+            Some(e) => { if (e.epoch <= q.epoch) { let gone = self.elections.remove(q.id); } }
+            None => {}
+        }
+        match self.tried.get(q.id) {
+            Some(n) => { if (n <= q.epoch) { let gone = self.tried.remove(q.id); } }
+            None => {}
+        }
+    }
+    pub modifier func forget(stream: int): void {
+        let gone = self.elections.remove(stream);
+        let none = self.tried.remove(stream);
+    }
+    pub func isElecting(stream: int): bool { return self.elections.contains(stream); }
+
+    ## `leads`: whether this node leads the metadata store.
+    pub safe modifier func tick(leads: bool, streams: dict[int, AmqQueue]): void {
+        let now = self.home.nowMs();
+        if (leads != self.on) {
+            self.on = leads;
+            self.elections = {};
+            self.since = now;
+        }
+        if (not self.on) { return; }
+        for (q in streams.values()) { self._see(q, now); }
+    }
+    safe modifier func _see(q: AmqQueue, now: int): void {
+        match self.elections.get(q.id) {
+            Some(e) => {
+                if (now - e.since > GIVE_UP_MS) {
+                    let gone = self.elections.remove(q.id);
+                } else if (not e.decided) {
+                    self._choose(e);
+                    if (now - e.askedAt >= ASK_AGAIN_MS) { self._ask(e); }
+                }
+                return;
+            }
+            None => {}
+        }
+        if (self.isLed(q)) { return; }
+        # (a new stream has no members that could be on their way)
+        if (q.epoch > 0 and now - self.since < SETTLE_MS) { return; }
+        let began = self.elect(q, "");
+    }
+}

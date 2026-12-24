@@ -1,0 +1,642 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# A stream on three nodes made of memory: the members, the coordinator, disks, a network that loses things, and a
+# metadata store that each node hears from when it can. What was confirmed stays, and all members have the same.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_LONG, TableEntry, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from osiris.osiris_bloom import (FilterMatcher);
+from osiris.osiris_log import (FOUND_HEAD, WORK_APPEND, WORK_CUT, indexName, segmentName);
+from osiris.osiris_reader import (FROM_FIRST, READ_CHUNK, READ_END, READ_FILE, StreamReader);
+from rabbit.amqqueue import (AmqQueue, IN, JOINING, LEAVING, QueuePlace, STREAM);
+from rabbit.rabbit_fifo_msg import (FifoEvent, NOT_TAKEN);
+from rabbit.rabbit_khepri import (GONE);
+from rabbit.rabbit_store import (Store);
+from rabbit.rabbit_stream_coordinator import (CoordinatorHome, StreamCoordinator);
+from rabbit.rabbit_stream_msg import (STREAM_FROM, STREAM_WRITE, isForCoordinator);
+from rabbit.rabbit_stream_queue import (FoundSegment, FoundSegments, JOB_LIST, JOB_READ, JOB_WIPE, JOB_WRITE, STREAM_FOLLOWS,
+    STREAM_LEADS, StreamHome, StreamJob, StreamMember);
+
+class Content {
+    pub var view: BufferView;
+    pub func constructor() { self.view = BufferView.of(b""); }
+    pub modifier func set(v: BufferView): void { self.view = v; }
+}
+class Letter {
+    pub let from_: string;
+    pub let to: string;
+    pub let data: BufferView;
+    pub func constructor(from_: string, to: string, data: BufferView) {
+        self.from_ = from_;
+        self.to = to;
+        self.data = data;
+    }
+}
+# An operation of the metadata store.
+class Op {
+    pub let epoch: int;
+    pub let node: string;
+    pub let boot: string;
+    pub let place: QueuePlace?;
+    pub func constructor(epoch: int, node: string, boot: string, place: QueuePlace?) {
+        self.epoch = epoch;
+        self.node = node;
+        self.boot = boot;
+        self.place = place;
+    }
+}
+
+class World {
+    pub var now: int;
+    pub var seed: int;
+    pub var ops: list[Op];
+    pub var letters: list[Letter];
+    pub var cut: string;
+    pub var down: string;
+    pub let args: list[TableEntry];
+    pub func constructor(args: list[TableEntry]) {
+        self.now = 1000;
+        self.seed = 7;
+        self.ops = [];
+        self.letters = [];
+        self.cut = "";
+        self.down = "";
+        self.args = args;
+    }
+    pub modifier func random(n: int): int {
+        self.seed = (self.seed * 1103515245 + 12345) & 0x7fffffff;
+        return (self.seed >> 8) % n;
+    }
+    pub func reaches(a: string, b: string): bool {
+        if (a == self.down or b == self.down) { return false; }
+        return a == b or (a != self.cut and b != self.cut);
+    }
+    pub modifier func pass(ms: int): void { self.now = self.now + ms; }
+    pub modifier func setCut(n: string): void { self.cut = n; }
+    pub modifier func setDown(n: string): void { self.down = n; }
+    pub modifier func post(l: Letter): void { self.letters.push(l); }
+    pub modifier func takeLetters(): list[Letter] {
+        let all = self.letters;
+        self.letters = [];
+        return all;
+    }
+    pub modifier func submit(o: Op): void { self.ops.push(o); }
+}
+
+class Node implements StreamHome, CoordinatorHome {
+    pub let world: World;
+    pub let name: string;
+    pub var boot: string;
+    var boots: int;
+    pub let files: dict[string, Content];
+    pub let store: Store;
+    pub var queue: AmqQueue;
+    pub var member: StreamMember?;
+    pub var coordinator: StreamCoordinator?;
+    var applied: int;
+    var jobs: list[StreamJob];
+    pub var dirty: bool;
+    ## The highest number that a publisher here was told of, by publisher, and what the stream missed.
+    pub var took: dict[string, int];
+    pub var missed: int;
+    pub func constructor(world: World, name: string) {
+        self.world = world;
+        self.name = name;
+        self.boots = 0;
+        self.boot = "";
+        self.files = {};
+        self.store = Store(1000000, 1000000);
+        self.queue = AmqQueue("/", "s", true, false, "", world.args, STREAM, 5, ["a", "b", "c"]);
+        self.member = None;
+        self.coordinator = None;
+        self.applied = 0;
+        self.jobs = [];
+        self.dirty = false;
+        self.took = {};
+        self.missed = 0;
+    }
+    pub safe modifier func boot_(): void {
+        self.boots = self.boots + 1;
+        self.boot = self.name + self.boots.to_string();
+        self.jobs = [];
+        if (self.boots == 1) { self.store.start(); }
+        let q = AmqQueue("/", "s", true, false, "", self.world.args, STREAM, 5, ["a", "b", "c"]);
+        self.queue = q;
+        # as after a start: the definitions first
+        self.applied = 0;
+        let m = StreamMember(q, self, self.name, self.boot, self.store);
+        self._learn(None);
+        self.member = Some(m);
+        self.coordinator = Some(StreamCoordinator(self));
+        m.start();
+    }
+    pub safe modifier func crash(): void {
+        let m: StreamMember = self.member!;
+        # (what a real one would not do: it frees the parts of each other)
+        self.member = None;
+        self.coordinator = None;
+        self.jobs = [];
+    }
+    safe modifier func _learn(m: StreamMember?): void {
+        let q = self.queue;
+        while (self.applied < self.world.ops.length()) {
+            let o = self.world.ops[self.applied];
+            self.applied = self.applied + 1;
+            match o.place {
+                Some(p) => {
+                    var places: list[QueuePlace] = [];
+                    var isNew = true;
+                    for (x in q.places) {
+                        if (x.node != p.node) { places.push(x); } else {
+                            isNew = false;
+                            if (p.state != GONE) { places.push(p); }
+                        }
+                    }
+                    if (isNew and p.state == JOINING) { places.push(p); }
+                    q.setPlaces(places);
+                    # as the broker does: a node that the stream left keeps nothing of it
+                    if (p.node == self.name and p.state == GONE) {
+                        let was: StreamMember = self.member!;
+                        was.destroy();
+                    }
+                    if (p.node == self.name and p.state == JOINING) {
+                        let fresh = StreamMember(q, self, self.name, self.boot, self.store);
+                        self.member = Some(fresh);
+                        fresh.start();
+                    }
+                    match m {
+                        Some(x) => { x.placesChanged(); }
+                        None => {}
+                    }
+                }
+                None => {
+                    if (o.epoch > q.epoch) {
+                        q.ledBy(o.epoch, o.node, o.boot);
+                        match m {
+                            Some(x) => { x.leaderChanged(); }
+                            None => {}
+                        }
+                        match self.coordinator {
+                            Some(c) => { c.decided(q); }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pub func nowMs(): int { return self.world.now; }
+    pub func wallMs(): int { return self.world.now; }
+    pub func log(level: string, text: string): void { println(self.name + " " + level + " " + text); }
+    pub modifier func streamWakes(m: StreamMember): void { self.dirty = true; }
+    pub safe func sendStream(node: string, stream: int, data: BufferView): void {
+        let w = self.world;
+        w.post(Letter(self.name, node, data));
+    }
+    pub func isHeld(node: string): bool { return false; }
+    pub func isNodeUp(node: string): bool { return self.world.reaches(self.name, node); }
+    pub func bootOfNode(node: string): string { return bootNow(node); }
+    pub func isDrainedNode(node: string): bool { return false; }
+    pub func isInCluster(node: string): bool { return true; }
+    pub func coordinatorNode(): string { return leaderNow(self.world); }
+    pub modifier func streamJob(j: StreamJob): void { self.jobs.push(j); }
+    pub modifier func fifoTells(queue: int, e: FifoEvent): void { if (e.kind == NOT_TAKEN) { self.missed = e.first; } }
+    pub modifier func fifoTook(queue: int, client: string, number: int): void { self.took[client] = number; }
+    pub func clientPrefix(node: string): string { return node + "/"; }
+    pub safe func placeChanged(q: AmqQueue, p: QueuePlace): void {
+        let w = self.world;
+        w.submit(Op(0, "", "", Some(p)));
+    }
+    pub safe func streamLeads(q: AmqQueue, epoch: int, node: string, boot: string): void {
+        let w = self.world;
+        w.submit(Op(epoch, node, boot, None));
+    }
+
+    func _named(name: string): Content {
+        match self.files.get(name) {
+            Some(c) => { return c; }
+            None => { return Content(); }
+        }
+    }
+    safe modifier func _doJob(j: StreamJob): void {
+        let m: StreamMember = j.member!;
+        if (j.kind == JOB_WIPE) {
+            for (k in self.files.keys()) { let gone = self.files.remove(k); }
+        } else if (j.kind == JOB_LIST) {
+            let out = FoundSegments();
+            for (n in firstsOf(self.files.keys())) {
+                let v = self._named(segmentName(n)).view;
+                var h = v.length();
+                if (h > FOUND_HEAD) { h = FOUND_HEAD; }
+                out.add(FoundSegment(n, v.length(), self._named(indexName(n)).view, v.slice(0, h)));
+            }
+            m.listed(out);
+        } else if (j.kind == JOB_READ) {
+            let v = self._named(j.file).view;
+            var to = j.position + j.amount;
+            if (to > v.length()) { to = v.length(); }
+            var at = j.position;
+            if (at > to) { at = to; }
+            let r = j.reader;
+            r.readDone(v.slice(at, to));
+        } else {
+            var next = m.nextWork();
+            while (next != None) {
+                let w = next!;
+                let c = self._named(w.name);
+                if (w.op == WORK_APPEND) {
+                    let out = WireWriter(c.view.length() + w.data.length());
+                    out.bytesOf(c.view);
+                    out.bytesOf(w.data);
+                    c.set(out.view());
+                    self.files[w.name] = c;
+                } else if (w.op == WORK_CUT) {
+                    c.set(c.view.slice(0, w.size));
+                } else {
+                    let gone = self.files.remove(w.name);
+                }
+                m.didWork(1);
+                next = m.nextWork();
+            }
+        }
+    }
+    ## Everything there is to do here; whether there was anything.
+    pub safe modifier func step(): bool {
+        if (self.member == None) { return false; }
+        var did = self.dirty or self.jobs.length() > 0;
+        let m: StreamMember = self.member!;
+        if (self.world.reaches(self.name, leaderNow(self.world))) { self._learn(Some(m)); }
+        self.dirty = false;
+        m.run();
+        let s = self.store;
+        while (s.hasWork()) {
+            let none = s.wrote(s.take(Buffer.allocate(64)));
+            did = true;
+        }
+        let jobs = self.jobs;
+        self.jobs = [];
+        for (j in jobs) { self._doJob(j); }
+        return did;
+    }
+    pub safe modifier func hear(l: Letter): void {
+        let m: StreamMember = self.member!;
+        if (isForCoordinator(l.data.byteAt(0) as int)) {
+            let c: StreamCoordinator = self.coordinator!;
+            c.hears(l.from_, self.queue, WireReader(l.data));
+        } else {
+            m.hears(l.from_, WireReader(l.data));
+        }
+    }
+    pub safe modifier func tick(): void {
+        if (self.member == None) { return; }
+        let m: StreamMember = self.member!;
+        m.tick();
+        let c: StreamCoordinator = self.coordinator!;
+        var all: dict[int, AmqQueue] = {};
+        all[5] = self.queue;
+        c.tick(leaderNow(self.world) == self.name, all);
+    }
+}
+
+# Whoever can reach another one leads the metadata store.
+func leaderNow(w: World): string {
+    for (n in ["a", "b", "c"]) { if (n != w.down and n != w.cut) { return n; } }
+    return "";
+}
+class Nodes {
+    pub var all: dict[string, Node];
+    pub func constructor() { self.all = {}; }
+    pub modifier func add(n: Node): void { self.all[n.name] = n; }
+}
+let NODES: Nodes = Nodes();
+func bootNow(node: string): string { return NODES.all[node].boot; }
+
+func firstsOf(names: list[string]): list[int] {
+    var out: list[int] = [];
+    for (k in names) {
+        if (k.endsWith(".segment")) {
+            var n = 0;
+            for (var i = 0; i < 20; i = i + 1) { n = n * 10 + k.byteAt(i) - 48; }
+            out.push(n);
+        }
+    }
+    for (var i = 1; i < out.length(); i = i + 1) {
+        for (var j = i; j > 0 and out[j - 1] > out[j]; j = j - 1) {
+            let x = out[j];
+            out[j] = out[j - 1];
+            out[j - 1] = x;
+        }
+    }
+    return out;
+}
+
+safe func settle(world: World, rounds: int): void {
+    let w = world;
+    for (var i = 0; i < rounds; i = i + 1) {
+        var on = true;
+        while (on) {
+            on = false;
+            for (n in NODES.all.values()) { if (n.step()) { on = true; } }
+            for (l in w.takeLetters()) {
+                if (w.reaches(l.from_, l.to)) {
+                    let to = NODES.all[l.to];
+                    to.hear(l);
+                    on = true;
+                }
+            }
+        }
+        w.pass(100);
+        for (n in NODES.all.values()) { n.tick(); }
+    }
+}
+safe func linksChanged(node: string, isUp: bool): void {
+    for (n in NODES.all.values()) {
+        match n.member {
+            Some(m) => {
+                if (n.name != node) { m.nodeChanged(node, isUp); } else {
+                    for (o in ["a", "b", "c"]) { if (o != node) { m.nodeChanged(o, isUp); } }
+                }
+            }
+            None => {}
+        }
+    }
+}
+safe func messageOf(n: int): BufferView {
+    let w = WireWriter(32);
+    w.text("message " + n.to_string());
+    return w.view();
+}
+safe func commandOf(kind: int, client: string, number: int): BufferView {
+    let w = WireWriter(64);
+    w.u8(kind);
+    w.shortstr(client);
+    w.u64(number);
+    if (kind == STREAM_WRITE) {
+        w.longstr("");
+        w.bytesOf(messageOf(number));
+    }
+    return w.view();
+}
+func leading(): Node? {
+    var best: Node? = None;
+    for (n in NODES.all.values()) {
+        match n.member {
+            Some(m) => {
+                if (m.role == STREAM_LEADS and n.world.down != n.name and n.world.cut != n.name) { best = Some(n); }
+            }
+            None => {}
+        }
+    }
+    return best;
+}
+
+# What a publisher has yet to hear of, sent again when it asks.
+class Publisher {
+    pub let name: string;
+    pub var sent: int;
+    pub var sure: int;
+    pub func constructor(name: string) {
+        self.name = name;
+        self.sent = 0;
+        self.sure = 0;
+    }
+    pub safe modifier func publish(n: int): void {
+        for (var i = 0; i < n; i = i + 1) {
+            self.sent = self.sent + 1;
+            self._say(commandOf(STREAM_WRITE, self.name, self.sent));
+        }
+    }
+    safe func _say(v: BufferView): void {
+        match leading() {
+            Some(l) => {
+                let m: StreamMember = l.member!;
+                m.clientSays(v);
+            }
+            None => {}
+        }
+    }
+    pub modifier func learn(): void {
+        for (n in NODES.all.values()) {
+            match n.took.get(self.name) {
+                Some(k) => { if (k > self.sure) { self.sure = k; } }
+                None => {}
+            }
+        }
+    }
+    pub safe modifier func again(): void {
+        self.learn();
+        self._say(commandOf(STREAM_FROM, self.name, self.sure + 1));
+        for (var i = self.sure + 1; i <= self.sent; i = i + 1) { self._say(commandOf(STREAM_WRITE, self.name, i)); }
+    }
+}
+
+# The messages that a member has, `offset=text` each, read as a reader does.
+safe func readOf(node: Node): list[string] {
+    let m: StreamMember = node.member!;
+    let r = StreamReader(FilterMatcher([], true), false);
+    r.start(m.log, FROM_FIRST, 0, m.committed);
+    var out: list[string] = [];
+    var on = true;
+    while (on) {
+        let what = r.next(m.log, m.committed);
+        if (what == READ_END) {
+            on = false;
+        } else if (what == READ_FILE) {
+            var v = BufferView.of(b"");
+            match node.files.get(r.file()) {
+                Some(c) => { v = c.view; }
+                None => {}
+            }
+            var to = r.position + r.amount;
+            if (to > v.length()) { to = v.length(); }
+            expect(r.took(v.slice(r.position, to)), "the file has what the log says");
+        } else {
+            let c = r.chunk!;
+            let d = WireReader(c.data());
+            var at = c.id;
+            while (d.left() > 0) {
+                out.push(at.to_string() + "=" + d.slice(d.u32()).toText());
+                at = at + 1;
+            }
+        }
+    }
+    return out;
+}
+# Every member that is there has the same, and each confirmed message once.
+safe func compare(sure: int): void {
+    let first = readOf(NODES.all["a"]);
+    var numbers: dict[string, bool] = {};
+    for (x in first) {
+        let text = x.substring(x.indexOf("=") + 1, x.length());
+        expect(not numbers.contains(text), text + " is there once");
+        numbers[text] = true;
+    }
+    for (var i = 1; i <= sure; i = i + 1) { expect(numbers.contains("message " + i.to_string()), "message " + i.to_string() + " is there"); }
+    for (n in ["b", "c"]) { expectEq(readOf(NODES.all[n]).join(";"), first.join(";"), "what " + n + " has"); }
+}
+safe func begin(args: list[TableEntry]): World {
+    let w = World(args);
+    for (name in ["a", "b", "c"]) {
+        let n = Node(w, name);
+        let all = NODES;
+        all.add(n);
+    }
+    for (n in NODES.all.values()) { n.boot_(); }
+    settle(w, 6);
+    return w;
+}
+
+safe func test_a_stream_gets_a_leader_and_replicates(): void {
+    let none: list[TableEntry] = [];
+    let w = begin(none);
+    expect(leading() != None, "it has a leader");
+    let p = Publisher("a/1");
+    p.publish(20);
+    settle(w, 1);
+    p.learn();
+    expectEq(p.sure, 20, "confirmed");
+    compare(20);
+    # what a publisher sends twice is taken once, and what is missing is asked for
+    p.again();
+    let l = leading()!;
+    let m: StreamMember = l.member!;
+    m.clientSays(commandOf(STREAM_WRITE, "a/1", 23));
+    expectEq(l.missed, 21, "missed");
+    m.clientSays(commandOf(STREAM_WRITE, "a/1", 5));
+    settle(w, 1);
+    compare(20);
+    expectEq(m.messageCount(), 20, "messages");
+}
+
+safe func test_another_leader_takes_over(): void {
+    let none: list[TableEntry] = [];
+    let w = begin(none);
+    let p = Publisher("a/1");
+    p.publish(10);
+    settle(w, 1);
+    let old = leading()!;
+    # it is cut off with messages that nobody else has
+    w.setCut(old.name);
+    linksChanged(old.name, false);
+    let m: StreamMember = old.member!;
+    m.clientSays(commandOf(STREAM_WRITE, "z/9", 1));
+    m.clientSays(commandOf(STREAM_WRITE, "z/9", 2));
+    settle(w, 10);
+    let new_ = leading()!;
+    expect(new_.name != old.name, "another one leads");
+    p.publish(10);
+    p.again();
+    settle(w, 1);
+    p.learn();
+    expectEq(p.sure, 20, "confirmed by the others");
+    w.setCut("");
+    linksChanged(old.name, true);
+    settle(w, 20);
+    compare(20);
+    for (n in NODES.all.values()) { expectEq(n.member!.messageCount(), 20, "messages of " + n.name); }
+}
+
+safe func test_a_restart_of_all(): void {
+    let none: list[TableEntry] = [];
+    let w = begin(none);
+    let p = Publisher("a/1");
+    p.publish(10);
+    settle(w, 1);
+    p.learn();
+    expectEq(p.sure, 10, "confirmed");
+    for (n in NODES.all.values()) { n.crash(); }
+    for (n in NODES.all.values()) { n.boot_(); }
+    settle(w, 20);
+    expect(leading() != None, "it has a leader");
+    # the publisher's numbers were kept with the messages
+    p.again();
+    p.publish(5);
+    settle(w, 2);
+    p.learn();
+    expectEq(p.sure, 15, "confirmed");
+    compare(15);
+}
+
+safe func test_places_change(): void {
+    let none: list[TableEntry] = [];
+    let w = begin(none);
+    let p = Publisher("a/1");
+    p.publish(10);
+    settle(w, 1);
+    let old = leading()!;
+    w.submit(Op(0, "", "", Some(old.queue.place(old.name)!.to(LEAVING))));
+    settle(w, 20);
+    let new_ = leading()!;
+    expect(new_.name != old.name, "another one leads");
+    expectEq(new_.queue.places.length(), 2, "two are left");
+    p.publish(10);
+    p.again();
+    settle(w, 2);
+    w.submit(Op(0, "", "", Some(QueuePlace(old.name, 1, 3, JOINING))));
+    settle(w, 20);
+    expectEq(new_.queue.places.length(), 3, "it is back");
+    for (x in new_.queue.places) { expectEq(x.state, IN, x.node + " is in"); }
+    compare(20);
+}
+
+
+# Nodes stop, come back and are cut off at random moments while messages come: small segments, so that files matter.
+safe func chaos(seed: int): void {
+    let args = [TableEntry("x-stream-max-segment-size-bytes", FieldValue.number(TAG_LONG, 4096))];
+    let w = begin(args);
+    for (var i = 0; i < seed * 13; i = i + 1) { let skip = w.random(2); }
+    let p = Publisher("p/1");
+    for (var i = 0; i < 120; i = i + 1) {
+        let what = w.random(12);
+        if (what == 0 and w.cut == "" and w.down == "") {
+            let n = ["a", "b", "c"][w.random(3)];
+            w.setCut(n);
+            linksChanged(n, false);
+        } else if (what == 1 and w.cut != "") {
+            let n = w.cut;
+            w.setCut("");
+            linksChanged(n, true);
+        } else if (what == 2 and w.cut == "" and w.down == "") {
+            let n = ["a", "b", "c"][w.random(3)];
+            w.setDown(n);
+            let x = NODES.all[n];
+            x.crash();
+            linksChanged(n, false);
+        } else if (what == 3 and w.down != "") {
+            let n = w.down;
+            w.setDown("");
+            let x = NODES.all[n];
+            x.boot_();
+            linksChanged(n, true);
+        } else {
+            p.publish(w.random(12));
+            if (w.random(3) == 0) { p.again(); }
+        }
+        settle(w, w.random(6));
+        p.learn();
+    }
+    if (w.cut != "") {
+        let n = w.cut;
+        w.setCut("");
+        linksChanged(n, true);
+    }
+    if (w.down != "") {
+        let n = w.down;
+        w.setDown("");
+        let x = NODES.all[n];
+        x.boot_();
+        linksChanged(n, true);
+    }
+    settle(w, 40);
+    p.again();
+    settle(w, 10);
+    p.learn();
+    expectEq(p.sure, p.sent, "all is confirmed in the end, seed " + seed.to_string());
+    compare(p.sent);
+}
+safe func test_chaos(): void { for (var i = 1; i <= 40; i = i + 1) { chaos(i); } }
