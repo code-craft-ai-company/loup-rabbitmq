@@ -235,6 +235,8 @@ def snake(name):
 
 
 # Banners that are more than a text with values in it; `commands.loup` has them.
+# How many arguments, where the clauses of `validate` are not in a form that `counts` knows.
+COUNTS = {"update_vhost_metadata": (1, 1), "set_vm_memory_high_watermark": (1, 2), "set_disk_free_limit": (1, 2)}
 BY_HAND = {"delete_queue", "is_enabled", "set_channel_interceptor_priorities"}
 FORMS = {
     "trunc(timeout / 1000)": "timeout:trunc", "round(timeout / 1000)": "timeout:trunc", "timeout / 1000": "timeout:seconds",
@@ -388,7 +390,7 @@ def commands():
             needs = "running" if "Core.RequiresRabbitAppRunning" in s else (
                 "stopped" if "Core.RequiresRabbitAppStopped" in s else "")
             alone = bool(re.search(r"def distribution\(_\w*\), do: :none", s))
-            least, most = counts(s)
+            least, most = COUNTS.get(name) or counts(s)
             yield {
                 "name": name, "scopes": scopes, "usage": usage if isinstance(usage, list) else [usage], "extra": extra,
                 "docs": docs, "section": str(one(s, "help_section", attrs, g, "other")),

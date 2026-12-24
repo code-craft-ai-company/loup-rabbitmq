@@ -1,0 +1,96 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# Moves bytes between nodes, and between a tool and a node: sockets on one side, links on the other.
+
+from io.buffer import (Buffer);
+from net.tcp import (Stream);
+from rabbit.rabbit_dist import (NodeLink, NodeLinks);
+from rabbit.rabbit_writer import (Waker);
+from rabbit.signal import (Signal, nextCall);
+from rabbit.socket_options import (sendAtOnce);
+
+pub const FIRST_ROOM: int = 16384;
+## A buffer that grew larger than this is not kept.
+pub const KEPT: int = 1048576;
+
+pub class TaskWaker implements Waker {
+    pub let signal: Signal;
+    pub func constructor(signal: Signal) { self.signal = signal; }
+    pub func wake(): void { self.signal.call(); }
+    pub func close(): void { self.signal.close(); }
+}
+
+# Nothing the broker does by itself may fail: what it knows can no longer be trusted.
+pub func broke(e: Exception): void {
+    println("[critical] internal error, stopping: " + e.message);
+    exit(1);
+}
+
+safe func takeFromLink(of: NodeLink, spare: Buffer): Buffer {
+    let l = of;
+    return l.take(spare);
+}
+async func sendToNode(s: Stream, of: NodeLink, signal: Signal): Task[void] {
+    let l = of;
+    var spare = Buffer.allocate(4096);
+    var on = true;
+    try {
+        while (on) {
+            on = await nextCall(signal);
+            while (l.length() > 0) {
+                let full = takeFromLink(l, spare);
+                let whole = full.filled();
+                let parts = [whole];
+                await s.writeAll(parts);
+                if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
+                safe { l.drained(); }
+            }
+            if (l.done) { on = false; }
+        }
+    } catch (IoError as e) {}
+    try { s.shutdownRead(); } catch (IoError as e) {}
+}
+async func receiveFromNode(s: Stream, of: NodeLink, links: NodeLinks, waker: TaskWaker): Task[void] {
+    let l = of;
+    let all = links;
+    var room = Buffer.allocate(FIRST_ROOM);
+    var on = true;
+    try {
+        while (on and not l.done) {
+            if (room._freeLength() == 0) {
+                let larger = Buffer.allocate(room.capacity() * 2);
+                larger.append(room.filled());
+                room = larger;
+            }
+            let n = await s.read(room);
+            if (n == 0) {
+                on = false;
+            } else {
+                var used = 0;
+                try { safe { used = l.feed(room.filled()); } } catch (Exception as e) { broke(e); }
+                room.discard(used);
+                if (room.capacity() > KEPT and room.length() == 0) { room = Buffer.allocate(FIRST_ROOM); }
+            }
+        }
+    } catch (IoError as e) {}
+    try { safe { all.closed(l); } } catch (Exception as e) { broke(e); }
+    waker.close();
+}
+# `to`: "" when the other node opened the connection.
+pub async func linkWith(s: Stream, links: NodeLinks, to: string): Task[void] {
+    let all = links;
+    sendAtOnce(s);
+    let signal = Signal();
+    let waker = TaskWaker(signal);
+    var made: NodeLink? = None;
+    safe { if (to == "") { made = Some(all.accepted(waker)); } else { made = Some(all.opened(to, waker)); } }
+    let l: NodeLink = made!;
+    await group {
+        spawn sendToNode(s, l, signal);
+        spawn receiveFromNode(s, l, links, waker);
+    }
+    try { s.close(); } catch (IoError as e) {}
+}

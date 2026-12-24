@@ -6,9 +6,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 class Broker:
     def __init__(self, log=None, options=()):
-        with socket.socket() as s:
+        with socket.socket() as s, socket.socket() as t:
             s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+            t.bind(("127.0.0.1", 0))
+            self.port, self.node_port = s.getsockname()[1], t.getsockname()[1]
         self.home = tempfile.mkdtemp(prefix="loup-rabbitmq-")
         self.data = os.path.join(self.home, "data")
         self.log = open(log or os.devnull, "w")
@@ -23,7 +24,15 @@ class Broker:
         return [os.path.join(ROOT, "build", "loup-rabbitmq"), "--port", str(self.port), "--data", self.data] + self.options
 
     def environment(self):
-        return None
+        e = {k: v for k, v in os.environ.items() if not k.startswith("RABBITMQ_")}
+        e.update(HOME=self.home, RABBITMQ_DIST_PORT=str(self.node_port))
+        return e
+
+    def tool(self, *args, script="rabbitmqctl", input=None, timeout=20):
+        """Runs a command line tool for this node; its exit code, what it printed, and its errors."""
+        r = subprocess.run([os.path.join(ROOT, "build", script)] + list(args), env=self.environment(), input=input,
+                           capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
 
     def start(self):
         self.launch()

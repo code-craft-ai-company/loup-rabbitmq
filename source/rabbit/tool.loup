@@ -1,0 +1,365 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmqctl.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/distribution.ex (partial)
+
+# `rabbitmqctl` and its siblings: does what a `Tool` wants done, step by step. It connects to the node as other nodes do,
+# under a name that nobody takes for a node's.
+
+from core.time import (Duration, sleep);
+from io.fs import (DirRights, OpenMode, appendText, directory, exists, readText, remove, writeText);
+from system.text import (parseInt);
+from system.time import (monotonicNs);
+from rabbit_common.rabbit_binary_parser import (FieldValue, WireReader);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit_common.terms import (textOf);
+from rabbitmq_cli.outcome import (Got, Step);
+from rabbitmq_cli.rabbitmqctl import (Surroundings, Tool);
+from rabbit.cookie import (HOLDS_COOKIE, cookieFrom, setMode);
+from rabbit.desk import (ANSWERS, ASKS);
+from rabbit.node_names import (KnownHosts, askedAddress);
+from rabbit.node_streams import (linkWith);
+from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, GUEST, NodeHome, NodeLink, NodeLinks);
+from rabbit.signal import (Signal, nextCall);
+from rabbit.terminal import (hideTyping, isTerminal, showTyping);
+from net.addressing import (IpAddr, SocketAddr);
+from net.tcp import (Endpoint, Stream, connectTo);
+
+## The names under which this program is a command line tool.
+pub const TOOLS: list[string] = ["rabbitmqctl", "rabbitmq-diagnostics", "rabbitmq-queues", "rabbitmq-plugins",
+    "rabbitmq-upgrade", "rabbitmq-streams"];
+
+const CONNECT_MS: int = 10000;
+const OWNER_ONLY: int = 384;
+
+## The last part of the program's name as it was called.
+pub func calledAs(): string {
+    let all = readBytes0("/proc/self/cmdline");
+    var name = "";
+    for (var i = 0; i < all.length(); i = i + 1) {
+        let c = all.substring(i, i + 1);
+        if (c == "/") { name = ""; } else { name = name + c; }
+    }
+    return name;
+}
+# Up to the first zero byte.
+func readBytes0(path: string): string {
+    let b = runtime.fs().read(path);
+    var out: list[int] = [];
+    for (var i = 0; i < b.length(); i = i + 1) {
+        let c = b[i] as int;
+        if (c == 0) { break; }
+        out.push(c);
+    }
+    return bytesFromInts(out).toText();
+}
+
+func randomBytes(n: int): list[int] {
+    let b = runtime.entropy().bytes(n);
+    var out: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) { out.push(b[i] as int); }
+    return out;
+}
+
+# What the link tells.
+class Line implements NodeHome {
+    pub let news: Signal;
+    pub var isUp: bool;
+    ## Why there is no link, "" while there may be.
+    pub var why: string;
+    pub var number: int;
+    pub var answers: list[FieldValue];
+    var said: string;
+    pub func constructor() {
+        self.news = Signal();
+        self.isUp = false;
+        self.why = "";
+        self.number = 0;
+        self.answers = [];
+        self.said = "";
+    }
+    pub func nowMs(): int { return monotonicNs() / 1000000; }
+    pub modifier func log(level: string, text: string): void {
+        let i = text.indexOf(": ");
+        if (level == "warning" and i >= 0) { self.said = text.substring(i + 2, text.length()); }
+    }
+    pub func randomText(): string {
+        var out = "";
+        for (b in randomBytes(12)) { out = out + b.to_string() + "."; }
+        return out;
+    }
+    pub modifier func linkUp(node: string): void {
+        self.isUp = true;
+        self.news.call();
+    }
+    pub modifier func linkDown(node: string): void {}
+    pub modifier func linkSays(node: string, kind: int, r: WireReader): void {
+        if (kind != ANSWERS) { return; }
+        if (r.u32() == self.number) { self.answers.push(r.fieldValue()); }
+        self.news.call();
+    }
+    pub modifier func guestSays(link: NodeLink, kind: int, r: WireReader): void {}
+    pub modifier func linkDrained(node: string): void {}
+    ## The connection is over; `why` unless the link told more.
+    pub modifier func over(why: string): void {
+        self.isUp = false;
+        self.why = why;
+        if (self.said != "" and not why.startsWith("connect: ")) { self.why = self.said; }
+        self.news.call();
+    }
+    pub modifier func next(): int {
+        self.number = self.number + 1;
+        self.answers = [];
+        return self.number;
+    }
+}
+
+# Where the node is: `rabbit@host`, or `rabbit@host:port` where the port is not what RABBITMQ_DIST_PORT says.
+class Place {
+    pub let node: string;
+    pub let host: string;
+    pub let port: int;
+    pub func constructor(name: string) {
+        var node = name;
+        var port = DEFAULT_NODE_PORT;
+        match env("RABBITMQ_DIST_PORT") {
+            Some(t) => {
+                match parseInt(t) {
+                    Ok(n) => { port = n; }
+                    Err(e) => {}
+                }
+            }
+            None => {}
+        }
+        let at = name.indexOf("@");
+        let colon = name.lastIndexOf(":");
+        if (at >= 0 and colon > at) {
+            match parseInt(name.substring(colon + 1, name.length())) {
+                Ok(n) => {
+                    port = n;
+                    node = name.substring(0, colon);
+                }
+                Err(e) => {}
+            }
+        }
+        self.node = node;
+        self.port = port;
+        self.host = node.substring(at + 1, node.length());
+    }
+}
+
+async func connect(place: Place, links: NodeLinks, to: Line): Task[void] {
+    let line = to;
+    var made: Stream? = None;
+    var why = "";
+    try {
+        var address = "";
+        safe {
+            let hosts = KnownHosts(links.nowMs());
+            address = hosts.address(place.host, links.nowMs());
+        }
+        if (address == "") { address = await askedAddress(place.host); }
+        made = Some(await connectTo(Endpoint.Tcp(SocketAddr(IpAddr.parse(address), place.port))));
+    } catch (Exception as e) { why = "connect: " + e.message; }
+    match made {
+        Some(s) => {
+            await linkWith(s, links, place.node);
+            safe { line.over("the connection was closed"); }
+        }
+        None => { safe { line.over(why); } }
+    }
+}
+async func tick(of: NodeLinks, line: Line): Task[void] {
+    let links = of;
+    while (true) {
+        await sleep(Duration.milliseconds(100));
+        safe { links.tick(); }
+        line.news.call();
+    }
+}
+
+safe func question(of: NodeLinks, to: Line, node: string, command: string, request: FieldValue): void {
+    let links = of;
+    let line = to;
+    let w = links.frame(ASKS);
+    w.u32(line.next());
+    w.shortstr(command);
+    w.fieldValue(request);
+    links.post(node);
+}
+
+func failureOf(e: Exception): string {
+    for (x in ["No such file", "ENOENT", "code 2)"]) { if (e.message.indexOf(x) >= 0) { return "enoent"; } }
+    if (e.message.indexOf("Permission denied") >= 0) { return "eacces"; }
+    if (e.message.indexOf("directory") >= 0) { return "eisdir"; }
+    if (e.message.indexOf("No space") >= 0) { return "enospc"; }
+    return e.message;
+}
+func written(path: string, text: string): Got {
+    try {
+        if (exists(path)) { remove(path); }
+        writeText(path, "");
+        setMode(path, OWNER_ONLY);
+        appendText(path, text);
+        return Got.said("done", "");
+    } catch (IoError as e) { return Got.said("failed", failureOf(e)); }
+}
+func lineFrom(prompt: string): Got {
+    println(prompt);
+    let hidden = hideTyping(0);
+    if (not hidden and isTerminal(0)) {
+        printErr("Warning: terminal input cannot be masked here, the value typed below will be echoed.");
+    }
+    let l = readLine();
+    if (hidden) { showTyping(0); }
+    match l {
+        Some(t) => { return Got.said("text", t); }
+        None => { return Got.said("eof", ""); }
+    }
+}
+func here(s: Step): Got {
+    if (s.kind == "line") { return lineFrom(s.text); }
+    if (s.kind == "stdin") {
+        var all = "";
+        var on = true;
+        while (on) {
+            match readLine() {
+                Some(t) => { all = all + t + "\n"; }
+                None => { on = false; }
+            }
+        }
+        return Got.said("text", all);
+    }
+    if (s.kind == "read") {
+        try { return Got.said("text", readText(s.path)); } catch (IoError as e) { return Got.said("failed", failureOf(e)); }
+    }
+    if (s.kind == "write") { return written(s.path, s.text); }
+    if (exists(s.path)) { return Got.said("done", ""); }
+    return Got.said("failed", "enoent");
+}
+safe func say(of: Tool): void {
+    let t = of;
+    let out = t.takeOut();
+    if (out != "") { print(out); }
+    var err = t.takeErr();
+    if (err.endsWith("\n")) { err = err.substring(0, err.length() - 1); }
+    if (err != "") { printErr(err); }
+}
+safe func started(of: Tool): Step {
+    let t = of;
+    return t.start();
+}
+safe func taken(of: Tool, got: Got): Step {
+    let t = of;
+    return t.take(got);
+}
+
+async func drive(tool: Tool, on: Line, all: Links): Task[void] {
+    let line = on;
+    let ways = all;
+    var step = started(tool);
+    while (step.kind != "end") {
+        safe { say(tool); }
+        var got = Got.said("done", "");
+        if (step.kind == "sleep") {
+            await sleep(Duration.milliseconds(step.ms));
+        } else if (step.kind == "ask") {
+            safe { ways.want(tool); }
+            let from_ = line.nowMs();
+            while (not line.isUp and line.why == "") {
+                let more = await nextCall(line.news);
+                if (line.nowMs() - from_ > CONNECT_MS and line.why == "" and not line.isUp) {
+                    safe { line.over("connect: timeout"); }
+                }
+            }
+            if (line.isUp) {
+                safe { question(all.links!, line, all.node, step.text, step.value); }
+                let patience = tool.patience();
+                let asked = line.nowMs();
+                while (line.answers.length() == 0 and line.why == "" and got.kind != "timeout") {
+                    let more = await nextCall(line.news);
+                    if (patience >= 0 and line.nowMs() - asked > patience) { got = Got.said("timeout", ""); }
+                }
+            }
+            if (line.answers.length() > 0) {
+                got = Got.answer(line.answers[0]);
+            } else if (line.why != "") {
+                got = Got.said("down", line.why);
+            }
+        } else {
+            got = here(step);
+        }
+        step = taken(tool, got);
+    }
+    safe { say(tool); }
+    exit(tool.code);
+}
+# The link, made when the first question comes.
+class Links {
+    pub let line: Line;
+    pub let asked: Signal;
+    pub var links: NodeLinks?;
+    pub var node: string;
+    pub var place: Place?;
+    pub func constructor(line: Line) {
+        self.line = line;
+        self.asked = Signal();
+        self.links = None;
+        self.node = "";
+        self.place = None;
+    }
+    pub modifier func want(tool: Tool): void {
+        if (self.links != None) { return; }
+        let p = Place(tool.node);
+        var cookie = tool.cookie;
+        if (cookie == "") { cookie = cookieFrom(""); }
+        # (a node that has one refuses this)
+        if (cookie == "") { cookie = HOLDS_COOKIE; }
+        safe {
+            let l = NodeLinks(GUEST + randomBytes(4)[0].to_string() + "-" + line_(self.line) + "@localhost", self.line.randomText(),
+                cookie, self.line);
+            l.know(p.node, p.port);
+            self.links = Some(l);
+        }
+        self.place = Some(p);
+        self.node = p.node;
+        self.asked.call();
+    }
+}
+func line_(l: Line): string { return l.nowMs().to_string(); }
+async func connectWhenAsked(all: Links): Task[void] {
+    let more = await nextCall(all.asked);
+    let links: NodeLinks = all.links!;
+    await group {
+        spawn tick(links, all.line);
+        spawn connect(all.place!, links, all.line);
+    }
+}
+
+pub async func runTool(script: string, words: list[string]): Task[void] {
+    var node = "rabbit@localhost";
+    match env("RABBITMQ_NODENAME") {
+        Some(n) => { if (n != "") { node = n; } }
+        None => {}
+    }
+    var home = "";
+    match env("HOME") {
+        Some(h) => { home = h; }
+        None => {}
+    }
+    var aliases = "";
+    match env("RABBITMQ_CLI_ALIASES_FILE") {
+        Some(f) => { aliases = f; }
+        None => {}
+    }
+    var made: Tool? = None;
+    safe { made = Some(Tool(Surroundings(script, node, aliases, home, isTerminal(1), randomBytes(4)), words)); }
+    let line = Line();
+    let all = Links(line);
+    await group {
+        spawn connectWhenAsked(all);
+        spawn drive(made!, line, all);
+    }
+}

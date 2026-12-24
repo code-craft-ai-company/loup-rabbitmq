@@ -4,4 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
 mkdir -p build
-exec loup build . --runtime libos -o build/loup-rabbitmq "$@"
+loup build . --runtime libos -o build/loup-rabbitmq "$@"
+# the command line tools are the same program under other names
+for t in rabbitmqctl rabbitmq-diagnostics rabbitmq-queues rabbitmq-plugins rabbitmq-upgrade rabbitmq-streams; do
+    ln -sf loup-rabbitmq "build/$t"
+done

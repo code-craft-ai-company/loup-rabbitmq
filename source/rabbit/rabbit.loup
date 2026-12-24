@@ -24,7 +24,9 @@ from rabbit.rabbit_amqqueue import (QueueSettings, deliveryTime, textArg);
 from rabbit.rabbit_channel import (nodeDown);
 from rabbit.rabbit_classic_visitor import (ClassicVisitor, VisitorHome, visitorPuts);
 from rabbit.rabbit_access_control import (AccessControl, User);
-from rabbit.rabbit_dist import (NodeHome, NodeLinks);
+from rabbit_common.terms import (sayError, textOf);
+from rabbit.desk import (ANSWERS, ASKS, Asker, Desk);
+from rabbit.rabbit_dist import (NodeHome, NodeLink, NodeLinks);
 from rabbit.rabbit_db import (Pairs, readBinding, readExchange);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoPost, FifoUser);
 from rabbit.rabbit_fifo_dlx_worker import (DeadLetterHome, DeadLetterWorker);
@@ -51,6 +53,48 @@ pub interface AdminWork {
     func work(on: Realm): void;
     ## It is done, everywhere, or `why` it is not.
     func finished(why: string): void;
+}
+
+# (natively, an interface's value right in an optional one loses its type in Loup 1.36.1)
+class AtDesk {
+    pub let desk: Desk;
+    pub func constructor(desk: Desk) { self.desk = desk; }
+}
+# A tool or another node that asked for something.
+class Guest implements Asker {
+    let links: NodeLinks;
+    let link: NodeLink;
+    let number: int;
+    pub func constructor(links: NodeLinks, link: NodeLink, number: int) {
+        self.links = links;
+        self.link = link;
+        self.number = number;
+    }
+    pub safe modifier func answer(v: FieldValue): void {
+        let l = self.links;
+        let w = l.frame(ANSWERS);
+        w.u32(self.number);
+        w.fieldValue(v);
+        let k = self.link;
+        k.post(w.view(), l.nowMs());
+    }
+}
+class Peer implements Asker {
+    let links: NodeLinks;
+    let node: string;
+    let number: int;
+    pub func constructor(links: NodeLinks, node: string, number: int) {
+        self.links = links;
+        self.node = node;
+        self.number = number;
+    }
+    pub safe modifier func answer(v: FieldValue): void {
+        let l = self.links;
+        let w = l.frame(ANSWERS);
+        w.u32(self.number);
+        w.fieldValue(v);
+        l.post(self.node);
+    }
 }
 
 class AdminTask implements OpWaiter {
@@ -228,6 +272,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     let ra: RaSystem;
     pub let links: NodeLinks;
     # While this node has yet to become part of a cluster.
+    # Who answers what administrators ask.
+    var desk: AtDesk?;
     var discovery: Discovery?;
     var results: list[Result];
     let going: Going;
@@ -289,6 +335,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.held = [];
         self.early = [];
         self.discovery = None;
+        self.desk = None;
         self.unsettled = {};
         self.membersStart = false;
         self.lastId = 0;
@@ -1094,6 +1141,43 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             }
         } else if (kind == SAYS_JOINED) {
             self._mayJoin(r.longstr());
+        } else if (kind == ASKS) {
+            let number = r.u32();
+            let command = r.shortstr();
+            self._ask(command, r.fieldValue(), Peer(self.links, node, number));
+        } else if (kind == ANSWERS) {
+            let number = r.u32();
+            let v = r.fieldValue();
+            match self.desk {
+                Some(d) => {
+                    let k = d.desk;
+                    k.peerAnswers(node, number, v);
+                }
+                None => {}
+            }
+        }
+    }
+
+    # ---- what tools and other nodes ask
+
+    pub modifier func setDesk(desk: Desk): void { self.desk = Some(AtDesk(desk)); }
+    pub safe modifier func guestSays(link: NodeLink, kind: int, r: WireReader): void {
+        self.wake();
+        if (kind != ASKS) { return; }
+        let number = r.u32();
+        let command = r.shortstr();
+        self._ask(command, r.fieldValue(), Guest(self.links, link, number));
+    }
+    safe modifier func _ask(command: string, request: FieldValue, by: Asker): void {
+        match self.desk {
+            Some(d) => {
+                let k = d.desk;
+                k.ask(command, request, by);
+            }
+            None => {
+                let a = by;
+                a.answer(sayError(textOf("this node answers no questions")));
+            }
         }
     }
 

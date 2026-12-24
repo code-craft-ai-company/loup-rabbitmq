@@ -14,10 +14,12 @@ from system.text import (parseInt);
 from system.time import (monotonicNs, realtimeNs);
 from ra.ra_server import (isRaKey);
 from rabbit_common.rabbit_misc import (AdminError, textLess);
+from rabbit.cookie import (cookieOrNew);
+from rabbit.node_streams import (FIRST_ROOM, KEPT, TaskWaker, broke, linkWith);
 from rabbit.node_names import (KnownHosts, askedAddress);
 from rabbit.rabbit import (AdminWork, Broker, isPlaceKey);
 from rabbit.rabbit_cuttlefish import (Environment, Setting, parseSettings);
-from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, NodeLink, NodeLinks, NodePeer);
+from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, NodeLinks, NodePeer);
 from rabbit.rabbit_definitions import (importDefinitions);
 from rabbit.rabbit_reader import (Connection);
 from rabbit.rabbit_realm import (Realm);
@@ -27,15 +29,14 @@ from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
 from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.socket_options import (sendAtOnce);
 from rabbit.signal import (Signal, nextCall);
-from rabbit.rabbit_writer import (ConnOutput, Waker);
+from rabbit.rabbit_writer import (ConnOutput);
+from rabbit.rabbit_ctl import (ControlDesk);
+from rabbit.tool import (TOOLS, calledAs, runTool);
 
-const FIRST_ROOM: int = 16384;
 const QUEUE_TICK_MS: int = 20;
 const CONNECTION_TICK_MS: int = 500;
 # How long a connection that is done may take to send the rest.
 const LINGER_MS: int = 3000;
-# A buffer that grew larger than this is not kept.
-const KEPT: int = 1048576;
 
 class Machine implements BrokerHost {
     let settings: Settings;
@@ -55,13 +56,6 @@ class Machine implements BrokerHost {
     pub func log(level: string, text: string): void {
         if (self.settings.logs(level)) { println("[" + level + "] " + text); }
     }
-}
-
-class TaskWaker implements Waker {
-    pub let signal: Signal;
-    pub func constructor(signal: Signal) { self.signal = signal; }
-    pub func wake(): void { self.signal.call(); }
-    pub func close(): void { self.signal.close(); }
 }
 
 # The sockets by connection, so that one whose client reads nothing any more can be shut.
@@ -183,12 +177,6 @@ async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broke
         }
     } catch (IoError as e) {}
     waker.close();
-}
-
-# Nothing the broker does by itself may fail: what it knows can no longer be trusted.
-func broke(e: Exception): void {
-    println("[critical] internal error, stopping: " + e.message);
-    exit(1);
 }
 
 async func runAll(broker: Broker, machine: Machine): Task[void] {
@@ -348,71 +336,6 @@ func addressOf(a: ListenAddress): SocketAddr {
 
 # ---- links to other nodes
 
-safe func takeFromLink(of: NodeLink, spare: Buffer): Buffer {
-    let l = of;
-    return l.take(spare);
-}
-async func sendToNode(s: Stream, of: NodeLink, signal: Signal): Task[void] {
-    let l = of;
-    var spare = Buffer.allocate(4096);
-    var on = true;
-    try {
-        while (on) {
-            on = await nextCall(signal);
-            while (l.length() > 0) {
-                let full = takeFromLink(l, spare);
-                let whole = full.filled();
-                let parts = [whole];
-                await s.writeAll(parts);
-                if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
-                safe { l.drained(); }
-            }
-            if (l.done) { on = false; }
-        }
-    } catch (IoError as e) {}
-    try { s.shutdownRead(); } catch (IoError as e) {}
-}
-async func receiveFromNode(s: Stream, of: NodeLink, links: NodeLinks, waker: TaskWaker): Task[void] {
-    let l = of;
-    let all = links;
-    var room = Buffer.allocate(FIRST_ROOM);
-    var on = true;
-    try {
-        while (on and not l.done) {
-            if (room._freeLength() == 0) {
-                let larger = Buffer.allocate(room.capacity() * 2);
-                larger.append(room.filled());
-                room = larger;
-            }
-            let n = await s.read(room);
-            if (n == 0) {
-                on = false;
-            } else {
-                var used = 0;
-                try { safe { used = l.feed(room.filled()); } } catch (Exception as e) { broke(e); }
-                room.discard(used);
-                if (room.capacity() > KEPT and room.length() == 0) { room = Buffer.allocate(FIRST_ROOM); }
-            }
-        }
-    } catch (IoError as e) {}
-    try { safe { all.closed(l); } } catch (Exception as e) { broke(e); }
-    waker.close();
-}
-# `to`: "" when the other node opened the connection.
-async func linkWith(s: Stream, links: NodeLinks, to: string): Task[void] {
-    let all = links;
-    sendAtOnce(s);
-    let signal = Signal();
-    let waker = TaskWaker(signal);
-    var made: NodeLink? = None;
-    safe { if (to == "") { made = Some(all.accepted(waker)); } else { made = Some(all.opened(to, waker)); } }
-    let l: NodeLink = made!;
-    await group {
-        spawn sendToNode(s, l, signal);
-        spawn receiveFromNode(s, l, links, waker);
-    }
-    try { s.close(); } catch (IoError as e) {}
-}
 async func dial(peer: NodePeer, links: NodeLinks, hosts: KnownHosts): Task[void] {
     let all = links;
     let here = hosts;
@@ -452,23 +375,8 @@ async func acceptNodes(l: Listener, links: NodeLinks): Task[void] {
     }
 }
 
-# What all nodes of a cluster know: `RABBITMQ_ERLANG_COOKIE`, or the file `.erlang.cookie` in the data directory. The one
-# in the home directory is for a node that is told to form a cluster.
-func cookieFor(data: string, isCluster: bool): string {
-    match env("RABBITMQ_ERLANG_COOKIE") {
-        Some(c) => { if (c.trim() != "") { return c.trim(); } }
-        None => {}
-    }
-    var places = [data + "/.erlang.cookie"];
-    if (isCluster) {
-        match env("HOME") {
-            Some(h) => { places.push(h + "/.erlang.cookie"); }
-            None => {}
-        }
-    }
-    for (p in places) { if (exists(p)) { return readText(p).trim(); } }
-    return "";
-}
+# ---- the program
+
 func nodePortFrom(text: string): int {
     match parseInt(text) {
         Ok(n) => { if (n > 0 and n < 65536) { return n; } }
@@ -494,6 +402,11 @@ func isFromBefore(s: Store): bool {
 }
 
 async func main(): Task[void] {
+    let name = calledAs();
+    if (TOOLS.contains(name)) {
+        await runTool(name, args());
+        return;
+    }
     let o = Options(args());
     if (o.problem != "") {
         println(o.problem);
@@ -520,7 +433,7 @@ async func main(): Task[void] {
             Some(text) => { if (text != "") { port = nodePortFrom(text); } }
             None => {}
         }
-        safe { settings.link(port, cookieFor(o.data, settings.clusterNodes.length() > 0)); }
+        safe { settings.link(port, cookieOrNew(o.data)); }
     } catch (Exception as e) {
         println("[critical] cannot start: " + e.message);
         exit(1);
@@ -548,6 +461,7 @@ async func main(): Task[void] {
     let files: StoreFiles = opened!;
     let store: Store = filled!;
     let broker: Broker = made!;
+    safe { broker.setDesk(ControlDesk(broker)); }
     let sockets = Sockets();
     if (broker.failure != "") {
         println("[critical] cannot start: " + broker.failure);

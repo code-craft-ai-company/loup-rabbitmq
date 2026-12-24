@@ -11,16 +11,17 @@
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_ARRAY, TAG_BOOL, TAG_LONG, TAG_LONGSTR,
     TAG_TABLE, TAG_VOID);
 from rabbit_common.rabbit_json import (parseJson);
-from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64Decode, formatFieldTerm, lookupField, rsExchange,
-    rsQueue, sortFields);
-from rabbit.amqqueue import (AmqQueue, QUORUM, kindFor);
+from rabbit_common.rabbit_misc import (AdminError, AmqpError, SERVER_VERSION, base64, base64Decode, formatFieldTerm, lookupField, rsExchange,
+    rsQueue, sortFields, sortedTexts);
+from rabbit_common.terms import (ListOf, MapOf);
+from rabbit.amqqueue import (AmqQueue, QUORUM, kindFor, kindName);
 from rabbit.rabbit_realm import (Realm);
 from rabbit.rabbit_amqqueue import (groupSizeIn, textArg, checkQuorumFits, augmentDeclareArgs, checkDeclareArguments);
-from rabbit.rabbit_exchange import (Binding, isExchangeType);
+from rabbit.rabbit_exchange import (Binding, Exchange, isExchangeType);
 from rabbit.rabbit_password import (MD5, SHA256, isHashingAlgorithm);
 from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY);
 from rabbit.rabbit_settings import (queueTypeName);
-from rabbit.rabbit_vhost import (VHost, VHostMetadata);
+from rabbit.rabbit_vhost import (LIMITS, VHost, VHostMetadata);
 
 const MOST_TAGS: int = 32;
 
@@ -368,4 +369,204 @@ pub safe func importDefinitions(into: Realm, text: string, from_: string): void 
     } catch (AmqpError as e) {
         throw AdminError(from_ + ": " + what + ": " + e.name + ": " + e.explanation);
     }
+}
+
+# ---- the other way: what there is, as a file would have it
+
+safe func textsOf(xs: list[string]): FieldValue {
+    let l = ListOf();
+    for (x in xs) { l.text(x); }
+    return l.value();
+}
+## Limits that are set, by name.
+pub safe func limitsValue(first: string, a: int, second: string, b: int): FieldValue {
+    let m = MapOf();
+    if (a >= 0) { m.number(first, a); }
+    if (b >= 0) { m.number(second, b); }
+    return m.value();
+}
+safe func exportedUsers(b: Realm): FieldValue {
+    let out = ListOf();
+    let a = b.accessControl();
+    for (n in sortedTexts(a.userNames())) {
+        let u = a.user(n)!;
+        let m = MapOf();
+        m.text("name", n);
+        m.text("password_hash", base64(bytesFromInts(u.hash)));
+        m.text("hashing_algorithm", u.algorithm);
+        m.add("tags", textsOf(u.tags));
+        m.add("limits", limitsValue("max-connections", u.maxConnections, "max-channels", u.maxChannels));
+        out.add(m.value());
+    }
+    return out.value();
+}
+## Description, tags and so on; `otherwise` is the type of queues where the virtual host does not say.
+pub safe func metadataValue(v: VHost, otherwise: string): FieldValue {
+    let m = MapOf();
+    m.text("description", v.metadata.description);
+    m.add("tags", textsOf(v.metadata.tags));
+    var t = v.metadata.queueType;
+    if (t == "") { t = otherwise; }
+    if (t != "") { m.text("default_queue_type", t); }
+    if (v.metadata.isProtected) { m.flag("protected_from_deletion", true); }
+    return m.value();
+}
+safe func exportedVhosts(b: Realm): FieldValue {
+    let out = ListOf();
+    for (n in sortedTexts(b.vhostNames())) {
+        let v = b.vhostOrFail(n);
+        let m = MapOf();
+        m.text("name", n);
+        m.add("limits", limitsValue("max-connections", v.maxConnections, "max-queues", v.maxQueues));
+        m.add("metadata", metadataValue(v, ""));
+        out.add(m.value());
+    }
+    return out.value();
+}
+safe func exportedPermissions(b: Realm, topic: bool): FieldValue {
+    let out = ListOf();
+    let a = b.accessControl();
+    for (n in sortedTexts(a.userNames())) {
+        let u = a.user(n)!;
+        if (topic) {
+            for (v in sortedTexts(u.topics.keys())) {
+                let all = u.topics[v];
+                for (x in sortedTexts(all.keys())) {
+                    let m = MapOf();
+                    m.text("user", n);
+                    m.text("vhost", v);
+                    m.text("exchange", x);
+                    m.text("write", all[x].write);
+                    m.text("read", all[x].read);
+                    out.add(m.value());
+                }
+            }
+        } else {
+            for (v in sortedTexts(u.permissions.keys())) {
+                let p = u.permissions[v].patterns;
+                let m = MapOf();
+                m.text("user", n);
+                m.text("vhost", v);
+                m.text("configure", p[0].text);
+                m.text("write", p[1].text);
+                m.text("read", p[2].text);
+                out.add(m.value());
+            }
+        }
+    }
+    return out.value();
+}
+safe func exportedParameters(b: Realm): FieldValue {
+    let out = ListOf();
+    for (n in sortedTexts(b.vhostNames())) {
+        let v = b.vhostOrFail(n);
+        for (c in [OPERATOR_POLICY, LIMITS]) {
+            for (name in v.parameterNames(c)) {
+                let m = MapOf();
+                m.text("vhost", n);
+                m.text("component", c);
+                m.text("name", name);
+                m.add("value", v.parameter(c, name)!);
+                out.add(m.value());
+            }
+        }
+    }
+    return out.value();
+}
+safe func exportedGlobals(b: Realm): FieldValue {
+    let out = ListOf();
+    for (n in sortedTexts(b.globalNames())) {
+        if (not n.startsWith("internal")) {
+            let m = MapOf();
+            m.text("name", n);
+            m.add("value", b.globalParameter(n)!);
+            out.add(m.value());
+        }
+    }
+    return out.value();
+}
+safe func exportedPolicies(b: Realm): FieldValue {
+    let out = ListOf();
+    for (n in sortedTexts(b.vhostNames())) {
+        let v = b.vhostOrFail(n);
+        for (p in v.policiesOf(POLICY)) {
+            let m = MapOf();
+            m.text("vhost", n);
+            m.text("name", p.name);
+            m.text("pattern", p.pattern);
+            m.text("apply-to", p.applyTo);
+            m.number("priority", p.priority);
+            m.add("definition", FieldValue.table(p.settings));
+            out.add(m.value());
+        }
+    }
+    return out.value();
+}
+pub safe func queueDefinition(q: AmqQueue): FieldValue {
+    let m = MapOf();
+    m.text("vhost", q.vhost);
+    m.text("name", q.name);
+    m.text("type", kindName(q.kind));
+    m.flag("durable", q.durable);
+    m.flag("auto_delete", q.autoDelete);
+    m.add("arguments", FieldValue.table(q.args));
+    return m.value();
+}
+pub safe func exchangeDefinition(x: Exchange): FieldValue {
+    let m = MapOf();
+    m.text("vhost", x.vhost);
+    m.text("name", x.name);
+    m.text("type", x.kind);
+    m.flag("durable", x.durable);
+    m.flag("auto_delete", x.autoDelete);
+    m.add("arguments", FieldValue.table(x.args));
+    return m.value();
+}
+pub safe func bindingDefinition(vhost: string, x: Binding): FieldValue {
+    let m = MapOf();
+    m.text("source", x.source);
+    m.text("vhost", vhost);
+    m.text("destination", x.destination);
+    if (x.toQueue) { m.text("destination_type", "queue"); } else { m.text("destination_type", "exchange"); }
+    m.text("routing_key", x.key);
+    m.add("arguments", FieldValue.table(x.args));
+    return m.value();
+}
+
+## Everything, but for exclusive queues and what every broker has.
+pub safe func exportDefinitions(b: Realm): FieldValue {
+    let queues = ListOf();
+    let exchanges = ListOf();
+    let bindings = ListOf();
+    for (n in sortedTexts(b.vhostNames())) {
+        let v = b.vhostOrFail(n);
+        for (q in v.allQueues()) { if (q.owner == "") { queues.add(queueDefinition(q)); } }
+        for (x in v.allExchanges()) {
+            if (not x.internal and x.name != "" and not x.name.startsWith("amq.")) { exchanges.add(exchangeDefinition(x)); }
+            for (k in x.allBindings()) {
+                var wanted = true;
+                if (k.toQueue) {
+                    match v.queue(k.destination) {
+                        Some(q) => { wanted = q.owner == ""; }
+                        None => { wanted = false; }
+                    }
+                }
+                if (wanted) { bindings.add(bindingDefinition(n, k)); }
+            }
+        }
+    }
+    let m = MapOf();
+    m.text("rabbit_version", SERVER_VERSION);
+    m.text("rabbitmq_version", SERVER_VERSION);
+    m.add("users", exportedUsers(b));
+    m.add("vhosts", exportedVhosts(b));
+    m.add("permissions", exportedPermissions(b, false));
+    m.add("topic_permissions", exportedPermissions(b, true));
+    m.add("parameters", exportedParameters(b));
+    m.add("global_parameters", exportedGlobals(b));
+    m.add("policies", exportedPolicies(b));
+    m.add("queues", queues.value());
+    m.add("bindings", bindings.value());
+    m.add("exchanges", exchanges.value());
+    return m.value();
 }

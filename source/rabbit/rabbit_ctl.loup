@@ -1,0 +1,628 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_runtime_parameters.erl (partial)
+# Ports: deps/rabbit/src/rabbit_vhost_limit.erl
+# Ports: deps/rabbit/src/rabbit_auth_backend_internal.erl (partial)
+# Ports: deps/rabbit/src/rabbit_vhost.erl (partial)
+
+# The desk of a node: does and answers what administrators ask, by the names of the commands of `rabbitmqctl`. Changes to
+# definitions are tried on a copy first and then made on all nodes.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, TAG_TABLE);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.rabbit_misc import (AdminError, base64Decode, formatFieldTerm, lookupField, sortedTexts);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, isOn, sayError, sayOk, sayResult, sayValue, sayWrong,
+    textAt, textOf);
+from system.text import (parseInt);
+from rabbit.desk import (Asker, Desk);
+from rabbit.rabbit import (AdminWork, Broker);
+from rabbit.rabbit_access_control import (User);
+from rabbit.rabbit_definitions import (exportDefinitions, importDefinitions, limitsValue, metadataValue);
+from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY, Policy);
+from rabbit.rabbit_realm import (Realm);
+from rabbit.rabbit_settings import (queueTypeName);
+from rabbit.rabbit_vhost import (LIMITS, VHost, VHostMetadata);
+
+const LIMITS_NAME: string = "limits";
+const CLUSTER_NAME: string = "cluster_name";
+const INTERNAL: list[string] = ["imported_definition_hash_value"];
+
+## What was asked: arguments and options.
+pub class Request {
+    pub let args: list[string];
+    pub let options: FieldValue;
+    pub func constructor(v: FieldValue) {
+        self.args = [];
+        match fieldNamed(v, "args") {
+            Some(a) => { for (e in a.items) { self.args.push(e.value.text); } }
+            None => {}
+        }
+        match fieldNamed(v, "options") {
+            Some(o) => { self.options = o; }
+            None => { self.options = v; }
+        }
+    }
+    ## "" if it was not given.
+    pub func arg(i: int): string {
+        if (i < self.args.length()) { return self.args[i]; }
+        return "";
+    }
+    pub func has(name: string): bool { return fieldNamed(self.options, name) != None; }
+    pub func option(name: string): string { return textAt(self.options, name); }
+    pub func on(name: string): bool { return self.option(name) == "true" or isOn(self.options, name); }
+    pub func vhost(): string {
+        if (self.has("vhost")) { return self.option("vhost"); }
+        return "/";
+    }
+    pub func after(n: int): list[string] {
+        var out: list[string] = [];
+        for ((i, a) in self.args.enumerate()) { if (i >= n) { out.push(a); } }
+        return out;
+    }
+}
+
+# ---- changes
+
+const CHANGES: list[string] = ["add_user", "change_password", "clear_password", "delete_user", "set_user_tags", "set_user_limits",
+    "clear_user_limits", "set_permissions", "set_permissions_globally", "clear_permissions", "set_topic_permissions",
+    "clear_topic_permissions", "add_vhost", "delete_vhost", "update_vhost_metadata", "enable_vhost_deletion_protection",
+    "disable_vhost_deletion_protection", "set_vhost_tags", "set_vhost_limits", "clear_vhost_limits", "set_policy",
+    "clear_policy", "set_operator_policy", "clear_operator_policy", "set_parameter", "clear_parameter",
+    "set_global_parameter", "clear_global_parameter", "set_cluster_name", "import_definitions"];
+
+# Something does not exist, is there already, and so on: an error with a name, that tools have words of their own for.
+class Refusal : Exception {
+    pub let term: FieldValue;
+    pub func constructor(term: FieldValue) {
+        super("refused");
+        self.term = term;
+    }
+}
+safe func refusal(tag: string, about: string): Refusal {
+    let l = ListOf();
+    l.atom(tag);
+    l.text(about);
+    return Refusal(l.value());
+}
+
+func jsonFrom(text: string): FieldValue {
+    try { return parseJson(text); } catch (AdminError as e) { throw AdminError("Could not parse JSON document: " + e.message); }
+}
+# Limits are whole numbers by known names.
+func checkedLimits(v: FieldValue, what: string, first: string, second: string): list[TableEntry] {
+    if (v.tag != TAG_TABLE) { throw AdminError(what + " must be a dictionary: " + formatFieldTerm(v)); }
+    for (e in v.items) {
+        if (e.key != first and e.key != second) {
+            throw AdminError("Unrecognised terms [{<<\"" + e.key + "\">>," + formatFieldTerm(e.value) + "}] in " + what);
+        }
+        if (e.value.tag != TAG_LONG) {
+            throw AdminError(e.key + " should be a number, actually was " + formatFieldTerm(e.value));
+        }
+    }
+    return v.items;
+}
+func limitOr(items: list[TableEntry], key: string, otherwise: int): int {
+    match lookupField(items, key) {
+        Some(v) => {
+            if (v.num < 0) { return -1; }
+            return v.num;
+        }
+        None => { return otherwise; }
+    }
+}
+
+class Change implements AdminWork {
+    let command: string;
+    let r: Request;
+    let by: Asker;
+    let broker: Broker;
+    # Why it cannot be, when that has a name.
+    var refused: FieldValue?;
+    pub func constructor(command: string, r: Request, by: Asker, broker: Broker) {
+        self.command = command;
+        self.r = r;
+        self.by = by;
+        self.broker = broker;
+        self.refused = None;
+    }
+
+    pub safe modifier func work(on: Realm): void {
+        self.refused = None;
+        try { self._work(on); } catch (Refusal as e) {
+            self.refused = Some(e.term);
+            throw AdminError(e.message);
+        }
+    }
+    pub safe modifier func finished(why: string): void {
+        let b = self.by;
+        if (why == "") {
+            self._log();
+            b.answer(sayOk());
+            return;
+        }
+        match self.refused {
+            Some(t) => { b.answer(sayError(t)); }
+            None => {
+                if (why == "the metadata store operation timed out") {
+                    b.answer(sayError(atomOf("timeout")));
+                } else {
+                    b.answer(sayError(textOf(why)));
+                }
+            }
+        }
+    }
+    func _log(): void {
+        let r = self.r;
+        let c = self.command;
+        var text = "";
+        if (c == "add_user") { text = "Created user '" + r.arg(0) + "'"; }
+        if (c == "delete_user") { text = "Deleted user '" + r.arg(0) + "'"; }
+        if (c == "change_password") { text = "Successfully changed password for user '" + r.arg(0) + "'"; }
+        if (c == "set_user_tags") { text = "Successfully set user tags for user '" + r.arg(0) + "' to [" + r.after(1).join(",") + "]"; }
+        if (c == "set_permissions") {
+            text = "Successfully set permissions for user '" + r.arg(0) + "' in virtual host '" + r.vhost() + "' to '" + r.arg(1)
+                + "', '" + r.arg(2) + "', '" + r.arg(3) + "'";
+        }
+        if (c == "clear_permissions") {
+            text = "Successfully cleared permissions for user '" + r.arg(0) + "' in virtual host '" + r.vhost() + "'";
+        }
+        if (c == "delete_vhost") { text = "Deleting vhost '" + r.arg(0) + "'"; }
+        if (c == "set_policy") {
+            text = "Successfully set policy '" + r.arg(0) + "' matching " + r.option("apply_to") + " names in virtual host '"
+                + r.vhost() + "' using pattern '" + r.arg(1) + "'";
+        }
+        if (text != "") { self.broker.log("info", text); }
+    }
+
+    safe func _user(on: Realm, name: string): User {
+        match on.accessControl().user(name) {
+            Some(u) => { return u; }
+            None => { throw refusal("no_such_user", name); }
+        }
+    }
+    safe func _vhost(on: Realm, name: string): VHost {
+        match on.vhostNamed(name) {
+            Some(v) => { return v; }
+            None => { throw refusal("no_such_vhost", name); }
+        }
+    }
+
+    safe modifier func _work(on: Realm): void {
+        let c = self.command;
+        if (c.indexOf("permissions") >= 0) { self._permissions(on); return; }
+        if (c.indexOf("user") >= 0 or c.endsWith("_password")) { self._users(on); return; }
+        if (c == "set_vhost_limits" or c == "clear_vhost_limits") { self._vhostLimits(on); return; }
+        if (c.indexOf("vhost") >= 0) { self._vhosts(on); return; }
+        self._parameters(on);
+    }
+
+    safe func _users(on: Realm): void {
+        let c = self.command;
+        let r = self.r;
+        let realm = on;
+        let a = realm.accessControl();
+        let name = r.arg(0);
+        if (c == "add_user") {
+            if (a.user(name) != None) { throw refusal("user_already_exists", name); }
+            let none: list[string] = [];
+            if (r.on("pre_hashed_password")) {
+                match base64Decode(r.arg(1)) {
+                    Some(h) => { let made = a.putUser(name, realm.settings.hashing, h, none); }
+                    None => { throw AdminError("Could not Base64 decode provided password hash value"); }
+                }
+            } else {
+                let made = a.addUser(name, r.arg(1), realm.settings.hashing, none, realm.salt());
+            }
+            return;
+        }
+        let u = self._user(on, name);
+        if (c == "change_password") {
+            let made = a.addUser(name, r.arg(1), realm.settings.hashing, u.tags, realm.salt());
+        } else if (c == "clear_password") {
+            let empty: list[int] = [];
+            let made = a.putUser(name, u.algorithm, empty, u.tags);
+        } else if (c == "delete_user") {
+            a.deleteUser(name);
+        } else if (c == "set_user_tags") {
+            var tags: list[string] = [];
+            for (t in r.after(1)) { tags.push(t.trim()); }
+            let made = a.putUser(name, u.algorithm, u.hash, tags);
+        } else if (c == "set_user_limits") {
+            let limits = checkedLimits(jsonFrom(r.arg(1)), "user-limits", "max-connections", "max-channels");
+            a.setLimits(name, limitOr(limits, "max-connections", u.maxConnections), limitOr(limits, "max-channels", u.maxChannels));
+        } else if (c == "clear_user_limits") {
+            var connections = u.maxConnections;
+            var channels = u.maxChannels;
+            if (r.arg(1) == "all" or r.arg(1) == "max-connections") { connections = -1; }
+            if (r.arg(1) == "all" or r.arg(1) == "max-channels") { channels = -1; }
+            a.setLimits(name, connections, channels);
+        }
+    }
+
+    safe func _permissions(on: Realm): void {
+        let c = self.command;
+        let r = self.r;
+        let realm = on;
+        let a = realm.accessControl();
+        let name = r.arg(0);
+        let u = self._user(on, name);
+        if (c == "set_permissions_globally") {
+            for (v in realm.vhostNames()) { realm.setPermission(name, v, r.arg(1), r.arg(2), r.arg(3)); }
+            return;
+        }
+        let v = self._vhost(on, r.vhost());
+        if (c == "set_permissions") {
+            realm.setPermission(name, v.name, r.arg(1), r.arg(2), r.arg(3));
+        } else if (c == "clear_permissions") {
+            realm.clearPermission(name, v.name);
+        } else if (c == "set_topic_permissions") {
+            if (not v.hasExchange(r.arg(1))) { throw refusal("no_such_exchange", r.arg(1)); }
+            realm.setTopicPermission(name, v.name, r.arg(1), r.arg(2), r.arg(3));
+        } else if (r.args.length() > 1) {
+            a.clearTopicPermission(name, v.name, r.arg(1));
+        } else {
+            a.clearTopicPermissions(name, v.name);
+        }
+    }
+
+    safe func _vhosts(on: Realm): void {
+        let c = self.command;
+        let r = self.r;
+        let realm = on;
+        let name = r.arg(0);
+        if (c == "add_vhost") {
+            if (realm.vhostNamed(name) != None) { return; }
+            let m = VHostMetadata();
+            self._describe(m);
+            try { let made = realm.addVhost(name, m); } catch (AdminError as e) {
+                if (e.message.startsWith("cannot create vhost")) { throw refusal("vhost_limit_exceeded", e.message); }
+                throw e;
+            }
+            return;
+        }
+        let v = self._vhost(on, name);
+        if (c == "delete_vhost") {
+            if (v.metadata.isProtected) { throw Refusal(atomOf("protected_from_deletion")); }
+            realm.deleteVhost(name);
+            return;
+        }
+        let was = v.metadata;
+        let m = VHostMetadata();
+        m.describe(was.description);
+        m.setTags(was.tags);
+        m.setQueueType(was.queueType);
+        m.setTracing(was.tracing);
+        m.protect(was.isProtected);
+        if (c == "enable_vhost_deletion_protection") { m.protect(true); }
+        if (c == "disable_vhost_deletion_protection") { m.protect(false); }
+        if (c == "set_vhost_tags") { m.setTags(r.after(1)); }
+        if (c == "update_vhost_metadata") { self._describe(m); }
+        v.describe(m);
+    }
+    # The metadata that the options have.
+    safe func _describe(of: VHostMetadata): void {
+        let m = of;
+        let r = self.r;
+        if (r.has("description")) { m.describe(r.option("description")); }
+        if (r.has("tags")) {
+            var tags: list[string] = [];
+            for (t in r.option("tags").split(",")) { if (t.trim() != "") { tags.push(t.trim()); } }
+            m.setTags(tags);
+        }
+        let t = r.option("default_queue_type");
+        if (t != "" and t != "undefined") { m.setQueueType(queueTypeName(t)); }
+        if (r.has("protected_from_deletion")) { m.protect(r.on("protected_from_deletion")); }
+    }
+
+    safe func _vhostLimits(on: Realm): void {
+        let v = self._vhost(on, self.r.vhost());
+        if (self.command == "set_vhost_limits") {
+            v.setParameter(LIMITS, LIMITS_NAME, jsonFrom(self.r.arg(0)));
+        } else {
+            if (v.parameter(LIMITS, LIMITS_NAME) == None) { throw AdminError("Parameter does not exist"); }
+            v.clearParameter(LIMITS, LIMITS_NAME);
+        }
+    }
+
+    safe func _policy(of: VHost, component: string): void {
+        let v = of;
+        let r = self.r;
+        var priority = 0;
+        match parseInt(r.option("priority")) {
+            Ok(n) => { priority = n; }
+            Err(e) => { throw AdminError("<<\"" + r.option("priority") + "\">> priority must be a number"); }
+        }
+        let m = MapOf();
+        m.text("pattern", r.arg(1));
+        m.add("definition", jsonFrom(r.arg(2)));
+        m.number("priority", priority);
+        m.text("apply-to", r.option("apply_to"));
+        v.setParameter(component, r.arg(0), m.value());
+    }
+
+    safe func _parameters(on: Realm): void {
+        let c = self.command;
+        let r = self.r;
+        let realm = on;
+        if (c == "set_global_parameter") { realm.setGlobal(r.arg(0), jsonFrom(r.arg(1))); return; }
+        if (c == "clear_global_parameter") { realm.clearGlobal(r.arg(0)); return; }
+        if (c == "set_cluster_name") { realm.setGlobal(CLUSTER_NAME, textOf(r.arg(0))); return; }
+        if (c == "import_definitions") { importDefinitions(on, r.arg(0), "definitions"); return; }
+        if (c == "set_parameter" and r.arg(0) == POLICY) { throw AdminError("policies may not be set using this method"); }
+        if (c == "clear_parameter" and r.arg(0) == POLICY) { throw AdminError("policies may not be cleared using this method"); }
+        let v = self._vhost(on, r.vhost());
+        if (c == "set_policy") {
+            self._policy(v, POLICY);
+        } else if (c == "set_operator_policy") {
+            self._policy(v, OPERATOR_POLICY);
+        } else if (c == "clear_policy") {
+            v.clearParameter(POLICY, r.arg(0));
+        } else if (c == "clear_operator_policy") {
+            v.clearParameter(OPERATOR_POLICY, r.arg(0));
+        } else if (c == "set_parameter") {
+            v.setParameter(r.arg(0), r.arg(1), jsonFrom(r.arg(2)));
+        } else if (c == "clear_parameter") {
+            if (v.parameter(r.arg(0), r.arg(1)) == None) { throw AdminError("Parameter does not exist"); }
+            v.clearParameter(r.arg(0), r.arg(1));
+        }
+    }
+}
+
+# ---- lists
+
+safe func textList(xs: list[string]): FieldValue {
+    let l = ListOf();
+    for (x in xs) { l.text(x); }
+    return l.value();
+}
+safe func policyRow(vhost: string, p: Policy): FieldValue {
+    let m = MapOf();
+    m.text("vhost", vhost);
+    m.text("name", p.name);
+    m.text("pattern", p.pattern);
+    m.text("apply-to", p.applyTo);
+    m.text("definition", jsonOf(FieldValue.table(p.settings)));
+    m.number("priority", p.priority);
+    return m.value();
+}
+## What `list_vhosts` can show of one.
+pub safe func vhostRow(v: VHost, node: string, queueType: string): FieldValue {
+    let m = MapOf();
+    let metadata = metadataValue(v, queueType);
+    m.text("name", v.name);
+    m.flag("tracing", v.metadata.tracing);
+    let states = ListOf();
+    let state = MapOf();
+    state.atom(node, "running");
+    m.add("cluster_state", state.value());
+    m.text("description", v.metadata.description);
+    m.add("tags", textList(v.metadata.tags));
+    m.text("default_queue_type", textAt(metadata, "default_queue_type"));
+    m.flag("protected_from_deletion", v.metadata.isProtected);
+    m.add("metadata", metadata);
+    return m.value();
+}
+
+const LISTS: list[string] = ["list_users", "list_permissions", "list_user_permissions", "list_topic_permissions",
+    "list_user_topic_permissions", "list_vhosts", "list_policies", "list_operator_policies", "list_parameters",
+    "list_global_parameters", "list_user_limits", "list_vhost_limits"];
+
+class Lister {
+    let realm: Realm;
+    let node: string;
+    let r: Request;
+    pub let out: ListOf;
+    pub func constructor(realm: Realm, node: string, r: Request) {
+        self.realm = realm;
+        self.node = node;
+        self.r = r;
+        self.out = ListOf();
+    }
+    func _users(): list[string] { return sortedTexts(self.realm.accessControl().userNames()); }
+
+    pub safe func run(command: string): FieldValue {
+        let c = command;
+        let r = self.r;
+        let realm = self.realm;
+        let a = realm.accessControl();
+        if (c == "list_user_permissions" or c == "list_user_topic_permissions" or (c == "list_user_limits" and not r.on("global"))) {
+            var name = r.arg(0);
+            if (c == "list_user_limits") { name = r.option("user"); }
+            match a.user(name) {
+                Some(u) => { return self._ofUser(c, u); }
+                None => { return sayWrong("no_such_user", name); }
+            }
+        }
+        let out = self.out;
+        if (c == "list_users") {
+            for (n in self._users()) {
+                let m = MapOf();
+                m.text("user", n);
+                m.add("tags", textList(a.user(n)!.tags));
+                out.add(m.value());
+            }
+        } else if (c == "list_user_limits") {
+            for (n in self._users()) {
+                let u = a.user(n)!;
+                let limits = limitsValue("max-connections", u.maxConnections, "max-channels", u.maxChannels);
+                if (limits.items.length() > 0) {
+                    let m = MapOf();
+                    m.text("user", n);
+                    m.text("limits", jsonOf(limits));
+                    out.add(m.value());
+                }
+            }
+        } else if (c == "list_vhosts") {
+            for (n in sortedTexts(realm.vhostNames())) {
+                out.add(vhostRow(realm.vhostOrFail(n), self.node, realm.settings.defaultQueueType));
+            }
+        } else if (c == "list_global_parameters") {
+            for (n in sortedTexts(realm.globalNames())) {
+                if (not INTERNAL.contains(n)) {
+                    let m = MapOf();
+                    m.text("name", n);
+                    m.text("value", jsonOf(realm.globalParameter(n)!));
+                    out.add(m.value());
+                }
+            }
+        } else if (c == "list_vhost_limits" and r.on("global")) {
+            for (n in sortedTexts(realm.vhostNames())) {
+                match realm.vhostOrFail(n).parameter(LIMITS, LIMITS_NAME) {
+                    Some(limits) => {
+                        let m = MapOf();
+                        m.text("vhost", n);
+                        m.text("limits", jsonOf(limits));
+                        out.add(m.value());
+                    }
+                    None => {}
+                }
+            }
+        } else {
+            match realm.vhostNamed(r.vhost()) {
+                Some(v) => { return self._ofVhost(c, v); }
+                None => { return sayWrong("no_such_vhost", r.vhost()); }
+            }
+        }
+        return sayResult(out.value());
+    }
+
+    safe func _ofUser(c: string, u: User): FieldValue {
+        let out = self.out;
+        if (c == "list_user_limits") {
+            return sayResult(textOf(jsonOf(limitsValue("max-connections", u.maxConnections, "max-channels", u.maxChannels))));
+        }
+        if (c == "list_user_permissions") {
+            for (v in sortedTexts(u.permissions.keys())) {
+                let p = u.permissions[v].patterns;
+                let m = MapOf();
+                m.text("vhost", v);
+                m.text("configure", p[0].text);
+                m.text("write", p[1].text);
+                m.text("read", p[2].text);
+                out.add(m.value());
+            }
+        } else {
+            for (v in sortedTexts(u.topics.keys())) {
+                let all = u.topics[v];
+                for (x in sortedTexts(all.keys())) {
+                    let m = MapOf();
+                    m.text("vhost", v);
+                    m.text("exchange", x);
+                    m.text("write", all[x].write);
+                    m.text("read", all[x].read);
+                    out.add(m.value());
+                }
+            }
+        }
+        return sayResult(out.value());
+    }
+
+    safe func _ofVhost(c: string, v: VHost): FieldValue {
+        let out = self.out;
+        let a = self.realm.accessControl();
+        if (c == "list_permissions") {
+            for (n in self._users()) {
+                match a.user(n)!.permissions.get(v.name) {
+                    Some(p) => {
+                        let m = MapOf();
+                        m.text("user", n);
+                        m.text("configure", p.patterns[0].text);
+                        m.text("write", p.patterns[1].text);
+                        m.text("read", p.patterns[2].text);
+                        out.add(m.value());
+                    }
+                    None => {}
+                }
+            }
+        } else if (c == "list_topic_permissions") {
+            for (n in self._users()) {
+                match a.user(n)!.topics.get(v.name) {
+                    Some(all) => {
+                        for (x in sortedTexts(all.keys())) {
+                            let m = MapOf();
+                            m.text("user", n);
+                            m.text("exchange", x);
+                            m.text("write", all[x].write);
+                            m.text("read", all[x].read);
+                            out.add(m.value());
+                        }
+                    }
+                    None => {}
+                }
+            }
+        } else if (c == "list_policies" or c == "list_operator_policies") {
+            var component = POLICY;
+            if (c == "list_operator_policies") { component = OPERATOR_POLICY; }
+            for (p in v.policiesOf(component)) { out.add(policyRow(v.name, p)); }
+        } else if (c == "list_parameters") {
+            for (component in [OPERATOR_POLICY, LIMITS]) {
+                for (n in v.parameterNames(component)) {
+                    let m = MapOf();
+                    m.text("component", component);
+                    m.text("name", n);
+                    m.text("value", jsonOf(v.parameter(component, n)!));
+                    out.add(m.value());
+                }
+            }
+        } else if (c == "list_vhost_limits") {
+            match v.parameter(LIMITS, LIMITS_NAME) {
+                Some(limits) => { return sayValue(textOf(jsonOf(limits))); }
+                None => {}
+            }
+        }
+        return sayResult(out.value());
+    }
+}
+
+# ---- the desk
+
+pub class ControlDesk implements Desk {
+    let broker: Broker;
+    pub func constructor(broker: Broker) { self.broker = broker; }
+
+    pub safe modifier func ask(command: string, request: FieldValue, by: Asker): void {
+        let to = by;
+        try {
+            match self._now(command, request, by) {
+                Some(v) => { to.answer(v); }
+                None => {}
+            }
+        } catch (AdminError as e) {
+            to.answer(sayError(textOf(e.message)));
+        }
+    }
+    pub safe modifier func peerAnswers(node: string, number: int, v: FieldValue): void {}
+
+    # The answer, or none if it comes later.
+    safe modifier func _now(command: string, request: FieldValue, by: Asker): FieldValue? {
+        let b = self.broker;
+        if (command == "app_state") {
+            if (b.isReady) { return Some(sayResult(textOf("running"))); }
+            return Some(sayResult(textOf("booting")));
+        }
+        if (command == "ping") { return Some(sayOk()); }
+        if (not b.isReady) { return Some(sayWrong("unexpected_boot_state", "booting")); }
+        let r = Request(request);
+        if (CHANGES.contains(command)) {
+            b.administer(Change(command, r, by, b));
+            return None;
+        }
+        if (LISTS.contains(command)) {
+            let l = Lister(b.realm, b.nodeName, r);
+            return Some(l.run(command));
+        }
+        if (command == "export_definitions") { return Some(sayValue(exportDefinitions(b.realm))); }
+        if (command == "authenticate_user") {
+            let o = b.accessControl().checkLogin(r.arg(0), r.arg(1));
+            if (o.user != None) { return Some(sayOk()); }
+            let l = ListOf();
+            l.atom("refused");
+            l.text(r.arg(0));
+            l.text(o.refusal);
+            return Some(sayError(l.value()));
+        }
+        return Some(sayError(textOf("this broker does not have '" + command + "' yet")));
+    }
+}
