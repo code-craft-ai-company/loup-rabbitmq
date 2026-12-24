@@ -1,0 +1,308 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/mc.erl (partial)
+# Ports: deps/rabbit/src/mc_amqpl.erl (partial)
+# Ports: deps/rabbit/src/rabbit_basic.erl (partial)
+
+# A message on its way through the broker. Its properties stay the bytes the client sent; only what the broker needs is
+# read, and only a change (dead lettering, reply-to) writes them anew.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader, WireError, FieldValue, TableEntry, TAG_ARRAY, TAG_LONGSTR,
+    TAG_LONG, TAG_TIMESTAMP, TAG_TABLE);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (PROP_HEADERS, PROP_DELIVERY_MODE, PROP_PRIORITY, PROP_REPLY_TO,
+    PROP_EXPIRATION, PROP_USER_ID, PROP_COUNT, basicPropertyKind);
+from rabbit_common.rabbit_misc import (AmqpError, lookupField, setField, sortFields, withoutField, fieldTypeName);
+
+const MAX_ROUTING_HEADER_ENTRIES: int = 64;
+const MAX_EXPIRY_MS: int = 315360000000;
+
+pub class Properties {
+    pub let hasHeaders: bool;
+    pub let headers: list[TableEntry];
+    pub let deliveryMode: int;
+    ## -1 when the message has none, as `ttl`.
+    pub let priority: int;
+    pub let ttl: int;
+    pub let replyTo: string;
+    pub let hasUserId: bool;
+    pub let userId: string;
+    pub func constructor(hasHeaders: bool, headers: list[TableEntry], deliveryMode: int, priority: int, ttl: int,
+            replyTo: string, hasUserId: bool, userId: string) {
+        self.hasHeaders = hasHeaders;
+        self.headers = headers;
+        self.deliveryMode = deliveryMode;
+        self.priority = priority;
+        self.ttl = ttl;
+        self.replyTo = replyTo;
+        self.hasUserId = hasUserId;
+        self.userId = userId;
+    }
+}
+
+func hasProperty(flags: int, i: int): bool { return (flags & (1 << (15 - i))) != 0; }
+
+## Reads the properties and checks them as a publish does.
+pub func decodeProperties(view: BufferView): Properties {
+    let r = WireReader(view);
+    let flags = r.u16();
+    var headers: list[TableEntry] = [];
+    var mode = 0;
+    var priority = -1;
+    var ttl = -1;
+    var replyTo = "";
+    var userId = "";
+    for (var i = 0; i < PROP_COUNT; i = i + 1) {
+        if (hasProperty(flags, i)) {
+            let kind = basicPropertyKind(i);
+            if (kind == 1) {
+                headers = r.table();
+            } else if (kind == 2) {
+                let v = r.u8();
+                if (i == PROP_DELIVERY_MODE) { mode = v; } else if (i == PROP_PRIORITY) { priority = v; }
+            } else if (kind == 3) {
+                let v = r.u64();
+            } else if (i == PROP_EXPIRATION) {
+                ttl = parseExpiration(r.shortstr());
+            } else if (i == PROP_REPLY_TO) {
+                replyTo = r.shortstr();
+            } else if (i == PROP_USER_ID) {
+                userId = r.shortstr();
+            } else {
+                let n = r.u8();
+                let at = r.skip(n);
+            }
+        }
+    }
+    if (r.left() > 0) { throw WireError("bytes after the properties"); }
+    return Properties(hasProperty(flags, PROP_HEADERS), headers, mode, priority, ttl, replyTo,
+        hasProperty(flags, PROP_USER_ID), userId);
+}
+
+func badExpiration(text: string, why: string): AmqpError {
+    return AmqpError("precondition_failed", "invalid expiration '" + text + "': " + why);
+}
+
+func parseExpiration(s: string): int {
+    let n = s.byteLength();
+    var i = 0;
+    var negative = false;
+    if (n > 0 and (s.byteAt(0) == 45 or s.byteAt(0) == 43)) {
+        negative = s.byteAt(0) == 45;
+        i = 1;
+    }
+    let start = i;
+    var v = 0;
+    while (i < n and s.byteAt(i) >= 48 and s.byteAt(i) <= 57) {
+        if (v < 1000000000000000) { v = v * 10 + (s.byteAt(i) - 48); }
+        i = i + 1;
+    }
+    if (i == start) { throw badExpiration(s, "no_integer"); }
+    if (i < n) { throw badExpiration(s, "{leftover_string,\"" + s.substring(i, s.length()) + "\"}"); }
+    if (negative and v > 0) { throw badExpiration(s, "{value_negative,-" + v.to_string() + "}"); }
+    if (v > MAX_EXPIRY_MS) { throw badExpiration(s, "{value_too_large," + v.to_string() + "}"); }
+    return v;
+}
+
+## The routing keys a message is published with: its own and those of its CC and BCC headers.
+pub func routingKeysOf(key: string, p: Properties): list[string] {
+    var keys = [key];
+    if (not p.hasHeaders) { return keys; }
+    let headers = p.headers;
+    for (name in ["CC", "BCC"]) {
+        match lookupField(headers, name) {
+            Some(v) => {
+                if (v.tag != TAG_ARRAY) {
+                    throw AmqpError("precondition_failed", "invalid message: {unacceptable_type_in_header,\"" + name
+                        + "\"," + fieldTypeName(v.tag) + "}");
+                }
+                if (v.items.length() > MAX_ROUTING_HEADER_ENTRIES) {
+                    throw AmqpError("precondition_failed", "header '" + name + "' has " + v.items.length().to_string()
+                        + " entries, the limit is " + MAX_ROUTING_HEADER_ENTRIES.to_string());
+                }
+                for (e in v.items) {
+                    let x = e.value;
+                    if (x.tag == TAG_LONGSTR) { keys.push(x.text); }
+                }
+            }
+            None => {}
+        }
+    }
+    return keys;
+}
+
+## The properties with other headers (`setHeaders`), another reply-to (when not empty) or no expiration; the rest is
+## copied as it was.
+pub safe func rebuildProperties(view: BufferView, setHeaders: bool, headers: list[TableEntry], replyTo: string,
+        dropExpiration: bool): BufferView {
+    let r = WireReader(view);
+    let old = r.u16();
+    var flags = old;
+    if (setHeaders) { flags = flags | (1 << (15 - PROP_HEADERS)); }
+    if (dropExpiration) { flags = flags & (65535 - (1 << (15 - PROP_EXPIRATION))); }
+    let w = WireWriter(view.length() + 256);
+    w.u16(flags);
+    for (var i = 0; i < PROP_COUNT; i = i + 1) {
+        let had = hasProperty(old, i);
+        let start = r.position();
+        if (had) {
+            let kind = basicPropertyKind(i);
+            if (kind == 1) {
+                let n = r.u32();
+                let at = r.skip(n);
+            } else if (kind == 2) {
+                let at = r.skip(1);
+            } else if (kind == 3) {
+                let at = r.skip(8);
+            } else {
+                let n = r.u8();
+                let at = r.skip(n);
+            }
+        }
+        if (i == PROP_HEADERS and setHeaders) {
+            w.table(headers);
+        } else if (i == PROP_REPLY_TO and had and replyTo != "") {
+            w.shortstr(replyTo);
+        } else if (had and not (i == PROP_EXPIRATION and dropExpiration)) {
+            let part = view.slice(start, r.position());
+            w.bytesOf(part);
+        }
+    }
+    return w.view();
+}
+
+## One entry of a message's death history: the queue it died in and why.
+pub class Death {
+    pub let queue: string;
+    pub let reason: string;
+    pub let exchange: string;
+    pub let routingKeys: list[string];
+    pub let count: int;
+    pub let firstTimeMs: int;
+    pub let ttl: int;
+    pub func constructor(queue: string, reason: string, exchange: string, routingKeys: list[string], count: int,
+            firstTimeMs: int, ttl: int) {
+        self.queue = queue;
+        self.reason = reason;
+        self.exchange = exchange;
+        self.routingKeys = routingKeys;
+        self.count = count;
+        self.firstTimeMs = firstTimeMs;
+        self.ttl = ttl;
+    }
+}
+
+pub class Message {
+    pub let exchange: string;
+    ## The first is the one clients see.
+    pub let routingKeys: list[string];
+    pub let bccKeys: list[string];
+    pub let props: BufferView;
+    pub let body: BufferView;
+    pub let parsed: Properties;
+    ## Latest first.
+    pub let deaths: list[Death];
+    pub func constructor(exchange: string, routingKeys: list[string], bccKeys: list[string], props: BufferView,
+            body: BufferView, parsed: Properties, deaths: list[Death]) {
+        self.exchange = exchange;
+        self.routingKeys = routingKeys;
+        self.bccKeys = bccKeys;
+        self.props = props;
+        self.body = body;
+        self.parsed = parsed;
+        self.deaths = deaths;
+    }
+    pub func routingKey(): string { return self.routingKeys[0]; }
+    pub func size(): int { return self.body.length(); }
+}
+
+## A client's publish as a message. BCC is taken out of the headers.
+pub func newMessage(exchange: string, key: string, props: BufferView, body: BufferView, parsed: Properties): Message {
+    let keys = routingKeysOf(key, parsed);
+    let noDeaths: list[Death] = [];
+    var bcc: list[string] = [];
+    if (parsed.hasHeaders) {
+        let headers = parsed.headers;
+        match lookupField(headers, "BCC") {
+            Some(v) => {
+                for (e in v.items) {
+                    let x = e.value;
+                    if (x.tag == TAG_LONGSTR) { bcc.push(x.text); }
+                }
+                let left = withoutField(headers, "BCC");
+                let props2 = rebuildProperties(props, true, left, "", false);
+                let parsed2 = Properties(true, left, parsed.deliveryMode, parsed.priority, parsed.ttl, parsed.replyTo,
+                    parsed.hasUserId, parsed.userId);
+                return Message(exchange, keys, bcc, props2, body, parsed2, noDeaths);
+            }
+            None => {}
+        }
+    }
+    return Message(exchange, keys, bcc, props, body, parsed, noDeaths);
+}
+
+func deathTable(d: Death): FieldValue {
+    var keys: list[TableEntry] = [];
+    for (k in d.routingKeys) { keys.push(TableEntry("", FieldValue.longstr(k))); }
+    var fields: list[TableEntry] = [];
+    if (d.ttl >= 0) { fields.push(TableEntry("original-expiration", FieldValue.longstr(d.ttl.to_string()))); }
+    fields.push(TableEntry("count", FieldValue.number(TAG_LONG, d.count)));
+    fields.push(TableEntry("reason", FieldValue.longstr(d.reason)));
+    fields.push(TableEntry("queue", FieldValue.longstr(d.queue)));
+    fields.push(TableEntry("time", FieldValue.number(TAG_TIMESTAMP, d.firstTimeMs / 1000)));
+    fields.push(TableEntry("exchange", FieldValue.longstr(d.exchange)));
+    fields.push(TableEntry("routing-keys", FieldValue.array(keys)));
+    return FieldValue.table(fields);
+}
+
+## The message as it leaves `queue` for the dead letter exchange `dlx`: its history gains this death, its expiration
+## goes, and `key` (when `hasKey`) replaces its routing keys.
+pub func deadLettered(m: Message, reason: string, queue: string, dlx: string, hasKey: bool, key: string,
+        wallMs: int): Message {
+    var visible: list[string] = [];
+    for (k in m.routingKeys) {
+        var hidden = false;
+        for (b in m.bccKeys) { if (b == k) { hidden = true; } }
+        if (not hidden) { visible.push(k); }
+    }
+    let p = m.parsed;
+    var latest = Death(queue, reason, m.exchange, visible, 1, wallMs, p.ttl);
+    var others: list[Death] = [];
+    for (d in m.deaths) {
+        if (d.queue == queue and d.reason == reason) {
+            latest = Death(queue, reason, d.exchange, d.routingKeys, d.count + 1, d.firstTimeMs, d.ttl);
+        } else {
+            others.push(d);
+        }
+    }
+    var deaths = [latest];
+    for (d in others) { deaths.push(d); }
+    var infos: list[TableEntry] = [];
+    for (d in deaths) { infos.push(TableEntry("", deathTable(d))); }
+    var headers = setField(p.headers, "x-death", FieldValue.array(infos));
+    if (m.deaths.length() == 0) {
+        headers = setField(headers, "x-first-death-reason", FieldValue.longstr(reason));
+        headers = setField(headers, "x-first-death-queue", FieldValue.longstr(queue));
+        headers = setField(headers, "x-first-death-exchange", FieldValue.longstr(m.exchange));
+    }
+    headers = setField(headers, "x-last-death-reason", FieldValue.longstr(reason));
+    headers = setField(headers, "x-last-death-queue", FieldValue.longstr(queue));
+    headers = setField(headers, "x-last-death-exchange", FieldValue.longstr(m.exchange));
+    let props = rebuildProperties(m.props, true, headers, "", true);
+    let parsed = Properties(true, headers, p.deliveryMode, p.priority, -1, p.replyTo, p.hasUserId, p.userId);
+    var keys = m.routingKeys;
+    if (hasKey) { keys = [key]; }
+    return Message(dlx, keys, m.bccKeys, props, m.body, parsed, deaths);
+}
+
+## Whether sending `m` to `queue` would close a circle of deaths none of which was a rejection.
+pub func isDeathCycle(m: Message, queue: string): bool {
+    for (d in m.deaths) {
+        if (d.reason == "rejected") { return false; }
+        if (d.queue == queue) { return true; }
+    }
+    return false;
+}

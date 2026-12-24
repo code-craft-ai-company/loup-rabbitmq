@@ -1,0 +1,205 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_amqqueue.erl (partial)
+# Ports: deps/rabbit/src/rabbit_queue_type.erl (partial)
+
+# What a queue is declared with: checking the arguments and reading them.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONGSTR, TAG_BOOL);
+from rabbit_common.rabbit_misc import (AmqpError, lookupField, setField, isIntField, fieldTypeName);
+
+const MAX_EXPIRY_MS: int = 315360000000;
+const MAX_PRIORITY: int = 255;
+
+const CLASSIC_ARGS: list[string] = ["x-expires", "x-message-ttl", "x-dead-letter-exchange", "x-dead-letter-routing-key",
+    "x-max-length", "x-max-length-bytes", "x-max-priority", "x-overflow", "x-queue-mode", "x-queue-version",
+    "x-single-active-consumer", "x-queue-type", "x-queue-master-locator", "x-queue-leader-locator"];
+# Arguments that only quorum queues and streams know.
+const OTHER_ARGS: list[string] = ["x-dead-letter-strategy", "x-max-in-memory-length", "x-max-in-memory-bytes",
+    "x-quorum-initial-group-size", "x-member-placement-tag", "x-delivery-limit", "x-consumer-disconnected-timeout",
+    "x-consumer-timeout", "x-delayed-retry-type", "x-delayed-retry-min", "x-delayed-retry-max", "x-max-age",
+    "x-stream-max-segment-size-bytes", "x-stream-filter-size-bytes", "x-stream-initial-offset", "x-initial-cluster-size"];
+const OTHER_CONSUMER_ARGS: list[string] = ["x-consumer-timeout", "x-stream-offset", "x-stream-filter",
+    "x-stream-match-unfiltered"];
+
+pub func classicQueueArgs(): list[string] { return CLASSIC_ARGS; }
+
+pub const OVERFLOW_DROP_HEAD: int = 0;
+pub const OVERFLOW_REJECT: int = 1;
+pub const OVERFLOW_REJECT_DLX: int = 2;
+
+## A queue's arguments, read. A number is -1 when the argument is absent.
+pub class QueueSettings {
+    pub let ttl: int;
+    pub let expires: int;
+    pub let maxLength: int;
+    pub let maxBytes: int;
+    pub let maxPriority: int;
+    pub let overflow: int;
+    pub let singleActive: bool;
+    pub let hasDlx: bool;
+    pub let dlx: string;
+    pub let hasDlxKey: bool;
+    pub let dlxKey: string;
+    pub func constructor(args: list[TableEntry]) {
+        self.ttl = numberArg(args, "x-message-ttl");
+        self.expires = numberArg(args, "x-expires");
+        self.maxLength = numberArg(args, "x-max-length");
+        self.maxBytes = numberArg(args, "x-max-length-bytes");
+        self.maxPriority = numberArg(args, "x-max-priority");
+        self.singleActive = numberArg(args, "x-single-active-consumer") == 1;
+        let how = textArg(args, "x-overflow");
+        var mode = OVERFLOW_DROP_HEAD;
+        if (how == "reject-publish") { mode = OVERFLOW_REJECT; }
+        if (how == "reject-publish-dlx") { mode = OVERFLOW_REJECT_DLX; }
+        self.overflow = mode;
+        self.hasDlx = hasArg(args, "x-dead-letter-exchange");
+        self.dlx = textArg(args, "x-dead-letter-exchange");
+        self.hasDlxKey = hasArg(args, "x-dead-letter-routing-key");
+        self.dlxKey = textArg(args, "x-dead-letter-routing-key");
+    }
+}
+
+pub func hasArg(args: list[TableEntry], key: string): bool {
+    match lookupField(args, key) {
+        Some(v) => { return true; }
+        None => { return false; }
+    }
+}
+pub func numberArg(args: list[TableEntry], key: string): int {
+    match lookupField(args, key) {
+        Some(v) => { return v.num; }
+        None => { return -1; }
+    }
+}
+pub func textArg(args: list[TableEntry], key: string): string {
+    match lookupField(args, key) {
+        Some(v) => { return v.text; }
+        None => { return ""; }
+    }
+}
+
+# The checks answer "" or the error as Erlang prints it.
+func checkInt(v: FieldValue): string {
+    if (isIntField(v.tag)) { return ""; }
+    return "\"expected integer, got " + fieldTypeName(v.tag) + "\"";
+}
+func checkNonNegative(v: FieldValue): string {
+    let e = checkInt(v);
+    if (e != "") { return e; }
+    if (v.num < 0) { return "{value_negative," + v.num.to_string() + "}"; }
+    return "";
+}
+func checkExpiry(v: FieldValue): string {
+    let e = checkNonNegative(v);
+    if (e != "") { return e; }
+    if (v.num > MAX_EXPIRY_MS) { return "{value_too_large," + v.num.to_string() + "}"; }
+    return "";
+}
+func badType(v: FieldValue): string { return "{unacceptable_type," + fieldTypeName(v.tag) + "}"; }
+
+func checkDeclareArg(key: string, v: FieldValue, args: list[TableEntry]): string {
+    if (key == "x-expires") {
+        if (isIntField(v.tag) and v.num == 0) { return "{value_zero,0}"; }
+        return checkExpiry(v);
+    }
+    if (key == "x-message-ttl") { return checkExpiry(v); }
+    if (key == "x-dead-letter-exchange") {
+        if (v.tag != TAG_LONGSTR) { return badType(v); }
+        return "";
+    }
+    if (key == "x-dead-letter-routing-key") {
+        if (v.tag != TAG_LONGSTR) { return badType(v); }
+        if (not hasArg(args, "x-dead-letter-exchange")) { return "routing_key_but_no_dlx_defined"; }
+        return "";
+    }
+    if (key == "x-max-length" or key == "x-max-length-bytes") { return checkNonNegative(v); }
+    if (key == "x-max-priority") {
+        let e = checkNonNegative(v);
+        if (e == "" and v.num > MAX_PRIORITY) { return "{max_value_exceeded," + v.num.to_string() + "}"; }
+        return e;
+    }
+    if (key == "x-overflow") {
+        if (v.tag != TAG_LONGSTR) { return badType(v); }
+        if (v.text == "drop-head" or v.text == "reject-publish" or v.text == "reject-publish-dlx") { return ""; }
+        return "invalid_overflow";
+    }
+    if (key == "x-queue-version") {
+        let e = checkNonNegative(v);
+        if (e == "" and v.num != 2) { return "\"unsupported queue version '" + v.num.to_string() + "'\""; }
+        return e;
+    }
+    if (key == "x-single-active-consumer") {
+        if (v.tag != TAG_BOOL) { return badType(v); }
+        return "";
+    }
+    if (key == "x-queue-leader-locator") {
+        if (v.tag != TAG_LONGSTR) { return badType(v); }
+        for (known in ["client-local", "balanced", "random", "least-leaders", "min-masters"]) {
+            if (v.text == known) { return ""; }
+        }
+        return "invalid_queue_locator_arg";
+    }
+    return "";
+}
+
+func invalidArg(key: string, rs: string, why: string): AmqpError {
+    return AmqpError("precondition_failed", "invalid arg '" + key + "' for " + rs + ": " + why);
+}
+
+## The arguments a declaration is checked and kept with: the queue's type is always among them.
+pub func augmentDeclareArgs(args: list[TableEntry]): list[TableEntry] {
+    if (hasArg(args, "x-queue-type")) { return args; }
+    return setField(args, "x-queue-type", FieldValue.longstr("classic"));
+}
+
+pub func checkDeclareArguments(rs: string, args: list[TableEntry]): void {
+    match lookupField(args, "x-queue-type") {
+        Some(v) => {
+            if (v.tag != TAG_LONGSTR) { throw invalidArg("x-queue-type", rs, badType(v)); }
+            if (v.text == "quorum" or v.text == "stream") {
+                throw AmqpError("not_implemented", "queue type '" + v.text + "' is not ported to loup-rabbitmq yet");
+            }
+            if (v.text != "classic") {
+                throw invalidArg("x-queue-type", rs, "\"unsupported queue type '" + v.text + "'\"");
+            }
+        }
+        None => {}
+    }
+    for (key in ["x-expires", "x-message-ttl", "x-dead-letter-exchange", "x-dead-letter-routing-key", "x-max-length",
+            "x-max-length-bytes", "x-max-priority", "x-overflow", "x-queue-version", "x-single-active-consumer",
+            "x-queue-leader-locator"]) {
+        match lookupField(args, key) {
+            Some(v) => {
+                let why = checkDeclareArg(key, v, args);
+                if (why != "") { throw invalidArg(key, rs, why); }
+            }
+            None => {}
+        }
+    }
+    refuseOthers(rs, args, OTHER_ARGS);
+}
+
+func refuseOthers(rs: string, args: list[TableEntry], others: list[string]): void {
+    for (e in args) {
+        for (o in others) {
+            if (o == e.key) {
+                throw AmqpError("precondition_failed", "invalid arg '" + o + "' for " + rs
+                    + " of queue type rabbit_classic_queue");
+            }
+        }
+    }
+}
+
+pub func checkConsumeArguments(rs: string, args: list[TableEntry]): void {
+    match lookupField(args, "x-priority") {
+        Some(v) => {
+            let why = checkInt(v);
+            if (why != "") { throw invalidArg("x-priority", rs, why); }
+        }
+        None => {}
+    }
+    refuseOthers(rs, args, OTHER_CONSUMER_ARGS);
+}

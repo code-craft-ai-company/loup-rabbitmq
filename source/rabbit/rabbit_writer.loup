@@ -1,0 +1,126 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_writer.erl (partial)
+
+# What a connection has to say to its client: frames gather here until the connection's writer task sends them.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, FRAME_METHOD, FRAME_END, writeContentFrames,
+    writeHeartbeatFrame);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (MethodRecord);
+from rabbit.mc import (Message);
+
+# With this much unsent, a connection's consumers get no more messages.
+const FULL: int = 262144;
+const BASIC_CLASS: int = 60;
+const BASIC_DELIVER: int = 3932220;
+
+## Tells the writer task that there is something to send.
+pub interface Waker {
+    func wake(): void;
+}
+
+pub class ConnOutput {
+    var w: WireWriter;
+    var scratch: WireWriter;
+    let waker: Waker;
+    pub var frameMax: int;
+    ## Someone was told to wait since the last `drained`.
+    pub var stalled: bool;
+    ## Something was written since the last time this was cleared (for heartbeats).
+    pub var active: bool;
+    pub func constructor(waker: Waker) {
+        self.w = WireWriter(4096);
+        self.scratch = WireWriter(512);
+        self.waker = waker;
+        self.frameMax = 8192;
+        self.stalled = false;
+        self.active = false;
+    }
+    pub func length(): int {
+        let w = self.w;
+        return w.length();
+    }
+    pub modifier func setFrameMax(n: int): void { self.frameMax = n; }
+    pub modifier func clearActive(): void { self.active = false; }
+    pub modifier func clearStalled(): void { self.stalled = false; }
+
+    ## What there is to send, taken; `spare` holds what comes next.
+    pub safe modifier func take(spare: Buffer): Buffer {
+        let w = self.w;
+        return w.exchange(spare);
+    }
+
+    pub safe modifier func isFull(): bool {
+        if (self.length() < FULL) { return false; }
+        self.stalled = true;
+        return true;
+    }
+
+    ## Wakes the writer task though there is nothing new: the connection is done.
+    pub safe func nudge(): void {
+        let k = self.waker;
+        k.wake();
+    }
+
+    safe modifier func _wrote(): void {
+        self.active = true;
+        let k = self.waker;
+        k.wake();
+    }
+
+    pub safe modifier func raw(text: string, version: list[int]): void {
+        let w = self.w;
+        w.text(text);
+        for (b in version) { w.u8(b); }
+        self._wrote();
+    }
+
+    pub safe modifier func method(channel: int, m: MethodRecord): void {
+        let s = self.scratch;
+        s.reset();
+        m.encodeFields(edits: s);
+        let w = self.w;
+        w.u8(FRAME_METHOD);
+        w.u16(channel);
+        w.u32(4 + s.length());
+        w.u32(m.methodNumber());
+        let fields = s.view();
+        w.bytesOf(fields);
+        w.u8(FRAME_END);
+        self._wrote();
+    }
+
+    ## A method with the message's content after it.
+    pub safe modifier func content(channel: int, m: MethodRecord, message: Message): void {
+        self.method(channel, m);
+        let w = self.w;
+        writeContentFrames(edits: w, channel, BASIC_CLASS, message.props, message.body, self.frameMax);
+    }
+
+    ## `basic.deliver`, the frame written most.
+    pub safe modifier func deliver(channel: int, consumer: string, tag: int, redelivered: bool, message: Message): void {
+        let w = self.w;
+        let key = message.routingKey();
+        w.u8(FRAME_METHOD);
+        w.u16(channel);
+        w.u32(16 + consumer.byteLength() + message.exchange.byteLength() + key.byteLength());
+        w.u32(BASIC_DELIVER);
+        w.shortstr(consumer);
+        w.u64(tag);
+        if (redelivered) { w.u8(1); } else { w.u8(0); }
+        w.shortstr(message.exchange);
+        w.shortstr(key);
+        w.u8(FRAME_END);
+        writeContentFrames(edits: w, channel, BASIC_CLASS, message.props, message.body, self.frameMax);
+        self._wrote();
+    }
+
+    pub safe modifier func heartbeat(): void {
+        let w = self.w;
+        writeHeartbeatFrame(edits: w);
+        self._wrote();
+    }
+}

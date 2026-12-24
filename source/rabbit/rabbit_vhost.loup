@@ -1,0 +1,391 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_vhost.erl (partial)
+# Ports: deps/rabbit/src/rabbit_dead_letter.erl (partial)
+# Ports: deps/rabbit/src/rabbit_db_queue.erl (partial)
+# Ports: deps/rabbit/src/rabbit_db_exchange.erl (partial)
+# Ports: deps/rabbit/src/rabbit_db_binding.erl (partial)
+
+# A virtual host: its exchanges and queues, the bindings between them, and the way of a message through them.
+
+from rabbit_common.rabbit_binary_parser import (TableEntry);
+from rabbit_common.rabbit_misc import (AmqpError, rsQueue, rsExchange, sortFields);
+from rabbit.mc import (Message, deadLettered, isDeathCycle);
+from rabbit.rabbit_amqqueue import (textArg);
+from rabbit.rabbit_amqqueue_process import (ClassicQueue, QueueHost);
+from rabbit.rabbit_exchange import (Binding, Destinations, Exchange);
+
+## What the broker gets from the machine it runs on.
+pub interface BrokerHost {
+    func randomBytes(n: int): bytes;
+    ## Milliseconds that only ever go up.
+    func nowMs(): int;
+    ## Milliseconds since 1970.
+    func wallMs(): int;
+    func log(level: string, text: string): void;
+}
+
+## A consumer of `amq.rabbitmq.reply-to`.
+pub interface ReplyClient {
+    func deliverReply(m: Message): void;
+}
+
+class DeadLetter {
+    pub let queue: ClassicQueue;
+    pub let message: Message;
+    pub let reason: string;
+    pub func constructor(queue: ClassicQueue, message: Message, reason: string) {
+        self.queue = queue;
+        self.message = message;
+        self.reason = reason;
+    }
+}
+
+## Where a message goes.
+pub class Route {
+    pub var queues: list[ClassicQueue];
+    pub var replies: list[ReplyClient];
+    pub func constructor() {
+        self.queues = [];
+        self.replies = [];
+    }
+    pub func isEmpty(): bool { return self.queues.length() == 0 and self.replies.length() == 0; }
+    modifier func addQueue(q: ClassicQueue): void { self.queues.push(q); }
+    modifier func addReply(r: ReplyClient): void { self.replies.push(r); }
+}
+
+const REPLY_PREFIX: string = "amq.rabbitmq.reply-to";
+
+pub func isReplyName(name: string): bool { return name.startsWith(REPLY_PREFIX); }
+
+pub class VHost implements QueueHost {
+    pub let name: string;
+    let host: BrokerHost;
+    var exchanges: dict[string, Exchange];
+    var queues: dict[string, ClassicQueue];
+    var replies: dict[string, ReplyClient];
+    # The names of the exclusive queues of each connection.
+    var exclusive: dict[int, list[string]];
+    # Queues with something to do as time passes, by id.
+    var timed: dict[int, ClassicQueue];
+    var dead: list[DeadLetter];
+    var runs: int;
+    var queueIds: int;
+
+    pub func constructor(name: string, host: BrokerHost) {
+        self.name = name;
+        self.host = host;
+        self.exchanges = {};
+        self.queues = {};
+        self.replies = {};
+        self.exclusive = {};
+        self.timed = {};
+        self.dead = [];
+        self.runs = 0;
+        self.queueIds = 0;
+        let none: list[TableEntry] = [];
+        for (x in [("", "direct"), ("amq.direct", "direct"), ("amq.topic", "topic"), ("amq.match", "headers"),
+                ("amq.headers", "headers"), ("amq.fanout", "fanout"), ("amq.rabbitmq.trace", "topic")]) {
+            let e = Exchange(name, x.0, x.1, true, false, x.0 == "amq.rabbitmq.trace", none, "");
+            self.exchanges[x.0] = e;
+        }
+    }
+
+    pub func nowMs(): int { return self.host.nowMs(); }
+    pub modifier func newQueueId(): int {
+        self.queueIds = self.queueIds + 1;
+        return self.queueIds;
+    }
+    pub func hasExchange(name: string): bool { return self.exchanges.contains(name); }
+    pub func exchange(name: string): Exchange? { return self.exchanges.get(name); }
+    pub func queue(name: string): ClassicQueue? { return self.queues.get(name); }
+    pub func queueCount(): int { return self.queues.length(); }
+
+    pub func exchangeOrFail(name: string): Exchange {
+        match self.exchanges.get(name) {
+            Some(x) => { return x; }
+            None => { throw AmqpError("not_found", "no " + rsExchange(self.name, name)); }
+        }
+    }
+    pub func queueOrFail(name: string): ClassicQueue {
+        match self.queues.get(name) {
+            Some(q) => { return q; }
+            None => { throw AmqpError("not_found", "no " + rsQueue(self.name, name)); }
+        }
+    }
+
+    # ---- queues
+
+    pub safe modifier func addQueue(name: string, durable: bool, autoDelete: bool, owner: int,
+            args: list[TableEntry]): ClassicQueue {
+        let q = ClassicQueue(self, self.name, name, durable, autoDelete, owner, args);
+        self.queues[name] = q;
+        if (owner != 0) {
+            var names: list[string] = [];
+            match self.exclusive.get(owner) {
+                Some(old) => { names = old; }
+                None => {}
+            }
+            names.push(name);
+            self.exclusive[owner] = names;
+        }
+        self.watch(q);
+        return q;
+    }
+
+    ## Time matters to the queue: `tick` looks after it.
+    pub safe modifier func watch(q: ClassicQueue): void {
+        if (q.isTimed() and not q.closed) { self.timed[q.id] = q; }
+    }
+
+    pub safe modifier func deleteQueue(gone: ClassicQueue): void {
+        let q = gone;
+        if (q.closed) { return; }
+        let last = self.queues.remove(q.name);
+        let timed = self.timed.remove(q.id);
+        self._forgetDestination(true, q.name, q.sources.keys());
+        q.close();
+    }
+
+    ## A connection ended: its exclusive queues go with it.
+    pub safe modifier func deleteExclusive(owner: int): void {
+        match self.exclusive.remove(owner) {
+            Some(names) => {
+                for (n in names) {
+                    match self.queues.get(n) {
+                        Some(q) => { if (q.owner == owner) { self.deleteQueue(q); } }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    # ---- exchanges and bindings
+
+    pub safe modifier func addExchange(name: string, kind: string, durable: bool, autoDelete: bool, internal: bool,
+            args: list[TableEntry]): Exchange {
+        let x = Exchange(self.name, name, kind, durable, autoDelete, internal, args, textArg(args, "alternate-exchange"));
+        self.exchanges[name] = x;
+        return x;
+    }
+
+    pub safe modifier func deleteExchange(gone: Exchange): void {
+        let x = gone;
+        let last = self.exchanges.remove(x.name);
+        for (b in x.allBindings()) { self._dropSource(b); }
+        self._forgetDestination(false, x.name, x.sources.keys());
+    }
+
+    # The binding's destination has no binding from its source left.
+    safe modifier func _dropSource(b: Binding): void {
+        if (b.toQueue) {
+            match self.queues.get(b.destination) {
+                Some(q) => { q.dropSource(b.source); }
+                None => {}
+            }
+        } else {
+            match self.exchanges.get(b.destination) {
+                Some(x) => { x.dropSource(b.source); }
+                None => {}
+            }
+        }
+    }
+
+    # A destination is gone: its bindings go, and exchanges that lose their last one that way may too.
+    safe modifier func _forgetDestination(toQueue: bool, name: string, sources: list[string]): void {
+        for (s in sources) {
+            match self.exchanges.get(s) {
+                Some(x) => {
+                    for (b in x.allBindings()) { if (b.goesTo(toQueue, name)) { x.unbind(b); } }
+                    self._autoDelete(x);
+                }
+                None => {}
+            }
+        }
+    }
+
+    safe modifier func _autoDelete(x: Exchange): void {
+        if (x.autoDelete and x.bindingCount() == 0) { self.deleteExchange(x); }
+    }
+
+    # The binding's two ends must be there.
+    func _checkEnds(b: Binding): void {
+        let x = self.exchangeOrFail(b.source);
+        if (b.toQueue) { let q = self.queueOrFail(b.destination); } else { let y = self.exchangeOrFail(b.destination); }
+    }
+
+    func _checkOwner(b: Binding, connection: int): void {
+        if (not b.toQueue) { return; }
+        match self.queues.get(b.destination) {
+            Some(q) => { q.checkExclusiveAccess(connection, false); }
+            None => {}
+        }
+    }
+
+    pub safe modifier func bind(b: Binding, connection: int): void {
+        self._checkEnds(b);
+        let x = self.exchangeOrFail(b.source);
+        x.validate(b);
+        self._checkOwner(b, connection);
+        if (x.has(b)) { return; }
+        x.bind(b);
+        if (b.toQueue) {
+            let q = self.queueOrFail(b.destination);
+            q.addSource(b.source);
+        } else {
+            let y = self.exchangeOrFail(b.destination);
+            y.addSource(b.source);
+        }
+    }
+
+    ## Taking away a binding that is not there, or whose ends are not, is no error.
+    pub safe modifier func unbind(b: Binding, connection: int): void {
+        match self.exchanges.get(b.source) {
+            Some(x) => {
+                if (not x.has(b)) { return; }
+                self._checkOwner(b, connection);
+                x.unbind(b);
+                var more = false;
+                for (o in x.allBindings()) { if (o.goesTo(b.toQueue, b.destination)) { more = true; } }
+                if (not more) { self._dropSource(b); }
+                self._autoDelete(x);
+            }
+            None => {}
+        }
+    }
+
+    # ---- messages
+
+    pub safe modifier func addReplyClient(name: string, client: ReplyClient): void { self.replies[name] = client; }
+    pub safe modifier func dropReplyClient(name: string): void { let gone = self.replies.remove(name); }
+    pub func hasReplyClient(name: string): bool { return self.replies.contains(name); }
+
+    ## The queues `m` goes to from the exchange `start`, each once.
+    pub safe modifier func route(start: Exchange, m: Message): Route {
+        let out = Route();
+        self.runs = self.runs + 1;
+        let run = self.runs;
+        let first = start;
+        first.setSeen(run);
+        var left = [first];
+        var at = 0;
+        while (at < left.length()) {
+            let x = left[at];
+            at = at + 1;
+            if (x.name == "") {
+                for (k in m.routingKeys) { self._toQueue(k, run, out); }
+            } else {
+                let found = Destinations();
+                x.route(m, edits: found);
+                for (b in found.found) {
+                    if (b.toQueue) {
+                        self._toQueue(b.destination, run, out);
+                    } else {
+                        match self.exchanges.get(b.destination) {
+                            Some(y) => {
+                                if (y.seen != run) {
+                                    y.setSeen(run);
+                                    left.push(y);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                if (found.found.length() == 0 and x.alternate != "") {
+                    match self.exchanges.get(x.alternate) {
+                        Some(y) => {
+                            if (y.seen != run) {
+                                y.setSeen(run);
+                                left.push(y);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    safe modifier func _toQueue(name: string, run: int, into: Route): void {
+        let out = into;
+        match self.queues.get(name) {
+            Some(q) => {
+                if (q.seen != run) {
+                    q.setSeen(run);
+                    out.addQueue(q);
+                }
+            }
+            None => {
+                if (isReplyName(name)) {
+                    match self.replies.get(name) {
+                        Some(r) => { out.addReply(r); }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    ## Puts `m` into the queues of its route; false when one refused it.
+    pub safe modifier func deliver(m: Message, to: Route): bool {
+        var taken = true;
+        for (q in to.queues) {
+            if (not q.publish(m)) { taken = false; }
+            self.watch(q);
+        }
+        for (r in to.replies) { r.deliverReply(m); }
+        return taken;
+    }
+
+    ## Dead letters wait until the operation that made them is over: `settle` sends them on.
+    pub safe modifier func deadLetter(q: ClassicQueue, m: Message, reason: string): void {
+        self.dead.push(DeadLetter(q, m, reason));
+    }
+
+    pub safe modifier func settle(): void {
+        while (self.dead.length() > 0) {
+            let batch = self.dead;
+            self.dead = [];
+            for (d in batch) {
+                let q = d.queue;
+                let s = q.settings;
+                match self.exchanges.get(s.dlx) {
+                    Some(x) => {
+                        let m = deadLettered(d.message, d.reason, q.name, s.dlx, s.hasDlxKey, s.dlxKey, self.host.wallMs());
+                        let all = self.route(x, m);
+                        let to = Route();
+                        for (o in all.queues) {
+                            if (isDeathCycle(m, o.name)) {
+                                self.host.log("warning", "Message dropped because the following list of queues (ordered by"
+                                    + " death recency) contains a dead letter cycle without reason 'rejected'. " + o.rs());
+                            } else {
+                                to.addQueue(o);
+                            }
+                        }
+                        for (r in all.replies) { to.addReply(r); }
+                        let ok = self.deliver(m, to);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    ## Time passed: messages expire, unused queues go.
+    pub safe modifier func tick(): void {
+        for (q in self.timed.values()) {
+            if (q.tick()) {
+                self.deleteQueue(q);
+            } else if (not q.isTimed()) {
+                let done = self.timed.remove(q.id);
+            }
+        }
+        self.settle();
+    }
+}

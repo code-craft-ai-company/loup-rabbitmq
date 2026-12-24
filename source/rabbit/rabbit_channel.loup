@@ -1,0 +1,926 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_channel.erl (partial)
+# Ports: deps/rabbit/src/rabbit_volatile_queue.erl (partial)
+# Ports: deps/rabbit/src/rabbit_confirms.erl (partial)
+
+# One AMQP 0-9-1 channel: what each method does, the messages the client has yet to acknowledge, publisher confirms,
+# transactions, and direct reply-to.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONGSTR);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, MethodRecord, amqpErrorCode, amqpErrorText,
+    AccessRequestOk, BasicAck, BasicCancel, BasicCancelOk, BasicConsume, BasicConsumeOk, BasicGetEmpty, BasicGetOk,
+    BasicNack, BasicPublish, BasicQosOk, BasicRecoverOk, BasicReturn, ChannelCloseOk, ChannelFlowOk, ChannelOpenOk,
+    ConfirmSelectOk, ExchangeBindOk, ExchangeDeclare, ExchangeDeclareOk, ExchangeDelete, ExchangeDeleteOk,
+    ExchangeUnbindOk, QueueBindOk, QueueDeclare, QueueDeclareOk, QueueDelete, QueueDeleteOk, QueuePurgeOk, QueueUnbindOk,
+    TxCommitOk, TxRollbackOk, TxSelectOk);
+from rabbit_common.rabbit_misc import (AmqpError, base64, fieldTypeName, guidName, lookupField, rsExchange, rsQueue,
+    sortFields, stripCrLf, withoutField);
+from rabbit.mc import (Message, Properties, decodeProperties, newMessage, rebuildProperties);
+from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkResourceAccess, checkAnyResourceAccess,
+    checkUserId);
+from rabbit.rabbit_amqqueue import (augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments, numberArg);
+from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, QueueClient, QueuedMessage);
+from rabbit.rabbit_exchange import (Binding, Exchange, isExchangeType);
+from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, isReplyName);
+from rabbit.rabbit_writer import (ConnOutput);
+
+pub const CHANNEL_STARTING: int = 0;
+pub const CHANNEL_RUNNING: int = 1;
+## The client was told that the channel closes; only its answer counts now.
+pub const CHANNEL_CLOSING: int = 2;
+pub const CHANNEL_GONE: int = 3;
+
+const MAX_TX_MESSAGES: int = 10000;
+const REPLY_TO: string = "amq.rabbitmq.reply-to";
+
+const OP_ACK: int = 0;
+const OP_REQUEUE: int = 1;
+const OP_DISCARD: int = 2;
+
+# A message the client has.
+class PendingAck {
+    pub let tag: int;
+    pub let queue: ClassicQueue;
+    pub let item: QueuedMessage;
+    pub var next: PendingAck?;
+    pub func constructor(tag: int, queue: ClassicQueue, item: QueuedMessage) {
+        self.tag = tag;
+        self.queue = queue;
+        self.item = item;
+        self.next = None;
+    }
+}
+
+# What the client has, by ascending delivery tag. Like upstream's this is a chain and not a map: clients acknowledge
+# the oldest first, or nearly so.
+class PendingAcks {
+    var head: PendingAck?;
+    var tail: PendingAck?;
+    var count: int;
+    pub func constructor() {
+        self.head = None;
+        self.tail = None;
+        self.count = 0;
+    }
+    pub func length(): int { return self.count; }
+    pub safe modifier func push(a: PendingAck): void {
+        match self.tail {
+            Some(t) => { t.next = Some(a); }
+            None => { self.head = Some(a); }
+        }
+        self.tail = Some(a);
+        self.count = self.count + 1;
+    }
+    safe modifier func pop(): PendingAck? {
+        match self.head {
+            Some(h) => {
+                let n = h.next;
+                self.head = n;
+                match n {
+                    Some(x) => {}
+                    None => { self.tail = None; }
+                }
+                h.next = None;
+                self.count = self.count - 1;
+                return Some(h);
+            }
+            None => { return None; }
+        }
+    }
+    func has(tag: int): bool {
+        var at = self.head;
+        while (true) {
+            match at {
+                Some(a) => {
+                    if (a.tag >= tag) { return a.tag == tag; }
+                    at = a.next;
+                }
+                None => { return false; }
+            }
+        }
+        return false;
+    }
+    # The one with this tag, taken out.
+    pub safe modifier func take(tag: int): PendingAck? {
+        match self.head {
+            Some(h) => {
+                if (h.tag == tag) { return self.pop(); }
+                var at: PendingAck = h;
+                while (at.tag < tag) {
+                    match at.next {
+                        Some(n) => {
+                            if (n.tag == tag) {
+                                let after = n.next;
+                                at.next = after;
+                                match after {
+                                    Some(x) => {}
+                                    None => { self.tail = Some(at); }
+                                }
+                                n.next = None;
+                                self.count = self.count - 1;
+                                return Some(n);
+                            }
+                            at = n;
+                        }
+                        None => { return None; }
+                    }
+                }
+                return None;
+            }
+            None => { return None; }
+        }
+    }
+    # All up to this tag, or none when it is not there.
+    pub safe modifier func takeUpTo(tag: int): list[PendingAck] {
+        var out: list[PendingAck] = [];
+        if (not self.has(tag)) { return out; }
+        var on = true;
+        while (on) {
+            match self.pop() {
+                Some(a) => {
+                    on = a.tag != tag;
+                    out.push(a);
+                }
+                None => { on = false; }
+            }
+        }
+        return out;
+    }
+    pub safe modifier func takeAll(): list[PendingAck] {
+        var out: list[PendingAck] = [];
+        while (self.count > 0) {
+            match self.pop() {
+                Some(a) => { out.push(a); }
+                None => {}
+            }
+        }
+        return out;
+    }
+    # Puts back some, sorted by tag.
+    pub safe modifier func merge(back: list[PendingAck]): void {
+        let mine = self.takeAll();
+        var i = 0;
+        for (a in back) {
+            while (i < mine.length() and mine[i].tag < a.tag) {
+                self.push(mine[i]);
+                i = i + 1;
+            }
+            self.push(a);
+        }
+        while (i < mine.length()) {
+            self.push(mine[i]);
+            i = i + 1;
+        }
+    }
+}
+
+class Subscription {
+    pub let queue: ClassicQueue;
+    pub let consumer: Consumer;
+    pub func constructor(queue: ClassicQueue, consumer: Consumer) {
+        self.queue = queue;
+        self.consumer = consumer;
+    }
+}
+
+class TxPublish {
+    pub let message: Message;
+    pub let route: Route;
+    pub let mandatory: bool;
+    pub func constructor(message: Message, route: Route, mandatory: bool) {
+        self.message = message;
+        self.route = route;
+        self.mandatory = mandatory;
+    }
+}
+class TxAcks {
+    pub let op: int;
+    pub let acks: list[PendingAck];
+    pub func constructor(op: int, acks: list[PendingAck]) {
+        self.op = op;
+        self.acks = acks;
+    }
+}
+
+func refused(text: string): AmqpError { return AmqpError("precondition_failed", text); }
+
+func transientQueueWarning(): string {
+    return "Feature `transient_nonexcl_queues` is deprecated.\nBy default, this feature is not permitted anymore.\n"
+        + "The feature will be removed from a future major RabbitMQ version, regardless of the configuration; actual "
+        + "version to be determined.\nTo continue using this feature when it is not permitted by default, set the "
+        + "following parameter in your configuration:\n"
+        + "    \"deprecated_features.permit.transient_nonexcl_queues = true\"";
+}
+
+pub class Channel implements QueueClient, ReplyClient {
+    pub let number: int;
+    let connection: int;
+    let host: BrokerHost;
+    let vhost: VHost;
+    let user: User;
+    let out: ConnOutput;
+    let cancelNotify: bool;
+    pub var state: int;
+    var nextTag: int;
+    let unacked: PendingAcks;
+    var prefetch: int;
+    var consumers: dict[string, Subscription];
+    var lastQueue: string;
+    var confirming: bool;
+    var publishSeq: int;
+    var confirmed: list[int];
+    var rejected: list[int];
+    var inTx: bool;
+    var txPublishes: list[TxPublish];
+    var txAcks: list[TxAcks];
+    # Direct reply-to: its consumer's tag, and the name replies come to ("" for none).
+    var replyTag: string;
+    var replyName: string;
+
+    pub func constructor(number: int, connection: int, host: BrokerHost, vhost: VHost, user: User, out: ConnOutput,
+            cancelNotify: bool) {
+        self.number = number;
+        self.connection = connection;
+        self.host = host;
+        self.vhost = vhost;
+        self.user = user;
+        self.out = out;
+        self.cancelNotify = cancelNotify;
+        self.state = CHANNEL_STARTING;
+        self.nextTag = 1;
+        self.unacked = PendingAcks();
+        self.prefetch = 0;
+        self.consumers = {};
+        self.lastQueue = "";
+        self.confirming = false;
+        self.publishSeq = 1;
+        self.confirmed = [];
+        self.rejected = [];
+        self.inTx = false;
+        self.txPublishes = [];
+        self.txAcks = [];
+        self.replyTag = "";
+        self.replyName = "";
+    }
+
+    pub func consumerCount(): int { return self.consumers.length(); }
+    pub func unackedCount(): int { return self.unacked.length(); }
+
+    # ---- what queues tell the channel
+
+    pub safe func isBlocked(): bool {
+        let o = self.out;
+        return self.state != CHANNEL_RUNNING or o.isFull();
+    }
+
+    pub safe modifier func deliver(c: Consumer, q: ClassicQueue, m: QueuedMessage): void {
+        let tag = self.nextTag;
+        self.nextTag = tag + 1;
+        if (c.ackRequired) {
+            let u = self.unacked;
+            u.push(PendingAck(tag, q, m));
+        }
+        let o = self.out;
+        o.deliver(self.number, c.tag, tag, m.redelivered, m.message);
+    }
+
+    pub safe modifier func deliverReply(m: Message): void {
+        if (self.state != CHANNEL_RUNNING) { return; }
+        let tag = self.nextTag;
+        self.nextTag = tag + 1;
+        let o = self.out;
+        o.deliver(self.number, self.replyTag, tag, false, m);
+    }
+
+    pub safe modifier func consumerCancelled(tag: string): void {
+        let gone = self.consumers.remove(tag);
+        if (self.cancelNotify and self.state == CHANNEL_RUNNING) { self._send(BasicCancel(tag, true)); }
+    }
+
+    ## The connection has sent what it had: consumers that waited for that go on.
+    pub safe modifier func resume(): void {
+        for (s in self.consumers.values()) {
+            let q = s.queue;
+            q.resume(s.consumer);
+        }
+    }
+
+    # ---- answers
+
+    safe func _send(m: MethodRecord): void {
+        let o = self.out;
+        o.method(self.number, m);
+    }
+    safe func _reply(nowait: bool, m: MethodRecord): void { if (not nowait) { self._send(m); } }
+
+    ## Sends the confirms that gathered.
+    pub safe modifier func flushConfirms(): void {
+        if (self.confirmed.length() == 0 and self.rejected.length() == 0) { return; }
+        let yes = self.confirmed;
+        let no = self.rejected;
+        self.confirmed = [];
+        self.rejected = [];
+        if (self.state != CHANNEL_RUNNING) { return; }
+        # both come in ascending order
+        if (yes.length() == 1) {
+            self._send(BasicAck(yes[0], false));
+        } else if (yes.length() > 1) {
+            var cut = yes[yes.length() - 1] + 1;
+            if (no.length() > 0 and no[0] < cut) { cut = no[0]; }
+            self._coalesce(yes, cut, true);
+        }
+        if (no.length() > 0) {
+            var cut = no[no.length() - 1] + 1;
+            if (yes.length() > 0 and yes[0] < cut) { cut = yes[0]; }
+            self._coalesce(no, cut, false);
+        }
+    }
+
+    # Those below `cut` in one go, the others one by one.
+    safe func _coalesce(seqs: list[int], cut: int, ack: bool): void {
+        var last = 0;
+        var i = 0;
+        while (i < seqs.length() and seqs[i] < cut) {
+            last = seqs[i];
+            i = i + 1;
+        }
+        if (last > 0) { self._confirm(last, true, ack); }
+        while (i < seqs.length()) {
+            self._confirm(seqs[i], false, ack);
+            i = i + 1;
+        }
+    }
+    safe func _confirm(seq: int, multiple: bool, ack: bool): void {
+        if (ack) { self._send(BasicAck(seq, multiple)); } else { self._send(BasicNack(seq, multiple, false)); }
+    }
+
+    # ---- methods
+
+    ## What the client asks for. `props` and `body` are the content's, empty for methods without one.
+    pub safe modifier func handle(m: AmqpMethod, props: BufferView, body: BufferView): void {
+        if (self.state == CHANNEL_CLOSING) {
+            match m {
+                AmqpMethod.ChannelCloseOk(x) => { self.state = CHANNEL_GONE; }
+                AmqpMethod.ChannelClose(x) => { self._send(ChannelCloseOk()); }
+                _ => {}
+            }
+            return;
+        }
+        if (self.state == CHANNEL_STARTING) {
+            match m {
+                AmqpMethod.ChannelOpen(x) => {
+                    self.state = CHANNEL_RUNNING;
+                    self._send(ChannelOpenOk(""));
+                }
+                _ => { throw AmqpError("channel_error", "expected 'channel.open'"); }
+            }
+            return;
+        }
+        match m {
+            AmqpMethod.BasicPublish(x) => { self._publish(x, props, body); }
+            _ => {
+                self.flushConfirms();
+                self._other(m);
+            }
+        }
+        let v = self.vhost;
+        v.settle();
+    }
+
+    safe modifier func _other(m: AmqpMethod): void {
+        match m {
+            AmqpMethod.BasicAck(x) => { self._settleTag(x.deliveryTag, x.multiple, OP_ACK); }
+            AmqpMethod.BasicNack(x) => { self._settleTag(x.deliveryTag, x.multiple, rejectOp(x.requeue)); }
+            AmqpMethod.BasicReject(x) => { self._settleTag(x.deliveryTag, false, rejectOp(x.requeue)); }
+            AmqpMethod.BasicGet(x) => { self._get(self._queueName(x.queue), x.noAck); }
+            AmqpMethod.BasicConsume(x) => { self._consume(x); }
+            AmqpMethod.BasicCancel(x) => { self._cancel(x.consumerTag, x.nowait); }
+            AmqpMethod.BasicCancelOk(x) => {}
+            AmqpMethod.BasicQos(x) => {
+                if (x.prefetchSize != 0) {
+                    throw AmqpError("not_implemented", "prefetch_size!=0 (" + x.prefetchSize.to_string() + ")");
+                }
+                # `global` is a deprecated feature, off by default: it means the same as without
+                self.prefetch = x.prefetchCount;
+                self._send(BasicQosOk());
+            }
+            AmqpMethod.BasicRecover(x) => {
+                self._recover(x.requeue);
+                self._send(BasicRecoverOk());
+            }
+            AmqpMethod.BasicRecoverAsync(x) => { self._recover(x.requeue); }
+            AmqpMethod.ExchangeDeclare(x) => {
+                self._declareExchange(x);
+                self._reply(x.nowait, ExchangeDeclareOk());
+            }
+            AmqpMethod.ExchangeDelete(x) => {
+                self._deleteExchange(x);
+                self._reply(x.nowait, ExchangeDeleteOk());
+            }
+            AmqpMethod.ExchangeBind(x) => {
+                self._binding(true, x.source, false, x.destination, x.routingKey, x.arguments);
+                self._reply(x.nowait, ExchangeBindOk());
+            }
+            AmqpMethod.ExchangeUnbind(x) => {
+                self._binding(false, x.source, false, x.destination, x.routingKey, x.arguments);
+                self._reply(x.nowait, ExchangeUnbindOk());
+            }
+            AmqpMethod.QueueDeclare(x) => { self._declareQueue(x); }
+            AmqpMethod.QueueBind(x) => {
+                self._binding(true, x.exchange, true, self._queueName(x.queue), self._keyFor(x.queue, x.routingKey),
+                    x.arguments);
+                self._reply(x.nowait, QueueBindOk());
+            }
+            AmqpMethod.QueueUnbind(x) => {
+                self._binding(false, x.exchange, true, self._queueName(x.queue), self._keyFor(x.queue, x.routingKey),
+                    x.arguments);
+                self._send(QueueUnbindOk());
+            }
+            AmqpMethod.QueuePurge(x) => {
+                let name = self._queueName(x.queue);
+                self._allow(READ, "queue", name);
+                let q = self.vhost.queueOrFail(name);
+                q.checkExclusiveAccess(self.connection, false);
+                self._reply(x.nowait, QueuePurgeOk(q.purge()));
+            }
+            AmqpMethod.QueueDelete(x) => { self._deleteQueue(x); }
+            AmqpMethod.TxSelect(x) => {
+                if (self.confirming) { throw refused("cannot switch from confirm to tx mode"); }
+                self.inTx = true;
+                self._send(TxSelectOk());
+            }
+            AmqpMethod.TxCommit(x) => { self._commit(); }
+            AmqpMethod.TxRollback(x) => { self._rollback(); }
+            AmqpMethod.ConfirmSelect(x) => {
+                if (self.inTx) { throw refused("cannot switch from tx to confirm mode"); }
+                self.confirming = true;
+                self._reply(x.nowait, ConfirmSelectOk());
+            }
+            AmqpMethod.ChannelFlow(x) => {
+                if (not x.active) { throw AmqpError("not_implemented", "active=false"); }
+                self._send(ChannelFlowOk(true));
+            }
+            AmqpMethod.ChannelClose(x) => {
+                self.release();
+                self.state = CHANNEL_GONE;
+                self._send(ChannelCloseOk());
+            }
+            AmqpMethod.ChannelOpen(x) => { throw AmqpError("channel_error", "second 'channel.open' seen"); }
+            AmqpMethod.AccessRequest(x) => { self._send(AccessRequestOk(1)); }
+            _ => { throw AmqpError("command_invalid", "unimplemented method"); }
+        }
+    }
+
+    func _allow(what: int, kind: string, name: string): void {
+        checkResourceAccess(self.user, what, kind, self.vhost.name, name);
+    }
+
+    # An empty name means the queue this channel declared last.
+    func _queueName(name: string): string {
+        if (name != "") { return name; }
+        if (self.lastQueue == "") { throw AmqpError("not_found", "no previously declared queue"); }
+        return self.lastQueue;
+    }
+    func _keyFor(queue: string, key: string): string {
+        if (queue == "" and key == "") { return self._queueName(""); }
+        return key;
+    }
+
+    ## The channel ends: its consumers go and what it held goes back to the queues.
+    pub safe modifier func release(): void {
+        if (self.state == CHANNEL_CLOSING or self.state == CHANNEL_GONE) { return; }
+        self.state = CHANNEL_CLOSING;
+        self._dropReply();
+        let subs = self.consumers.values();
+        self.consumers = {};
+        let v = self.vhost;
+        for (s in subs) {
+            let q = s.queue;
+            if (q.cancel(s.consumer)) { v.deleteQueue(q); }
+        }
+        let u = self.unacked;
+        var back = u.takeAll();
+        for (t in self.txAcks) { for (a in t.acks) { back.push(a); } }
+        self.txAcks = [];
+        self.txPublishes = [];
+        self._perform(OP_REQUEUE, back);
+        v.settle();
+    }
+
+    # ---- publishing
+
+    safe modifier func _publish(x: BasicPublish, props0: BufferView, body: BufferView): void {
+        if (x.immediate) { throw AmqpError("not_implemented", "immediate=true"); }
+        if (self.inTx and self.txPublishes.length() >= MAX_TX_MESSAGES) {
+            throw refused("transaction has reached the maximum of " + MAX_TX_MESSAGES.to_string()
+                + " uncommitted publishes");
+        }
+        self._allow(WRITE, "exchange", x.exchange);
+        let v = self.vhost;
+        let e = v.exchangeOrFail(x.exchange);
+        if (e.internal) { throw AmqpError("access_refused", "cannot publish to internal " + e.rs()); }
+        var props = props0;
+        var parsed = decodeProperties(props);
+        if (parsed.replyTo == REPLY_TO) {
+            if (self.replyName == "") { throw refused("fast reply consumer does not exist"); }
+            props = rebuildProperties(props, parsed.hasHeaders, parsed.headers, self.replyName, false);
+            parsed = decodeProperties(props);
+        }
+        let m = newMessage(x.exchange, x.routingKey, props, body, parsed);
+        if (parsed.hasUserId) { checkUserId(self.user, parsed.userId); }
+        let to = v.route(e, m);
+        if (self.inTx) {
+            self.txPublishes.push(TxPublish(m, to, x.mandatory));
+            return;
+        }
+        let taken = self._deliverTo(m, to, x.mandatory);
+        if (self.confirming) {
+            if (taken) { self.confirmed.push(self.publishSeq); } else { self.rejected.push(self.publishSeq); }
+            self.publishSeq = self.publishSeq + 1;
+        }
+    }
+
+    safe modifier func _deliverTo(m: Message, to: Route, mandatory: bool): bool {
+        if (to.isEmpty()) {
+            if (mandatory) {
+                let o = self.out;
+                let r = BasicReturn(amqpErrorCode("no_route"), amqpErrorText("no_route"), m.exchange, m.routingKey());
+                o.content(self.number, r, m);
+            }
+            return true;
+        }
+        let v = self.vhost;
+        return v.deliver(m, to);
+    }
+
+    safe modifier func _commit(): void {
+        if (not self.inTx) { throw refused("channel is not transactional"); }
+        let publishes = self.txPublishes;
+        let acks = self.txAcks;
+        self.txPublishes = [];
+        self.txAcks = [];
+        var all = true;
+        for (p in publishes) { if (not self._deliverTo(p.message, p.route, p.mandatory)) { all = false; } }
+        for (t in acks) { self._perform(t.op, t.acks); }
+        if (not all) { throw refused("partial tx completion"); }
+        self._send(TxCommitOk());
+    }
+
+    safe modifier func _rollback(): void {
+        if (not self.inTx) { throw refused("channel is not transactional"); }
+        self.txPublishes = [];
+        let u = self.unacked;
+        for (t in self.txAcks) { u.merge(t.acks); }
+        self.txAcks = [];
+        self._send(TxRollbackOk());
+    }
+
+    # ---- acknowledging
+
+    # The acks a tag stands for, out of `unacked`.
+    safe modifier func _collect(tag: int, multiple: bool): list[PendingAck] {
+        let u = self.unacked;
+        if (multiple and tag == 0) { return u.takeAll(); }
+        if (multiple) {
+            let some = u.takeUpTo(tag);
+            if (some.length() > 0) { return some; }
+        } else {
+            match u.take(tag) {
+                Some(a) => { return [a]; }
+                None => {}
+            }
+        }
+        throw refused("unknown delivery tag " + tag.to_string());
+    }
+
+    safe modifier func _settleTag(tag: int, multiple: bool, op: int): void {
+        let acks = self._collect(tag, multiple);
+        if (self.inTx) {
+            self.txAcks.push(TxAcks(op, acks));
+        } else {
+            self._perform(op, acks);
+        }
+    }
+
+    safe modifier func _perform(op: int, acks: list[PendingAck]): void {
+        if (acks.length() == 0) { return; }
+        if (acks.length() == 1) {
+            let q = acks[0].queue;
+            self._performOn(q, op, [acks[0].item]);
+            return;
+        }
+        var queues: dict[int, ClassicQueue] = {};
+        var batches: dict[int, Batch] = {};
+        for (a in acks) {
+            let q = a.queue;
+            if (not queues.contains(q.id)) {
+                queues[q.id] = q;
+                batches[q.id] = Batch();
+            }
+            let b = batches[q.id];
+            b.add(a.item);
+        }
+        for (id in queues.keys()) {
+            let q = queues[id];
+            let b = batches[id];
+            self._performOn(q, op, b.items);
+        }
+    }
+
+    safe modifier func _performOn(queue: ClassicQueue, op: int, items: list[QueuedMessage]): void {
+        let q = queue;
+        if (q.closed) { return; }
+        if (op == OP_REQUEUE) {
+            q.requeue(items);
+        } else {
+            for (m in items) { if (op == OP_ACK) { q.ack(m); } else { q.discard(m); } }
+        }
+        q.run();
+    }
+
+    safe modifier func _recover(requeue: bool): void {
+        if (not requeue) { throw AmqpError("not_implemented", "requeue=false"); }
+        let all = self._collect(0, true);
+        self._perform(OP_REQUEUE, all);
+    }
+
+    # ---- reading
+
+    safe modifier func _get(name: string, noAck: bool): void {
+        self._allow(READ, "queue", name);
+        let q = self.vhost.queueOrFail(name);
+        q.checkExclusiveAccess(self.connection, false);
+        match q.fetch(not noAck) {
+            Some(m) => {
+                let tag = self.nextTag;
+                self.nextTag = tag + 1;
+                if (not noAck) {
+                    let u = self.unacked;
+                    u.push(PendingAck(tag, q, m));
+                }
+                let msg = m.message;
+                let o = self.out;
+                o.content(self.number, BasicGetOk(tag, m.redelivered, msg.exchange, msg.routingKey(), q.messageCount()),
+                    msg);
+            }
+            None => { self._send(BasicGetEmpty("")); }
+        }
+    }
+
+    safe modifier func _consume(x: BasicConsume): void {
+        if (self.consumers.contains(x.consumerTag) or (x.consumerTag != "" and x.consumerTag == self.replyTag)) {
+            throw AmqpError("not_allowed", "attempt to reuse consumer tag '" + x.consumerTag + "'");
+        }
+        if (x.queue == REPLY_TO) {
+            self._consumeReplies(x);
+            return;
+        }
+        let name = self._queueName(x.queue);
+        self._allow(READ, "queue", name);
+        var tag = x.consumerTag;
+        if (tag == "") { tag = guidName("amq.ctag", self.host.randomBytes(16)); }
+        let q = self.vhost.queueOrFail(name);
+        q.checkExclusiveAccess(self.connection, false);
+        checkConsumeArguments(q.rs(), x.arguments);
+        var priority = 0;
+        match lookupField(x.arguments, "x-priority") {
+            Some(v) => { priority = v.num; }
+            None => {}
+        }
+        let c = Consumer(self, tag, not x.noAck, self.prefetch, priority, x.exclusive, x.arguments);
+        q.addConsumer(c);
+        self.consumers[tag] = Subscription(q, c);
+        self._reply(x.nowait, BasicConsumeOk(tag));
+        q.run();
+    }
+
+    safe modifier func _consumeReplies(x: BasicConsume): void {
+        if (not x.noAck) { throw refused("reply consumer cannot acknowledge"); }
+        if (self.replyName != "") { throw refused("reply consumer already set"); }
+        var tag = x.consumerTag;
+        if (tag == "") { tag = guidName("amq.ctag", self.host.randomBytes(16)); }
+        self.replyTag = tag;
+        self.replyName = REPLY_TO + "." + base64(bytesFromInts([self.connection >> 24 & 255, self.connection >> 16 & 255,
+            self.connection >> 8 & 255, self.connection & 255, self.number >> 8, self.number & 255])) + "."
+            + base64(self.host.randomBytes(16));
+        let v = self.vhost;
+        v.addReplyClient(self.replyName, self);
+        self._reply(x.nowait, BasicConsumeOk(tag));
+    }
+
+    safe modifier func _dropReply(): void {
+        if (self.replyName == "") { return; }
+        let v = self.vhost;
+        v.dropReplyClient(self.replyName);
+        self.replyName = "";
+        self.replyTag = "";
+    }
+
+    safe modifier func _cancel(tag: string, nowait: bool): void {
+        if (self.replyName != "" and tag == self.replyTag) {
+            self._dropReply();
+        } else {
+            match self.consumers.remove(tag) {
+                Some(s) => {
+                    let q = s.queue;
+                    if (q.cancel(s.consumer)) {
+                        let v = self.vhost;
+                        v.deleteQueue(q);
+                    } else {
+                        q.run();
+                    }
+                }
+                None => {}
+            }
+        }
+        self._reply(nowait, BasicCancelOk(tag));
+    }
+
+    # ---- queues
+
+    safe modifier func _queueStands(name: string, nowait: bool, messages: int, consumers: int): void {
+        self.lastQueue = name;
+        self._reply(nowait, QueueDeclareOk(name, messages, consumers));
+    }
+
+    safe modifier func _declareQueue(x: QueueDeclare): void {
+        var name = stripCrLf(x.queue);
+        let v = self.vhost;
+        if (isReplyName(name)) {
+            if (not v.hasReplyClient(name)) { throw AmqpError("not_found", "no " + rsQueue(v.name, name)); }
+            self._queueStands(name, x.nowait, 0, 1);
+            return;
+        }
+        if (x.passive) {
+            checkAnyResourceAccess(self.user, "queue", v.name, name);
+            let q = v.queueOrFail(name);
+            q.checkExclusiveAccess(self.connection, false);
+            q.touch();
+            self._queueStands(name, x.nowait, q.messageCount(), q.consumerCount());
+            return;
+        }
+        var owner = 0;
+        if (x.exclusive) { owner = self.connection; }
+        let durable = x.durable and not x.exclusive;
+        let args = augmentDeclareArgs(withoutField(x.arguments, "x-name-prefix"));
+        if (name == "") {
+            name = guidName(self._namePrefix(x.arguments), self.host.randomBytes(16));
+        } else {
+            checkReservedName("queue", name);
+        }
+        self._allow(CONFIGURE, "queue", name);
+        match v.queue(name) {
+            Some(q) => {
+                q.assertEquivalence(durable, x.autoDelete, owner, args);
+                q.touch();
+                q.dropExpired();
+                self._queueStands(name, x.nowait, q.messageCount(), q.consumerCount());
+                return;
+            }
+            None => {}
+        }
+        let rs = rsQueue(v.name, name);
+        let dlx = self._exchangeArg(args, "x-dead-letter-exchange", rs);
+        match dlx {
+            Some(to) => {
+                self._allow(READ, "queue", name);
+                self._allow(WRITE, "exchange", to);
+            }
+            None => {}
+        }
+        checkDeclareArguments(rs, args);
+        if (not durable and not x.exclusive) { throw AmqpError("internal_error", transientQueueWarning()); }
+        let made = v.addQueue(name, durable, x.autoDelete, owner, args);
+        self._queueStands(name, x.nowait, 0, 0);
+    }
+
+    func _namePrefix(args: list[TableEntry]): string {
+        match lookupField(args, "x-name-prefix") {
+            Some(p) => {
+                if (p.tag == TAG_LONGSTR and p.text != "") {
+                    if (p.text.byteLength() > 64) {
+                        throw refused("Queue name prefix '" + stripCrLf(p.text) + "' exceeds the 64-byte limit");
+                    }
+                    return stripCrLf(p.text);
+                }
+            }
+            None => {}
+        }
+        return "amq.gen";
+    }
+
+    # The exchange an argument names.
+    func _exchangeArg(args: list[TableEntry], key: string, rs: string): string? {
+        match lookupField(args, key) {
+            Some(f) => {
+                if (f.tag != TAG_LONGSTR) {
+                    throw refused("invalid type '" + fieldTypeName(f.tag) + "' for arg '" + key + "' in " + rs);
+                }
+                return Some(f.text);
+            }
+            None => { return None; }
+        }
+    }
+
+    safe modifier func _deleteQueue(x: QueueDelete): void {
+        let name = stripCrLf(self._queueName(x.queue));
+        self._allow(CONFIGURE, "queue", name);
+        let v = self.vhost;
+        var n = 0;
+        match v.queue(name) {
+            Some(q) => {
+                q.checkExclusiveAccess(self.connection, false);
+                q.dropExpired();
+                if (x.ifEmpty and q.messageCount() > 0) { throw refused(q.rs() + " not empty"); }
+                if (x.ifUnused and q.consumerCount() > 0) { throw refused(q.rs() + " in use"); }
+                n = q.messageCount();
+                v.deleteQueue(q);
+            }
+            None => {}
+        }
+        self._reply(x.nowait, QueueDeleteOk(n));
+    }
+
+    # ---- exchanges and bindings
+
+    safe modifier func _declareExchange(x: ExchangeDeclare): void {
+        let v = self.vhost;
+        let name = stripCrLf(x.exchange);
+        if (x.passive) {
+            notDefaultExchange(name);
+            checkAnyResourceAccess(self.user, "exchange", v.name, name);
+            let there = v.exchangeOrFail(name);
+            return;
+        }
+        if (not isExchangeType(x.kind)) { throw refused("unknown exchange type '" + x.kind + "'"); }
+        notDefaultExchange(name);
+        self._allow(CONFIGURE, "exchange", name);
+        if (not v.hasExchange(name)) {
+            checkReservedName("exchange", name);
+            match self._exchangeArg(x.arguments, "alternate-exchange", rsExchange(v.name, name)) {
+                Some(to) => {
+                    self._allow(READ, "exchange", name);
+                    self._allow(WRITE, "exchange", to);
+                }
+                None => {}
+            }
+            let made = v.addExchange(name, x.kind, x.durable, x.autoDelete, x.internal, x.arguments);
+        }
+        let e = v.exchangeOrFail(name);
+        e.assertEquivalence(x.kind, x.durable, x.autoDelete, x.internal, x.arguments);
+    }
+
+    safe modifier func _deleteExchange(x: ExchangeDelete): void {
+        let v = self.vhost;
+        let name = stripCrLf(x.exchange);
+        notDefaultExchange(name);
+        if (name.startsWith("amq.")) {
+            throw AmqpError("access_refused", "deletion of system " + rsExchange(v.name, name) + " not allowed");
+        }
+        self._allow(CONFIGURE, "exchange", name);
+        match v.exchange(name) {
+            Some(e) => {
+                if (x.ifUnused and e.bindingCount() > 0) { throw refused(e.rs() + " in use"); }
+                v.deleteExchange(e);
+            }
+            None => {}
+        }
+    }
+
+    safe modifier func _binding(add: bool, source0: string, toQueue: bool, destination0: string, key: string,
+            args: list[TableEntry]): void {
+        let source = stripCrLf(source0);
+        let destination = stripCrLf(destination0);
+        if (toQueue and isReplyName(destination)) {
+            throw AmqpError("access_refused", "cannot bind or unbind to a volatile (direct reply-to) queue");
+        }
+        var kind = "exchange";
+        if (toQueue) { kind = "queue"; }
+        self._allow(WRITE, kind, destination);
+        if (not toQueue) { notDefaultExchange(destination); }
+        notDefaultExchange(source);
+        self._allow(READ, "exchange", source);
+        let b = Binding(source, toQueue, destination, key, sortFields(args));
+        let v = self.vhost;
+        if (add) { v.bind(b, self.connection); } else { v.unbind(b, self.connection); }
+    }
+}
+
+func rejectOp(requeue: bool): int {
+    if (requeue) { return OP_REQUEUE; }
+    return OP_DISCARD;
+}
+
+func notDefaultExchange(name: string): void {
+    if (name == "") { throw AmqpError("access_refused", "operation not permitted on the default exchange"); }
+}
+
+func checkReservedName(kind: string, name: string): void {
+    if (name.startsWith("amq.")) {
+        throw AmqpError("access_refused", kind + " name '" + name + "' contains reserved prefix 'amq.*'");
+    }
+}

@@ -1,0 +1,154 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# The program: listens, and moves bytes between sockets and the broker.
+
+from core.time import (Duration, sleep);
+from io.buffer import (Buffer);
+from net.addressing import (IpAddr, SocketAddr);
+from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
+from sync.channel import (channel, Receiver, Sender);
+from system.text import (parseInt);
+from system.time import (monotonicNs, realtimeNs);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.rabbit_writer import (Waker);
+
+const FIRST_ROOM: int = 16384;
+const QUEUE_TICK_MS: int = 20;
+const CONNECTION_TICK_MS: int = 500;
+# A buffer that grew larger than this is not kept.
+const KEPT: int = 1048576;
+
+class Machine implements BrokerHost {
+    pub func randomBytes(n: int): bytes { return runtime.entropy().bytes(n); }
+    pub func nowMs(): int { return monotonicNs() / 1000000; }
+    pub func wallMs(): int { return realtimeNs() / 1000000; }
+    pub func log(level: string, text: string): void { println("[" + level + "] " + text); }
+}
+
+class TaskWaker implements Waker {
+    pub let tx: Sender[int];
+    pub func constructor(tx: Sender[int]) { self.tx = tx; }
+    pub func wake(): void {
+        try { let sent = self.tx.trySend(1); } catch (Exception as e) {}
+    }
+    pub func close(): void { self.tx.close(); }
+}
+
+# Sends what gathers for a client, and closes the socket when the connection is done.
+async func sendAll(s: Stream, of: Connection, rx: Receiver[int]): Task[void] {
+    let c = of;
+    var spare = Buffer.allocate(4096);
+    var on = true;
+    try {
+        while (on) {
+            let woken = await rx.recvAsync();
+            if (woken == None) { on = false; }
+            let o = c.out;
+            while (o.length() > 0) {
+                var full = Buffer.allocate(16);
+                safe { full = o.take(spare); }
+                await s.writeAll([full.filled()]);
+                if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
+                safe { c.drained(); }
+            }
+            if (c.done) { on = false; }
+        }
+    } catch (IoError as e) {}
+    # the reader sees the end of the stream and finishes
+    try { s.shutdownRead(); } catch (IoError as e) {}
+}
+
+async func serve(s: Stream, broker: Broker, port: int): Task[void] {
+    let ends: (Sender[int], Receiver[int]) = channel(1);
+    let waker = TaskWaker(ends.0);
+    var peer = "?";
+    var loopback = false;
+    try {
+        match s.peerEndpoint() {
+            Endpoint.Tcp(a) => {
+                peer = a.toString();
+                loopback = a.ip.isLoopback() or a.ip.toString() == "::ffff:7f00:1";
+            }
+            _ => {}
+        }
+    } catch (IoError as e) {}
+    let b = broker;
+    var made: Connection? = None;
+    safe { made = Some(b.connect(peer + " -> " + port.to_string(), loopback, waker)); }
+    let c: Connection = made!;
+    await group {
+        spawn sendAll(s, c, ends.1);
+        spawn receiveAll(s, c, waker);
+    }
+    safe { b.disconnect(c); }
+    try { s.close(); } catch (IoError as e) {}
+}
+
+async func receiveAll(s: Stream, of: Connection, waker: TaskWaker): Task[void] {
+    let c = of;
+    var room = Buffer.allocate(FIRST_ROOM);
+    var on = true;
+    try {
+        while (on) {
+            if (room._freeLength() == 0) {
+                # a frame that does not fit
+                let larger = Buffer.allocate(room.capacity() * 2);
+                larger.append(room.filled());
+                room = larger;
+            }
+            let n = await s.read(room);
+            if (n == 0) {
+                on = false;
+            } else {
+                var used = 0;
+                safe { used = c.feed(room.filled()); }
+                room.discard(used);
+                if (c.done) { waker.wake(); }
+            }
+        }
+    } catch (IoError as e) {}
+    waker.close();
+}
+
+async func tickAll(broker: Broker): Task[void] {
+    let b = broker;
+    var passed = 0;
+    while (true) {
+        await sleep(Duration.milliseconds(QUEUE_TICK_MS));
+        safe { b.tickQueues(); }
+        passed = passed + QUEUE_TICK_MS;
+        if (passed >= CONNECTION_TICK_MS) {
+            passed = 0;
+            safe { for (c in b.tickConnections()) { let o = c.out; o.nudge(); } }
+        }
+    }
+}
+
+async func main(): Task[void] {
+    var port = 5672;
+    let given = args();
+    if (given.length() > 0) {
+        match parseInt(given[given.length() - 1]) {
+            Ok(n) => { port = n; }
+            Err(e) => {
+                println("usage: loup-rabbitmq [port]");
+                return;
+            }
+        }
+    }
+    let broker = Broker(Machine(), "rabbit@localhost");
+    let l = listenAt(Endpoint.Tcp(SocketAddr(IpAddr.v4(0, 0, 0, 0), port)), ListenOptions());
+    println("[info] started TCP listener on 0.0.0.0:" + port.to_string());
+    await group {
+        spawn tickAll(broker);
+        while (true) {
+            let s = await l.accept();
+            spawn serve(s, broker, port);
+        }
+    }
+}

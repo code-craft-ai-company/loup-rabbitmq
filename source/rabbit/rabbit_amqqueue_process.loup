@@ -1,0 +1,690 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_amqqueue_process.erl (partial)
+# Ports: deps/rabbit/src/rabbit_queue_consumers.erl (partial)
+# Ports: deps/rabbit/src/rabbit_priority_queue.erl (partial)
+
+# A classic queue in memory: its messages, its consumers, and who gets the next message.
+
+from rabbit_common.rabbit_binary_parser import (TableEntry);
+from rabbit_common.rabbit_misc import (AmqpError, rsQueue, assertBoolEquivalence, assertArgsEquivalence);
+from rabbit.mc import (Message);
+from rabbit.rabbit_amqqueue import (QueueSettings, classicQueueArgs, OVERFLOW_DROP_HEAD, OVERFLOW_REJECT_DLX);
+
+## Messages that go somewhere together (adding to a list inside a dict would copy it each time).
+pub class Batch {
+    pub var items: list[QueuedMessage];
+    pub func constructor() { self.items = []; }
+    pub modifier func add(m: QueuedMessage): void { self.items.push(m); }
+}
+
+## A message in one queue. `seq` is its place there.
+pub class QueuedMessage {
+    pub let seq: int;
+    pub let message: Message;
+    pub let lane: int;
+    ## When it expires, in the broker's milliseconds; -1 for never.
+    pub let expiry: int;
+    pub var redelivered: bool;
+    pub var holder: Consumer?;
+    pub var next: QueuedMessage?;
+    pub func constructor(seq: int, message: Message, lane: int, expiry: int) {
+        self.seq = seq;
+        self.message = message;
+        self.lane = lane;
+        self.expiry = expiry;
+        self.redelivered = false;
+        self.holder = None;
+        self.next = None;
+    }
+}
+
+## What a queue tells a channel.
+pub interface QueueClient {
+    ## No more deliveries now; the channel calls `resume` later.
+    func isBlocked(): bool;
+    func deliver(c: Consumer, q: ClassicQueue, m: QueuedMessage): void;
+    ## The queue is gone and the consumer with it.
+    func consumerCancelled(tag: string): void;
+}
+
+## What a queue needs from the virtual host it is in.
+pub interface QueueHost {
+    func nowMs(): int;
+    ## A number no other queue has had.
+    func newQueueId(): int;
+    func hasExchange(name: string): bool;
+    func deadLetter(q: ClassicQueue, m: Message, reason: string): void;
+}
+
+pub class Consumer {
+    pub let client: QueueClient;
+    pub let tag: string;
+    pub let ackRequired: bool;
+    pub let prefetch: int;
+    pub let priority: int;
+    pub let exclusive: bool;
+    pub let args: list[TableEntry];
+    ## How many more messages it may hold, when `prefetch` is not 0.
+    pub var credit: int;
+    ## In the ring of consumers that can take a message.
+    pub var waiting: bool;
+    pub var gone: bool;
+    pub var next: Consumer?;
+    pub func constructor(client: QueueClient, tag: string, ackRequired: bool, prefetch: int, priority: int,
+            exclusive: bool, args: list[TableEntry]) {
+        self.client = client;
+        self.tag = tag;
+        self.ackRequired = ackRequired;
+        self.prefetch = prefetch;
+        self.priority = priority;
+        self.exclusive = exclusive;
+        self.args = args;
+        self.credit = prefetch;
+        self.waiting = false;
+        self.gone = false;
+        self.next = None;
+    }
+    pub func canTake(): bool {
+        if (self.prefetch > 0 and self.ackRequired and self.credit <= 0) { return false; }
+        let c = self.client;
+        return not c.isBlocked();
+    }
+}
+
+# Messages in the order of their seq.
+class Lane {
+    pub var head: QueuedMessage?;
+    pub var tail: QueuedMessage?;
+    pub var count: int;
+    pub func constructor() {
+        self.head = None;
+        self.tail = None;
+        self.count = 0;
+    }
+    pub func first(): QueuedMessage? { return self.head; }
+    pub func length(): int { return self.count; }
+    pub safe modifier func push(m: QueuedMessage): void {
+        match self.tail {
+            Some(t) => { t.next = Some(m); }
+            None => { self.head = Some(m); }
+        }
+        self.tail = Some(m);
+        self.count = self.count + 1;
+    }
+    pub safe modifier func pop(): QueuedMessage? {
+        match self.head {
+            Some(h) => {
+                let n = h.next;
+                self.head = n;
+                match n {
+                    Some(x) => {}
+                    None => { self.tail = None; }
+                }
+                h.next = None;
+                self.count = self.count - 1;
+                return Some(h);
+            }
+            None => { return None; }
+        }
+    }
+    # Puts back messages, which come sorted by seq.
+    pub safe modifier func merge(back: list[QueuedMessage]): void {
+        let all = Lane();
+        for (m in back) {
+            var more = true;
+            while (more) {
+                more = false;
+                match self.head {
+                    Some(h) => {
+                        if (h.seq < m.seq) {
+                            match self.pop() {
+                                Some(x) => { all.push(x); }
+                                None => {}
+                            }
+                            more = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            all.push(m);
+        }
+        # what is left follows as it is
+        match self.head {
+            Some(h) => {
+                match all.tail {
+                    Some(t) => { t.next = Some(h); }
+                    None => { all.head = Some(h); }
+                }
+                all.tail = self.tail;
+                all.count = all.count + self.count;
+            }
+            None => {}
+        }
+        self.head = all.head;
+        self.tail = all.tail;
+        self.count = all.count;
+        all.head = None;
+        all.tail = None;
+    }
+    # One by one: a long chain released at once would recurse as deep as it is long.
+    pub safe modifier func drain(): void {
+        while (self.count > 0) { let gone = self.pop(); }
+    }
+}
+
+pub class ClassicQueue {
+    pub let vhost: string;
+    pub let name: string;
+    pub let durable: bool;
+    pub let autoDelete: bool;
+    ## The connection an exclusive queue belongs to, 0 for none.
+    pub let owner: int;
+    pub let args: list[TableEntry];
+    pub let settings: QueueSettings;
+    pub let id: int;
+    let host: QueueHost;
+    pub var closed: bool;
+    ## Exchanges with bindings to this queue.
+    pub var sources: dict[string, bool];
+    ## The last routing run that came past here.
+    pub var seen: int;
+    var lanes: list[Lane];
+    var ready: int;
+    var readyBytes: int;
+    var nextSeq: int;
+    # How many messages clients have.
+    var unacked: int;
+    pub var consumers: list[Consumer];
+    var ring: Consumer?;
+    var active: Consumer?;
+    var hadConsumers: bool;
+    var lastUsed: int;
+    # Whether any message here may expire.
+    var expiring: bool;
+
+    pub func constructor(host: QueueHost, vhost: string, name: string, durable: bool, autoDelete: bool, owner: int,
+            args: list[TableEntry]) {
+        self.host = host;
+        self.id = host.newQueueId();
+        self.vhost = vhost;
+        self.name = name;
+        self.durable = durable;
+        self.autoDelete = autoDelete;
+        self.owner = owner;
+        self.args = args;
+        let settings = QueueSettings(args);
+        self.settings = settings;
+        self.closed = false;
+        self.sources = {};
+        self.seen = 0;
+        var lanes = [Lane()];
+        for (var i = 0; i < settings.maxPriority; i = i + 1) { lanes.push(Lane()); }
+        self.lanes = lanes;
+        self.ready = 0;
+        self.readyBytes = 0;
+        self.nextSeq = 1;
+        self.unacked = 0;
+        self.consumers = [];
+        self.ring = None;
+        self.active = None;
+        self.hadConsumers = false;
+        self.lastUsed = host.nowMs();
+        self.expiring = false;
+    }
+
+    pub func rs(): string { return rsQueue(self.vhost, self.name); }
+    pub func messageCount(): int { return self.ready; }
+    pub func messageBytes(): int { return self.readyBytes; }
+    pub func unackedCount(): int { return self.unacked; }
+    pub func consumerCount(): int { return self.consumers.length(); }
+    pub func isTimed(): bool { return self.settings.expires >= 0 or self.expiring; }
+    pub modifier func setSeen(run: int): void { self.seen = run; }
+    pub modifier func addSource(name: string): void { self.sources[name] = true; }
+    pub modifier func dropSource(name: string): void { let gone = self.sources.remove(name); }
+    ## The queue was declared or read: `x-expires` counts from now.
+    pub modifier func touch(): void { self.lastUsed = self.host.nowMs(); }
+
+    pub func checkExclusiveAccess(connection: int, strict: bool): void {
+        if (self.owner == connection or (self.owner == 0 and not strict)) { return; }
+        throw AmqpError("resource_locked", "cannot obtain exclusive access to locked " + self.rs()
+            + ". It could be originally declared on another connection or the exclusive property value does not match that"
+            + " of the original declaration.");
+    }
+
+    pub func assertEquivalence(durable: bool, autoDelete: bool, owner: int, args: list[TableEntry]): void {
+        self.checkExclusiveAccess(owner, true);
+        let rs = self.rs();
+        assertBoolEquivalence(self.durable, durable, rs, "durable");
+        assertBoolEquivalence(self.autoDelete, autoDelete, rs, "auto_delete");
+        assertArgsEquivalence(self.args, args, rs, classicQueueArgs());
+    }
+
+    # ---- messages in
+
+    func _laneOf(m: Message): int {
+        let p = m.parsed.priority;
+        let most = self.settings.maxPriority;
+        if (p < 0 or most <= 0) { return 0; }
+        if (p > most) { return most; }
+        return p;
+    }
+
+    func _expiryOf(m: Message): int {
+        var ttl = self.settings.ttl;
+        let own = m.parsed.ttl;
+        if (own >= 0 and (ttl < 0 or own < ttl)) { ttl = own; }
+        if (ttl < 0) { return -1; }
+        return self.host.nowMs() + ttl;
+    }
+
+    ## Takes a message; false when the queue is full and refuses it.
+    pub safe modifier func publish(m: Message): bool {
+        if (self.closed) { return true; }
+        let s = self.settings;
+        if (s.overflow != OVERFLOW_DROP_HEAD) {
+            let over = (s.maxLength >= 0 and self.ready + 1 > s.maxLength)
+                or (s.maxBytes >= 0 and self.readyBytes + m.size() > s.maxBytes);
+            if (over) {
+                if (s.overflow == OVERFLOW_REJECT_DLX) { self._deadLetter(m, "maxlen"); }
+                return false;
+            }
+        }
+        let seq = self.nextSeq;
+        self.nextSeq = seq + 1;
+        let q = QueuedMessage(seq, m, self._laneOf(m), self._expiryOf(m));
+        if (self.ready == 0 and self._deliverOne(q)) { return true; }
+        if (q.expiry >= 0) { self.expiring = true; }
+        self._enqueue(q);
+        self._dropHead();
+        self.dropExpired();
+        return true;
+    }
+
+    safe modifier func _enqueue(q: QueuedMessage): void {
+        let lane = self.lanes[q.lane];
+        lane.push(q);
+        self.ready = self.ready + 1;
+        self.readyBytes = self.readyBytes + q.message.size();
+    }
+
+    # The next message in line: the highest priority first.
+    safe modifier func _pop(): QueuedMessage? {
+        var i = self.lanes.length() - 1;
+        while (i >= 0) {
+            let lane = self.lanes[i];
+            if (lane.length() > 0) {
+                self.ready = self.ready - 1;
+                match lane.pop() {
+                    Some(q) => {
+                        self.readyBytes = self.readyBytes - q.message.size();
+                        return Some(q);
+                    }
+                    None => {}
+                }
+            }
+            i = i - 1;
+        }
+        return None;
+    }
+
+    safe modifier func _deadLetter(m: Message, reason: string): void {
+        let s = self.settings;
+        if (not s.hasDlx) { return; }
+        let h = self.host;
+        if (h.hasExchange(s.dlx)) { h.deadLetter(self, m, reason); }
+    }
+
+    # Over its length or size, a queue drops messages from its head.
+    safe modifier func _dropHead(): void {
+        let s = self.settings;
+        if (s.overflow != OVERFLOW_DROP_HEAD) { return; }
+        while (self.ready > 0 and ((s.maxLength >= 0 and self.ready > s.maxLength)
+                or (s.maxBytes >= 0 and self.readyBytes > s.maxBytes))) {
+            match self._pop() {
+                Some(q) => { self._deadLetter(q.message, "maxlen"); }
+                None => {}
+            }
+        }
+    }
+
+    ## Drops the messages at the head whose time is over.
+    pub safe modifier func dropExpired(): void {
+        if (not self.expiring) { return; }
+        if (self.ready == 0) {
+            self.expiring = self.unacked > 0;
+            return;
+        }
+        let now = self.host.nowMs();
+        var i = self.lanes.length() - 1;
+        while (i >= 0) {
+            let lane = self.lanes[i];
+            var on = true;
+            while (on) {
+                on = false;
+                match lane.first() {
+                    Some(q) => {
+                        if (q.expiry < 0 or now < q.expiry) { return; }
+                        let gone = lane.pop();
+                        self.ready = self.ready - 1;
+                        self.readyBytes = self.readyBytes - q.message.size();
+                        self._deadLetter(q.message, "expired");
+                        on = true;
+                    }
+                    None => {}
+                }
+            }
+            i = i - 1;
+        }
+    }
+
+    ## Time passed; true when the queue was unused for so long that it goes.
+    pub safe modifier func tick(): bool {
+        self.dropExpired();
+        let expires = self.settings.expires;
+        return expires >= 0 and self.consumers.length() == 0 and self.host.nowMs() - self.lastUsed >= expires;
+    }
+
+    # ---- messages out
+
+    # The consumer whose turn it is, out of the ring; consumers that can take nothing leave it.
+    safe modifier func _nextConsumer(): Consumer? {
+        if (self.settings.singleActive) {
+            match self.active {
+                Some(a) => { if (a.canTake()) { return Some(a); } }
+                None => {}
+            }
+            return None;
+        }
+        while (true) {
+            match self.ring {
+                Some(c) => {
+                    let n = c.next;
+                    self.ring = n;
+                    c.next = None;
+                    c.waiting = false;
+                    if (c.canTake()) { return Some(c); }
+                }
+                None => { return None; }
+            }
+        }
+        return None;
+    }
+
+    # Into the ring, behind the consumers of the same priority.
+    safe modifier func _wait(who: Consumer): void {
+        let c = who;
+        if (c.waiting or c.gone or self.settings.singleActive) { return; }
+        c.waiting = true;
+        match self.ring {
+            Some(first) => {
+                if (first.priority < c.priority) {
+                    c.next = Some(first);
+                    self.ring = Some(c);
+                    return;
+                }
+                var at: Consumer = first;
+                var on = true;
+                while (on) {
+                    on = false;
+                    match at.next {
+                        Some(n) => {
+                            if (n.priority >= c.priority) {
+                                at = n;
+                                on = true;
+                            } else {
+                                c.next = Some(n);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                at.next = Some(c);
+            }
+            None => { self.ring = Some(c); }
+        }
+    }
+
+    safe modifier func _handOver(who: Consumer, what: QueuedMessage): void {
+        let c = who;
+        let q = what;
+        if (c.ackRequired) {
+            q.holder = Some(c);
+            self.unacked = self.unacked + 1;
+            if (c.prefetch > 0) { c.credit = c.credit - 1; }
+        }
+        self._wait(c);
+        let client = c.client;
+        client.deliver(c, self, q);
+    }
+
+    # A message that never waits.
+    safe modifier func _deliverOne(q: QueuedMessage): bool {
+        match self._nextConsumer() {
+            Some(c) => {
+                self._handOver(c, q);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    ## Gives the consumers what is ready, until nothing is or nobody can take more.
+    pub safe modifier func run(): void {
+        self.dropExpired();
+        while (self.ready > 0) {
+            match self._nextConsumer() {
+                Some(c) => {
+                    match self._pop() {
+                        Some(q) => { self._handOver(c, q); }
+                        None => {}
+                    }
+                }
+                None => { return; }
+            }
+        }
+    }
+
+    ## The next message for a `basic.get`.
+    pub safe modifier func fetch(ackRequired: bool): QueuedMessage? {
+        self.touch();
+        self.dropExpired();
+        match self._pop() {
+            Some(q) => {
+                if (ackRequired) { self.unacked = self.unacked + 1; }
+                return Some(q);
+            }
+            None => { return None; }
+        }
+    }
+
+    # Takes a message back from its client.
+    safe modifier func _settled(m: QueuedMessage): void {
+        let q = m;
+        self.unacked = self.unacked - 1;
+        match q.holder {
+            Some(c) => {
+                q.holder = None;
+                if (c.prefetch > 0) {
+                    c.credit = c.credit + 1;
+                    self._wait(c);
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## What a client had comes back, each message once. After `ack`, `discard` and `requeue` the caller calls `run`.
+    pub safe modifier func ack(m: QueuedMessage): void { if (not self.closed) { self._settled(m); } }
+
+    pub safe modifier func discard(m: QueuedMessage): void {
+        if (self.closed) { return; }
+        self._settled(m);
+        self._deadLetter(m.message, "rejected");
+    }
+
+    pub safe modifier func requeue(back: list[QueuedMessage]): void {
+        if (self.closed) { return; }
+        var perLane: dict[int, Batch] = {};
+        for (m in sortedBySeq(back)) {
+            let q = m;
+            self._settled(q);
+            q.redelivered = true;
+            if (not perLane.contains(q.lane)) { perLane[q.lane] = Batch(); }
+            let batch = perLane[q.lane];
+            batch.add(q);
+            self.ready = self.ready + 1;
+            self.readyBytes = self.readyBytes + q.message.size();
+            if (q.expiry >= 0) { self.expiring = true; }
+        }
+        for (i in perLane.keys()) {
+            let lane = self.lanes[i];
+            let batch = perLane[i];
+            lane.merge(batch.items);
+        }
+        self._dropHead();
+    }
+
+    pub safe modifier func purge(): int {
+        let n = self.ready;
+        for (lane in self.lanes) { lane.drain(); }
+        self.ready = 0;
+        self.readyBytes = 0;
+        return n;
+    }
+
+    # ---- consumers
+
+    pub safe modifier func addConsumer(c: Consumer): void {
+        var taken = false;
+        for (x in self.consumers) { if (x.exclusive) { taken = true; } }
+        if (c.exclusive and (self.consumers.length() > 0 or self.settings.singleActive)) { taken = true; }
+        if (taken) { throw AmqpError("access_refused", self.rs() + " in exclusive use"); }
+        self.consumers.push(c);
+        self.hadConsumers = true;
+        if (self.settings.singleActive) {
+            match self.active {
+                Some(a) => {}
+                None => { self.active = Some(c); }
+            }
+        }
+        self._wait(c);
+    }
+
+    ## The consumer goes; true when the queue goes with its last one. What it holds stays with its channel.
+    pub safe modifier func cancel(who: Consumer): bool {
+        let c = who;
+        c.gone = true;
+        var left: list[Consumer] = [];
+        for (x in self.consumers) { if (not x.gone) { left.push(x); } }
+        self.consumers = left;
+        self._leaveRing(c);
+        if (self.settings.singleActive) {
+            var isActive = false;
+            match self.active {
+                Some(a) => { isActive = a.gone; }
+                None => {}
+            }
+            if (isActive) {
+                self.active = None;
+                var best = -1;
+                for (var i = 0; i < left.length(); i = i + 1) {
+                    if (best < 0 or left[i].priority > left[best].priority) { best = i; }
+                }
+                if (best >= 0) {
+                    let next = left[best];
+                    self.active = Some(next);
+                }
+            }
+        }
+        self.touch();
+        return self.autoDelete and self.hadConsumers and left.length() == 0;
+    }
+
+    safe modifier func _leaveRing(who: Consumer): void {
+        let c = who;
+        if (not c.waiting) { return; }
+        c.waiting = false;
+        let after = c.next;
+        c.next = None;
+        match self.ring {
+            Some(first) => {
+                if (first.gone) {
+                    self.ring = after;
+                    return;
+                }
+                var at: Consumer = first;
+                var on = true;
+                while (on) {
+                    on = false;
+                    match at.next {
+                        Some(n) => {
+                            if (n.gone) {
+                                at.next = after;
+                            } else {
+                                at = n;
+                                on = true;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    ## A channel that was blocked can take messages again.
+    pub safe modifier func resume(c: Consumer): void {
+        self._wait(c);
+        self.run();
+    }
+
+    ## The queue is deleted: its consumers hear of it and nothing stays.
+    pub safe modifier func close(): void {
+        self.closed = true;
+        let old = self.consumers;
+        self.consumers = [];
+        self.active = None;
+        for (c in old) {
+            c.gone = true;
+            self._leaveRing(c);
+        }
+        self.ring = None;
+        let n = self.purge();
+        self.unacked = 0;
+        for (c in old) {
+            let client = c.client;
+            client.consumerCancelled(c.tag);
+        }
+    }
+}
+
+# In the order of the queue (they mostly come that way).
+func sortedBySeq(xs: list[QueuedMessage]): list[QueuedMessage] {
+    var sorted = true;
+    for (var i = 1; i < xs.length(); i = i + 1) { if (xs[i - 1].seq > xs[i].seq) { sorted = false; } }
+    if (sorted) { return xs; }
+    let mid = xs.length() / 2;
+    var a: list[QueuedMessage] = [];
+    var b: list[QueuedMessage] = [];
+    for (x in xs) { if (a.length() < mid) { a.push(x); } else { b.push(x); } }
+    let x = sortedBySeq(a);
+    let y = sortedBySeq(b);
+    var out: list[QueuedMessage] = [];
+    var i = 0;
+    var j = 0;
+    while (i < x.length() or j < y.length()) {
+        if (j >= y.length() or (i < x.length() and x[i].seq <= y[j].seq)) {
+            out.push(x[i]);
+            i = i + 1;
+        } else {
+            out.push(y[j]);
+            j = j + 1;
+        }
+    }
+    return out;
+}

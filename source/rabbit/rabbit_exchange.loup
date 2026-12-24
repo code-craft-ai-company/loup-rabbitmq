@@ -1,0 +1,334 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_exchange.erl (partial)
+# Ports: deps/rabbit/src/rabbit_binding.erl (partial)
+# Ports: deps/rabbit/src/rabbit_db_topic_exchange.erl (partial)
+# Ports: deps/rabbit/src/rabbit_exchange_type_direct.erl
+# Ports: deps/rabbit/src/rabbit_exchange_type_fanout.erl
+# Ports: deps/rabbit/src/rabbit_exchange_type_topic.erl
+# Ports: deps/rabbit/src/rabbit_exchange_type_headers.erl
+
+# Exchanges and their bindings: which destinations a message goes to. `rabbit_vhost` follows the ones that are
+# exchanges themselves.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONGSTR, TAG_VOID, TAG_TIMESTAMP);
+from rabbit_common.rabbit_misc import (AmqpError, lookupField, sameTable, rsExchange, fieldTypeName, formatFieldTerm,
+    assertBoolEquivalence, assertTextEquivalence, assertArgsEquivalence);
+from rabbit.mc import (Message);
+
+const MAX_HASH_WILDCARDS: int = 2;
+
+pub class Binding {
+    pub let source: string;
+    pub let toQueue: bool;
+    pub let destination: string;
+    pub let key: string;
+    pub let args: list[TableEntry];
+    ## The same for two bindings of one source that are the same binding.
+    pub let id: string;
+    pub func constructor(source: string, toQueue: bool, destination: string, key: string, args: list[TableEntry]) {
+        var id = "x";
+        if (toQueue) { id = "q"; }
+        id = id + destination.byteLength().to_string() + ":" + destination + key.byteLength().to_string() + ":" + key;
+        if (args.length() > 0) { id = id + formatFieldTerm(FieldValue.table(args)); }
+        self.id = id;
+        self.source = source;
+        self.toQueue = toQueue;
+        self.destination = destination;
+        self.key = key;
+        self.args = args;
+    }
+    pub func goesTo(toQueue: bool, name: string): bool {
+        return self.toQueue == toQueue and self.destination == name;
+    }
+}
+
+func splitTopic(key: string): list[string] {
+    let none: list[string] = [];
+    if (key == "") { return none; }
+    return key.split(".");
+}
+
+# A node of a topic exchange's tree of binding keys, one level per word.
+class TopicNode {
+    pub var kids: dict[string, TopicNode];
+    pub var here: list[Binding];
+    pub func constructor() {
+        self.kids = {};
+        self.here = [];
+    }
+    pub safe modifier func add(words: list[string], at: int, b: Binding): void {
+        if (at == words.length()) {
+            self.here.push(b);
+            return;
+        }
+        let w = words[at];
+        match self.kids.get(w) {
+            Some(k) => { k.add(words, at + 1, b); }
+            None => {
+                let k = TopicNode();
+                k.add(words, at + 1, b);
+                self.kids[w] = k;
+            }
+        }
+    }
+    pub safe modifier func remove(words: list[string], at: int, b: Binding): void {
+        if (at == words.length()) {
+            self.here = withoutBinding(self.here, b);
+            return;
+        }
+        let w = words[at];
+        match self.kids.get(w) {
+            Some(k) => {
+                k.remove(words, at + 1, b);
+                if (k.isEmpty()) { let gone = self.kids.remove(w); }
+            }
+            None => {}
+        }
+    }
+    pub func isEmpty(): bool { return self.here.length() == 0 and self.kids.length() == 0; }
+}
+
+func withoutBinding(xs: list[Binding], b: Binding): list[Binding] {
+    var out: list[Binding] = [];
+    for (x in xs) { if (x.id != b.id) { out.push(x); } }
+    return out;
+}
+
+# What a routing run found so far.
+pub class Destinations {
+    pub var found: list[Binding];
+    pub func constructor() { self.found = []; }
+    pub modifier func add(b: Binding): void { self.found.push(b); }
+}
+
+safe func matchTopic(node: TopicNode, words: list[string], at: int, edits out: Destinations): void {
+    let n = words.length();
+    match node.kids.get("#") {
+        Some(k) => {
+            for (var skip = at; skip <= n; skip = skip + 1) { matchTopic(k, words, skip, edits: out); }
+        }
+        None => {}
+    }
+    if (at == n) {
+        for (b in node.here) { out.add(b); }
+        return;
+    }
+    match node.kids.get(words[at]) {
+        Some(k) => { matchTopic(k, words, at + 1, edits: out); }
+        None => {}
+    }
+    match node.kids.get("*") {
+        Some(k) => { matchTopic(k, words, at + 1, edits: out); }
+        None => {}
+    }
+}
+
+# A header's value equals a binding argument's: upstream compares the Erlang terms, whatever their AMQP types. A header's
+# timestamp counts in milliseconds there.
+func sameTerm(arg: FieldValue, header: FieldValue): bool {
+    var a = arg.num;
+    var h = header.num;
+    if (header.tag == TAG_TIMESTAMP) { h = h * 1000; }
+    let argText = isTextTag(arg.tag);
+    if (argText != isTextTag(header.tag)) { return false; }
+    if (argText) { return arg.isRaw == header.isRaw and arg.text == header.text and arg.raw == header.raw; }
+    if (termKind(arg.tag) != termKind(header.tag)) { return false; }
+    return a == h and arg.scale == header.scale and sameTable(arg.items, header.items);
+}
+func isTextTag(tag: int): bool { return tag == TAG_LONGSTR or tag == 120; }
+func termKind(tag: int): int {
+    # void, bool, double, float, table, array, decimal keep to themselves; the rest are integers
+    if (tag == 86 or tag == 116 or tag == 70 or tag == 65 or tag == 68) { return tag; }
+    if (tag == 100 or tag == 102) { return tag; }
+    return 0;
+}
+
+func headerMatches(e: TableEntry, headers: list[TableEntry]): bool {
+    match lookupField(headers, e.key) {
+        Some(h) => {
+            let v = e.value;
+            return v.tag == TAG_VOID or sameTerm(v, h);
+        }
+        None => { return false; }
+    }
+}
+
+func matchHeaders(args: list[TableEntry], headers: list[TableEntry]): bool {
+    var how = "all";
+    match lookupField(args, "x-match") {
+        Some(v) => { how = v.text; }
+        None => {}
+    }
+    let any = how == "any" or how == "any-with-x";
+    let withX = how == "any-with-x" or how == "all-with-x";
+    for (e in args) {
+        let skipped = e.key == "x-match" or (e.key.startsWith("x-") and not withX);
+        if (not skipped) {
+            let hit = headerMatches(e, headers);
+            if (any and hit) { return true; }
+            if (not any and not hit) { return false; }
+        }
+    }
+    return not any;
+}
+
+pub func isExchangeType(name: string): bool {
+    return name == "direct" or name == "fanout" or name == "topic" or name == "headers";
+}
+
+pub class Exchange {
+    pub let vhost: string;
+    pub let name: string;
+    pub let kind: string;
+    pub let durable: bool;
+    pub let autoDelete: bool;
+    pub let internal: bool;
+    pub let args: list[TableEntry];
+    ## The alternate exchange's name, "" for none.
+    pub let alternate: string;
+    var bindings: dict[string, Binding];
+    # The bindings as a list, made anew when one came or went.
+    var listed: list[Binding];
+    var stale: bool;
+    ## Bindings that lead here, as their sources' names.
+    pub var sources: dict[string, bool];
+    ## The last routing run that came past here.
+    pub var seen: int;
+    var byKey: dict[string, list[Binding]];
+    var topics: TopicNode;
+
+    pub func constructor(vhost: string, name: string, kind: string, durable: bool, autoDelete: bool, internal: bool,
+            args: list[TableEntry], alternate: string) {
+        self.vhost = vhost;
+        self.name = name;
+        self.kind = kind;
+        self.durable = durable;
+        self.autoDelete = autoDelete;
+        self.internal = internal;
+        self.args = args;
+        self.alternate = alternate;
+        self.bindings = {};
+        self.listed = [];
+        self.stale = false;
+        self.sources = {};
+        self.seen = 0;
+        self.byKey = {};
+        self.topics = TopicNode();
+    }
+
+    pub func rs(): string { return rsExchange(self.vhost, self.name); }
+    pub modifier func setSeen(run: int): void { self.seen = run; }
+    pub modifier func addSource(name: string): void { self.sources[name] = true; }
+
+    pub modifier func dropSource(name: string): void { let gone = self.sources.remove(name); }
+
+    pub func has(b: Binding): bool { return self.bindings.contains(b.id); }
+    pub func bindingCount(): int { return self.bindings.length(); }
+    pub safe modifier func allBindings(): list[Binding] {
+        if (self.stale) {
+            self.listed = self.bindings.values();
+            self.stale = false;
+        }
+        return self.listed;
+    }
+
+    ## The binding's arguments and key must suit the exchange's type.
+    pub func validate(b: Binding): void {
+        if (self.kind == "topic") {
+            var hashes = 0;
+            for (w in splitTopic(b.key)) { if (w == "#") { hashes = hashes + 1; } }
+            if (hashes > MAX_HASH_WILDCARDS) {
+                throw AmqpError("precondition_failed", "Topic binding key '" + b.key + "' uses " + hashes.to_string()
+                    + " '#' wildcards, at most " + MAX_HASH_WILDCARDS.to_string() + " are allowed");
+            }
+        }
+        if (self.kind != "headers") { return; }
+        match lookupField(b.args, "x-match") {
+            Some(v) => {
+                if (v.tag != TAG_LONGSTR) {
+                    throw AmqpError("precondition_failed", "Invalid x-match field type " + fieldTypeName(v.tag)
+                        + " (value " + formatFieldTerm(v) + "); expected longstr");
+                }
+                if (v.text != "all" and v.text != "any" and v.text != "all-with-x" and v.text != "any-with-x") {
+                    throw AmqpError("precondition_failed", "Invalid x-match field value " + formatFieldTerm(v)
+                        + "; expected all, any, all-with-x, or any-with-x");
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func bind(b: Binding): void {
+        self.bindings[b.id] = b;
+        self.stale = true;
+        if (self.kind == "topic") {
+            let t = self.topics;
+            t.add(splitTopic(b.key), 0, b);
+        } else if (self.kind == "direct") {
+            var xs: list[Binding] = [];
+            match self.byKey.get(b.key) {
+                Some(old) => { xs = old; }
+                None => {}
+            }
+            xs.push(b);
+            self.byKey[b.key] = xs;
+        }
+    }
+
+    pub safe modifier func unbind(b: Binding): void {
+        let gone = self.bindings.remove(b.id);
+        self.stale = true;
+        if (self.kind == "topic") {
+            let t = self.topics;
+            t.remove(splitTopic(b.key), 0, b);
+        } else if (self.kind == "direct") {
+            match self.byKey.get(b.key) {
+                Some(old) => {
+                    let xs = withoutBinding(old, b);
+                    if (xs.length() == 0) {
+                        let last = self.byKey.remove(b.key);
+                    } else {
+                        self.byKey[b.key] = xs;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    ## Adds the bindings `m` matches to `out`.
+    pub safe modifier func route(m: Message, edits out: Destinations): void {
+        if (self.kind == "fanout") {
+            for (b in self.allBindings()) { out.add(b); }
+        } else if (self.kind == "direct") {
+            for (k in m.routingKeys) {
+                match self.byKey.get(k) {
+                    Some(xs) => { for (b in xs) { out.add(b); } }
+                    None => {}
+                }
+            }
+        } else if (self.kind == "topic") {
+            let t = self.topics;
+            for (k in m.routingKeys) {
+                let words = splitTopic(k);
+                matchTopic(t, words, 0, edits: out);
+            }
+        } else {
+            let headers = m.parsed.headers;
+            for (b in self.allBindings()) { if (matchHeaders(b.args, headers)) { out.add(b); } }
+        }
+    }
+
+    pub func assertEquivalence(kind: string, durable: bool, autoDelete: bool, internal: bool,
+            args: list[TableEntry]): void {
+        let rs = self.rs();
+        assertTextEquivalence(self.kind, kind, rs, "type");
+        assertBoolEquivalence(self.durable, durable, rs, "durable");
+        assertBoolEquivalence(self.autoDelete, autoDelete, rs, "auto_delete");
+        assertBoolEquivalence(self.internal, internal, rs, "internal");
+        assertArgsEquivalence(self.args, args, rs, ["alternate-exchange"]);
+    }
+}

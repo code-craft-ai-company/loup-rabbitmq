@@ -1,0 +1,165 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_access_control.erl (partial)
+# Ports: deps/rabbit/src/rabbit_auth_backend_internal.erl (partial)
+
+# Users, their permissions, and the checks on them.
+
+from system.regex import (Regex);
+from rabbit_common.rabbit_misc import (AmqpError);
+from rabbit.rabbit_password_hashing_sha256 import (saltedHash, passwordMatches);
+
+pub const CONFIGURE: int = 0;
+pub const WRITE: int = 1;
+pub const READ: int = 2;
+
+func permissionName(p: int): string {
+    if (p == CONFIGURE) { return "configure"; }
+    if (p == WRITE) { return "write"; }
+    return "read";
+}
+
+# One of a permission's three patterns. An empty one matches the empty name only.
+class NamePattern {
+    pub let all: bool;
+    pub let regex: Regex?;
+    pub func constructor(text: string) {
+        self.all = text == ".*";
+        var pattern = text;
+        if (pattern == "") { pattern = "^$"; }
+        match Regex.compile(pattern) {
+            Ok(r) => { self.regex = Some(r); }
+            Err(e) => { throw ValueError("invalid permission pattern '" + text + "': " + e); }
+        }
+    }
+    pub func covers(name: string): bool {
+        if (self.all) { return true; }
+        match self.regex {
+            Some(r) => { return r.isMatch(name); }
+            None => { return false; }
+        }
+    }
+}
+
+class Permission {
+    pub let patterns: list[NamePattern];
+    pub func constructor(configure: string, write: string, read: string) {
+        let c = NamePattern(configure);
+        let w = NamePattern(write);
+        let r = NamePattern(read);
+        self.patterns = [c, w, r];
+    }
+}
+
+pub class User {
+    pub let name: string;
+    pub let tags: list[string];
+    let hash: list[int];
+    var permissions: dict[string, Permission];
+    pub func constructor(name: string, tags: list[string], hash: list[int]) {
+        self.name = name;
+        self.tags = tags;
+        self.hash = hash;
+        self.permissions = {};
+    }
+    pub func hasTag(tag: string): bool {
+        for (t in self.tags) { if (t == tag) { return true; } }
+        return false;
+    }
+    pub func matches(password: string): bool { return passwordMatches(self.hash, password); }
+    pub modifier func setPermission(vhost: string, configure: string, write: string, read: string): void {
+        self.permissions[vhost] = Permission(configure, write, read);
+    }
+    pub func mayEnter(vhost: string): bool { return self.permissions.contains(vhost); }
+    pub func may(what: int, vhost: string, name: string): bool {
+        match self.permissions.get(vhost) {
+            Some(p) => {
+                let x = p.patterns[what];
+                return x.covers(name);
+            }
+            None => { return false; }
+        }
+    }
+}
+
+## What a login comes to: a user, or why not (for the log; clients are told less).
+pub class LoginOutcome {
+    pub let user: User?;
+    pub let refusal: string;
+    pub func constructor(user: User?, refusal: string) {
+        self.user = user;
+        self.refusal = refusal;
+    }
+}
+
+pub class AccessControl {
+    var users: dict[string, User];
+    var loopbackUsers: list[string];
+    pub func constructor() {
+        self.users = {};
+        self.loopbackUsers = ["guest"];
+    }
+
+    ## `salt` is four random bytes.
+    pub safe modifier func addUser(name: string, password: string, tags: list[string], salt: bytes): User {
+        var s: list[int] = [];
+        for (var i = 0; i < 4; i = i + 1) { s.push(salt[i] as int); }
+        let u = User(name, tags, saltedHash(s, password));
+        self.users[name] = u;
+        return u;
+    }
+
+    pub func checkLogin(name: string, password: string): LoginOutcome {
+        if (password == "") {
+            return LoginOutcome(None, "user '" + name + "' attempted to log in with a blank password, which is prohibited by"
+                + " the internal authN backend.");
+        }
+        match self.users.get(name) {
+            Some(u) => { if (u.matches(password)) { return LoginOutcome(Some(u), ""); } }
+            None => {}
+        }
+        return LoginOutcome(None, "user '" + name + "' - invalid credentials");
+    }
+
+    ## Whether the user may connect from where it does.
+    pub func mayComeFrom(name: string, loopback: bool): bool {
+        if (loopback) { return true; }
+        for (u in self.loopbackUsers) { if (u == name) { return false; } }
+        return true;
+    }
+}
+
+pub func checkVhostAccess(u: User, vhost: string, exists: bool): void {
+    if (exists and u.mayEnter(vhost)) { return; }
+    throw AmqpError("not_allowed", "access to vhost '" + vhost + "' refused for user '" + u.name + "'");
+}
+
+func refusedAccess(u: User, what: int, kind: string, vhost: string, name: string): AmqpError {
+    return AmqpError("access_refused", permissionName(what) + " access to " + kind + " '" + name + "' in vhost '" + vhost
+        + "' refused for user '" + u.name + "'");
+}
+
+func permissionKey(kind: string, name: string): string {
+    if (kind == "exchange" and name == "") { return "amq.default"; }
+    return name;
+}
+
+pub func checkResourceAccess(u: User, what: int, kind: string, vhost: string, name: string): void {
+    let key = permissionKey(kind, name);
+    if (not u.may(what, vhost, key)) { throw refusedAccess(u, what, kind, vhost, key); }
+}
+
+## One permission of any kind is enough to look at a resource.
+pub func checkAnyResourceAccess(u: User, kind: string, vhost: string, name: string): void {
+    let key = permissionKey(kind, name);
+    if (u.may(READ, vhost, key) or u.may(WRITE, vhost, key) or u.may(CONFIGURE, vhost, key)) { return; }
+    throw refusedAccess(u, CONFIGURE, kind, vhost, key);
+}
+
+pub func checkUserId(u: User, claimed: string): void {
+    if (claimed == u.name or u.hasTag("impersonator")) { return; }
+    throw AmqpError("precondition_failed", "user_id property set to '" + claimed + "' but authenticated user was '"
+        + u.name + "'");
+}

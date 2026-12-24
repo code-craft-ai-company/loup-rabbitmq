@@ -1,0 +1,222 @@
+@mode(host.scripted)
+# A classic queue by itself: order, credit, priorities, limits, expiry.
+from debug.assert import (expect, expectEq, expectThrows);
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, TAG_LONGSTR);
+from rabbit_common.rabbit_misc import (AmqpError);
+from rabbit.mc import (Message, newMessage, decodeProperties);
+from rabbit.rabbit_amqqueue import (checkDeclareArguments, augmentDeclareArgs);
+from rabbit.rabbit_amqqueue_process import (ClassicQueue, Consumer, QueueClient, QueueHost, QueuedMessage);
+
+class TestHost implements QueueHost {
+    pub var now: int;
+    pub var dead: list[string];
+    pub func constructor() { self.now = 1000; self.dead = []; }
+    pub func nowMs(): int { return self.now; }
+    pub func newQueueId(): int { return 1; }
+    pub func hasExchange(name: string): bool { return name == "dlx"; }
+    pub safe modifier func deadLetter(q: ClassicQueue, m: Message, reason: string): void {
+        self.dead.push(m.body.toText() + ":" + reason);
+    }
+    pub modifier func pass(ms: int): void { self.now = self.now + ms; }
+}
+class TestClient implements QueueClient {
+    pub var got: list[string];
+    pub var held: list[QueuedMessage];
+    pub var blocked: bool;
+    pub func constructor() { self.got = []; self.held = []; self.blocked = false; }
+    pub func isBlocked(): bool { return self.blocked; }
+    pub safe modifier func deliver(c: Consumer, q: ClassicQueue, m: QueuedMessage): void {
+        var mark = "";
+        if (m.redelivered) { mark = "!"; }
+        self.got.push(c.tag + "=" + m.message.body.toText() + mark);
+        self.held.push(m);
+    }
+    pub safe modifier func consumerCancelled(tag: string): void { self.got.push(tag + " cancelled"); }
+    pub modifier func block(on: bool): void { self.blocked = on; }
+}
+
+func viewOf(s: string): BufferView { let b = Buffer.allocate(64); b.appendText(s); return b.filled(); }
+func msg(body: string): Message { return prioMsg(body, -1); }
+func prioMsg(body: string, p: int): Message {
+    var raw = [0, 0];
+    if (p >= 0) { raw = [8, 0, p]; }
+    let props = BufferView.of(bytesFromInts(raw));
+    return newMessage("", "k", props, viewOf(body), decodeProperties(props));
+}
+func queueWith(h: TestHost, args: list[TableEntry]): ClassicQueue {
+    return ClassicQueue(h, "/", "q", true, false, 0, args);
+}
+func num(key: string, n: int): TableEntry { return TableEntry(key, FieldValue.number(TAG_LONG, n)); }
+func str(key: string, s: string): TableEntry { return TableEntry(key, FieldValue.longstr(s)); }
+func add(queue: ClassicQueue, c: TestClient, tag: string, prefetch: int, priority: int): Consumer {
+    let q = queue;
+    let k = Consumer(c, tag, true, prefetch, priority, false, []);
+    safe { q.addConsumer(k); q.run(); }
+    return k;
+}
+func put(queue: ClassicQueue, bodies: list[string]): void {
+    let q = queue;
+    for (b in bodies) { safe { let ok = q.publish(msg(b)); } }
+}
+
+func test_round_robin_and_credit(): void {
+    let q = queueWith(TestHost(), []);
+    let c = TestClient();
+    let a = add(q, c, "a", 1, 0);
+    let b = add(q, c, "b", 2, 0);
+    put(q, ["1", "2", "3", "4", "5"]);
+    expectEq(c.got.join(" "), "a=1 b=2 b=3", "each up to its prefetch");
+    expectEq(q.messageCount(), 2, "the rest waits");
+    safe { q.ack(c.held[0]); q.run(); }
+    expectEq(c.got.join(" "), "a=1 b=2 b=3 a=4", "an ack lets the next through");
+}
+
+func test_consumer_priority(): void {
+    let q = queueWith(TestHost(), []);
+    let c = TestClient();
+    let a = add(q, c, "low", 0, 0);
+    let b = add(q, c, "high", 2, 5);
+    put(q, ["1", "2", "3"]);
+    expectEq(c.got.join(" "), "high=1 high=2 low=3", "the higher first while it can");
+}
+
+func test_requeue_keeps_order(): void {
+    let q = queueWith(TestHost(), []);
+    put(q, ["1", "2", "3", "4"]);
+    safe {
+        let a = q.fetch(true);
+        let b = q.fetch(true);
+        let c = q.fetch(true);
+        q.requeue([b!, a!]);
+        match q.fetch(false) { Some(m) => { expectEq(m.message.body.toText(), "1", "first"); expect(m.redelivered, "marked"); } None => { expect(false, "empty"); } }
+        match q.fetch(false) { Some(m) => { expectEq(m.message.body.toText(), "2", "second"); } None => { expect(false, "empty"); } }
+        match q.fetch(false) { Some(m) => { expectEq(m.message.body.toText(), "4", "3 is still out"); expect(not m.redelivered, "new"); } None => { expect(false, "empty"); } }
+    }
+    expectEq(q.unackedCount(), 1, "3");
+}
+
+func test_blocked_client_resumes(): void {
+    let q = queueWith(TestHost(), []);
+    let c = TestClient();
+    let a = add(q, c, "a", 0, 0);
+    safe { c.block(true); }
+    put(q, ["1", "2"]);
+    expectEq(c.got.length(), 0, "nothing while blocked");
+    safe { c.block(false); q.resume(a); }
+    expectEq(c.got.join(" "), "a=1 a=2", "then all");
+}
+
+func test_message_priorities(): void {
+    let q = queueWith(TestHost(), [num("x-max-priority", 5)]);
+    safe {
+        let a = q.publish(prioMsg("none", -1));
+        let b = q.publish(prioMsg("five", 9));
+        let c = q.publish(prioMsg("two", 2));
+        for (want in ["five", "two", "none"]) {
+            match q.fetch(false) { Some(m) => { expectEq(m.message.body.toText(), want, "order"); } None => { expect(false, "empty"); } }
+        }
+    }
+}
+
+func test_max_length_drops_head_to_dlx(): void {
+    let h = TestHost();
+    let q = queueWith(h, [num("x-max-length", 2), str("x-dead-letter-exchange", "dlx")]);
+    put(q, ["1", "2", "3"]);
+    expectEq(h.dead.join(" "), "1:maxlen", "the oldest");
+    expectEq(q.messageCount(), 2, "two stay");
+}
+
+func test_reject_publish(): void {
+    let h = TestHost();
+    let q = queueWith(h, [num("x-max-length", 1), str("x-overflow", "reject-publish"), str("x-dead-letter-exchange", "dlx")]);
+    safe {
+        expect(q.publish(msg("1")), "fits");
+        expect(not q.publish(msg("2")), "refused");
+    }
+    expectEq(h.dead.length(), 0, "without dead lettering");
+}
+
+func test_ttl(): void {
+    let h = TestHost();
+    let q = queueWith(h, [num("x-message-ttl", 100), str("x-dead-letter-exchange", "dlx")]);
+    put(q, ["1"]);
+    safe { h.pass(50); }
+    put(q, ["2"]);
+    safe { h.pass(50); let gone = q.tick(); }
+    expectEq(h.dead.join(" "), "1:expired", "after 100 ms, not before");
+    expectEq(q.messageCount(), 1, "2 stays");
+}
+
+func test_ttl_zero_goes_to_a_waiting_consumer_only(): void {
+    let h = TestHost();
+    let q = queueWith(h, [num("x-message-ttl", 0)]);
+    put(q, ["1"]);
+    expectEq(q.messageCount(), 0, "nobody waits");
+    let c = TestClient();
+    let a = add(q, c, "a", 0, 0);
+    put(q, ["2"]);
+    expectEq(c.got.join(" "), "a=2", "delivered at once");
+}
+
+func test_queue_expires_when_unused(): void {
+    let h = TestHost();
+    let q = queueWith(h, [num("x-expires", 100)]);
+    let c = TestClient();
+    let a = add(q, c, "a", 0, 0);
+    safe {
+        h.pass(200);
+        expect(not q.tick(), "in use");
+        let last = q.cancel(a);
+        h.pass(99);
+        expect(not q.tick(), "not yet");
+        h.pass(1);
+        expect(q.tick(), "now");
+    }
+}
+
+func test_single_active_consumer(): void {
+    let q = queueWith(TestHost(), [TableEntry("x-single-active-consumer", FieldValue.bool(true))]);
+    let c = TestClient();
+    let a = add(q, c, "a", 0, 0);
+    let b = add(q, c, "b", 0, 0);
+    put(q, ["1", "2"]);
+    safe { let last = q.cancel(a); q.requeue([c.held[0], c.held[1]]); q.run(); }
+    expectEq(c.got.join(" "), "a=1 a=2 b=1! b=2!", "the next takes over");
+}
+
+func test_exclusive_consumer(): void {
+    let q = queueWith(TestHost(), []);
+    let c = TestClient();
+    safe { q.addConsumer(Consumer(c, "a", true, 0, 0, true, [])); }
+    var text = "";
+    try { safe { q.addConsumer(Consumer(c, "b", true, 0, 0, false, [])); } } catch (AmqpError as e) { text = e.message; }
+    expectEq(text, "access_refused: queue 'q' in vhost '/' in exclusive use", "refused");
+}
+
+func refusal(args: list[TableEntry]): string {
+    try {
+        checkDeclareArguments("queue 'q' in vhost '/'", augmentDeclareArgs(args));
+        return "";
+    } catch (AmqpError as e) { return e.explanation; }
+}
+
+func test_argument_errors(): void {
+    expectEq(refusal([num("x-expires", 0)]), "invalid arg 'x-expires' for queue 'q' in vhost '/': {value_zero,0}", "expires");
+    expectEq(refusal([str("x-message-ttl", "a")]),
+        "invalid arg 'x-message-ttl' for queue 'q' in vhost '/': \"expected integer, got longstr\"", "ttl");
+    expectEq(refusal([str("x-dead-letter-routing-key", "a")]),
+        "invalid arg 'x-dead-letter-routing-key' for queue 'q' in vhost '/': routing_key_but_no_dlx_defined", "dlx");
+    expectEq(refusal([num("x-max-age", 1)]),
+        "invalid arg 'x-max-age' for queue 'q' in vhost '/' of queue type rabbit_classic_queue", "a stream's");
+    expectEq(refusal([num("x-max-length", 5)]), "", "good");
+}
+
+func test_close_tells_consumers(): void {
+    let q = queueWith(TestHost(), []);
+    let c = TestClient();
+    let a = add(q, c, "a", 0, 0);
+    let b = add(q, c, "b", 0, 0);
+    safe { q.close(); }
+    expectEq(c.got.join(" "), "a cancelled b cancelled", "both");
+}
