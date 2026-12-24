@@ -1,0 +1,461 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/plugins/plugins_helpers.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/plugins/error_output.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/plugins/commands/directories_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/plugins/commands/disable_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/plugins/commands/enable_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/plugins/commands/is_enabled.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/plugins/commands/list_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/plugins/commands/set_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/plugins.ex
+
+# The commands of rabbitmq-plugins. Which plugins are enabled is in a file: for the node of this machine the tool reads and
+# writes it itself, so that this works while the node is down; another node is asked to.
+
+from system.regex import (Regex);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (AdminError, SERVER_VERSION, sortedTexts);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, textAt, textList);
+from rabbit.rabbit_plugins import (PLUGINS, enabledText, isNotYet, missingOf, parseEnabled, pluginNames, withDependencies);
+from rabbitmq_cli.command_spec import (Given);
+from rabbitmq_cli.outcome import (EXIT_DATAERR, EXIT_SOFTWARE, EXIT_UNAVAILABLE, Got, Outcome, Step, errorIn, errorOutcome,
+    errorTag, isJson, isQuiet);
+
+const COMMANDS: list[string] = ["list", "enable", "disable", "set", "is_enabled", "directories"];
+const PLUGINS_ARE_IN_IT: string = "(plugins are part of the server)";
+
+func changes(command: string): bool { return command == "enable" or command == "disable" or command == "set"; }
+func fileOf(o: Given): string { return o.text("enabled_plugins_file"); }
+func isSameHost(a: string, b: string): bool { return a == b or a.startsWith(b + ".") or b.startsWith(a + "."); }
+# Why that is not this machine's node, "" if it is.
+func whyRemote(o: Given): string {
+    let node = o.text("node");
+    let here = o.text("local_node");
+    if (node == here) { return ""; }
+    let i = node.indexOf("@");
+    let k = here.indexOf("@");
+    let sameName = node.substring(0, i) == here.substring(0, k);
+    let sameHost = isSameHost(node.substring(i + 1, node.length()), here.substring(k + 1, here.length()));
+    if (sameName and sameHost) { return ""; }
+    if (not sameName and not sameHost) { return "node " + node + " has a different name and host than the local node " + here; }
+    if (not sameName) { return "node " + node + " has a different name than the local node " + here; }
+    return "node " + node + " is on a different host than the local node";
+}
+func isLocal(o: Given): bool { return whyRemote(o) == ""; }
+
+pub func pluginsProblem(command: string, args: list[string], o: Given): string {
+    if (not COMMANDS.contains(command)) { return ""; }
+    if (o.on("all") and args.length() > 0) { return "Bad argument: Cannot set both --all and a list of plugins"; }
+    if (o.on("online") and o.on("offline")) { return "Bad argument: Cannot set both online and offline"; }
+    if (o.on("verbose") and o.on("minimal")) { return "Bad argument: Cannot set both verbose and minimal"; }
+    if ((command == "is_enabled" or command == "directories") and not o.on("online") and not o.on("offline")) {
+        return "Bad argument: Cannot set online and offline to false";
+    }
+    if (o.on("offline") and not isLocal(o)) {
+        return "Bad argument: --offline mode operates on the local node's environment and cannot be used with a remote node. "
+            + whyRemote(o) + ". Use --online to target the remote node.";
+    }
+    return "";
+}
+## What the node has to be before the command starts: "" (all the same), "up" or "running".
+pub func pluginsNeed(command: string, o: Given): string {
+    if (o.on("offline")) { return ""; }
+    if (changes(command) and (o.on("online") or not isLocal(o))) { return "running"; }
+    if (command == "is_enabled" or command == "directories") { return "up"; }
+    return "";
+}
+func pluginOrPlugins(args: list[string]): string {
+    if (args.length() == 1) { return "plugin " + args[0] + " is"; }
+    return "plugins " + args.join(", ") + " are";
+}
+## "" if the command has it from its description.
+pub func pluginsBanner(command: string, args: list[string], o: Given): string {
+    if (command != "is_enabled") { return ""; }
+    if (o.on("offline")) { return "Inferring if " + pluginOrPlugins(args) + " from local environment..."; }
+    return "Asking node " + o.text("node") + " if " + pluginOrPlugins(args) + " enabled...";
+}
+
+# Where a command is, and what it found out so far.
+class Way {
+    pub let phase: string;
+    ## Enabled before, as the file had it.
+    pub let before: list[string];
+    ## All that are to be on now.
+    pub let after: list[string];
+    pub func constructor(phase: string, before: list[string], after: list[string]) {
+        self.phase = phase;
+        self.before = before;
+        self.after = after;
+    }
+    pub func text(): string { return self.phase + "|" + self.before.join(",") + "|" + self.after.join(","); }
+}
+func namesIn(text: string): list[string] {
+    var out: list[string] = [];
+    for (n in text.split(",")) { if (n != "") { out.push(n); } }
+    return out;
+}
+func wayOf(note: string): Way {
+    let w = note.split("|");
+    if (w.length() < 3) { return Way("", [], []); }
+    return Way(w[0], namesIn(w[1]), namesIn(w[2]));
+}
+safe func onWay(s: Step, w: Way): Step {
+    let x = s;
+    x.remember(w.text());
+    return x;
+}
+safe func asking(command: string, args: list[string]): Step {
+    let m = MapOf();
+    let none = MapOf();
+    m.add("args", textList(args));
+    m.add("options", none.value());
+    return Step.ask(command, m.value());
+}
+safe func plainQuestion(command: string): Step {
+    let none: list[string] = [];
+    return asking(command, none);
+}
+
+pub safe func pluginsBegin(command: string, args: list[string], o: Given): Step? {
+    if (not COMMANDS.contains(command)) { return None; }
+    if (command == "directories") {
+        if (o.on("offline")) { return Some(Step.end(directories(fileOf(o), o))); }
+        return Some(plainQuestion("plugins"));
+    }
+    if (command == "is_enabled" and not o.on("offline")) { return Some(plainQuestion("plugins")); }
+    let start = Way("enabled", [], []);
+    if (isLocal(o)) { return Some(onWay(Step.read(fileOf(o)), start)); }
+    return Some(onWay(plainQuestion("plugins"), start));
+}
+
+pub safe func pluginsCarryOn(command: string, args: list[string], o: Given, was: Step, got: Got): Step? {
+    if (not COMMANDS.contains(command)) { return None; }
+    let w = wayOf(was.note);
+    if (got.kind == "answer" and w.phase != "applied") {
+        match errorIn(got.value) {
+            Some(e) => { return Some(Step.end(errorOutcome(command, e, o))); }
+            None => {}
+        }
+    }
+    if (w.phase == "") { return Some(Step.end(lookedAtPlugins(command, args, o, got.value))); }
+    if (w.phase == "enabled") {
+        try {
+            let before = enabledIn(o, got);
+            if (command == "is_enabled") { return Some(Step.end(checkedPlugins(args, withDependencies(before), o))); }
+            if (command == "list") { return Some(warning(onWay(plainQuestion("plugins"), Way("listed", before, [])), before, o)); }
+            return Some(changePlugins(command, args, o, before));
+        } catch (AdminError as e) { return Some(Step.end(Outcome.error(EXIT_DATAERR, e.message))); }
+    }
+    if (w.phase == "listed") { return Some(Step.end(listedPlugins(args, o, w.before, textsAt(got.value, "active"), "running"))); }
+    if (w.phase == "written") {
+        if (got.kind == "failed") { return Some(Step.end(notWritten(fileOf(o), got.text))); }
+        return Some(appliedPlugins(command, o, w));
+    }
+    match errorIn(got.value) {
+        Some(e) => {
+            let tag = errorTag(e);
+            if (tag == "rabbit_not_running") { return Some(Step.end(withoutNode(command, o, w))); }
+            if (tag == "enabled_plugins_mismatch") {
+                return Some(Step.end(Outcome.error(EXIT_DATAERR, "Could not update enabled plugins file at " + fileOf(o)
+                    + ": target node " + o.text("node") + " uses a different path (" + e.items[2].value.text + ")")));
+            }
+            return Some(Step.end(Outcome.error(EXIT_SOFTWARE, tag)));
+        }
+        None => {}
+    }
+    let m = MapOf();
+    m.atom("mode", "online");
+    m.add("started", textList(sortedTexts(textsAt(got.value, "started"))));
+    m.add("stopped", textList(sortedTexts(textsAt(got.value, "stopped"))));
+    return Some(Step.end(endedPlugins(command, o, w, m, false)));
+}
+
+## The node cannot be reached: what the command makes of that; none if it is an error.
+pub safe func pluginsEnded(command: string, args: list[string], o: Given, was: Step): Step? {
+    if (not COMMANDS.contains(command)) { return None; }
+    let w = wayOf(was.note);
+    if (w.phase == "listed") {
+        var status = "node_down";
+        if (isLocal(o)) { status = "offline"; }
+        return Some(Step.end(listedPlugins(args, o, w.before, [], status)));
+    }
+    if (w.phase == "enabled" and command == "list") { return Some(Step.end(listedPlugins(args, o, [], [], "node_down"))); }
+    if (w.phase == "applied") { return Some(Step.end(withoutNode(command, o, w))); }
+    return None;
+}
+
+func textsAt(v: FieldValue, key: string): list[string] {
+    var out: list[string] = [];
+    match fieldNamed(v, "value") {
+        Some(all) => {
+            match fieldNamed(all, key) {
+                Some(l) => { for (e in l.items) { out.push(e.value.text); } }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return out;
+}
+func enabledIn(o: Given, got: Got): list[string] {
+    if (got.kind == "answer") { return textsAt(got.value, "enabled"); }
+    if (got.kind == "failed") {
+        # (no file, no plugins)
+        if (got.text == "enoent") { return []; }
+        throw AdminError("Could not read enabled plugins file at " + fileOf(o) + ": the file does not exist or permission was denied "
+            + "(" + got.text.to_uppercase() + ")");
+    }
+    return parseEnabled(got.text, fileOf(o));
+}
+safe func warning(s: Step, names: list[string], o: Given): Step {
+    let x = s;
+    let missing = missingOf(names);
+    if (missing.length() > 0 and not isQuiet(o) and not isJson(o)) {
+        x.say("WARNING - plugins currently enabled but missing: " + missing.join(", ") + "\n" + x.said);
+    }
+    return x;
+}
+
+# ---- to change them
+
+func withoutThese(all: list[string], these: list[string]): list[string] {
+    var out: list[string] = [];
+    for (n in all) { if (not these.contains(n)) { out.push(n); } }
+    return out;
+}
+safe func changePlugins(command: string, args: list[string], o: Given, before: list[string]): Step {
+    var names = args;
+    if (o.on("all")) { names = pluginNames(); }
+    var next: list[string] = [];
+    if (command == "disable") {
+        next = withoutThese(before, withDependencies(names, true));
+    } else {
+        if (command == "enable") { next = withoutThese(before, []); }
+        for (n in names) {
+            if (isNotYet(n)) { throw AdminError("the plugin " + n + " is not ported to loup-rabbitmq yet"); }
+            let isIn = next.contains(n) or (command == "enable" and withDependencies(before).contains(n));
+            if (not isIn) { next.push(n); }
+        }
+    }
+    if (command == "set" and missingOf(next).length() > 0) {
+        throw AdminError("The following plugins were not found: " + missingOf(next).join(", "));
+    }
+    let after = withoutThese(withDependencies(next), missingOf(next));
+    let way = Way("written", before, after);
+    if (isLocal(o)) { return warning(onWay(Step.writeForAll(fileOf(o), enabledText(next)), way), next, o); }
+    return warning(onWay(asking("write_plugins", next), way), next, o);
+}
+func notWritten(file: string, why: string): Outcome {
+    var text = "Could not update enabled plugins file at " + file + ": the file does not exist";
+    if (why != "enoent") { text = text + " or permission was denied"; }
+    return Outcome.error(EXIT_DATAERR, text + " (" + why.to_uppercase() + ")");
+}
+func configuredPlugins(names: list[string], node: string): string {
+    var out = "All plugins have been disabled.\n";
+    if (names.length() > 0) { out = "The following plugins have been configured:\n"; }
+    for (n in names) { out = out + "  " + n + "\n"; }
+    return out + "Applying plugin configuration to " + node + "...";
+}
+func isPlain(o: Given): bool { return o.text("formatter") == "plugins"; }
+# The file is written; now the node is to do as it says.
+safe func appliedPlugins(command: string, o: Given, w: Way): Step {
+    if (o.on("offline")) { return Step.end(offlinePlugins(command, o, w, true)); }
+    var file: list[string] = [];
+    if (isLocal(o)) { file = [fileOf(o)]; }
+    let s = onWay(asking("ensure_plugins", file), Way("applied", w.before, w.after));
+    if (isPlain(o)) { s.say(configuredPlugins(w.after, o.text("node"))); }
+    return s;
+}
+safe func withoutNode(command: string, o: Given, w: Way): Outcome {
+    if (o.on("online")) { return Outcome.error(EXIT_SOFTWARE, "offline"); }
+    return offlinePlugins(command, o, w, false);
+}
+safe func offlinePlugins(command: string, o: Given, w: Way, saysAll: bool): Outcome {
+    let m = MapOf();
+    m.atom("mode", "offline");
+    return endedPlugins(command, o, w, m, saysAll);
+}
+safe func endedPlugins(command: string, o: Given, w: Way, facts: MapOf, saysAll: bool): Outcome {
+    let m = facts;
+    m.add("set", textList(w.after));
+    let old = withoutThese(withDependencies(w.before), missingOf(w.before));
+    if (command == "enable") { m.add("enabled", textList(withoutThese(w.after, old))); }
+    if (command == "disable") { m.add("disabled", textList(withoutThese(old, w.after))); }
+    let result = m.value();
+    if (isPlain(o)) {
+        let text = pluginsResult(result);
+        if (saysAll) { return Outcome.text(configuredPlugins(w.after, o.text("node")) + "\n" + text); }
+        return Outcome.text(text);
+    }
+    let l = ListOf();
+    l.add(textList(w.after));
+    l.add(result);
+    return Outcome.list_(l.value());
+}
+func countAt(v: FieldValue, key: string): int {
+    match fieldNamed(v, key) {
+        Some(l) => { return l.items.length(); }
+        None => { return -1; }
+    }
+}
+func countedPlugins(word: string, n: int): string { return word + " " + n.to_string() + " plugins"; }
+func pluginsResult(v: FieldValue): string {
+    let isOffline = textAt(v, "mode") == "offline";
+    var out = "";
+    for (kind in ["enabled", "disabled"]) {
+        match fieldNamed(v, kind) {
+            Some(names) => {
+                if (names.items.length() == 0) { return "Plugin configuration unchanged."; }
+                out = "The following plugins have been " + kind + ":\n";
+                for (n in names.items) { out = out + "  " + n.value.text + "\n"; }
+                out = out + "\n";
+            }
+            None => {}
+        }
+    }
+    var what: list[string] = [];
+    if (isOffline) {
+        let n = countAt(v, "set");
+        if (n > 0) { what.push(countedPlugins("set", n)); }
+    } else {
+        if (countAt(v, "started") > 0) { what.push(countedPlugins("started", countAt(v, "started"))); }
+        if (countAt(v, "stopped") > 0) { what.push(countedPlugins("stopped", countAt(v, "stopped"))); }
+    }
+    if (what.length() == 0) { what.push("nothing to do"); }
+    let lines = out + what.join(" and ") + ".";
+    if (isOffline and out != "") { return lines + "\nOffline change; changes will take effect at broker restart."; }
+    return lines;
+}
+
+# ---- to look at them
+
+safe func lookedAtPlugins(command: string, args: list[string], o: Given, answer: FieldValue): Outcome {
+    if (command == "directories") {
+        match fieldNamed(answer, "value") {
+            Some(v) => { return directories(textAt(v, "file"), o); }
+            None => { return Outcome.ok(); }
+        }
+    }
+    return checkedPlugins(args, textsAt(answer, "active"), o);
+}
+safe func directories(file: string, o: Given): Outcome {
+    if (isJson(o)) {
+        let m = MapOf();
+        m.text("plugins_dir", PLUGINS_ARE_IN_IT);
+        m.text("plugins_expand_dir", PLUGINS_ARE_IN_IT);
+        m.text("enabled_plugins_file", file);
+        return Outcome.value_(m.value());
+    }
+    return Outcome.text("Plugin archives directory: " + PLUGINS_ARE_IN_IT + "\nPlugin expansion directory: " + PLUGINS_ARE_IN_IT
+        + "\nEnabled plugins file: " + file);
+}
+# A capital and then small letters, names of nodes included.
+func asSentence(s: string): string { return s.substring(0, 1).to_uppercase() + s.substring(1, s.length()).to_lowercase(); }
+safe func checkedPlugins(args: list[string], on: list[string], o: Given): Outcome {
+    let off = withoutThese(args, on);
+    var where_ = "";
+    if (not o.on("offline")) { where_ = " on node " + o.text("node"); }
+    var text = asSentence(pluginOrPlugins(args) + " enabled" + where_);
+    if (off.length() > 0) {
+        text = asSentence(pluginOrPlugins(off) + " not enabled" + where_ + ". ") + "Enabled plugins and dependencies: "
+            + sortedTexts(on).join(", ");
+    }
+    if (isJson(o)) {
+        let m = MapOf();
+        m.text("message", text);
+        if (off.length() == 0) {
+            m.text("result", "ok");
+            return Outcome.value_(m.value());
+        }
+        m.text("result", "error");
+        return Outcome.jsonError(m.value());
+    }
+    if (off.length() > 0) { return Outcome.error(EXIT_UNAVAILABLE, text); }
+    return Outcome.text(text);
+}
+func paddedName(s: string, n: int): string {
+    var out = s;
+    while (out.length() < n) { out = out + " "; }
+    return out;
+}
+func pluginLegend(node: string, status: string): string {
+    var how = "* = running on " + node;
+    if (status == "node_down") { how = "[failed to contact " + node + " - status not shown]"; }
+    if (status == "offline") { how = node + " is stopped; * (running) status is not available"; }
+    return " Configured: E = explicitly enabled; e = implicitly enabled\n | Status: " + how + "\n |/";
+}
+safe func listedPlugins(args: list[string], o: Given, enabled: list[string], running: list[string], status: string): Outcome {
+    var isLike: Regex? = None;
+    match Regex.compile(args[0]) {
+        Ok(r) => { isLike = Some(r); }
+        Err(e) => { return Outcome.error(EXIT_SOFTWARE, "invalid pattern: " + e); }
+    }
+    let pattern = isLike!;
+    let all = withDependencies(enabled);
+    let json = ListOf();
+    var lines: list[string] = [];
+    var names: list[string] = [];
+    var wide = 0;
+    for (name in sortedTexts(pluginNames())) {
+        if (status == "node_down" or not pattern.isMatch(name)) { continue; }
+        if (o.on("enabled") and not enabled.contains(name)) { continue; }
+        if (o.on("implicitly_enabled") and not o.on("enabled") and not all.contains(name)) { continue; }
+        names.push(name);
+        if (name.length() > wide) { wide = name.length(); }
+    }
+    for (name in names) {
+        let m = MapOf();
+        m.atom("name", name);
+        var mode = "not_enabled";
+        var signs = " ";
+        if (enabled.contains(name)) {
+            mode = "enabled";
+            signs = "E";
+        } else if (all.contains(name)) {
+            mode = "implicit";
+            signs = "e";
+        }
+        let runs = running.contains(name);
+        if (runs) { signs = signs + "*"; } else { signs = signs + " "; }
+        if (o.on("minimal")) {
+            lines.push(name);
+        } else {
+            m.text("version", SERVER_VERSION);
+            if (runs) { m.text("running_version", SERVER_VERSION); } else { m.text("running_version", ""); }
+            m.atom("enabled", mode);
+            m.flag("running", runs);
+            if (o.on("verbose")) {
+                for (p in PLUGINS) {
+                    if (p[0] == name) {
+                        let needs = namesIn(p[2].replace(" ", ","));
+                        m.add("dependencies", textList(needs));
+                        m.text("description", p[1]);
+                        lines.push("[" + signs + "] " + name + "\n     Version:     \t" + SERVER_VERSION + "\n     Dependencies:\t["
+                            + needs.join(",") + "]\n     Description: \t" + p[1]);
+                    }
+                }
+            } else {
+                lines.push("[" + signs + "] " + paddedName(name, wide) + " " + SERVER_VERSION);
+            }
+        }
+        json.add(m.value());
+    }
+    if (not isPlain(o)) {
+        var format = "normal";
+        if (o.on("minimal")) { format = "minimal"; }
+        if (o.on("verbose")) { format = "verbose"; }
+        let m = MapOf();
+        m.atom("status", status);
+        m.atom("format", format);
+        m.add("plugins", json.value());
+        return Outcome.value_(m.value());
+    }
+    var shown: list[string] = [];
+    if (not o.on("minimal") and not isQuiet(o)) { shown.push(pluginLegend(o.text("node"), status)); }
+    for (l in lines) { shown.push(l); }
+    if (shown.length() == 0) { return Outcome.ok(); }
+    return Outcome.text(shown.join("\n"));
+}

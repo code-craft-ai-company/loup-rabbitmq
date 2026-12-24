@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The command line tools against a live broker, judged by exit code and output: python tests/harness/cli.py [test|all] [log dir].
 The expected texts are upstream's, read from deps/rabbitmq_cli (no Erlang broker was there to compare with)."""
-import json, os, sys, time, traceback
+import json, os, sys, time, traceback, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import pika
 from broker import Broker
@@ -13,8 +13,8 @@ LOCAL = "rabbit@localhost"
 
 class Node:
     """A broker with a shorter way to run commands."""
-    def __init__(self, name):
-        self.b = Broker(os.path.join(LOGS, "cli-%s.log" % name) if LOGS else None)
+    def __init__(self, name, **kw):
+        self.b = Broker(os.path.join(LOGS, "cli-%s.log" % name) if LOGS else None, **kw)
 
     def __enter__(self):
         return self
@@ -39,6 +39,13 @@ class Node:
 
     def connect(self, **kw):
         return pika.BlockingConnection(pika.ConnectionParameters(host="127.0.0.1", port=self.b.port, **kw))
+
+
+def until(what, seconds=10):
+    end = time.time() + seconds
+    while not what():
+        assert time.time() < end, "still not so"
+        time.sleep(0.1)
 
 
 def has(text, *parts):
@@ -275,6 +282,62 @@ def test_cluster():
         assert len(s["running_nodes"]) == 2 and len(s["disk_nodes"]) == 3, s
     finally:
         c.stop()
+
+
+def test_plugins():
+    with Node("plugins", config="\n") as n:
+        def tool(*args, **kw):
+            return n.ctl(*args, script="rabbitmq-plugins", **kw)
+
+        def http():
+            try:
+                urllib.request.urlopen("http://127.0.0.1:%d/" % n.b.management_port, timeout=5)
+                return True
+            except OSError:
+                return False
+        all_ = ["rabbitmq_management", "rabbitmq_management_agent", "rabbitmq_web_dispatch"]
+        file = n.b.plugins_file
+        assert tool("list", "management", "-m", "-s").split() == all_[:2]
+        assert "running" in tool("list", "--formatter", "json") and not http()
+        out = tool("enable", "rabbitmq_management")
+        has(out, "Enabling plugins on node %s:\nrabbitmq_management\n" % LOCAL, "configured:\n  rabbitmq_management\n",
+            "Applying plugin configuration to %s...\nThe following plugins have been enabled:\n" % LOCAL, "\nstarted 3 plugins.\n")
+        assert open(file).read() == "[rabbitmq_management].\n"
+        until(http)
+        out = tool("list")
+        has(out, "[E*] rabbitmq_management       4.4.2\n", "[e*] rabbitmq_web_dispatch     4.4.2\n", " | Status: * = running on " + LOCAL)
+        has(tool("enable", "rabbitmq_web_dispatch"), "Plugin configuration unchanged.")
+        assert tool("is_enabled", "rabbitmq_web_dispatch").endswith("Plugin rabbitmq_web_dispatch is enabled on node %s\n" % LOCAL)
+        has(tool("is_enabled", "x", "--offline", code=69), "Plugin x is not enabled. Enabled plugins and dependencies: " + ", ".join(all_))
+        has(tool("directories"), "Enabled plugins file: %s\n" % file)
+        has(tool("disable", "rabbitmq_management_agent"), "disabled:\n  rabbitmq_management\n", "stopped 3 plugins.\n")
+        until(lambda: not http())
+        assert open(file).read() == "[].\n"
+        # a node that runs does not look at the file by itself
+        has(tool("set", "rabbitmq_web_dispatch", "--offline"), "set 1 plugins.")
+        has(tool("list", "dispatch"), "[E ] rabbitmq_web_dispatch 4.4.2")
+        has(tool("enable", "--all", "--online"), "Enabling ALL plugins on node " + LOCAL, "started 3 plugins.")
+        until(http)
+        has(tool("enable", "rabbitmq_mqtt", code=65), "not ported")
+        has(tool("enable", code=64), "not enough arguments")
+        n.b.environment = (lambda e: lambda: dict(e(), RABBITMQ_ENABLED_PLUGINS_FILE=file + "2"))(n.b.environment)
+        has(tool("enable", "rabbitmq_web_dispatch", code=65), "uses a different path (%s)" % file)
+
+
+def test_auth_attempts():
+    with Node("attempts") as n:
+        assert n.diag("list_node_auth_attempt_stats", "-q") == "Node %s reported no authentication attempt stats\n" % LOCAL
+        n.connect().close()
+        got = n.json("list_node_auth_attempt_stats", script="rabbitmq-diagnostics")
+        assert (got["result"], got["node"]) == ("ok", LOCAL)
+        assert got["attempts"] == [{"protocol": "amqp091", "auth_attempts": 1, "auth_attempts_failed": 0, "auth_attempts_succeeded": 1}], got
+        n.diag("enable_auth_attempt_source_tracking")
+        n.connect().close()
+        by = n.json("list_node_auth_attempt_stats", "--by-source", script="rabbitmq-diagnostics")["attempts"]
+        assert [(r["remote_address"], r["username"], r["auth_attempts"]) for r in by] == [("127.0.0.1", "guest", 1)], by
+        n.diag("disable_auth_attempt_source_tracking")
+        n.diag("reset_node_auth_attempt_metrics")
+        assert n.json("list_node_auth_attempt_stats", script="rabbitmq-diagnostics")["attempts"] == []
 
 
 if __name__ == "__main__":
