@@ -392,7 +392,7 @@ default_users.extra.vhost_pattern = ^st
 default_users.extra.password = $(EXTRA_PASSWORD)
 default_users.extra.tags = policymaker,monitoring
 vm_memory_high_watermark.relative = 0.4
-management.tcp.port = 15672
+mqtt.listeners.tcp.default = 1883
 """
 
 
@@ -444,7 +444,7 @@ def test_configuration():
         c.close()
         log = open(s.log).read()
         assert "vm_memory_high_watermark" not in log, log
-        assert "management.tcp.port is for a plugin" in log, log
+        assert "mqtt.listeners.tcp.default is for a plugin" in log, log
         assert "se#cret" not in log and "from-outside" not in log
 
 

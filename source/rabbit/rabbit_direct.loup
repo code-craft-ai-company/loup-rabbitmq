@@ -1,0 +1,135 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_direct.erl (partial)
+# Ports: deps/amqp_client/src/amqp_direct_connection.erl (partial)
+
+# A client within the broker, of a user that is already known: it has a connection like all others, but without a socket, and so
+# the same rights, errors and queues. One channel, and one method after the other.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, writeContentFrames);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, ChannelOpen, MethodRecord, amqpMethodHasContent,
+    decodeAmqpMethod);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_access_control import (User);
+from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_vhost import (VHost);
+from rabbit.rabbit_writer import (Waker);
+
+const FRAME_METHOD: int = 1;
+const FRAME_HEADER: int = 2;
+const FRAME_END: int = 206;
+const FRAME_MOST: int = 131072;
+const BASIC: int = 60;
+
+## What the broker said.
+pub class Saying {
+    pub let method: AmqpMethod;
+    ## With its content, if it has one.
+    pub let props: BufferView;
+    pub let body: BufferView;
+    pub func constructor(method: AmqpMethod, props: BufferView, body: BufferView) {
+        self.method = method;
+        self.props = props;
+        self.body = body;
+    }
+}
+
+pub class DirectClient {
+    let connection: Connection;
+    var spare: Buffer;
+    # A method whose content is on its way.
+    var method: AmqpMethod?;
+    var props: BufferView;
+    var body: WireWriter;
+    var left: int;
+    ## `waker` is woken when there may be something to `hear`; not to be answered at once, but later.
+    pub safe func constructor(broker: Broker, user: User, vhost: VHost, waker: Waker) {
+        let b = broker;
+        self.connection = b.connectWithin(user, vhost, waker);
+        self.spare = Buffer.allocate(256);
+        self.method = None;
+        self.body = WireWriter(256);
+        self.props = self.body.view();
+        self.left = 0;
+        self.call(ChannelOpen(""));
+    }
+
+    pub safe func call(m: MethodRecord): void {
+        let nothing = Buffer.allocate(1);
+        self.publish(m, nothing.filled(), nothing.filled());
+    }
+    ## A method with content, if there is any (`props` is what the content's header has after the size).
+    pub safe func publish(m: MethodRecord, props: BufferView, body: BufferView): void {
+        let fields = WireWriter(128);
+        m.encodeFields(edits: fields);
+        let w = WireWriter(256 + props.length() + body.length());
+        w.u8(FRAME_METHOD);
+        w.u16(1);
+        w.u32(4 + fields.length());
+        w.u32(m.methodNumber());
+        w.bytesOf(fields.view());
+        w.u8(FRAME_END);
+        if (props.length() > 0) { writeContentFrames(edits: w, 1, BASIC, props, body, FRAME_MOST); }
+        let c = self.connection;
+        let done = c.feed(w.view());
+    }
+
+    ## What the broker said since the last time.
+    pub safe modifier func hear(): list[Saying] {
+        var out: list[Saying] = [];
+        let o = self.connection.out;
+        if (o.ready() == 0) { return out; }
+        let data = o.take(self.spare);
+        let r = WireReader(data.filled());
+        while (r.left() > 0) {
+            let kind = r.u8();
+            let channel = r.u16();
+            let size = r.u32();
+            let v = r.slice(size);
+            let end = r.u8();
+            if (kind == FRAME_METHOD) {
+                let f = WireReader(v);
+                let id = f.u32();
+                let m = decodeAmqpMethod(id, f);
+                if (amqpMethodHasContent(id)) {
+                    self.method = Some(m);
+                    self.body = WireWriter(1024);
+                } else {
+                    let nothing = Buffer.allocate(1);
+                    out.push(Saying(m, nothing.filled(), nothing.filled()));
+                }
+            } else if (kind == FRAME_HEADER) {
+                self.left = v.byteAt(8) << 24 | v.byteAt(9) << 16 | v.byteAt(10) << 8 | v.byteAt(11);
+                let copy = Buffer.allocate(size);
+                copy.append(v.slice(12, size));
+                self.props = copy.filled();
+                if (self.left == 0) { out.push(self._whole()); }
+            } else {
+                let b = self.body;
+                b.bytesOf(v);
+                self.left = self.left - size;
+                if (self.left == 0) { out.push(self._whole()); }
+            }
+        }
+        data.clear();
+        self.spare = data;
+        let c = self.connection;
+        c.drained();
+        return out;
+    }
+    safe modifier func _whole(): Saying {
+        let m: AmqpMethod = self.method!;
+        self.method = None;
+        return Saying(m, self.props, self.body.view());
+    }
+
+    ## Nothing more is wanted.
+    pub safe func close(): void {
+        let c = self.connection;
+        c.lost();
+    }
+}

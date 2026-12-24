@@ -1,0 +1,713 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management_agent/src/rabbit_mgmt_metrics_collector.erl
+# Ports: deps/rabbitmq_management_agent/src/rabbit_mgmt_external_stats.erl (partial)
+# Ports: deps/rabbitmq_management_agent/src/rabbit_mgmt_metrics_gc.erl
+# Ports: deps/rabbitmq_management_agent/src/rabbit_mgmt_data.erl (partial)
+
+# Every few seconds it looks at what the broker counted and keeps how that developed, by virtual host, queue, exchange, channel,
+# connection and node. A node only knows its own part; who wants the whole asks all nodes and adds up what they say.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_core_metrics import (ChannelCounts, CoreMetrics);
+from rabbit_common.terms import (ListOf, MapOf);
+from rabbit.desk import (NodeFacts);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_vhost import (VHost);
+from rabbitmq_management.management_settings import (ManagementSettings, Retention);
+from rabbitmq_management_agent.exometer_slide import (Picked, Series, Span, Timeline);
+
+pub const COLLECT_MS: int = 5000;
+
+## How many numbers belong together in each table.
+pub const FINE: int = 4;
+pub const DELIVERIES: int = 8;
+pub const MESSAGES: int = 3;
+pub const BYTES: int = 2;
+pub const NODE: int = 8;
+pub const PERSISTER: int = 20;
+pub const CHURN: int = 7;
+
+# The timelines of one section of the retention policies.
+class Timelines {
+    pub var all: list[Timeline];
+    # Those that take a sample now, with its number.
+    pub var due: list[Due];
+    pub func constructor(retention: list[Retention]) {
+        self.all = [];
+        self.due = [];
+        var left = retention;
+        # (shortest first)
+        while (left.length() > 0) {
+            var least = 0;
+            for ((i, r) in left.enumerate()) { if (r.seconds < left[least].seconds) { least = i; } }
+            self.all.push(Timeline(left[least].seconds, left[least].interval));
+            var rest: list[Retention] = [];
+            for ((i, r) in left.enumerate()) { if (i != least) { rest.push(r); } }
+            left = rest;
+        }
+    }
+    pub safe modifier func beat(now: int): void {
+        self.due = [];
+        for ((i, l) in self.all.enumerate()) {
+            if (l.isDue(now)) {
+                self.due.push(Due(i, l.next(), l.first));
+                l.beat(now);
+            }
+        }
+    }
+    pub func series(width: int): Series { return Series(width, self.all.length()); }
+    pub safe func sample(of: Series): void {
+        let s = of;
+        for (d in self.due) { s.sample(d.policy, d.number, d.oldest); }
+    }
+    pub safe func pick(span: Span, now: int): Picked { return Picked(span, self.all, now); }
+}
+class Due {
+    pub let policy: int;
+    pub let number: int;
+    pub let oldest: int;
+    pub func constructor(policy: int, number: int, oldest: int) {
+        self.policy = policy;
+        self.number = number;
+        self.oldest = oldest;
+    }
+}
+
+class VhostSeries {
+    pub let fine: Series;
+    pub let deliver: Series;
+    pub let bytes_: Series;
+    pub let messages: Series;
+    pub let disk: Series;
+    pub func constructor(l: Timelines) {
+        self.fine = l.series(FINE);
+        self.deliver = l.series(DELIVERIES);
+        self.bytes_ = l.series(BYTES);
+        self.messages = l.series(MESSAGES);
+        self.disk = l.series(BYTES);
+    }
+    pub safe func sample(l: Timelines): void {
+        l.sample(self.fine);
+        l.sample(self.deliver);
+        l.sample(self.bytes_);
+        l.sample(self.messages);
+        l.sample(self.disk);
+    }
+}
+# (without those that nothing ever happened to)
+class QueueSeries {
+    pub let vhost: string;
+    pub let name: string;
+    pub var publish: Series?;
+    pub var deliver: Series?;
+    pub var messages: Series?;
+    ## By exchange.
+    pub var incoming: dict[string, Series];
+    pub func constructor(vhost: string, name: string) {
+        self.vhost = vhost;
+        self.name = name;
+        self.publish = None;
+        self.deliver = None;
+        self.messages = None;
+        self.incoming = {};
+    }
+    pub modifier func setPublish(s: Series): void { self.publish = Some(s); }
+    pub modifier func setDeliver(s: Series): void { self.deliver = Some(s); }
+    pub modifier func setMessages(s: Series): void { self.messages = Some(s); }
+    pub modifier func setIncoming(exchange: string, s: Series): void { self.incoming[exchange] = s; }
+    pub safe func sample(l: Timelines): void {
+        for (x in [self.publish, self.deliver, self.messages]) { sampleIf(l, x); }
+        for (s in self.incoming.values()) { l.sample(s); }
+    }
+}
+safe func sampleIf(l: Timelines, x: Series?): void {
+    match x {
+        Some(s) => { l.sample(s); }
+        None => {}
+    }
+}
+class ExchangeSeries {
+    pub let vhost: string;
+    pub let name: string;
+    pub let coming: Series;
+    pub let going: Series;
+    pub func constructor(vhost: string, name: string, l: Timelines) {
+        self.vhost = vhost;
+        self.name = name;
+        self.coming = l.series(1);
+        self.going = l.series(1);
+    }
+}
+class NamedSeries {
+    pub let name: string;
+    pub let series: Series;
+    pub func constructor(name: string, series: Series) {
+        self.name = name;
+        self.series = series;
+    }
+}
+class ChannelSeries {
+    pub let vhost: string;
+    pub let fine: Series;
+    pub let deliver: Series;
+    pub var exchanges: dict[string, NamedSeries];
+    pub var queues: dict[int, NamedSeries];
+    pub func constructor(vhost: string, l: Timelines) {
+        self.vhost = vhost;
+        self.fine = l.series(FINE);
+        self.deliver = l.series(DELIVERIES);
+        self.exchanges = {};
+        self.queues = {};
+    }
+    pub safe modifier func exchange(name: string, l: Timelines): Series {
+        match self.exchanges.get(name) {
+            Some(x) => { return x.series; }
+            None => {}
+        }
+        let made = NamedSeries(name, l.series(FINE));
+        self.exchanges[name] = made;
+        return made.series;
+    }
+    pub safe modifier func queue(id: int, name: string, l: Timelines): Series {
+        match self.queues.get(id) {
+            Some(x) => { return x.series; }
+            None => {}
+        }
+        let made = NamedSeries(name, l.series(DELIVERIES));
+        self.queues[id] = made;
+        return made.series;
+    }
+}
+class ConnectionSeries {
+    pub let vhost: string;
+    pub let series: Series;
+    pub func constructor(vhost: string, series: Series) {
+        self.vhost = vhost;
+        self.series = series;
+    }
+}
+class Three {
+    pub var ready: int;
+    pub var unacked: int;
+    pub var all: int;
+    pub func constructor() {
+        self.ready = 0;
+        self.unacked = 0;
+        self.all = 0;
+    }
+    pub modifier func add(ready: int, unacked: int, all: int): void {
+        self.ready = self.ready + ready;
+        self.unacked = self.unacked + unacked;
+        self.all = self.all + all;
+    }
+}
+
+## The four spans a request can have.
+pub class Spans {
+    pub let lengths: Span;
+    pub let rates: Span;
+    pub let data: Span;
+    pub let nodes: Span;
+    pub func constructor(lengths: Span, rates: Span, data: Span, nodes: Span) {
+        self.lengths = lengths;
+        self.rates = rates;
+        self.data = data;
+        self.nodes = nodes;
+    }
+    pub func texts(): list[string] { return [self.lengths.text(), self.rates.text(), self.data.text(), self.nodes.text()]; }
+}
+
+pub func exchangeKeyOf(vhost: string, name: string): string { return vhost + "\n" + name; }
+
+pub class Collector {
+    let broker: Broker;
+    let facts: NodeFacts;
+    let isDetailed: bool;
+    let global_: Timelines;
+    let basic: Timelines;
+    let detailed: Timelines;
+    var at: int;
+    pub var vhosts: dict[string, VhostSeries];
+    ## By number.
+    pub var queues: dict[int, QueueSeries];
+    pub var exchanges: dict[string, ExchangeSeries];
+    ## By `pid`.
+    pub var channels: dict[string, ChannelSeries];
+    ## By number.
+    pub var connections: dict[int, ConnectionSeries];
+    pub let node: Series;
+    pub let persister: Series;
+    pub let churn: Series;
+    pub var links: dict[string, Series];
+    pub func constructor(broker: Broker, facts: NodeFacts, settings: ManagementSettings) {
+        self.broker = broker;
+        self.facts = facts;
+        self.isDetailed = settings.ratesMode != "basic";
+        self.global_ = Timelines(settings.retention("global"));
+        self.basic = Timelines(settings.retention("basic"));
+        self.detailed = Timelines(settings.retention("detailed"));
+        self.at = -COLLECT_MS;
+        self.vhosts = {};
+        self.queues = {};
+        self.exchanges = {};
+        self.channels = {};
+        self.connections = {};
+        self.links = {};
+        self.node = self.global_.series(NODE);
+        self.persister = self.global_.series(PERSISTER);
+        self.churn = self.global_.series(CHURN);
+    }
+
+    ## Time passed.
+    pub safe modifier func tick(): void {
+        let now = self.broker.nowMs();
+        if (now - self.at < COLLECT_MS) { return; }
+        # (not later and later)
+        if (now - self.at < COLLECT_MS * 2) { self.at = self.at + COLLECT_MS; } else { self.at = now; }
+        self.collect(self.broker.wallMs());
+    }
+    ## `now` as milliseconds since 1970, as spans have them.
+    pub safe modifier func collect(now: int): void {
+        self._forget();
+        self._takeChannels();
+        self._takeConnections();
+        self._takeQueues();
+        self._takeNode();
+        self._sample(now);
+    }
+
+    safe modifier func _vhost(name: string): VhostSeries {
+        match self.vhosts.get(name) {
+            Some(v) => { return v; }
+            None => {}
+        }
+        let made = VhostSeries(self.global_);
+        self.vhosts[name] = made;
+        return made;
+    }
+    safe modifier func _queue(id: int, vhost: string, name: string): QueueSeries {
+        match self.queues.get(id) {
+            Some(q) => { return q; }
+            None => {}
+        }
+        let made = QueueSeries(vhost, name);
+        self.queues[id] = made;
+        return made;
+    }
+    safe modifier func _exchange(vhost: string, name: string): ExchangeSeries {
+        let key = exchangeKeyOf(vhost, name);
+        match self.exchanges.get(key) {
+            Some(x) => { return x; }
+            None => {}
+        }
+        let made = ExchangeSeries(vhost, name, self.basic);
+        self.exchanges[key] = made;
+        return made;
+    }
+
+    # What is no more: queues, exchanges and virtual hosts.
+    safe modifier func _forget(): void {
+        let realm = self.broker.realm;
+        for (id in self.queues.keys()) {
+            let q = self.queues[id];
+            var stays = false;
+            match realm.vhostNamed(q.vhost) {
+                Some(v) => { stays = isThere(v, q.name, id); }
+                None => {}
+            }
+            if (not stays) { let gone = self.queues.remove(id); }
+        }
+        for (key in self.exchanges.keys()) {
+            let x = self.exchanges[key];
+            var stays = false;
+            match realm.vhostNamed(x.vhost) {
+                Some(v) => { stays = v.hasExchange(x.name); }
+                None => {}
+            }
+            if (not stays) { let gone = self.exchanges.remove(key); }
+        }
+        for (name in self.vhosts.keys()) {
+            if (realm.vhostNamed(name) == None) { let gone = self.vhosts.remove(name); }
+        }
+        for (name in realm.vhostNames()) { let v = self._vhost(name); }
+    }
+
+    safe modifier func _takeChannels(): void {
+        let m = self.broker.coreMetrics();
+        for (c in m.channels.values()) {
+            self._takeChannel(c);
+            if (c.isClosed) {
+                m.channelForgotten(c.pid);
+                let gone = self.channels.remove(c.pid);
+            }
+        }
+    }
+    safe modifier func _channel(c: ChannelCounts): ChannelSeries {
+        match self.channels.get(c.pid) {
+            Some(x) => { return x; }
+            None => {}
+        }
+        let made = ChannelSeries(c.vhost, self.basic);
+        self.channels[c.pid] = made;
+        return made;
+    }
+    safe modifier func _takeChannel(c: ChannelCounts): void {
+        let to = self._channel(c);
+        let of = self._vhost(c.vhost);
+        match self.broker.realm.vhostNamed(c.vhost) {
+            Some(v) => {
+                self._takePublishes(c, to, of, v);
+                self._takeDeliveries(c, to, of, v);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _takePublishes(c: ChannelCounts, to: ChannelSeries, of: VhostSeries, v: VHost): void {
+        for (x in c.exchanges.values()) {
+            let isExchange = v.hasExchange(x.exchange);
+            if (x.isChanged()) {
+                let more = x.difference();
+                let fine = to.fine;
+                fine.add(more);
+                let all = of.fine;
+                all.add(more);
+                if (isExchange) {
+                    let e = self._exchange(c.vhost, x.exchange);
+                    let coming = e.coming;
+                    let one = [more[0]];
+                    coming.add(one);
+                    if (self.isDetailed) {
+                        let t = to;
+                        let s = t.exchange(x.exchange, self.detailed);
+                        s.add(more);
+                    }
+                }
+            }
+            for (id in x.routes.keys()) {
+                let route = x.routes[id];
+                let n = route.difference();
+                if (n > 0) {
+                    let one = [n];
+                    if (isExchange) {
+                        let going = self._exchange(c.vhost, x.exchange).going;
+                        going.add(one);
+                    }
+                    if (isThere(v, route.queue, id)) {
+                        self._published(self._queue(id, c.vhost, route.queue), x.exchange, one, isExchange);
+                    }
+                }
+            }
+        }
+    }
+    safe func _published(to: QueueSeries, exchange: string, more: list[int], isExchange: bool): void {
+        let q = to;
+        if (q.publish == None) { q.setPublish(self.basic.series(1)); }
+        let s: Series = q.publish!;
+        s.add(more);
+        if (isExchange and self.isDetailed) {
+            if (not q.incoming.contains(exchange)) { q.setIncoming(exchange, self.basic.series(1)); }
+            let i = q.incoming[exchange];
+            i.add(more);
+        }
+    }
+    safe modifier func _takeDeliveries(c: ChannelCounts, to: ChannelSeries, of: VhostSeries, v: VHost): void {
+        for (q in c.queues.values()) {
+            if (q.isChanged()) {
+                let more = q.difference();
+                let mine = to.deliver;
+                mine.add(more);
+                let all = of.deliver;
+                all.add(more);
+                if (isThere(v, q.queue, q.id)) {
+                    let to_ = self._queue(q.id, c.vhost, q.queue);
+                    if (to_.deliver == None) { to_.setDeliver(self.basic.series(DELIVERIES)); }
+                    let s: Series = to_.deliver!;
+                    s.add(more);
+                    if (self.isDetailed) {
+                        let t = to;
+                        let line = t.queue(q.id, q.queue, self.detailed);
+                        line.add(more);
+                    }
+                }
+            }
+        }
+    }
+
+    safe modifier func _takeConnections(): void {
+        let b = self.broker;
+        for (c in b.allConnections()) { if (c.isOpen()) { self._moved(c.id, c.vhostName, c.bytesIn, c.out.bytesOut); } }
+        let m = b.coreMetrics();
+        for (g in m.takeGone()) {
+            self._moved(g.id, g.vhost, g.received, g.sent);
+            let gone = self.connections.remove(g.id);
+        }
+    }
+    safe modifier func _moved(id: int, vhost: string, received: int, sent: int): void {
+        if (not self.connections.contains(id)) { self.connections[id] = ConnectionSeries(vhost, self.basic.series(MESSAGES)); }
+        let s = self.connections[id].series;
+        let more = [received - s.value(0), sent - s.value(1)];
+        let now = [received, sent, 0];
+        s.set(now);
+        if (self.broker.realm.vhostNamed(vhost) != None) {
+            let all = self._vhost(vhost).bytes_;
+            all.add(more);
+        }
+    }
+
+    # How many messages there are in the queues that are here or led from here.
+    safe modifier func _takeQueues(): void {
+        let b = self.broker;
+        for (v in b.realm.allVhosts()) {
+            let sum = Three();
+            for (q in v.allQueues()) {
+                match q.classic {
+                    Some(c) => { self._has(q.id, v.name, q.name, sum, c.messageCount(), c.unackedCount(), c.messageCount() + c.unackedCount()); }
+                    None => {
+                        match b.member(q.id) {
+                            Some(m) => {
+                                if (m.leading_) {
+                                    self._has(q.id, v.name, q.name, sum, m.fifo.ready(), m.fifo.checkedOut(), m.fifo.total());
+                                } else {
+                                    self._hasNot(q.id);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            let now = [sum.ready, sum.unacked, sum.all];
+            let all = self._vhost(v.name).messages;
+            all.set(now);
+        }
+    }
+    safe modifier func _has(id: int, vhost: string, name: string, sum: Three, ready: int, unacked: int, all: int): void {
+        let t = sum;
+        t.add(ready, unacked, all);
+        let q = self._queue(id, vhost, name);
+        if (q.messages == None) { q.setMessages(self.basic.series(MESSAGES)); }
+        let s: Series = q.messages!;
+        let now = [ready, unacked, all];
+        s.set(now);
+    }
+    # Another node leads it now.
+    safe modifier func _hasNot(id: int): void {
+        match self.queues.get(id) {
+            Some(q) => {
+                match q.messages {
+                    Some(s) => {
+                        let none = [0, 0, 0];
+                        s.set(none);
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    safe modifier func _takeNode(): void {
+        let b = self.broker;
+        let f = self.facts;
+        let now = [f.openFiles(), b.connectionCount(), f.memory(), f.diskFree(), self.processCount(), 0, 0, 0];
+        let n = self.node;
+        n.set(now);
+        let c = self.churn;
+        c.set(b.coreMetrics().churn);
+        for (l in b.links.traffic()) {
+            if (not self.links.contains(l.node)) { self.links[l.node] = self.global_.series(BYTES); }
+            let s = self.links[l.node];
+            let moved = [l.sent, l.received];
+            s.set(moved);
+        }
+        let up = b.links.upNodes();
+        for (n in self.links.keys()) { if (not up.contains(n)) { let gone = self.links.remove(n); } }
+    }
+    ## What has a process of its own in Erlang: connections, channels, and queues that are here.
+    pub safe func processCount(): int {
+        var n = 1 + self.queues.length();
+        for (c in self.broker.allConnections()) { n = n + 1 + c.channelCount(); }
+        return n;
+    }
+
+    safe modifier func _sample(now: int): void {
+        let g = self.global_;
+        let b = self.basic;
+        let d = self.detailed;
+        g.beat(now);
+        b.beat(now);
+        d.beat(now);
+        for (v in self.vhosts.values()) { v.sample(g); }
+        g.sample(self.node);
+        g.sample(self.persister);
+        g.sample(self.churn);
+        for (l in self.links.values()) { g.sample(l); }
+        for (q in self.queues.values()) { q.sample(b); }
+        for (x in self.exchanges.values()) {
+            b.sample(x.coming);
+            b.sample(x.going);
+        }
+        for (c in self.connections.values()) { b.sample(c.series); }
+        for (c in self.channels.values()) {
+            b.sample(c.fine);
+            b.sample(c.deliver);
+            for (x in c.exchanges.values()) { d.sample(x.series); }
+            for (q in c.queues.values()) { d.sample(q.series); }
+        }
+    }
+
+    # ---- what others want to know: tables of texts that `Sum` understands
+
+    ## By virtual host.
+    pub safe func vhostRows(s: Spans): FieldValue {
+        let now = self.broker.wallMs();
+        let g = self.global_;
+        let rates = g.pick(s.rates, now);
+        let lengths = g.pick(s.lengths, now);
+        let data = g.pick(s.data, now);
+        let out = MapOf();
+        for (name in self.vhosts.keys()) {
+            let v = self.vhosts[name];
+            let m = MapOf();
+            m.text("fine", v.fine.said(rates));
+            m.text("deliver", v.deliver.said(rates));
+            m.text("disk", v.disk.said(rates));
+            m.text("bytes", v.bytes_.said(data));
+            m.text("lengths", v.messages.said(lengths));
+            m.text("messages", v.messages.said(rates));
+            out.add(name, m.value());
+        }
+        return out.value();
+    }
+    pub safe func churnText(s: Span): string { return self.churn.said(self.global_.pick(s, self.broker.wallMs())); }
+    pub safe func nodeRow(s: Span): FieldValue {
+        let p = self.global_.pick(s, self.broker.wallMs());
+        let m = MapOf();
+        m.text("node", self.node.said(p));
+        m.text("persister", self.persister.said(p));
+        m.text("churn", self.churn.said(p));
+        let links = MapOf();
+        for (n in self.links.keys()) { links.text(n, self.links[n].said(p)); }
+        m.add("links", links.value());
+        return m.value();
+    }
+    ## By number; `wanted`: only this one, unless 0. With `isWhole` also by exchange and by channel.
+    pub safe func queueRows(wanted: list[int], s: Spans, isWhole: bool): FieldValue {
+        let now = self.broker.wallMs();
+        let rates = self.basic.pick(s.rates, now);
+        let lengths = self.basic.pick(s.lengths, now);
+        let ofChannels = self.detailed.pick(s.rates, now);
+        let out = MapOf();
+        for (id in wanted) {
+            match self.queues.get(id) {
+                Some(q) => {
+                    let m = MapOf();
+                    sayIf(m, "publish", q.publish, rates);
+                    sayIf(m, "deliver", q.deliver, rates);
+                    sayIf(m, "messages", q.messages, lengths);
+                    if (isWhole) {
+                        let incoming = MapOf();
+                        for (x in q.incoming.keys()) { incoming.text(x, q.incoming[x].said(rates)); }
+                        m.add("incoming", incoming.value());
+                        let deliveries = MapOf();
+                        for (pid in self.channels.keys()) {
+                            match self.channels[pid].queues.get(id) {
+                                Some(l) => { deliveries.text(pid, l.series.said(ofChannels)); }
+                                None => {}
+                            }
+                        }
+                        m.add("deliveries", deliveries.value());
+                    }
+                    out.add(id.to_string(), m.value());
+                }
+                None => {}
+            }
+        }
+        return out.value();
+    }
+    ## By name, of one virtual host or ("") all; `name`: only this one, and whole.
+    pub safe func exchangeRows(vhost: string, name: string, isWhole: bool, s: Spans): FieldValue {
+        let now = self.broker.wallMs();
+        let rates = self.basic.pick(s.rates, now);
+        let ofChannels = self.detailed.pick(s.rates, now);
+        let out = ListOf();
+        for (x in self.exchanges.values()) {
+            if ((vhost == "" or x.vhost == vhost) and (not isWhole or x.name == name)) {
+                let m = MapOf();
+                m.text("vhost", x.vhost);
+                m.text("name", x.name);
+                m.text("in", x.coming.said(rates));
+                m.text("out", x.going.said(rates));
+                if (isWhole) {
+                    let outgoing = MapOf();
+                    for (q in self.queues.values()) {
+                        if (q.vhost == x.vhost) {
+                            match q.incoming.get(name) {
+                                Some(l) => { outgoing.text(q.name, l.said(rates)); }
+                                None => {}
+                            }
+                        }
+                    }
+                    m.add("outgoing", outgoing.value());
+                    let incoming = MapOf();
+                    for (pid in self.channels.keys()) {
+                        let c = self.channels[pid];
+                        if (c.vhost == x.vhost) {
+                            match c.exchanges.get(name) {
+                                Some(l) => { incoming.text(pid, l.series.said(ofChannels)); }
+                                None => {}
+                            }
+                        }
+                    }
+                    m.add("incoming", incoming.value());
+                }
+                out.add(m.value());
+            }
+        }
+        return out.value();
+    }
+    ## Adds to a channel's row how it went.
+    pub safe func addChannel(to: MapOf, pid: string, rates: Picked, details: Picked, isWhole: bool): void {
+        match self.channels.get(pid) {
+            Some(c) => {
+                let m = to;
+                m.text("fine", c.fine.said(rates));
+                m.text("deliver", c.deliver.said(rates));
+                if (isWhole) {
+                    let publishes = MapOf();
+                    for (x in c.exchanges.values()) { publishes.text(x.name, x.series.said(details)); }
+                    m.add("publishes", publishes.value());
+                    let deliveries = MapOf();
+                    for (q in c.queues.values()) { deliveries.text(q.name, q.series.said(details)); }
+                    m.add("deliveries", deliveries.value());
+                }
+            }
+            None => {}
+        }
+    }
+    pub safe func pickBasic(s: Span): Picked { return self.basic.pick(s, self.broker.wallMs()); }
+    pub safe func pickDetailed(s: Span): Picked { return self.detailed.pick(s, self.broker.wallMs()); }
+    pub safe func connectionText(id: int, p: Picked): string {
+        match self.connections.get(id) {
+            Some(c) => { return c.series.said(p); }
+            None => { return ""; }
+        }
+    }
+}
+
+func isThere(v: VHost, name: string, id: int): bool {
+    match v.queue(name) {
+        Some(q) => { return q.id == id; }
+        None => { return false; }
+    }
+}
+safe func sayIf(to: MapOf, key: string, x: Series?, p: Picked): void {
+    let m = to;
+    match x {
+        Some(s) => { m.text(key, s.said(p)); }
+        None => {}
+    }
+}

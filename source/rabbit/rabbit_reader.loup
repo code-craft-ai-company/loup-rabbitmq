@@ -22,6 +22,7 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, amqpErrorCode, 
     ConnectionCloseOk, ConnectionOpenOk, ConnectionStart, ConnectionStartOk, ConnectionTune, ConnectionTuneOk, ConnectionUnblocked,
     ConnectionUpdateSecretOk);
 from rabbit_common.rabbit_misc import (AmqpError, fieldIsTrue, lookupField, sortFields, SERVER_VERSION);
+from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED, CoreMetrics);
 from rabbit_common.terms import (ListOf, MapOf, intOf);
 from system.text import (parseInt);
 from rabbit.pid import (pidOfKey);
@@ -80,6 +81,7 @@ pub interface ConnectionHome {
     func accessControl(): AccessControl;
     func clusterName(): string;
     func brokerSettings(): Settings;
+    func coreMetrics(): CoreMetrics;
     ## What the cluster is low on (`rabbit_alarm`), 0 for nothing: then nobody may publish.
     func alarmed(): int;
     ## Throws when the user may have no further connection to the virtual host.
@@ -204,6 +206,8 @@ func capabilities(): FieldValue {
     return FieldValue.table(out);
 }
 
+const WITHIN_FRAME: int = 131072;
+
 pub class Connection implements ChannelHome, OpWaiter {
     pub let id: int;
     ## Its name in the definitions, which no other has.
@@ -218,12 +222,15 @@ pub class Connection implements ChannelHome, OpWaiter {
     var state: int;
     var user: User?;
     var vhost: VHost?;
-    var vhostName: string;
+    pub var vhostName: string;
     var mechanism: string;
     var capabilityTable: list[TableEntry];
     var clientProperties: list[TableEntry];
-    let connectedAt: int;
-    var bytesIn: int;
+    pub let connectedAt: int;
+    pub var bytesIn: int;
+    # As one that was opened.
+    var isCounted: bool;
+    var isWithin: bool;
     var receives: int;
     var channelMax: int;
     var frameMax: int;
@@ -268,6 +275,8 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.clientProperties = [];
         self.connectedAt = host.wallMs();
         self.bytesIn = 0;
+        self.isCounted = false;
+        self.isWithin = false;
         self.receives = 0;
         let settings = home.brokerSettings();
         self.settings = settings;
@@ -524,9 +533,9 @@ pub class Connection implements ChannelHome, OpWaiter {
         }
         let v: VHost = self.vhost!;
         let u: User = self.user!;
-        self.home.checkChannelLimits(u);
+        if (not self.isWithin) { self.home.checkChannelLimits(u); }
         let c = Channel(number, self.id, self.key, self, self.host, v, u, self.settings, self.out,
-            fieldIsTrue(self.capabilityTable, "consumer_cancel_notify"));
+            fieldIsTrue(self.capabilityTable, "consumer_cancel_notify"), self.home.coreMetrics());
         let s = ChannelSlot(c);
         self.slots[number] = s;
         return s;
@@ -841,13 +850,20 @@ pub class Connection implements ChannelHome, OpWaiter {
 
     ## The socket is gone.
     pub safe modifier func lost(): void {
-        if (self.state == RUNNING) {
+        if (self.isWithin) {
+            # (nobody else saw it come)
+        } else if (self.state == RUNNING) {
             self._log("warning", "closing AMQP connection " + self._what()
                 + ":\nclient unexpectedly closed TCP connection");
         } else if (self.state == CLOSED) {
             self._log("info", "closing AMQP connection " + self._what());
         }
         if (self.state != CLOSED) { self._shutDown(); }
+        if (self.isCounted) {
+            self.isCounted = false;
+            let n = self.home.coreMetrics();
+            n.connectionClosed(self.id, self.vhostName, self.bytesIn, self.out.bytesOut);
+        }
         self.done = true;
         self.vhost = None;
     }
@@ -1031,6 +1047,21 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.state = OPENING;
     }
 
+    ## A client within the broker: there is nothing left to say about who it is. (No limits hold for it, and it is no connection
+    ## that anyone sees.)
+    pub safe modifier func beginWithin(user: User, vhost: VHost): void {
+        self.user = Some(user);
+        self.vhost = Some(vhost);
+        self.vhostName = vhost.name;
+        self.isWithin = true;
+        self.channelMax = 1;
+        self.frameMax = WITHIN_FRAME;
+        self.state = RUNNING;
+        self.deadline = -1;
+        let o = self.out;
+        o.setFrameMax(WITHIN_FRAME);
+    }
+
     safe modifier func _open(name: string): void {
         let u: User = self.user!;
         let v = self.home.vhostNamed(name);
@@ -1039,6 +1070,9 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.vhost = v;
         self.vhostName = name;
         self.state = RUNNING;
+        let n = self.home.coreMetrics();
+        n.count(CONNECTION_CREATED);
+        self.isCounted = true;
         self.deadline = -1;
         let o = self.out;
         o.method(0, ConnectionOpenOk(""));

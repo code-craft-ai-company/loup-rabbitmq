@@ -1,0 +1,311 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management_agent/src/exometer_slide.erl
+
+# How counts and levels developed, for rates and charts. Upstream every slide has the times of its samples. Here all series
+# are looked at at the same moments, so that a `Timeline` has the times and a series only what it was when it became something
+# else: what nothing happens to costs nothing.
+
+from system.text import (parseInt);
+
+## When samples of one retention policy were taken. They are numbered from 0 on.
+pub class Timeline {
+    pub let seconds: int;
+    ## In milliseconds.
+    pub let interval: int;
+    let most: int;
+    var times: list[int];
+    ## The number of the oldest that is kept.
+    pub var first: int;
+    # Where it is in `times`.
+    var at: int;
+    pub func constructor(seconds: int, interval: int) {
+        self.seconds = seconds;
+        self.interval = interval * 1000;
+        self.most = seconds / interval + 1;
+        self.times = [];
+        self.first = 0;
+        self.at = 0;
+    }
+    ## The number that the next sample gets.
+    pub func next(): int { return self.first + self.times.length() - self.at; }
+    ## It is time for one. (Who calls does so every few seconds, and never quite exactly.)
+    pub func isDue(now: int): bool {
+        if (self.times.length() == 0) { return true; }
+        return now - self.times[self.times.length() - 1] >= self.interval - 2000;
+    }
+    pub modifier func beat(now: int): void {
+        self.times.push(now);
+        if (self.times.length() - self.at > self.most) {
+            self.at = self.at + 1;
+            self.first = self.first + 1;
+        }
+        if (self.at > self.most) {
+            var kept: list[int] = [];
+            for (var i = self.at; i < self.times.length(); i = i + 1) { kept.push(self.times[i]); }
+            self.times = kept;
+            self.at = 0;
+        }
+    }
+    pub func timeOf(number: int): int { return self.times[number - self.first + self.at]; }
+    ## The number of the last sample that is not later than `time`, -1 if there is none.
+    pub func before(time: int): int {
+        var low = self.at;
+        var high = self.times.length();
+        while (low < high) {
+            let middle = (low + high) / 2;
+            if (self.times[middle] <= time) { low = middle + 1; } else { high = middle; }
+        }
+        if (low == self.at) { return -1; }
+        return low - 1 - self.at + self.first;
+    }
+}
+
+# What a series was from which sample on, as number, values, number, values and so on.
+class Course {
+    let width: int;
+    var xs: list[int];
+    var at: int;
+    pub func constructor(width: int) {
+        self.width = width;
+        self.xs = [];
+        self.at = 0;
+    }
+    pub modifier func push(number: int, values: list[int], oldest: int): void {
+        self.xs.push(number);
+        for (v in values) { self.xs.push(v); }
+        # (the last one before the oldest sample says what was then)
+        let step = self.width + 1;
+        while (self.at + step < self.xs.length() and self.xs[self.at + step] <= oldest) { self.at = self.at + step; }
+        if (self.at > 256 and self.at * 2 > self.xs.length()) {
+            var kept: list[int] = [];
+            for (var i = self.at; i < self.xs.length(); i = i + 1) { kept.push(self.xs[i]); }
+            self.xs = kept;
+            self.at = 0;
+        }
+    }
+    # Where the values of this sample are, -1 before the first; `from_` is where to look from.
+    pub func place(number: int, from_: int): int {
+        let step = self.width + 1;
+        var i = from_;
+        if (i < 0) { i = self.at; }
+        if (i >= self.xs.length() or self.xs[i] > number) { return -1; }
+        while (i + step < self.xs.length() and self.xs[i + step] <= number) { i = i + step; }
+        return i;
+    }
+    ## The last place.
+    pub func last(): int { return self.xs.length() - self.width - 1; }
+    pub func get(place: int, i: int): int {
+        if (place < 0) { return 0; }
+        return self.xs[place + 1 + i];
+    }
+}
+
+## Some numbers that belong together, as they went.
+pub class Series {
+    pub let width: int;
+    var now: list[int];
+    # One for each retention policy.
+    var courses: list[Course];
+    # The policies that have not seen what is there now.
+    var unseen: int;
+    pub func constructor(width: int, policies: int) {
+        self.width = width;
+        self.now = [];
+        for (var i = 0; i < width; i = i + 1) { self.now.push(0); }
+        self.courses = [];
+        for (var i = 0; i < policies; i = i + 1) { self.courses.push(Course(width)); }
+        self.unseen = (1 << policies) - 1;
+    }
+    pub func value(i: int): int { return self.now[i]; }
+    pub modifier func add(more: list[int]): void {
+        var changed = false;
+        for ((i, n) in more.enumerate()) {
+            if (n != 0) {
+                self.now[i] = self.now[i] + n;
+                changed = true;
+            }
+        }
+        if (changed) { self._changed(); }
+    }
+    pub modifier func set(values: list[int]): void {
+        var changed = false;
+        for ((i, n) in values.enumerate()) {
+            if (n != self.now[i]) {
+                self.now[i] = n;
+                changed = true;
+            }
+        }
+        if (changed) { self._changed(); }
+    }
+    modifier func _changed(): void { self.unseen = (1 << self.courses.length()) - 1; }
+    ## A sample of the policy is taken: it gets this number.
+    pub safe modifier func sample(policy: int, number: int, oldest: int): void {
+        if ((self.unseen >> policy) & 1 == 0) { return; }
+        self.unseen = self.unseen - (1 << policy);
+        let c = self.courses[policy];
+        c.push(number, self.now, oldest);
+    }
+    pub safe func said(p: Picked): string {
+        if (self.courses.length() == 0) { return ""; }
+        let c = self.courses[p.policy];
+        if (p.span.isNone()) {
+            var out = commaed(self.now);
+            if (p.numbers.length() < 2) { return out + ";;0"; }
+            let new_ = c.place(p.numbers[1], -1);
+            let old = c.place(p.numbers[0], -1);
+            var difference: list[int] = [];
+            for (var i = 0; i < self.width; i = i + 1) { difference.push(c.get(new_, i) - c.get(old, i)); }
+            return out + ";" + commaed(difference) + ";" + p.elapsed.to_string();
+        }
+        var parts: list[string] = [];
+        var place = -1;
+        for ((i, n) in p.numbers.enumerate()) {
+            let there = c.place(n, place);
+            if (there != place) {
+                var values: list[int] = [i];
+                for (var k = 0; k < self.width; k = k + 1) { values.push(c.get(there, k)); }
+                parts.push(commaed(values));
+                place = there;
+            }
+        }
+        return parts.join(";");
+    }
+}
+
+func commaed(xs: list[int]): string {
+    var parts: list[string] = [];
+    for (x in xs) { parts.push(x.to_string()); }
+    return parts.join(",");
+}
+func numbersIn(text: string): list[int] {
+    var out: list[int] = [];
+    if (text == "") { return out; }
+    for (p in text.split(",")) {
+        match parseInt(p) {
+            Ok(n) => { out.push(n); }
+            Err(e) => { out.push(0); }
+        }
+    }
+    return out;
+}
+
+## Which samples somebody wants: from `first` to `last`, every `incr` milliseconds; or none, only what is and its rate.
+pub class Span {
+    pub let last: int;
+    pub let first: int;
+    pub let incr: int;
+    pub func constructor(last: int, first: int, incr: int) {
+        self.last = last;
+        self.first = first;
+        self.incr = incr;
+    }
+    pub func isNone(): bool { return self.incr == 0; }
+    pub func count(): int {
+        if (self.incr == 0) { return 0; }
+        return (self.last - self.first) / self.incr + 1;
+    }
+    pub func text(): string { return commaed([self.last, self.first, self.incr]); }
+}
+pub func noSpan(): Span { return Span(0, 0, 0); }
+
+## What a span means for the timelines of a node.
+pub class Picked {
+    pub let span: Span;
+    pub let policy: int;
+    ## Of samples: one for each point in time, or the last two.
+    pub var numbers: list[int];
+    ## Between those two.
+    pub var elapsed: int;
+    ## `lines` by length, shortest first.
+    pub func constructor(span: Span, lines: list[Timeline], now: int) {
+        self.span = span;
+        self.numbers = [];
+        self.elapsed = 0;
+        if (lines.length() == 0) {
+            self.policy = 0;
+            return;
+        }
+        var policy = 0;
+        if (not span.isNone()) {
+            while (policy < lines.length() - 1 and lines[policy].seconds * 1000 <= span.last - span.first) { policy = policy + 1; }
+            self.policy = policy;
+            let line = lines[policy];
+            for (var t = span.first; t <= span.last; t = t + span.incr) { self.numbers.push(line.before(t)); }
+            return;
+        }
+        # (upstream the one with the shortest interval, whatever its length)
+        for ((i, l) in lines.enumerate()) { if (l.interval < lines[policy].interval) { policy = i; } }
+        self.policy = policy;
+        let line = lines[policy];
+        let next = line.next();
+        if (next - line.first < 2) { return; }
+        let last = line.timeOf(next - 1);
+        if (last < now / line.interval * line.interval - line.interval) { return; }
+        self.numbers = [next - 2, next - 1];
+        self.elapsed = last - line.timeOf(next - 2);
+    }
+}
+
+## Series of the same thing from all nodes, put together.
+pub class Sum {
+    pub let width: int;
+    pub let span: Span;
+    pub var totals: list[int];
+    pub var rates: list[float];
+    ## One after the other, `width` numbers for each point in time.
+    pub var samples: list[int];
+    pub func constructor(width: int, span: Span) {
+        self.width = width;
+        self.span = span;
+        self.totals = [];
+        self.rates = [];
+        self.samples = [];
+        for (var i = 0; i < width; i = i + 1) {
+            self.totals.push(0);
+            self.rates.push(0.0);
+        }
+        let n = span.count() * width;
+        for (var i = 0; i < n; i = i + 1) { self.samples.push(0); }
+    }
+    ## What `Series.said` said.
+    pub modifier func add(text: string): void {
+        if (text == "") { return; }
+        let parts = text.split(";");
+        if (self.span.isNone()) {
+            for ((i, n) in numbersIn(parts[0]).enumerate()) { self.totals[i] = self.totals[i] + n; }
+            if (parts.length() < 3 or parts[1] == "") { return; }
+            let elapsed = numbersIn(parts[2])[0];
+            for ((i, n) in numbersIn(parts[1]).enumerate()) {
+                self.rates[i] = self.rates[i] + (n * 1000) as float / (elapsed as float);
+            }
+            return;
+        }
+        let count = self.span.count();
+        for ((k, p) in parts.enumerate()) {
+            let values = numbersIn(p);
+            var until = count;
+            if (k + 1 < parts.length()) { until = numbersIn(parts[k + 1])[0]; }
+            for (var at = values[0]; at < until; at = at + 1) {
+                for (var i = 0; i < self.width; i = i + 1) {
+                    self.samples[at * self.width + i] = self.samples[at * self.width + i] + values[i + 1];
+                }
+            }
+        }
+        self._look(count);
+    }
+    # The last sample is the total, and the two last ones make the rate.
+    modifier func _look(count: int): void {
+        for (var i = 0; i < self.width; i = i + 1) {
+            let last = self.samples[(count - 1) * self.width + i];
+            self.totals[i] = last;
+            if (count > 1) {
+                let more = last - self.samples[(count - 2) * self.width + i];
+                self.rates[i] = (more * 1000) as float / (self.span.incr as float);
+            }
+        }
+    }
+    pub func sample(at: int, i: int): int { return self.samples[at * self.width + i]; }
+}

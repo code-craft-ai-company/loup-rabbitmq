@@ -1,0 +1,165 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# The HTTP server's engine: requests in pieces of any size, their limits, and replies.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer);
+from rabbit.rabbit_writer import (Waker);
+from rabbitmq_web_dispatch.http import (HttpReply, HttpRequest, dateText, httpDate, percentDecoded, percentEncoded);
+from rabbitmq_web_dispatch.http_connection import (HttpAnswer, HttpConnection, HttpLimits, HttpSite);
+
+class NoWaker implements Waker {
+    pub func constructor() {}
+    pub func wake(): void {}
+}
+
+# Tells what it was asked.
+class EchoSite implements HttpSite {
+    pub var asked: list[string];
+    pub var logged: list[string];
+    pub var now: int;
+    pub var keeps: bool;
+    pub func constructor() {
+        self.asked = [];
+        self.logged = [];
+        self.now = 1000;
+        self.keeps = false;
+    }
+    pub safe modifier func serve(request: HttpRequest, by: HttpAnswer): void {
+        self.asked.push(request.method + " " + request.path + " " + request.body.toText());
+        if (self.keeps) { return; }
+        let to = by;
+        var text = "you sent " + request.body.length().to_string();
+        if (request.isTooLarge) { text = "too large"; }
+        match request.param("q") {
+            Some(q) => { text = text + " q=" + q; }
+            None => {}
+        }
+        to.reply(HttpReply(200, "text/plain", text));
+    }
+    pub modifier func served(line: string): void { self.logged.push(line); }
+    pub func nowMs(): int { return self.now; }
+    pub func wallMs(): int { return 1782286204123; }
+}
+
+safe func told(c: HttpConnection): string {
+    let x = c;
+    return x.take(Buffer.allocate(64)).filled().toText();
+}
+# Gives it `text` in pieces of `size` bytes.
+safe func send(c: HttpConnection, text: string, size: int): void {
+    let x = c;
+    let all = Buffer.allocate(text.byteLength() + 1);
+    all.appendText(text);
+    var at = 0;
+    var end = 0;
+    let v = all.filled();
+    while (end < v.length()) {
+        end = end + size;
+        if (end > v.length()) { end = v.length(); }
+        at = at + x.feed(v.slice(at, end));
+    }
+}
+func madeFor(s: EchoSite): HttpConnection { return HttpConnection(s, HttpLimits(), NoWaker(), "127.0.0.1", true); }
+func bodyOf(reply: string): string { return reply.substring(reply.indexOf("\r\n\r\n") + 4, reply.length()); }
+
+safe func test_a_request_in_pieces(): void {
+    for (size in [1, 3, 7, 1000]) {
+        let s = EchoSite();
+        let c = madeFor(s);
+        send(c, "GET /a%2Fb?q=x+y%21 HTTP/1.1\r\nHost: h\r\nUser-Agent: me \"x\"\r\n\r\n", size);
+        let r = told(c);
+        expect(r.startsWith("HTTP/1.1 200 OK\r\n"), "the status");
+        expect(r.indexOf("content-length: 17\r\n") > 0, "the length");
+        expect(r.indexOf("date: Wed, 24 Jun 2026 07:30:04 GMT\r\n") > 0, "the date: " + r);
+        expectEq(bodyOf(r), "you sent 0 q=x y!", "the body");
+        expectEq(s.asked[0], "GET /a%2Fb ", "the path as it came");
+        expectEq(s.logged[0], "127.0.0.1 - - [24/Jun/2026:07:30:04 +0000] \"GET /a%2Fb HTTP/1.1\" 200 17 \"\" \"me \\\"x\\\"\"", "the log");
+        expect(not c.done, "it stays");
+    }
+}
+
+safe func test_bodies(): void {
+    for (size in [1, 5, 1000]) {
+        let s = EchoSite();
+        let c = madeFor(s);
+        send(c, "PUT /x HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nhelloPOST /y HTTP/1.1\r\nhost: h\r\n"
+            + "transfer-encoding: chunked\r\n\r\n3;a=b\r\nabc\r\n2\r\nde\r\n0\r\nx: y\r\n\r\n", size);
+        expectEq(s.asked.join("|"), "PUT /x hello|POST /y abcde", "both came whole");
+    }
+}
+
+safe func test_errors(): void {
+    let cases = ["GET / HTTP/1.1\r\n\r\n", "400", "GET /\r\n", "400", "GET / HTTP/2.0\r\n", "505", "G(T / HTTP/1.1\r\n", "400",
+        "GET / HTTP/1.1\r\nhost: h\r\nbad header: 1\r\n", "400", "PUT / HTTP/1.1\r\nhost: h\r\ncontent-length: x\r\n\r\n", "400",
+        "PUT / HTTP/1.1\r\nhost: h\r\ncontent-length: -1\r\n\r\n", "400",
+        "PUT / HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\n", "400",
+        "PUT / HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n", "400",
+        "PUT / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: gzip\r\n\r\n", "501",
+        "PUT / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n", "400",
+        "GET /" + "a".repeat(8100) + " HTTP/1.1\r\n", "414", "GET / HTTP/1.1\r\nx: " + "a".repeat(5000) + "\r\n", "431",
+        "GET / HTTP/1.1\r\n" + "x: y\r\n".repeat(101), "431", "GET /?a=%zz HTTP/1.1\r\nhost: h\r\n\r\n", "400"];
+    for (var i = 0; i < cases.length(); i = i + 2) {
+        let c = madeFor(EchoSite());
+        send(c, cases[i], 977);
+        let r = told(c);
+        expectEq(r.substring(9, 12), cases[i + 1], "for " + cases[i].substring(0, 16));
+        expect(r.indexOf("connection: close\r\n") > 0, "it ends");
+    }
+}
+
+safe func test_too_large_a_body(): void {
+    let s = EchoSite();
+    let c = madeFor(s);
+    send(c, "PUT /x HTTP/1.1\r\nhost: h\r\ncontent-length: 10000001\r\n\r\nabc", 10);
+    let r = told(c);
+    expectEq(bodyOf(r), "too large", "it is told");
+    expect(r.indexOf("connection: close") > 0, "and then ends");
+    s.now = 4000;
+    c.tick();
+    expect(c.done, "after a while");
+}
+
+safe func test_who_stays(): void {
+    let s = EchoSite();
+    let c = madeFor(s);
+    send(c, "GET / HTTP/1.0\r\nconnection: keep-alive\r\n\r\n", 100);
+    expect(told(c).indexOf("connection: keep-alive\r\n") > 0, "an old client can stay");
+    send(c, "HEAD / HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n", 100);
+    let r = told(c);
+    expect(r.indexOf("content-length: 10") > 0, "its length");
+    expectEq(bodyOf(r), "", "but no body");
+    let idle = madeFor(s);
+    s.now = 6001;
+    idle.tick();
+    expect(idle.done, "one that asks nothing goes");
+    let slow = madeFor(s);
+    send(slow, "GET / HTTP/1.1\r\nho", 100);
+    s.now = 12000;
+    slow.tick();
+    expect(told(slow).startsWith("HTTP/1.1 408 "), "a slow one is told");
+}
+
+safe func test_one_after_the_other(): void {
+    let s = EchoSite();
+    s.keeps = true;
+    let c = madeFor(s);
+    send(c, "GET /1 HTTP/1.1\r\nhost: h\r\n\r\nGET /2 HTTP/1.1\r\nhost: h\r\n\r\n", 1000);
+    expectEq(s.asked.length(), 1, "the second waits");
+    c.reply(HttpReply(204, "", ""));
+    c.reply(HttpReply(200, "", "again"));
+    let r = told(c);
+    expect(r.startsWith("HTTP/1.1 204 No Content\r\n") and r.indexOf("content-length") < 0 and r.indexOf("again") < 0, "one reply");
+}
+
+safe func test_dates_and_names(): void {
+    expectEq(dateText(0), "1970-01-01T00:00:00.000+00:00", "the first");
+    expectEq(dateText(951782400000), "2000-02-29T00:00:00.000+00:00", "a leap day");
+    expectEq(httpDate(-1000), "Wed, 31 Dec 1969 23:59:59 GMT", "before it");
+    expectEq(percentEncoded("a b/~é"), "a+b%2F%7E%C3%A9", "encoded");
+    expectEq(percentDecoded("a+b%2F%c3%a9", false)!, "a+b/é", "decoded");
+    expect(percentDecoded("%ff", false) == None, "no text");
+    expect(percentDecoded("%f", false) == None, "not whole");
+}

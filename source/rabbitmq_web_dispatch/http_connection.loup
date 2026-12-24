@@ -1,0 +1,493 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_web_dispatch/src/rabbit_cowboy_stream_h.erl (partial)
+
+# One HTTP/1.1 connection, in place of the web server that upstream uses (Cowboy), with its limits: from the bytes that arrive to
+# requests, one after the other, and from their replies to bytes. It does no I/O itself.
+
+from io.buffer import (Buffer, BufferView);
+from system.text import (parseInt);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit.rabbit_writer import (Waker);
+from rabbitmq_web_dispatch.http import (HttpField, HttpReply, HttpRequest, formFields, httpDate, logDate, reasonOf);
+
+const LONGEST_LINE: int = 8000;
+const LONGEST_HEADER: int = 4170;
+const LONGEST_NAME: int = 64;
+const MOST_HEADERS: int = 100;
+# A connection that is done takes what still comes for so long, for a client that reads its reply only when all is sent.
+const DRAIN_MS: int = 2000;
+
+const REQUEST_LINE: int = 0;
+const HEADERS: int = 1;
+const BODY: int = 2;
+const CHUNK_SIZE: int = 3;
+const CHUNK: int = 4;
+const CHUNK_END: int = 5;
+const TRAILERS: int = 6;
+# The request is being answered.
+const ANSWERING: int = 7;
+# The last reply is given.
+const ENDING: int = 8;
+
+## Who gets the replies.
+pub interface HttpAnswer {
+    ## Once, now or later.
+    func reply(r: HttpReply): void;
+}
+pub interface HttpSite {
+    func serve(request: HttpRequest, by: HttpAnswer): void;
+    ## For the access log.
+    func served(line: string): void;
+    func nowMs(): int;
+    func wallMs(): int;
+}
+
+pub class HttpLimits {
+    pub var body: int;
+    ## In milliseconds: for the head of a request, and between two pieces of its body.
+    pub var head: int;
+    pub var idle: int;
+    pub var requests: int;
+    ## Without them only an error names the methods there are.
+    pub var hidesAllow: bool;
+    pub func constructor() {
+        self.body = 10000000;
+        self.head = 5000;
+        self.idle = 60000;
+        self.requests = 1000;
+        self.hidesAllow = false;
+    }
+}
+
+func spoiled(c: int): bool { return c < 32 or c == 127; }
+# What a client says, in a line of the log.
+func quoted(s: string): string {
+    var out = "";
+    for (var i = 0; i < s.length(); i = i + 1) {
+        let c = s.substring(i, i + 1);
+        let b = c.byteAt(0);
+        if (b == 34 or b == 92) { out = out + "\\" + c; } else if (b == 10 or b == 13) {} else if (spoiled(b)) { out = out + "?"; } else { out = out + c; }
+    }
+    return out;
+}
+func isToken(s: string): bool {
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let b = s.byteAt(i);
+        if (b <= 32 or b >= 127 or "()<>@,;:\\\"/[]?={}".indexOf(s.substring(i, i + 1)) >= 0) { return false; }
+    }
+    return s != "";
+}
+func hexNumber(s: string): int {
+    var n = 0;
+    if (s == "" or s.length() > 15) { return -1; }
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let b = s.byteAt(i);
+        var d = -1;
+        if (b >= 48 and b <= 57) { d = b - 48; }
+        if (b >= 97 and b <= 102) { d = b - 87; }
+        if (b >= 65 and b <= 70) { d = b - 55; }
+        if (d < 0) { return -1; }
+        n = n * 16 + d;
+    }
+    return n;
+}
+
+pub class HttpConnection implements HttpAnswer {
+    let site: HttpSite;
+    let limits: HttpLimits;
+    let waker: Waker;
+    let peer: string;
+    let isLoopback: bool;
+    let w: WireWriter;
+    var state: int;
+    var method: string;
+    var target: string;
+    var version: int;
+    var headers: list[HttpField];
+    var body: WireWriter?;
+    var left: int;
+    var isTooLarge: bool;
+    var stays: bool;
+    var served: int;
+    var isBusy: bool;
+    var request: HttpRequest?;
+    var deadline: int;
+    ## The socket can be closed once `out` is sent.
+    pub var done: bool;
+    pub func constructor(site: HttpSite, limits: HttpLimits, waker: Waker, peer: string, isLoopback: bool) {
+        self.site = site;
+        self.limits = limits;
+        self.waker = waker;
+        self.peer = peer;
+        self.isLoopback = isLoopback;
+        self.w = WireWriter(4096);
+        self.state = REQUEST_LINE;
+        self.method = "";
+        self.target = "";
+        self.version = 11;
+        self.headers = [];
+        self.body = None;
+        self.left = 0;
+        self.isTooLarge = false;
+        self.stays = true;
+        self.served = 0;
+        self.isBusy = false;
+        self.request = None;
+        self.deadline = site.nowMs() + limits.head;
+        self.done = false;
+    }
+
+    pub func unsent(): int { return self.w.length(); }
+    pub safe modifier func take(spare: Buffer): Buffer {
+        let w = self.w;
+        return w.exchange(spare);
+    }
+    ## Nothing is read while a request is answered.
+    pub func isAnswering(): bool { return self.state == ANSWERING; }
+
+    ## Handles what is whole of `data`; how many of its bytes are done with.
+    pub safe modifier func feed(data: BufferView): int {
+        var at = 0;
+        let n = data.length();
+        var on = true;
+        while (on and at < n and self.state != ANSWERING and not self.done) {
+            if (self.state == ENDING) { return n; }
+            var used = 0;
+            if (self.state == BODY or self.state == CHUNK) {
+                used = self._content(data, at, n);
+            } else {
+                used = self._line(data, at, n);
+            }
+            at = at + used;
+            on = used > 0;
+        }
+        return at;
+    }
+
+    # A part of the body.
+    safe modifier func _content(data: BufferView, at: int, n: int): int {
+        var used = n - at;
+        if (used > self.left) { used = self.left; }
+        self.deadline = self.site.nowMs() + self.limits.idle;
+        if (not self.isTooLarge) {
+            match self.body {
+                Some(w) => { w.bytesOf(data.slice(at, at + used)); }
+                None => {}
+            }
+        }
+        self.left = self.left - used;
+        if (self.left == 0) { if (self.state == BODY) { self._serve(); } else { self.state = CHUNK_END; } }
+        return used;
+    }
+
+    # One line of a head, or of what is around chunks; its length with its end, 0 if it is not all there.
+    safe modifier func _line(data: BufferView, at: int, n: int): int {
+        var longest = LONGEST_HEADER;
+        if (self.state == REQUEST_LINE) { longest = LONGEST_LINE; }
+        let end = data.indexOf(10, at);
+        if (end < 0 or end - at > longest + 1) {
+            if (n - at > longest or end >= 0) {
+                if (self.state == REQUEST_LINE) { self._refuse(414); } else { self._refuse(431); }
+                return n - at;
+            }
+            return 0;
+        }
+        var last = end;
+        if (last > at and data.byteAt(last - 1) == 13) { last = last - 1; }
+        for (var i = at; i < last; i = i + 1) {
+            let c = data.byteAt(i);
+            if (spoiled(c) and c != 9) {
+                self._refuse(400);
+                return n - at;
+            }
+        }
+        var line = "";
+        try { line = data.sliceText(at, last); } catch (ValueError as e) {
+            self._refuse(400);
+            return n - at;
+        }
+        if (self.state == REQUEST_LINE) {
+            self._requestLine(line);
+        } else if (self.state == HEADERS or self.state == TRAILERS) {
+            self._header(line);
+        } else if (self.state == CHUNK_END) {
+            if (line != "") { self._refuse(400); } else { self.state = CHUNK_SIZE; }
+        } else {
+            self._chunk(line);
+        }
+        return end + 1 - at;
+    }
+
+    safe modifier func _requestLine(line: string): void {
+        # (an empty line before a request is passed over)
+        if (line == "") { return; }
+        let parts = line.split(" ");
+        if (parts.length() != 3 or not isToken(parts[0]) or parts[1] == "") { self._refuse(400); return; }
+        if (parts[2] == "HTTP/1.1") { self.version = 11; } else if (parts[2] == "HTTP/1.0") { self.version = 10; } else {
+            if (parts[2].startsWith("HTTP/")) { self._refuse(505); } else { self._refuse(400); }
+            return;
+        }
+        self.method = parts[0];
+        self.target = parts[1];
+        self.headers = [];
+        self.state = HEADERS;
+        self.deadline = self.site.nowMs() + self.limits.head;
+    }
+
+    safe modifier func _header(line: string): void {
+        if (line == "") {
+            if (self.state == TRAILERS) { self._serve(); } else { self._headDone(); }
+            return;
+        }
+        if (self.state == TRAILERS) { return; }
+        let at = line.indexOf(":");
+        if (at <= 0 or not isToken(line.substring(0, at))) { self._refuse(400); return; }
+        if (at > LONGEST_NAME or self.headers.length() == MOST_HEADERS) { self._refuse(431); return; }
+        self.headers.push(HttpField(line.substring(0, at).to_lowercase(), line.substring(at + 1, line.length()).trim()));
+    }
+
+    func _one(name: string): string? {
+        var out: string? = None;
+        for (h in self.headers) { if (h.name == name) { out = Some(h.value); } }
+        return out;
+    }
+    func _count(name: string): int {
+        var n = 0;
+        for (h in self.headers) { if (h.name == name) { n = n + 1; } }
+        return n;
+    }
+
+    # What `Content-Length` says: -1 without one, -2 if it makes no sense.
+    func _length(): int {
+        var length = -1;
+        for (h in self.headers) {
+            if (h.name == "content-length") {
+                var n = -1;
+                match parseInt(h.value) {
+                    Ok(k) => { if (h.value.byteLength() < 19 and h.value.byteAt(0) >= 48) { n = k; } }
+                    Err(e) => {}
+                }
+                if (n < 0 or (length >= 0 and length != n)) { return -2; }
+                length = n;
+            }
+        }
+        return length;
+    }
+
+    safe modifier func _headDone(): void {
+        self.served = self.served + 1;
+        var connection = "";
+        match self._one("connection") {
+            Some(v) => { connection = v.to_lowercase(); }
+            None => {}
+        }
+        self.stays = self.version == 11;
+        for (word in connection.split(",")) {
+            if (word.trim() == "close") { self.stays = false; }
+            if (word.trim() == "keep-alive" and self.version == 10) { self.stays = true; }
+        }
+        if (self.served >= self.limits.requests) { self.stays = false; }
+        if (self._count("host") > 1 or (self.version == 11 and self._count("host") == 0)) { self._refuse(400); return; }
+        self.isTooLarge = false;
+        self.body = None;
+        self.left = 0;
+        self.deadline = self.site.nowMs() + self.limits.idle;
+        let length = self._length();
+        if (length == -2) { self._refuse(400); return; }
+        match self._one("transfer-encoding") {
+            Some(v) => {
+                if (length >= 0 or self.version == 10) { self._refuse(400); return; }
+                if (v.to_lowercase() != "chunked") { self._refuse(501); return; }
+                self.body = Some(WireWriter(4096));
+                self.state = CHUNK_SIZE;
+                self._goOn();
+                return;
+            }
+            None => {}
+        }
+        if (length <= 0) { self._serve(); return; }
+        if (length > self.limits.body) {
+            # (it is told at once, and what comes is thrown away)
+            self.isTooLarge = true;
+            self.stays = false;
+            self._serve();
+            return;
+        }
+        var room = length;
+        if (room > 65536) { room = 65536; }
+        self.body = Some(WireWriter(room));
+        self.left = length;
+        self.state = BODY;
+        self._goOn();
+    }
+    # A client may ask whether to send the body.
+    safe modifier func _goOn(): void {
+        match self._one("expect") {
+            Some(v) => {
+                if (v.to_lowercase() == "100-continue" and self.version == 11) {
+                    let w = self.w;
+                    w.text("HTTP/1.1 100 Continue\r\n\r\n");
+                    self._wake();
+                }
+            }
+            None => {}
+        }
+    }
+
+    safe modifier func _chunk(line: string): void {
+        var digits = line;
+        let at = digits.indexOf(";");
+        if (at >= 0) { digits = digits.substring(0, at); }
+        let n = hexNumber(digits.trim());
+        if (n < 0) { self._refuse(400); return; }
+        if (n == 0) { self.state = TRAILERS; return; }
+        var had = 0;
+        match self.body {
+            Some(w) => { had = w.length(); }
+            None => {}
+        }
+        if (had + n > self.limits.body) {
+            self.isTooLarge = true;
+            self.stays = false;
+            self._serve();
+            return;
+        }
+        self.left = n;
+        self.state = CHUNK;
+    }
+
+    # The request is whole.
+    safe modifier func _serve(): void {
+        self.state = ANSWERING;
+        var path = self.target;
+        if (path.startsWith("http://")) {
+            path = path.substring(7, path.length());
+            let from_ = path.indexOf("/");
+            if (from_ < 0) { path = "/"; } else { path = path.substring(from_, path.length()); }
+        }
+        let hash = path.indexOf("#");
+        if (hash >= 0) { path = path.substring(0, hash); }
+        var query = "";
+        let mark = path.indexOf("?");
+        if (mark >= 0) {
+            query = path.substring(mark + 1, path.length());
+            path = path.substring(0, mark);
+        }
+        if (not path.startsWith("/") and path != "*") { self._refuse(400); return; }
+        let empty = Buffer.allocate(1);
+        var body = empty.filled();
+        if (not self.isTooLarge) {
+            match self.body {
+                Some(w) => { body = w.view(); }
+                None => {}
+            }
+        }
+        match formFields(query) {
+            Some(fields) => {
+                let r = HttpRequest(self.method, path, query, fields, self.version, self.headers, body, self.isTooLarge, self.peer,
+                    self.isLoopback);
+                self.request = Some(r);
+                self.isBusy = true;
+                let s = self.site;
+                s.serve(r, self);
+            }
+            None => { self._refuse(400); }
+        }
+    }
+
+    safe modifier func _wake(): void {
+        let k = self.waker;
+        k.wake();
+    }
+
+    # What came is no request: the connection ends.
+    safe modifier func _refuse(status: int): void {
+        self.stays = false;
+        self.isBusy = false;
+        self.request = None;
+        self._write(HttpReply(status, "", ""), false);
+    }
+
+    pub safe modifier func reply(r: HttpReply): void {
+        # (it may be gone, or have been too slow)
+        if (not self.isBusy) { return; }
+        self.isBusy = false;
+        self._write(r, self.method == "HEAD");
+    }
+
+    safe modifier func _write(r: HttpReply, isHead: bool): void {
+        let bare = r.status == 304 or r.status == 204;
+        let w = self.w;
+        w.text("HTTP/1.1 ");
+        w.text(reasonOf(r.status));
+        w.text("\r\n");
+        if (not self.stays) {
+            w.text("connection: close\r\n");
+        } else if (self.version == 10) {
+            w.text("connection: keep-alive\r\n");
+        }
+        w.text("date: " + httpDate(self.site.wallMs()) + "\r\nserver: Cowboy\r\n");
+        if (not bare) { w.text("content-length: " + r.size().to_string() + "\r\n"); }
+        for (h in r.headers) {
+            if (h.name != "allow" or r.status == 405 or not self.limits.hidesAllow) {
+                w.text(h.name);
+                w.text(": ");
+                w.text(h.value);
+                w.text("\r\n");
+            }
+        }
+        w.text("\r\n");
+        if (not bare and not isHead) {
+            match r.file {
+                Some(b) => { w.bytesOf(b.filled()); }
+                None => { w.text(r.text); }
+            }
+        }
+        match self.request {
+            Some(q) => { self._log(q, r); }
+            None => {}
+        }
+        self.request = None;
+        self.body = None;
+        self.headers = [];
+        if (self.stays) {
+            self.state = REQUEST_LINE;
+            self.deadline = self.site.nowMs() + self.limits.head;
+        } else {
+            self.state = ENDING;
+            self.deadline = self.site.nowMs() + DRAIN_MS;
+        }
+        self._wake();
+    }
+
+    safe func _log(q: HttpRequest, r: HttpReply): void {
+        let s = self.site;
+        var version = "HTTP/1.1";
+        if (q.version == 10) { version = "HTTP/1.0"; }
+        s.served(q.peer + " - " + quoted(r.user) + " " + logDate(s.wallMs()) + " \"" + quoted(q.method) + " " + quoted(q.path)
+            + " " + version + "\" " + r.status.to_string() + " " + r.size().to_string() + " \"" + quoted(q.header("referer"))
+            + "\" \"" + quoted(q.header("user-agent")) + "\"");
+    }
+
+    ## Time passed.
+    pub safe modifier func tick(): void {
+        if (self.state == ANSWERING or self.done or self.site.nowMs() < self.deadline) { return; }
+        if (self.state == HEADERS) { self._refuse(408); return; }
+        self.done = true;
+        self._wake();
+    }
+    ## Nothing more comes from the client: once it has its reply, that is all.
+    pub safe modifier func ended(): void {
+        self.stays = false;
+        if (self.state != ANSWERING) { self.done = true; }
+    }
+    ## The socket is gone.
+    pub modifier func lost(): void {
+        self.isBusy = false;
+        self.done = true;
+        self.request = None;
+    }
+}
