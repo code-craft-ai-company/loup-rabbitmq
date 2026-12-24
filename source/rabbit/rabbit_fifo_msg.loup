@@ -1,0 +1,362 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_fifo.erl (partial)
+
+# What is said between a quorum queue and those that use it: the commands that go through the queue's Raft log, and the
+# events that come back.
+#
+# A client (upstream: the process of a channel) is known by a text that is its own in the whole cluster and begins with
+# its node's name and a slash.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (TableEntry, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit.mc import (Message);
+from rabbit.rabbit_store import (writeMessage);
+
+pub const ENQUEUE: int = 1;
+pub const REGISTER: int = 2;
+pub const SETTLE: int = 3;
+pub const RETURN: int = 4;
+pub const DISCARD: int = 5;
+pub const CHECKOUT: int = 6;
+pub const DEQUEUE: int = 7;
+pub const CANCEL: int = 8;
+pub const PURGE: int = 9;
+pub const DOWN: int = 10;
+pub const NODE_DOWN: int = 11;
+pub const NODE_UP: int = 12;
+pub const NODE_GONE: int = 13;
+pub const CONFIG: int = 14;
+pub const CLOCK: int = 15;
+pub const DLX_CHECKOUT: int = 16;
+pub const DLX_SETTLE: int = 17;
+
+## Of events. `number` is the command's, as its client gave it.
+pub const TAKEN: int = 1;
+pub const NOT_TAKEN: int = 2;
+pub const DONE: int = 3;
+pub const DELIVERY: int = 4;
+pub const GOT: int = 5;
+pub const STATUS: int = 6;
+pub const NEW_LEADER: int = 7;
+pub const RELEASED: int = 8;
+pub const ENDED: int = 9;
+pub const FAILED: int = 10;
+pub const NOT_LEADER: int = 11;
+pub const COUNTS: int = 12;
+
+# What a leader is asked beside the log.
+pub const ASK_COUNTS: int = 100;
+pub const ASK_CHECKED_OUT: int = 101;
+
+pub func nodeOf(client: string): string {
+    let i = client.indexOf("/");
+    if (i < 0) { return client; }
+    return client.substring(0, i);
+}
+
+safe func begin(kind: int, client: string, number: int, room: int): WireWriter {
+    let w = WireWriter(24 + client.byteLength() + room);
+    w.u8(kind);
+    w.shortstr(client);
+    w.u64(number);
+    return w;
+}
+
+## `client` is "" for a message that nobody waits for; `ttl` and `due` are -1 when the message has none.
+pub safe func enqueueCommand(client: string, number: int, m: Message, due: int): BufferView {
+    let size = m.props.length() + m.body.length();
+    let w = begin(ENQUEUE, client, number, 128 + size);
+    let p = m.parsed;
+    w.u32(size);
+    w.u8(p.priority + 1 & 255);
+    w.u64(p.ttl);
+    w.u64(due);
+    writeMessage(edits: w, m);
+    return w.view();
+}
+## One without more to say.
+pub safe func plainCommand(kind: int, client: string, number: int): BufferView {
+    let w = begin(kind, client, number, 0);
+    return w.view();
+}
+## SETTLE, RETURN, DISCARD and DLX_SETTLE.
+pub safe func idsCommand(kind: int, client: string, number: int, tag: string, ids: list[int]): BufferView {
+    let w = begin(kind, client, number, 16 + tag.byteLength() + 8 * ids.length());
+    w.longstr(tag);
+    w.u32(ids.length());
+    for (i in ids) { w.u64(i); }
+    return w.view();
+}
+
+## What a consumer asks for.
+pub class ConsumerSpec {
+    pub let ack: bool;
+    pub let prefetch: int;
+    pub let priority: int;
+    pub let timeout: int;
+    pub let exclusive: bool;
+    pub let user: string;
+    pub let args: list[TableEntry];
+    pub func constructor(ack: bool, prefetch: int, priority: int, timeout: int, exclusive: bool, user: string,
+            args: list[TableEntry]) {
+        self.ack = ack;
+        self.prefetch = prefetch;
+        self.priority = priority;
+        self.timeout = timeout;
+        self.exclusive = exclusive;
+        self.user = user;
+        self.args = args;
+    }
+    pub safe func write(edits w: WireWriter): void {
+        writeBool(edits: w, self.ack);
+        w.u32(self.prefetch);
+        w.u64(self.priority);
+        w.u64(self.timeout);
+        writeBool(edits: w, self.exclusive);
+        w.longstr(self.user);
+        w.table(self.args);
+    }
+    pub static func read(r: WireReader): ConsumerSpec {
+        let ack = r.u8() == 1;
+        let prefetch = r.u32();
+        let priority = r.u64();
+        let timeout = r.u64();
+        let exclusive = r.u8() == 1;
+        let user = r.longstr();
+        return ConsumerSpec(ack, prefetch, priority, timeout, exclusive, user, r.table());
+    }
+}
+
+pub safe func writeBool(edits w: WireWriter, on: bool): void { if (on) { w.u8(1); } else { w.u8(0); } }
+
+pub safe func checkoutCommand(client: string, number: int, tag: string, spec: ConsumerSpec): BufferView {
+    let w = begin(CHECKOUT, client, number, 128);
+    w.longstr(tag);
+    spec.write(edits: w);
+    return w.view();
+}
+pub safe func dequeueCommand(client: string, number: int, tag: string, ack: bool, timeout: int): BufferView {
+    let w = begin(DEQUEUE, client, number, 32 + tag.byteLength());
+    w.longstr(tag);
+    writeBool(edits: w, ack);
+    w.u64(timeout);
+    return w.view();
+}
+## `whole`: what the consumer has goes back at once; if not it can still be settled.
+pub safe func cancelCommand(client: string, number: int, tag: string, whole: bool): BufferView {
+    let w = begin(CANCEL, client, number, 16 + tag.byteLength());
+    w.longstr(tag);
+    writeBool(edits: w, whole);
+    return w.view();
+}
+## NODE_DOWN, NODE_UP and NODE_GONE. Clients of the node whose name does not begin with `prefix` are from before it
+## started anew.
+pub safe func nodeCommand(kind: int, node: string, prefix: string): BufferView {
+    let w = begin(kind, node, 0, 8 + prefix.byteLength());
+    w.longstr(prefix);
+    return w.view();
+}
+pub safe func dlxCheckoutCommand(client: string, prefetch: int): BufferView {
+    let w = begin(DLX_CHECKOUT, client, 0, 8);
+    w.u32(prefetch);
+    return w.view();
+}
+
+pub const DLX_NONE: int = 0;
+pub const DLX_AT_MOST_ONCE: int = 1;
+pub const DLX_AT_LEAST_ONCE: int = 2;
+
+pub const RETRY_DISABLED: int = 0;
+pub const RETRY_ALL: int = 1;
+pub const RETRY_FAILED: int = 2;
+pub const RETRY_RETURNED: int = 3;
+
+## How the queue is to behave; -1 stands for what is not limited.
+pub class FifoConfig {
+    pub var maxLength: int;
+    pub var maxBytes: int;
+    pub var rejects: bool;
+    pub var deliveryLimit: int;
+    pub var ttl: int;
+    pub var expires: int;
+    pub var singleActive: bool;
+    pub var dlx: int;
+    pub var disconnectedTimeout: int;
+    pub var retry: int;
+    pub var retryMin: int;
+    pub var retryMax: int;
+    pub func constructor() {
+        self.maxLength = -1;
+        self.maxBytes = -1;
+        self.rejects = false;
+        self.deliveryLimit = -1;
+        self.ttl = -1;
+        self.expires = -1;
+        self.singleActive = false;
+        self.dlx = DLX_NONE;
+        self.disconnectedTimeout = 60000;
+        self.retry = RETRY_DISABLED;
+        self.retryMin = 0;
+        self.retryMax = 0;
+    }
+    pub modifier func limit(maxLength: int, maxBytes: int, rejects: bool): void {
+        self.maxLength = maxLength;
+        self.maxBytes = maxBytes;
+        self.rejects = rejects;
+    }
+    pub modifier func limitDeliveries(n: int): void {
+        self.deliveryLimit = n;
+        if (n < 0) { self.deliveryLimit = -1; }
+    }
+    pub modifier func time(ttl: int, expires: int, disconnected: int): void {
+        self.ttl = ttl;
+        self.expires = expires;
+        self.disconnectedTimeout = disconnected;
+    }
+    pub modifier func setSingleActive(on: bool): void { self.singleActive = on; }
+    pub modifier func setDlx(how: int): void { self.dlx = how; }
+    pub modifier func delayRetries(how: int, least: int, most: int): void {
+        self.retry = how;
+        self.retryMin = least;
+        self.retryMax = most;
+    }
+    pub func numbers(): list[int] {
+        var flags = 0;
+        if (self.rejects) { flags = flags + 1; }
+        if (self.singleActive) { flags = flags + 2; }
+        return [self.maxLength, self.maxBytes, flags, self.deliveryLimit, self.ttl, self.expires, self.dlx,
+            self.disconnectedTimeout, self.retry, self.retryMin, self.retryMax];
+    }
+    pub func equals(o: FifoConfig): bool {
+        let a = self.numbers();
+        let b = o.numbers();
+        for (var i = 0; i < a.length(); i = i + 1) { if (a[i] != b[i]) { return false; } }
+        return true;
+    }
+    pub safe func write(edits w: WireWriter): void { for (n in self.numbers()) { w.u64(n); } }
+    pub static safe func read(r: WireReader): FifoConfig {
+        let c = FifoConfig();
+        let a = r.u64();
+        let b = r.u64();
+        let flags = r.u64();
+        c.limit(a, b, (flags & 1) != 0);
+        c.setSingleActive((flags & 2) != 0);
+        c.limitDeliveries(r.u64());
+        let ttl = r.u64();
+        let expires = r.u64();
+        c.setDlx(r.u64());
+        c.time(ttl, expires, r.u64());
+        let how = r.u64();
+        let least = r.u64();
+        c.delayRetries(how, least, r.u64());
+        return c;
+    }
+}
+
+pub safe func configCommand(c: FifoConfig): BufferView {
+    let w = begin(CONFIG, "", 0, 96);
+    c.write(edits: w);
+    return w.view();
+}
+
+## A message on its way to a consumer.
+pub class FifoDelivery {
+    pub let id: int;
+    ## How often consumers had it before, and how often that failed.
+    pub let acquired: int;
+    pub let failed: int;
+    pub let data: BufferView;
+    ## Why it is dead, when it goes to the dead letter exchange.
+    pub let reason: string;
+    pub func constructor(id: int, acquired: int, failed: int, data: BufferView, reason: string) {
+        self.id = id;
+        self.acquired = acquired;
+        self.failed = failed;
+        self.data = data;
+        self.reason = reason;
+    }
+}
+
+pub class FifoEvent {
+    pub let kind: int;
+    pub let client: string;
+    pub let number: int;
+    pub var tag: string;
+    ## A yes or no: whether the queue takes messages (STATUS), or the consumer is the active one (DONE).
+    pub var on: bool;
+    ## DONE: the next number with the consumer, or how many were purged; GOT and COUNTS: messages ready.
+    pub var first: int;
+    ## DONE: how many the consumer has; COUNTS: consumers.
+    pub var second: int;
+    pub var ids: list[int];
+    pub var messages: list[FifoDelivery];
+    pub func constructor(kind: int, client: string, number: int) {
+        self.kind = kind;
+        self.client = client;
+        self.number = number;
+        self.tag = "";
+        self.on = false;
+        self.first = 0;
+        self.second = 0;
+        self.ids = [];
+        self.messages = [];
+    }
+    pub modifier func say(tag: string, on: bool, first: int, second: int): void {
+        self.tag = tag;
+        self.on = on;
+        self.first = first;
+        self.second = second;
+    }
+    pub modifier func name(ids: list[int]): void { self.ids = ids; }
+    pub modifier func carry(messages: list[FifoDelivery]): void { self.messages = messages; }
+
+    pub safe func write(edits w: WireWriter): void {
+        w.u8(self.kind);
+        w.shortstr(self.client);
+        w.u64(self.number);
+        w.longstr(self.tag);
+        writeBool(edits: w, self.on);
+        w.u64(self.first);
+        w.u64(self.second);
+        w.u32(self.ids.length());
+        for (i in self.ids) { w.u64(i); }
+        w.u32(self.messages.length());
+        for (m in self.messages) {
+            w.u64(m.id);
+            w.u32(m.acquired);
+            w.u32(m.failed);
+            w.shortstr(m.reason);
+            w.u32(m.data.length());
+            w.bytesOf(m.data);
+        }
+    }
+    ## The messages stay slices of what is read.
+    pub static safe func read(r: WireReader): FifoEvent {
+        let kind = r.u8();
+        let client = r.shortstr();
+        let e = FifoEvent(kind, client, r.u64());
+        let tag = r.longstr();
+        let on = r.u8() == 1;
+        let first = r.u64();
+        e.say(tag, on, first, r.u64());
+        var ids: list[int] = [];
+        let n = r.u32();
+        for (var i = 0; i < n; i = i + 1) { ids.push(r.u64()); }
+        e.name(ids);
+        var messages: list[FifoDelivery] = [];
+        let k = r.u32();
+        for (var i = 0; i < k; i = i + 1) {
+            let id = r.u64();
+            let acquired = r.u32();
+            let failed = r.u32();
+            let reason = r.shortstr();
+            messages.push(FifoDelivery(id, acquired, failed, r.slice(r.u32()), reason));
+        }
+        e.carry(messages);
+        return e;
+    }
+}

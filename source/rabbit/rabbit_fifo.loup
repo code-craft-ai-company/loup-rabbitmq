@@ -1,0 +1,1386 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_fifo.erl (partial)
+# Ports: deps/rabbit/src/rabbit_fifo_dlx.erl
+
+# A quorum queue: the state that the members of its Raft group agree on. Every member applies the same commands in the
+# same order and comes to the same state; only the leader tells clients what comes of them.
+#
+# So nothing here may depend on anything but the commands: the time is that of the command, and what is gone through is
+# gone through in an order all members have.
+#
+# Of upstream's machine these are left out: credit, modified outcomes and deferred messages (AMQP 1.0 brings them), and
+# the versions before the present one.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (TableEntry, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit.rabbit_store import (LogEntry);
+from ra.ra_server import (COMMAND, RaMachine);
+from rabbit.rabbit_fifo_pq import (DEFAULT_PRIORITY, DelayedList, FifoMessage, MessageList, PRIORITIES, PriorityList,
+    headExpiry, popExpired, sooner);
+from rabbit.rabbit_fifo_msg import (CANCEL, CHECKOUT, CLOCK, CONFIG, ConsumerSpec, COUNTS, DELIVERY, DEQUEUE, DISCARD,
+    DLX_AT_LEAST_ONCE, DLX_CHECKOUT, DLX_NONE, DLX_SETTLE, DONE, DOWN, ENDED, ENQUEUE, FAILED, FifoConfig, FifoDelivery,
+    FifoEvent, GOT, NEW_LEADER, NODE_DOWN, NODE_GONE, NODE_UP, NOT_TAKEN, PURGE, REGISTER, RELEASED, RETRY_ALL,
+    RETRY_DISABLED, RETRY_FAILED, RETRY_RETURNED, RETURN, SETTLE, STATUS, TAKEN, nodeOf, writeBool);
+
+## A prefetch of 0 means this many: something large for Raft.
+const UNLIMITED_PREFETCH: int = 2000;
+
+# What a consumer is, and (`trouble`) what keeps it from being that for now.
+const UP: int = 0;
+const QUIESCING: int = 1;
+const CANCELLED: int = 2;
+const SUSPECTED_DOWN: int = 1;
+const TIMED_OUT: int = 2;
+
+## What the machine has others do.
+pub interface FifoHost {
+    ## (Only the leader's machine says anything.)
+    func tell(e: FifoEvent): void;
+    ## A message was taken from this client. The most frequent event of all.
+    func taken(client: string, number: int): void;
+    ## The machine is done with an entry. (This and what follows happens on all members.)
+    func release(e: LogEntry): void;
+    ## Messages to be dead-lettered at most once. Only on the leader.
+    func bury(messages: list[FifoDelivery]): void;
+    ## This member leads now, or no longer does.
+    func leading(on: bool): void;
+}
+
+pub class FifoConsumer {
+    pub let client: string;
+    pub let tag: string;
+    ## The index of the command that brought it.
+    pub let born: int;
+    pub var spec: ConsumerSpec;
+    ## Gone once it has nothing more: a single get, or a cancelled consumer.
+    pub var once: bool;
+    pub var status: int;
+    pub var trouble: int;
+    pub var credit: int;
+    pub var nextId: int;
+    pub let checked: MessageList;
+    pub var late: list[int];
+    ## While its node cannot be reached: when it loses what it has; -1 when that is not to come.
+    pub var deadline: int;
+    ## In the service queue.
+    pub var queued: bool;
+    pub func constructor(client: string, tag: string, born: int, spec: ConsumerSpec, once: bool) {
+        self.client = client;
+        self.tag = tag;
+        self.born = born;
+        self.spec = spec;
+        self.once = once;
+        self.status = UP;
+        self.trouble = 0;
+        self.credit = 0;
+        self.nextId = 0;
+        self.checked = MessageList();
+        self.late = [];
+        self.deadline = -1;
+        self.queued = false;
+    }
+    pub func key(): string { return keyOf(self.client, self.tag); }
+    pub func isUp(): bool { return self.status == UP and self.trouble == 0; }
+    pub func isSuspected(): bool { return self.trouble == SUSPECTED_DOWN; }
+    pub modifier func setCredit(n: int): void { self.credit = n; }
+    pub modifier func setQueued(on: bool): void { self.queued = on; }
+    pub modifier func setStatus(status: int, trouble: int): void {
+        self.status = status;
+        self.trouble = trouble;
+    }
+    pub modifier func setDeadline(at: int): void { self.deadline = at; }
+    pub modifier func setLate(ids: list[int]): void { self.late = ids; }
+    pub modifier func setNextId(n: int): void { self.nextId = n; }
+    ## The client asked again under the same tag.
+    pub modifier func renew(spec: ConsumerSpec, once: bool): void {
+        self.spec = spec;
+        self.once = once;
+        self.status = UP;
+        self.trouble = 0;
+        self.credit = included(spec.prefetch) - self.checked.length;
+        if (self.credit < 0) { self.credit = 0; }
+    }
+    ## `n` messages are settled or gone back.
+    pub modifier func earn(n: int): void {
+        if (self.once) { return; }
+        self.credit = self.credit + n;
+        let most = included(self.spec.prefetch);
+        if (self.credit > most) { self.credit = most; }
+    }
+    pub safe modifier func take(m: FifoMessage, now: int): void {
+        let x = m;
+        x.checkOut(self.nextId, now + self.spec.timeout);
+        self.checked.push(x);
+        self.nextId = self.nextId + 1;
+        self.credit = self.credit - 1;
+    }
+    ## Some of those it was too late with are settled at last.
+    pub modifier func settledLate(ids: list[int]): void {
+        if (self.trouble != TIMED_OUT) { return; }
+        var left: list[int] = [];
+        for (x in self.late) {
+            var there = false;
+            for (i in ids) { if (i == x) { there = true; } }
+            if (not there) { left.push(x); }
+        }
+        self.late = left;
+        if (left.length() == 0) { self.trouble = 0; }
+    }
+    pub modifier func end(): void {
+        self.once = true;
+        self.credit = 0;
+        self.status = CANCELLED;
+        self.trouble = 0;
+    }
+}
+
+func included(prefetch: int): int {
+    if (prefetch == 0) { return UNLIMITED_PREFETCH; }
+    return prefetch;
+}
+
+func oneGet(timeout: int): ConsumerSpec {
+    let none: list[TableEntry] = [];
+    return ConsumerSpec(true, 1, 0, timeout, false, "", none);
+}
+
+func keyOf(client: string, tag: string): string { return client + "\n" + tag; }
+
+class Enqueuer {
+    pub let client: string;
+    pub var next: int;
+    pub var blocked: bool;
+    pub func constructor(client: string, next: int, blocked: bool) {
+        self.client = client;
+        self.next = next;
+        self.blocked = blocked;
+    }
+    pub modifier func took(): void { self.next = self.next + 1; }
+    pub modifier func block(on: bool): void { self.blocked = on; }
+}
+
+# What one command has the leader deliver to one consumer.
+class Parcel {
+    pub let to: FifoConsumer;
+    pub var messages: list[FifoDelivery];
+    pub func constructor(to: FifoConsumer) {
+        self.to = to;
+        self.messages = [];
+    }
+    pub modifier func add(d: FifoDelivery): void { self.messages.push(d); }
+}
+
+func deliveryOf(m: FifoMessage): FifoDelivery {
+    return FifoDelivery(m.id, m.acquired, m.failed, m.data(), m.reason);
+}
+
+pub class QuorumFifo implements RaMachine {
+    let host: FifoHost;
+    pub var config: FifoConfig;
+    let messages: PriorityList;
+    let returns: MessageList;
+    let delayed: DelayedList;
+    var enqueuers: dict[string, Enqueuer];
+    # Those that messages go to; with a single active consumer, that one and those that still have some.
+    var consumers: dict[string, FifoConsumer];
+    var waiting: list[FifoConsumer];
+    # Consumers with credit, those of the highest priority first and otherwise in turn.
+    var service: list[FifoConsumer];
+    # Bytes of the messages that no consumer has.
+    var bytes: int;
+    var bytesOut: int;
+    var out: int;
+    pub var lastActive: int;
+    var lastTime: int;
+    # Dead letters that are to arrive at least once: those not on their way, and those with the worker that sends them.
+    let dead: MessageList;
+    let deadOut: MessageList;
+    var deadBytes: int;
+    var deadWorker: string;
+    var deadPrefetch: int;
+    var deadNext: int;
+    # This member leads, and speaks for the queue.
+    pub var speaks: bool;
+    # Being applied: the command's time and whether it is for this member to say what comes of it.
+    var now: int;
+    var says: bool;
+    var index: int;
+    var parcels: list[Parcel];
+
+    pub func constructor(host: FifoHost) {
+        self.host = host;
+        self.config = FifoConfig();
+        self.messages = PriorityList();
+        self.returns = MessageList();
+        self.delayed = DelayedList();
+        self.enqueuers = {};
+        self.consumers = {};
+        self.waiting = [];
+        self.service = [];
+        self.bytes = 0;
+        self.bytesOut = 0;
+        self.out = 0;
+        self.lastActive = -1;
+        self.lastTime = 0;
+        self.dead = MessageList();
+        self.deadOut = MessageList();
+        self.deadBytes = 0;
+        self.deadWorker = "";
+        self.deadPrefetch = 0;
+        self.deadNext = 0;
+        self.speaks = false;
+        self.now = 0;
+        self.says = false;
+        self.index = 0;
+        self.parcels = [];
+    }
+
+    # ---- how much there is
+
+    pub func ready(): int { return self.messages.length + self.returns.length; }
+    pub func checkedOut(): int { return self.out; }
+    pub func delayedCount(): int { return self.delayed.length(); }
+    pub func deadCount(): int { return self.dead.length + self.deadOut.length; }
+    ## All there is, dead letters under way included.
+    pub func total(): int { return self.ready() + self.out + self.delayedCount() + self.deadCount(); }
+    pub func readyBytes(): int { return self.bytes; }
+    pub func checkedOutBytes(): int { return self.bytesOut; }
+    pub func consumerCount(): int { return self.consumers.length() + self.waiting.length(); }
+    pub func enqueuerCount(): int { return self.enqueuers.length(); }
+
+    func _limited(): bool { return self.config.maxLength >= 0 or self.config.maxBytes >= 0; }
+    func _isOver(): bool {
+        let c = self.config;
+        if (c.maxLength >= 0 and self.ready() + self.delayedCount() + self.deadCount() > c.maxLength) { return true; }
+        return c.maxBytes >= 0 and self.bytes + self.deadBytes > c.maxBytes;
+    }
+    # At most 80 % of the limits.
+    func _isLow(): bool {
+        let c = self.config;
+        if (not self._limited()) { return false; }
+        if (c.maxLength >= 0 and self.ready() + self.delayedCount() + self.deadCount() > c.maxLength * 8 / 10) { return false; }
+        return c.maxBytes < 0 or self.bytes + self.deadBytes <= c.maxBytes * 8 / 10;
+    }
+
+    # ---- commands
+
+    pub safe modifier func apply(e: LogEntry, leads: bool): void {
+        if (e.kind != COMMAND) { return; }
+        self.now = e.time;
+        if (e.time > self.lastTime) { self.lastTime = e.time; }
+        self.index = e.index;
+        self.says = leads and self.speaks;
+        let wasLow = self._isLow();
+        let wasLimited = self._limited();
+        let r = WireReader(e.data);
+        let kind = r.u8();
+        let client = r.shortstr();
+        let number = r.u64();
+        var reply: FifoEvent? = None;
+        if (kind == ENQUEUE) {
+            if (not self._enqueue(e, client, number, r)) { return; }
+        } else if (kind == REGISTER) {
+            let x = self._enqueuer(client);
+            let a = FifoEvent(STATUS, client, number);
+            a.say("", not (self.config.rejects and self._isOver()), 0, 0);
+            self._tell(a);
+            return;
+        } else if (kind == SETTLE or kind == RETURN or kind == DISCARD) {
+            reply = Some(FifoEvent(DONE, client, number));
+            self._settle(kind, client, r);
+        } else if (kind == CHECKOUT) {
+            let tag = r.longstr();
+            let c = self._checkout(client, tag, ConsumerSpec.read(r));
+            let a = FifoEvent(DONE, client, number);
+            a.say(tag, self._isActive(c), c.nextId, c.checked.length);
+            reply = Some(a);
+        } else if (kind == DEQUEUE) {
+            let tag = r.longstr();
+            let ack = r.u8() == 1;
+            self._dequeue(client, number, tag, ack, r.u64());
+        } else if (kind == CANCEL) {
+            let tag = r.longstr();
+            self._cancel(keyOf(client, tag), r.u8() == 1, false);
+            self._activate();
+            reply = Some(FifoEvent(DONE, client, number));
+        } else if (kind == PURGE) {
+            let a = FifoEvent(DONE, client, number);
+            a.say("", false, self._purge(), 0);
+            reply = Some(a);
+        } else if (kind == DOWN) {
+            self._down(client);
+            self._activate();
+            reply = Some(FifoEvent(DONE, client, number));
+        } else if (kind == NODE_DOWN) {
+            self._nodeDown(client);
+        } else if (kind == NODE_UP) {
+            self._nodeUp(client, r.longstr());
+            self._activate();
+        } else if (kind == NODE_GONE) {
+            for (c in self._clientsOf(client)) { self._down(c); }
+            self._activate();
+        } else if (kind == CONFIG) {
+            self._configure(FifoConfig.read(r));
+        } else if (kind == CLOCK) {
+            self._clock();
+        } else if (kind == DLX_CHECKOUT) {
+            self._checkoutDead(client, r.u32());
+        } else if (kind == DLX_SETTLE) {
+            self._settleDead(client, r);
+        }
+        self._deliver();
+        self._evaluate(wasLow, wasLimited);
+        # (what the command brought is said first: a consumer hears that it is one before it gets messages)
+        match reply {
+            Some(a) => { self._tell(a); }
+            None => {}
+        }
+        self._send();
+    }
+
+    safe func _tell(e: FifoEvent): void {
+        if (not self.says or e.client == "") { return; }
+        let h = self.host;
+        h.tell(e);
+    }
+
+    safe modifier func _enqueuer(client: string): Enqueuer {
+        match self.enqueuers.get(client) {
+            Some(x) => { return x; }
+            None => {}
+        }
+        let x = Enqueuer(client, 1, false);
+        self.enqueuers[client] = x;
+        return x;
+    }
+
+    # False when the message is not taken, and nothing comes of the command.
+    safe modifier func _enqueue(what: LogEntry, client: string, number: int, r: WireReader): bool {
+        let e = what;
+        if (client != "") {
+            let x = self._enqueuer(client);
+            if (number > x.next) {
+                # some before it got lost
+                let a = FifoEvent(NOT_TAKEN, client, number);
+                a.say("", false, x.next, 0);
+                self._tell(a);
+                return false;
+            }
+            if (number < x.next) {
+                self._taken(client, number);
+                return false;
+            }
+            x.took();
+        }
+        let size = r.u32();
+        let given = r.u8();
+        var priority = DEFAULT_PRIORITY;
+        if (given > 0) {
+            priority = given - 1;
+            if (priority >= PRIORITIES) { priority = PRIORITIES - 1; }
+        }
+        var ttl = r.u64();
+        let due = r.u64();
+        ttl = sooner(ttl, self.config.ttl);
+        var expiry = -1;
+        if (ttl == 0) { expiry = e.time + 1; }
+        if (ttl > 0) { expiry = e.time + ttl; }
+        e.need(true);
+        let m = FifoMessage(e, r.position(), size, priority, expiry);
+        self.bytes = self.bytes + size;
+        if (due > e.time) {
+            m.delay(due);
+            self.delayed.push(m);
+        } else {
+            self.messages.push(m);
+        }
+        self._taken(client, number);
+        return true;
+    }
+    safe func _taken(client: string, number: int): void {
+        if (not self.says or client == "") { return; }
+        let h = self.host;
+        h.taken(client, number);
+    }
+
+    # ---- messages that come back
+
+    func _consumer(key: string): FifoConsumer? { return self.consumers.get(key); }
+
+    safe modifier func _settle(kind: int, client: string, r: WireReader): void {
+        let tag = r.longstr();
+        var ids: list[int] = [];
+        let n = r.u32();
+        for (var i = 0; i < n; i = i + 1) { ids.push(r.u64()); }
+        match self._consumer(keyOf(client, tag)) {
+            Some(c) => {
+                c.settledLate(ids);
+                if (kind == RETURN) {
+                    self._return(c, ids, false);
+                } else if (kind == SETTLE) {
+                    self._complete(c, ids);
+                } else {
+                    let h = self.host;
+                    let gone = MessageList();
+                    for (id in ids) {
+                        match self._takeBack(c, id) {
+                            Some(m) => {
+                                m.count(m.acquired + 1, m.failed + 1);
+                                gone.push(m);
+                            }
+                            None => {}
+                        }
+                    }
+                    c.earn(gone.length);
+                    self._bury(gone, "rejected");
+                    self._updated(c);
+                }
+                self._activate();
+            }
+            None => {
+                # a consumer that was too late and is not the active one any more
+                for (w in self.waiting) {
+                    if (w.client == client and w.tag == tag and w.trouble == TIMED_OUT) {
+                        w.settledLate(ids);
+                    }
+                }
+                self._sortWaiting();
+                self._activate();
+            }
+        }
+    }
+
+    # Out of the consumer's hands.
+    safe modifier func _takeBack(of: FifoConsumer, id: int): FifoMessage? {
+        let c = of;
+        match c.checked.take(id) {
+            Some(m) => {
+                self.out = self.out - 1;
+                self.bytesOut = self.bytesOut - m.size;
+                return Some(m);
+            }
+            None => { return None; }
+        }
+    }
+
+    safe modifier func _complete(of: FifoConsumer, ids: list[int]): void {
+        let c = of;
+        let h = self.host;
+        var n = 0;
+        for (id in ids) {
+            match self._takeBack(c, id) {
+                Some(m) => {
+                    n = n + 1;
+                    h.release(m.entry);
+                }
+                None => {}
+            }
+        }
+        c.earn(n);
+        self._updated(c);
+    }
+
+    safe modifier func _return(of: FifoConsumer, ids: list[int], failed: bool): void {
+        let c = of;
+        let over = MessageList();
+        for (id in ids) {
+            match self._takeBack(c, id) {
+                Some(m) => {
+                    var f = m.failed;
+                    if (failed) { f = f + 1; }
+                    m.count(m.acquired + 1, f);
+                    c.earn(1);
+                    if (f > 0 and self.config.deliveryLimit >= 0 and f > self.config.deliveryLimit) {
+                        over.push(m);
+                    } else {
+                        self.bytes = self.bytes + m.size;
+                        let at = self._retryAt(m, failed);
+                        if (at >= 0) {
+                            m.delay(at);
+                            self.delayed.push(m);
+                        } else {
+                            self.returns.push(m);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        self._bury(over, "delivery_limit");
+        self._updated(c);
+    }
+    safe modifier func _returnAll(c: FifoConsumer, failed: bool): void {
+        var ids: list[int] = [];
+        for (m in c.checked.all()) { ids.push(m.id); }
+        self._return(c, ids, failed);
+    }
+
+    # When a message that came back is to be tried again, -1 for at once.
+    func _retryAt(m: FifoMessage, failed: bool): int {
+        let c = self.config;
+        if (c.retry == RETRY_DISABLED or (c.retry == RETRY_FAILED and not failed) or (c.retry == RETRY_RETURNED and failed)) {
+            return -1;
+        }
+        var times = m.failed;
+        if (times < 1) { times = 1; }
+        var wait = c.retryMin * times;
+        if (wait > c.retryMax) { wait = c.retryMax; }
+        return self.lastTime + wait;
+    }
+
+    # They are not in the queue any more: to the dead letter exchange with them, if there is one.
+    safe modifier func _bury(messages: MessageList, reason: string): void {
+        let all = messages;
+        let h = self.host;
+        let how = self.config.dlx;
+        var parcel: list[FifoDelivery] = [];
+        while (all.length > 0) {
+            let m = all.pop()!;
+            m.die(reason);
+            if (how == DLX_AT_LEAST_ONCE and reason != "maxlen") {
+                self.deadBytes = self.deadBytes + m.size;
+                self.dead.push(m);
+            } else {
+                if (how != DLX_NONE and self.says) { parcel.push(deliveryOf(m)); }
+                h.release(m.entry);
+            }
+        }
+        if (parcel.length() > 0) { h.bury(parcel); }
+    }
+
+    # ---- consumers
+
+    func _isSingle(): bool { return self.config.singleActive; }
+
+    safe func _active(): FifoConsumer? {
+        for (c in self.consumers.values()) {
+            if ((c.status == UP or c.status == QUIESCING) and c.trouble != TIMED_OUT) { return Some(c); }
+        }
+        return None;
+    }
+    func _isActive(c: FifoConsumer): bool {
+        if (not self._isSingle()) { return true; }
+        match self._active() {
+            Some(a) => { return a.key() == c.key(); }
+            None => { return false; }
+        }
+    }
+
+    # What it has or may have has changed: it goes if that was the last of it, or gets its turn.
+    safe modifier func _updated(of: FifoConsumer): void {
+        let c = of;
+        if (c.once and c.credit == 0) {
+            if (c.checked.length == 0) { self._drop(c); }
+            return;
+        }
+        if (c.status == QUIESCING and c.trouble == 0 and c.checked.length == 0) {
+            c.setStatus(UP, 0);
+            self._forget(c);
+            self.waiting.push(c);
+            self._sortWaiting();
+            return;
+        }
+        self._serve(c);
+    }
+    safe modifier func _drop(c: FifoConsumer): void {
+        self._forget(c);
+        self.lastActive = self.now;
+    }
+    # Not among those that messages go to any more.
+    safe modifier func _forget(of: FifoConsumer): void {
+        let c = of;
+        let gone = self.consumers.remove(c.key());
+        if (c.queued) {
+            var left: list[FifoConsumer] = [];
+            for (x in self.service) { if (x.key() != c.key()) { left.push(x); } }
+            self.service = left;
+            c.setQueued(false);
+        }
+    }
+    safe modifier func _serve(of: FifoConsumer): void {
+        let c = of;
+        if (c.queued or c.credit <= 0 or not c.isUp()) { return; }
+        c.setQueued(true);
+        let n = self.service.length();
+        self.service.push(c);
+        var i = n;
+        while (i > 0 and self.service[i - 1].spec.priority < c.spec.priority) {
+            self.service[i] = self.service[i - 1];
+            i = i - 1;
+        }
+        self.service[i] = c;
+    }
+    safe modifier func _nextServed(): FifoConsumer {
+        let c = self.service[0];
+        var left: list[FifoConsumer] = [];
+        for (var i = 1; i < self.service.length(); i = i + 1) { left.push(self.service[i]); }
+        self.service = left;
+        c.setQueued(false);
+        return c;
+    }
+
+    # Whether `a` waits before `b`.
+    func _before(a: FifoConsumer, b: FifoConsumer): bool {
+        if (a.isUp() != b.isUp()) { return a.isUp(); }
+        if (not a.isUp()) { return false; }
+        if (a.spec.priority != b.spec.priority) { return a.spec.priority > b.spec.priority; }
+        if (a.credit != b.credit) { return a.credit > b.credit; }
+        return a.born < b.born;
+    }
+    safe modifier func _sortWaiting(): void {
+        var xs = self.waiting;
+        for (var i = 1; i < xs.length(); i = i + 1) {
+            let x = xs[i];
+            var at = i;
+            while (at > 0 and self._before(x, xs[at - 1])) {
+                xs[at] = xs[at - 1];
+                at = at - 1;
+            }
+            xs[at] = x;
+        }
+        self.waiting = xs;
+    }
+
+    # With a single active consumer: when there is none, or one of a higher priority waits, the next takes over.
+    safe modifier func _activate(): void {
+        if (not self._isSingle() or self.waiting.length() == 0) { return; }
+        let next = self.waiting[0];
+        if (not next.isUp()) { return; }
+        match self._active() {
+            Some(a) => {
+                if (next.spec.priority <= a.spec.priority) { return; }
+                if (a.checked.length > 0) {
+                    # it keeps what it has, and then goes
+                    a.setStatus(QUIESCING, a.trouble);
+                    return;
+                }
+                self._forget(a);
+                self.waiting.push(a);
+            }
+            None => {}
+        }
+        var left: list[FifoConsumer] = [];
+        for (w in self.waiting) { if (w.key() != next.key()) { left.push(w); } }
+        self.waiting = left;
+        self._sortWaiting();
+        match self._consumer(next.key()) {
+            Some(old) => {
+                # it came anew under the same tag while it still had messages
+                old.renew(next.spec, false);
+                self._serve(old);
+            }
+            None => {
+                self.consumers[next.key()] = next;
+                self._serve(next);
+            }
+        }
+    }
+
+    safe modifier func _checkout(client: string, tag: string, spec: ConsumerSpec): FifoConsumer {
+        let key = keyOf(client, tag);
+        if (not self._isSingle()) {
+            match self._consumer(key) {
+                Some(c) => {
+                    c.renew(spec, false);
+                    self._updated(c);
+                    return c;
+                }
+                None => {}
+            }
+            let c = FifoConsumer(client, tag, self.index, spec, false);
+            c.setCredit(included(spec.prefetch));
+            self.consumers[key] = c;
+            self._serve(c);
+            return c;
+        }
+        match self._consumer(key) {
+            Some(c) => {
+                # (the active one, or there is none and this one was it)
+                var mine = true;
+                match self._active() {
+                    Some(a) => { mine = a.key() == key and a.isUp(); }
+                    None => {}
+                }
+                if (mine) {
+                    c.renew(spec, false);
+                    self._updated(c);
+                    self._activate();
+                    return c;
+                }
+            }
+            None => {}
+        }
+        var at = -1;
+        for (var i = 0; i < self.waiting.length(); i = i + 1) { if (self.waiting[i].key() == key) { at = i; } }
+        if (at >= 0) {
+            let w = self.waiting[at];
+            w.renew(spec, false);
+            self._sortWaiting();
+            self._activate();
+            return w;
+        }
+        let c = FifoConsumer(client, tag, self.index, spec, false);
+        c.setCredit(included(spec.prefetch));
+        self.waiting.push(c);
+        self._sortWaiting();
+        self._activate();
+        return c;
+    }
+
+    safe modifier func _dequeue(client: string, number: int, tag: string, ack: bool, timeout: int): void {
+        if (self._isSingle()) {
+            let a = FifoEvent(FAILED, client, number);
+            a.say("single_active_consumer", false, 0, 0);
+            self._tell(a);
+            return;
+        }
+        self.lastActive = self.now;
+        self._expire();
+        let got = self._getOne(client, tag, ack, timeout);
+        let a = FifoEvent(GOT, client, number);
+        a.say(tag, got.length() > 0, self.ready(), 0);
+        a.carry(got);
+        self._tell(a);
+    }
+    safe modifier func _getOne(client: string, tag: string, ack: bool, timeout: int): list[FifoDelivery] {
+        let none: list[FifoDelivery] = [];
+        let key = keyOf(client, tag);
+        match self._consumer(key) {
+            Some(c) => {
+                # asked before, and the answer got lost
+                match c.checked.head {
+                    Some(m) => { return [deliveryOf(m)]; }
+                    None => { return none; }
+                }
+            }
+            None => {}
+        }
+        if (self.ready() == 0) { return none; }
+        let m = self._next()!;
+        let d = deliveryOf(m);
+        if (ack) {
+            let c = FifoConsumer(client, tag, self.index, oneGet(timeout), true);
+            c.setCredit(1);
+            self.consumers[key] = c;
+            self._giveTo(c, m);
+        } else {
+            let h = self.host;
+            h.release(m.entry);
+        }
+        return [d];
+    }
+
+    # The next message, out of the queue.
+    safe modifier func _next(): FifoMessage? {
+        if (self.returns.length > 0) {
+            let m = self.returns.pop()!;
+            self.bytes = self.bytes - m.size;
+            return Some(m);
+        }
+        match self.messages.pop() {
+            Some(m) => {
+                self.bytes = self.bytes - m.size;
+                return Some(m);
+            }
+            None => { return None; }
+        }
+    }
+    safe modifier func _giveTo(to: FifoConsumer, m: FifoMessage): void {
+        let c = to;
+        c.take(m, self.now);
+        self.out = self.out + 1;
+        self.bytesOut = self.bytesOut + m.size;
+    }
+
+    # `whole`: what it has goes back at once, as a failure when `failed`.
+    safe modifier func _cancel(key: string, whole: bool, failed: bool): void {
+        match self._consumer(key) {
+            Some(c) => {
+                if (whole) {
+                    self._returnAll(c, failed);
+                    # (it may have gone with the last of what it had)
+                    if (self.consumers.contains(key)) { self._forget(c); }
+                    self.lastActive = self.now;
+                } else {
+                    c.end();
+                    self._updated(c);
+                    if (self.consumers.contains(key) and c.queued) {
+                        self._forget(c);
+                        self.consumers[key] = c;
+                    }
+                }
+            }
+            None => {
+                var left: list[FifoConsumer] = [];
+                for (w in self.waiting) { if (w.key() != key) { left.push(w); } }
+                self.waiting = left;
+            }
+        }
+    }
+
+    # ---- clients and nodes that go and come
+
+    safe modifier func _down(client: string): void {
+        let e = self.enqueuers.remove(client);
+        var left: list[FifoConsumer] = [];
+        for (w in self.waiting) { if (w.client != client) { left.push(w); } }
+        self.waiting = left;
+        for (c in self.consumers.values()) { if (c.client == client) { self._cancel(c.key(), true, true); } }
+        if (self.deadWorker == client) { self._checkoutDead("", 0); }
+    }
+
+    safe func _clientsOf(node: string): list[string] {
+        var seen: dict[string, bool] = {};
+        for (c in self.enqueuers.keys()) { if (nodeOf(c) == node) { seen[c] = true; } }
+        for (c in self.consumers.values()) { if (nodeOf(c.client) == node) { seen[c.client] = true; } }
+        for (c in self.waiting) { if (nodeOf(c.client) == node) { seen[c.client] = true; } }
+        if (self.deadWorker != "" and nodeOf(self.deadWorker) == node) { seen[self.deadWorker] = true; }
+        return seen.keys();
+    }
+
+    safe modifier func _nodeDown(node: string): void {
+        for (c in self.consumers.values()) {
+            if (nodeOf(c.client) == node and not c.isSuspected()) {
+                c.setStatus(c.status, SUSPECTED_DOWN);
+                c.setDeadline(self.now + self.config.disconnectedTimeout);
+            }
+        }
+        for (w in self.waiting) { if (nodeOf(w.client) == node) { w.setStatus(w.status, SUSPECTED_DOWN); } }
+        self._sortWaiting();
+        self.lastActive = self.now;
+    }
+
+    safe modifier func _nodeUp(node: string, prefix: string): void {
+        for (c in self._clientsOf(node)) { if (not c.startsWith(prefix)) { self._down(c); } }
+        for (c in self.consumers.values()) {
+            if (nodeOf(c.client) == node and c.isSuspected()) {
+                c.setDeadline(-1);
+                self._unsuspect(c);
+                self._updated(c);
+            }
+        }
+        for (w in self.waiting) { if (nodeOf(w.client) == node and w.isSuspected()) { self._unsuspect(w); } }
+        self._sortWaiting();
+        if (self.says) { for (c in self._clientsOf(node)) { self._tell(FifoEvent(NEW_LEADER, c, 0)); } }
+    }
+    safe func _unsuspect(of: FifoConsumer): void {
+        let c = of;
+        if (c.late.length() > 0) { c.setStatus(c.status, TIMED_OUT); } else { c.setStatus(c.status, 0); }
+    }
+
+    # ---- time
+
+    safe modifier func _expire(): void {
+        let gone = MessageList();
+        popExpired(self.returns, self.now, gone);
+        self.messages.popExpired(self.now, gone);
+        if (gone.length == 0) { return; }
+        for (m in gone.all()) { self.bytes = self.bytes - m.size; }
+        self._bury(gone, "expired");
+    }
+
+    # Something is due.
+    safe modifier func _clock(): void {
+        while (self.delayed.length() > 0 and self.delayed.nextDue() <= self.now) { self.returns.push(self.delayed.pop()); }
+        self._expire();
+        for (c in self.consumers.values()) {
+            if (c.isSuspected() and c.deadline >= 0 and c.deadline <= self.now) {
+                c.setDeadline(-1);
+                let key = c.key();
+                self._returnAll(c, false);
+                if (self._isSingle()) {
+                    if (self.consumers.contains(key)) {
+                        self._forget(c);
+                        if (c.status != CANCELLED) {
+                            c.setStatus(UP, SUSPECTED_DOWN);
+                            self.waiting.push(c);
+                            self._sortWaiting();
+                        }
+                    }
+                    self.lastActive = self.now;
+                }
+            }
+        }
+        for (c in self.consumers.values()) { self._checkLate(c); }
+        self._activate();
+    }
+
+    # A consumer that does not settle in time loses the messages, and gets no more until it does.
+    safe modifier func _checkLate(of: FifoConsumer): void {
+        let c = of;
+        match c.checked.head {
+            Some(m) => { if (m.until > self.now) { return; } }
+            None => { return; }
+        }
+        var ids: list[int] = [];
+        for (m in c.checked.all()) { if (m.until <= self.now) { ids.push(m.id); } }
+        var late = c.late;
+        for (i in ids) { late.push(i); }
+        c.setLate(late);
+        if (c.trouble == 0) { c.setStatus(c.status, TIMED_OUT); }
+        let a = FifoEvent(RELEASED, c.client, 0);
+        a.say(c.tag, false, 0, 0);
+        a.name(ids);
+        self._tell(a);
+        let key = c.key();
+        self._return(c, ids, false);
+        if (self._isSingle() and c.checked.length == 0 and self.consumers.contains(key)) {
+            self._forget(c);
+            self.waiting.push(c);
+            self._sortWaiting();
+        }
+    }
+
+    ## When the leader is to propose CLOCK, -1 for never.
+    pub func dueAt(): int {
+        var at = sooner(self.messages.nextExpiry(), headExpiry(self.returns));
+        at = sooner(at, self.delayed.nextDue());
+        for (c in self.consumers.values()) {
+            if (c.isSuspected()) { at = sooner(at, c.deadline); }
+            match c.checked.head {
+                Some(m) => { at = sooner(at, m.until); }
+                None => {}
+            }
+        }
+        return at;
+    }
+
+    ## Unused for as long as the queue may be.
+    pub func isExpired(now: int): bool {
+        if (self.config.expires < 0 or self.lastActive < 0 or now <= self.lastActive + self.config.expires) { return false; }
+        for (c in self.consumers.values()) { if (not c.isSuspected()) { return false; } }
+        return true;
+    }
+
+    # ---- the rest
+
+    safe modifier func _purge(): int {
+        let n = self.ready() + self.delayedCount() + self.deadCount();
+        let h = self.host;
+        while (self.ready() > 0) { h.release(self._next()!.entry); }
+        while (self.delayed.length() > 0) { h.release(self.delayed.pop().entry); }
+        while (self.dead.length > 0) { h.release(self.dead.pop()!.entry); }
+        while (self.deadOut.length > 0) { h.release(self.deadOut.pop()!.entry); }
+        self.bytes = 0;
+        self.deadBytes = 0;
+        return n;
+    }
+
+    safe modifier func _configure(c: FifoConfig): void {
+        let was = self.config;
+        self.config = c;
+        if (self.lastActive < 0) { self.lastActive = self.now; }
+        if (was.dlx == DLX_AT_LEAST_ONCE and c.dlx != DLX_AT_LEAST_ONCE) {
+            let h = self.host;
+            while (self.dead.length > 0) { h.release(self.dead.pop()!.entry); }
+            while (self.deadOut.length > 0) { h.release(self.deadOut.pop()!.entry); }
+            self.deadBytes = 0;
+            self.deadWorker = "";
+        }
+    }
+
+    # ---- dead letters that arrive at least once
+
+    safe modifier func _checkoutDead(worker: string, prefetch: int): void {
+        if (self.config.dlx != DLX_AT_LEAST_ONCE) { return; }
+        # what another worker had goes to this one, in the same order
+        var back = self.deadOut.all();
+        while (self.deadOut.length > 0) { let m = self.deadOut.pop(); }
+        while (back.length() > 0) { self.dead.pushFront(back.pop()); }
+        self.deadWorker = worker;
+        self.deadPrefetch = prefetch;
+        self.deadNext = 0;
+    }
+    safe modifier func _settleDead(worker: string, r: WireReader): void {
+        if (self.config.dlx != DLX_AT_LEAST_ONCE or worker != self.deadWorker) { return; }
+        let tag = r.longstr();
+        let h = self.host;
+        let n = r.u32();
+        for (var i = 0; i < n; i = i + 1) {
+            match self.deadOut.take(r.u64()) {
+                Some(m) => {
+                    self.deadBytes = self.deadBytes - m.size;
+                    h.release(m.entry);
+                }
+                None => {}
+            }
+        }
+    }
+    safe modifier func _sendDead(): void {
+        if (self.deadWorker == "") { return; }
+        var parcel: list[FifoDelivery] = [];
+        while (self.dead.length > 0 and self.deadOut.length < self.deadPrefetch) {
+            let m = self.dead.pop()!;
+            m.checkOut(self.deadNext, -1);
+            self.deadNext = self.deadNext + 1;
+            self.deadOut.push(m);
+            if (self.says) { parcel.push(deliveryOf(m)); }
+        }
+        if (parcel.length() > 0) {
+            let a = FifoEvent(DELIVERY, self.deadWorker, 0);
+            a.carry(parcel);
+            self._tell(a);
+        }
+    }
+
+    # ---- after every command
+
+    safe modifier func _deliver(): void {
+        self._expire();
+        var on = true;
+        while (on and self.service.length() > 0 and self.ready() > 0) {
+            let c = self._nextServed();
+            if (c.credit > 0 and c.isUp()) {
+                let m = self._next()!;
+                self._giveTo(c, m);
+                if (self.says) { self._parcelFor(c).add(deliveryOf(m)); }
+                self._updated(c);
+                self._expire();
+            }
+        }
+        self._sendDead();
+    }
+
+    safe modifier func _parcelFor(c: FifoConsumer): Parcel {
+        for (p in self.parcels) { if (p.to.born == c.born and p.to.key() == c.key()) { return p; } }
+        let p = Parcel(c);
+        self.parcels.push(p);
+        return p;
+    }
+    safe modifier func _send(): void {
+        if (self.parcels.length() == 0) { return; }
+        let all = self.parcels;
+        self.parcels = [];
+        for (p in all) {
+            let a = FifoEvent(DELIVERY, p.to.client, 0);
+            a.say(p.to.tag, false, 0, 0);
+            a.carry(p.messages);
+            self._tell(a);
+        }
+    }
+
+    # The limits are kept, by letting go of messages or by taking no more.
+    safe modifier func _evaluate(wasLow: bool, wasLimited: bool): void {
+        if (not self._limited()) {
+            if (wasLimited) { self._block(false); }
+            return;
+        }
+        if (self.config.rejects) {
+            if (self._isOver()) {
+                self._block(true);
+            } else if (not wasLow and self._isLow()) {
+                self._block(false);
+            }
+            return;
+        }
+        let gone = MessageList();
+        while (self._isOver() and self.ready() + self.delayed.length() > 0) {
+            match self._next() {
+                Some(m) => { gone.push(m); }
+                None => {
+                    let m = self.delayed.pop();
+                    self.bytes = self.bytes - m.size;
+                    gone.push(m);
+                }
+            }
+        }
+        if (gone.length > 0) { self._bury(gone, "maxlen"); }
+    }
+    safe modifier func _block(on: bool): void {
+        for (x in self.enqueuers.values()) {
+            if (on and x.blocked) { continue; }
+            x.block(on);
+            let a = FifoEvent(STATUS, x.client, 0);
+            a.say("", not on, 0, 0);
+            self._tell(a);
+        }
+    }
+
+    # ---- what the leader is asked
+
+    ## What a consumer has beyond the message it saw last.
+    pub safe func checkedOutAfter(client: string, tag: string, last: int): list[FifoDelivery] {
+        var out: list[FifoDelivery] = [];
+        if (client == self.deadWorker) {
+            for (m in self.deadOut.all()) { if (m.id > last) { out.push(deliveryOf(m)); } }
+            return out;
+        }
+        match self._consumer(keyOf(client, tag)) {
+            Some(c) => { for (m in c.checked.all()) { if (m.id > last) { out.push(deliveryOf(m)); } } }
+            None => {}
+        }
+        return out;
+    }
+
+    ## The queue is deleted: all who use it hear of it.
+    pub safe modifier func end(): void {
+        self.says = self.speaks;
+        for (c in self._clients()) { self._tell(FifoEvent(ENDED, c, 0)); }
+        self._letGo();
+    }
+    safe func _clients(): list[string] {
+        var seen: dict[string, bool] = {};
+        for (c in self.enqueuers.keys()) { seen[c] = true; }
+        for (c in self.consumers.values()) { seen[c.client] = true; }
+        for (c in self.waiting) { seen[c.client] = true; }
+        return seen.keys();
+    }
+    # The nodes that clients are on.
+    pub safe func clientNodes(): list[string] {
+        var seen: dict[string, bool] = {};
+        for (c in self._clients()) { seen[nodeOf(c)] = true; }
+        return seen.keys();
+    }
+    ## Whether a consumer of the node is thought to be there although the node is not.
+    pub safe func countsOn(node: string): bool {
+        for (c in self.consumers.values()) { if (nodeOf(c.client) == node and not c.isSuspected()) { return true; } }
+        for (c in self.waiting) { if (nodeOf(c.client) == node and not c.isSuspected()) { return true; } }
+        return false;
+    }
+
+    pub safe modifier func leads(): void {
+        self.speaks = true;
+        self.says = true;
+        let h = self.host;
+        h.leading(true);
+        self.says = true;
+        for (c in self._clients()) { self._tell(FifoEvent(NEW_LEADER, c, 0)); }
+    }
+    pub safe modifier func follows(): void {
+        let was = self.speaks;
+        self.speaks = false;
+        self.says = false;
+        let h = self.host;
+        if (was) { h.leading(false); }
+    }
+
+    # ---- snapshots
+
+    # One link after the other: a long chain that goes at once would take as deep a stack.
+    safe modifier func _letGo(): void {
+        while (self.ready() > 0) { let m = self._next(); }
+        while (self.delayed.length() > 0) { let m = self.delayed.pop(); }
+        while (self.dead.length > 0) { let m = self.dead.pop(); }
+        while (self.deadOut.length > 0) { let m = self.deadOut.pop(); }
+        for (c in self.consumers.values()) { while (c.checked.length > 0) { let m = c.checked.pop(); } }
+        self.consumers = {};
+        self.waiting = [];
+        self.service = [];
+        self.enqueuers = {};
+        self.parcels = [];
+        self.bytes = 0;
+        self.bytesOut = 0;
+        self.out = 0;
+        self.deadBytes = 0;
+        self.deadWorker = "";
+    }
+
+    safe func _all(): list[MessageGroup] {
+        var out: list[MessageGroup] = [];
+        out.push(MessageGroup(self.messages.all()));
+        out.push(MessageGroup(self.returns.all()));
+        out.push(MessageGroup(self.delayed.all()));
+        out.push(MessageGroup(self.dead.all()));
+        out.push(MessageGroup(self.deadOut.all()));
+        for (c in self.consumers.values()) { out.push(MessageGroup(c.checked.all())); }
+        return out;
+    }
+
+    pub safe func neededEntries(): list[LogEntry] {
+        var out: list[LogEntry] = [];
+        for (g in self._all()) { for (m in g.messages) { out.push(m.entry); } }
+        return sortedEntries(out);
+    }
+
+    pub safe func snapshot(): BufferView {
+        let w = WireWriter(256 + 40 * self.total());
+        self.config.write(edits: w);
+        w.u64(self.lastActive);
+        w.u64(self.lastTime);
+        writeMessages(edits: w, self.messages.all());
+        writeMessages(edits: w, self.returns.all());
+        writeMessages(edits: w, self.delayed.all());
+        writeMessages(edits: w, self.dead.all());
+        writeMessages(edits: w, self.deadOut.all());
+        w.shortstr(self.deadWorker);
+        w.u32(self.deadPrefetch);
+        w.u64(self.deadNext);
+        w.u32(self.enqueuers.length());
+        for (x in self.enqueuers.values()) {
+            w.shortstr(x.client);
+            w.u64(x.next);
+            writeBool(edits: w, x.blocked);
+        }
+        writeConsumers(edits: w, self.consumers.values());
+        writeConsumers(edits: w, self.waiting);
+        w.u32(self.service.length());
+        for (c in self.service) { w.longstr(c.key()); }
+        return w.view();
+    }
+
+    pub safe modifier func restore(state: BufferView, entries: dict[int, LogEntry]): void {
+        self._letGo();
+        let r = WireReader(state);
+        self.config = FifoConfig.read(r);
+        self.lastActive = r.u64();
+        self.lastTime = r.u64();
+        for (m in readMessages(r, entries)) {
+            self.messages.push(m);
+            self.bytes = self.bytes + m.size;
+        }
+        for (m in readMessages(r, entries)) {
+            self.returns.push(m);
+            self.bytes = self.bytes + m.size;
+        }
+        for (m in readMessages(r, entries)) {
+            self.delayed.push(m);
+            self.bytes = self.bytes + m.size;
+        }
+        for (m in readMessages(r, entries)) {
+            self.dead.push(m);
+            self.deadBytes = self.deadBytes + m.size;
+        }
+        for (m in readMessages(r, entries)) {
+            self.deadOut.push(m);
+            self.deadBytes = self.deadBytes + m.size;
+        }
+        self.deadWorker = r.shortstr();
+        self.deadPrefetch = r.u32();
+        self.deadNext = r.u64();
+        let n = r.u32();
+        for (var i = 0; i < n; i = i + 1) {
+            let client = r.shortstr();
+            let next = r.u64();
+            self.enqueuers[client] = Enqueuer(client, next, r.u8() == 1);
+        }
+        for (c in readConsumers(r, entries)) {
+            self.consumers[c.key()] = c;
+            self.out = self.out + c.checked.length;
+            for (m in c.checked.all()) { self.bytesOut = self.bytesOut + m.size; }
+        }
+        self.waiting = readConsumers(r, entries);
+        let k = r.u32();
+        for (var i = 0; i < k; i = i + 1) {
+            match self._consumer(r.longstr()) {
+                Some(c) => {
+                    c.setQueued(true);
+                    self.service.push(c);
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+class MessageGroup {
+    pub let messages: list[FifoMessage];
+    pub func constructor(messages: list[FifoMessage]) { self.messages = messages; }
+}
+
+func sortedEntries(xs: list[LogEntry]): list[LogEntry] {
+    var sorted = true;
+    for (var i = 1; i < xs.length(); i = i + 1) { if (xs[i - 1].index > xs[i].index) { sorted = false; } }
+    if (sorted) { return xs; }
+    let mid = xs.length() / 2;
+    var a: list[LogEntry] = [];
+    var b: list[LogEntry] = [];
+    for (x in xs) { if (a.length() < mid) { a.push(x); } else { b.push(x); } }
+    let x = sortedEntries(a);
+    let y = sortedEntries(b);
+    var out: list[LogEntry] = [];
+    var i = 0;
+    var j = 0;
+    while (i < x.length() or j < y.length()) {
+        if (j >= y.length() or (i < x.length() and x[i].index <= y[j].index)) {
+            out.push(x[i]);
+            i = i + 1;
+        } else {
+            out.push(y[j]);
+            j = j + 1;
+        }
+    }
+    return out;
+}
+
+safe func writeMessages(edits w: WireWriter, xs: list[FifoMessage]): void {
+    w.u32(xs.length());
+    for (m in xs) {
+        w.u64(m.index());
+        w.u32(m.start);
+        w.u32(m.size);
+        w.u8(m.priority);
+        w.u64(m.expiry);
+        w.u32(m.acquired);
+        w.u32(m.failed);
+        w.u64(m.id);
+        w.u64(m.until);
+        w.u64(m.due);
+        w.shortstr(m.reason);
+    }
+}
+safe func readMessages(r: WireReader, entries: dict[int, LogEntry]): list[FifoMessage] {
+    var out: list[FifoMessage] = [];
+    let n = r.u32();
+    for (var i = 0; i < n; i = i + 1) {
+        let e = entries[r.u64()];
+        e.need(true);
+        let start = r.u32();
+        let size = r.u32();
+        let priority = r.u8();
+        let m = FifoMessage(e, start, size, priority, r.u64());
+        let acquired = r.u32();
+        m.count(acquired, r.u32());
+        let id = r.u64();
+        m.checkOut(id, r.u64());
+        m.delay(r.u64());
+        m.die(r.shortstr());
+        out.push(m);
+    }
+    return out;
+}
+
+safe func writeConsumers(edits w: WireWriter, xs: list[FifoConsumer]): void {
+    w.u32(xs.length());
+    for (c in xs) {
+        w.shortstr(c.client);
+        w.longstr(c.tag);
+        w.u64(c.born);
+        c.spec.write(edits: w);
+        writeBool(edits: w, c.once);
+        w.u8(c.status);
+        w.u8(c.trouble);
+        w.u64(c.credit);
+        w.u64(c.nextId);
+        w.u64(c.deadline);
+        w.u32(c.late.length());
+        for (i in c.late) { w.u64(i); }
+        writeMessages(edits: w, c.checked.all());
+    }
+}
+safe func readConsumers(r: WireReader, entries: dict[int, LogEntry]): list[FifoConsumer] {
+    var out: list[FifoConsumer] = [];
+    let n = r.u32();
+    for (var i = 0; i < n; i = i + 1) {
+        let client = r.shortstr();
+        let tag = r.longstr();
+        let born = r.u64();
+        let spec = ConsumerSpec.read(r);
+        let c = FifoConsumer(client, tag, born, spec, r.u8() == 1);
+        let status = r.u8();
+        c.setStatus(status, r.u8());
+        c.setCredit(r.u64());
+        c.setNextId(r.u64());
+        c.setDeadline(r.u64());
+        var late: list[int] = [];
+        let k = r.u32();
+        for (var j = 0; j < k; j = j + 1) { late.push(r.u64()); }
+        c.setLate(late);
+        for (m in readMessages(r, entries)) { c.checked.push(m); }
+        out.push(c);
+    }
+    return out;
+}

@@ -1,0 +1,292 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_fifo_pq.erl
+
+# The messages of a quorum queue and the lists they stand in: by priority, by the time they are due, or in the order in
+# which they came. A message is in one list at a time, and is itself a link of it.
+
+from io.buffer import (BufferView);
+from rabbit.rabbit_store import (LogEntry);
+
+pub const PRIORITIES: int = 32;
+pub const DEFAULT_PRIORITY: int = 4;
+
+pub class FifoMessage {
+    ## The command that brought it; the message itself begins at `start` of its data.
+    pub let entry: LogEntry;
+    pub let start: int;
+    ## Of its properties and its body.
+    pub let size: int;
+    pub let priority: int;
+    ## Milliseconds since 1970, -1 for never.
+    pub let expiry: int;
+    ## How often a consumer had it, and how often its delivery failed.
+    pub var acquired: int;
+    pub var failed: int;
+    ## Its number with the consumer that has it, and when that one loses it.
+    pub var id: int;
+    pub var until: int;
+    ## Not before this time is it to be delivered.
+    pub var due: int;
+    ## Why it is to be dead-lettered.
+    pub var reason: string;
+    pub var next: FifoMessage?;
+    pub func constructor(entry: LogEntry, start: int, size: int, priority: int, expiry: int) {
+        self.entry = entry;
+        self.start = start;
+        self.size = size;
+        self.priority = priority;
+        self.expiry = expiry;
+        self.acquired = 0;
+        self.failed = 0;
+        self.id = 0;
+        self.until = -1;
+        self.due = 0;
+        self.reason = "";
+        self.next = None;
+    }
+    pub func index(): int { return self.entry.index; }
+    pub func isExpired(now: int): bool { return self.expiry >= 0 and now >= self.expiry; }
+    pub func data(): BufferView {
+        let d = self.entry.data;
+        return d.slice(self.start, d.length());
+    }
+    pub modifier func count(acquired: int, failed: int): void {
+        self.acquired = acquired;
+        self.failed = failed;
+    }
+    pub modifier func checkOut(id: int, until: int): void {
+        self.id = id;
+        self.until = until;
+    }
+    pub modifier func delay(due: int): void { self.due = due; }
+    pub modifier func die(reason: string): void { self.reason = reason; }
+    pub modifier func link(to: FifoMessage?): void { self.next = to; }
+}
+
+pub class MessageList {
+    pub var head: FifoMessage?;
+    var tail: FifoMessage?;
+    pub var length: int;
+    pub func constructor() {
+        self.head = None;
+        self.tail = None;
+        self.length = 0;
+    }
+    pub safe modifier func push(m: FifoMessage): void {
+        match self.tail {
+            Some(t) => { t.link(Some(m)); }
+            None => { self.head = Some(m); }
+        }
+        self.tail = Some(m);
+        self.length = self.length + 1;
+    }
+    pub safe modifier func pushFront(what: FifoMessage): void {
+        let m = what;
+        if (self.length == 0) {
+            self.push(m);
+            return;
+        }
+        m.link(self.head);
+        self.head = Some(m);
+        self.length = self.length + 1;
+    }
+    pub safe modifier func pop(): FifoMessage? {
+        match self.head {
+            Some(h) => {
+                let n = h.next;
+                self.head = n;
+                if (n == None) { self.tail = None; }
+                h.link(None);
+                self.length = self.length - 1;
+                return Some(h);
+            }
+            None => { return None; }
+        }
+    }
+    ## Takes out the one a consumer knows by this number. They stand by ascending number.
+    pub safe modifier func take(id: int): FifoMessage? {
+        match self.head {
+            Some(h) => {
+                if (h.id == id) { return self.pop(); }
+                var at: FifoMessage = h;
+                while (at.id < id) {
+                    match at.next {
+                        Some(n) => {
+                            if (n.id == id) {
+                                let after = n.next;
+                                at.link(after);
+                                if (after == None) { self.tail = Some(at); }
+                                n.link(None);
+                                self.length = self.length - 1;
+                                return Some(n);
+                            }
+                            at = n;
+                        }
+                        None => { return None; }
+                    }
+                }
+                return None;
+            }
+            None => { return None; }
+        }
+    }
+    pub safe func all(): list[FifoMessage] {
+        var out: list[FifoMessage] = [];
+        var at = self.head;
+        var on = true;
+        while (on) {
+            match at {
+                Some(m) => {
+                    out.push(m);
+                    at = m.next;
+                }
+                None => { on = false; }
+            }
+        }
+        return out;
+    }
+}
+
+## The higher the priority the sooner; of the same priority, in the order in which they came.
+pub class PriorityList {
+    let lists: list[MessageList];
+    pub var length: int;
+    pub func constructor() {
+        var all: list[MessageList] = [];
+        for (var i = 0; i < PRIORITIES; i = i + 1) { all.push(MessageList()); }
+        self.lists = all;
+        self.length = 0;
+    }
+    pub safe modifier func push(m: FifoMessage): void {
+        let l = self.lists[m.priority];
+        l.push(m);
+        self.length = self.length + 1;
+    }
+    func _first(): int {
+        if (self.length == 0) { return -1; }
+        for (var i = PRIORITIES - 1; i >= 0; i = i - 1) { if (self.lists[i].length > 0) { return i; } }
+        return -1;
+    }
+    pub func peek(): FifoMessage? {
+        let i = self._first();
+        if (i < 0) { return None; }
+        return self.lists[i].head;
+    }
+    pub safe modifier func pop(): FifoMessage? {
+        let i = self._first();
+        if (i < 0) { return None; }
+        self.length = self.length - 1;
+        let l = self.lists[i];
+        return l.pop();
+    }
+    ## Those that are expired at the head of any priority.
+    pub safe modifier func popExpired(now: int, into: MessageList): void {
+        if (self.length == 0) { return; }
+        for (l in self.lists) {
+            let before = l.length;
+            popExpired(l, now, into);
+            self.length = self.length - before + l.length;
+        }
+    }
+    ## When the next one at the head of a priority expires, -1 for never.
+    pub func nextExpiry(): int {
+        var at = -1;
+        if (self.length == 0) { return at; }
+        for (l in self.lists) { at = sooner(at, headExpiry(l)); }
+        return at;
+    }
+    pub safe func all(): list[FifoMessage] {
+        var out: list[FifoMessage] = [];
+        for (var i = PRIORITIES - 1; i >= 0; i = i - 1) {
+            for (m in self.lists[i].all()) { out.push(m); }
+        }
+        return out;
+    }
+}
+
+pub safe func popExpired(from_: MessageList, now: int, into: MessageList): void {
+    let l = from_;
+    let out = into;
+    var on = true;
+    while (on) {
+        on = false;
+        match l.head {
+            Some(h) => {
+                if (h.isExpired(now)) {
+                    let m = l.pop()!;
+                    out.push(m);
+                    on = true;
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+pub func headExpiry(l: MessageList): int {
+    match l.head {
+        Some(h) => { return h.expiry; }
+        None => { return -1; }
+    }
+}
+
+## The earlier of two times, of which -1 is never.
+pub func sooner(a: int, b: int): int {
+    if (a < 0 or (b >= 0 and b < a)) { return b; }
+    return a;
+}
+
+## Messages by the time they are due, and by age where that is the same: a heap.
+pub class DelayedList {
+    var heap: list[FifoMessage];
+    pub func constructor() { self.heap = []; }
+    pub func length(): int { return self.heap.length(); }
+    pub func all(): list[FifoMessage] { return self.heap; }
+    ## -1 when there is none.
+    pub func nextDue(): int {
+        if (self.heap.length() == 0) { return -1; }
+        return self.heap[0].due;
+    }
+    func _less(a: FifoMessage, b: FifoMessage): bool {
+        if (a.due != b.due) { return a.due < b.due; }
+        return a.index() < b.index();
+    }
+    pub safe modifier func push(m: FifoMessage): void {
+        var i = self.heap.length();
+        self.heap.push(m);
+        while (i > 0 and self._less(self.heap[i], self.heap[(i - 1) / 2])) {
+            let up = (i - 1) / 2;
+            let x = self.heap[up];
+            self.heap[up] = self.heap[i];
+            self.heap[i] = x;
+            i = up;
+        }
+    }
+    pub safe modifier func pop(): FifoMessage {
+        let first = self.heap[0];
+        let last = self.heap.pop();
+        let n = self.heap.length();
+        if (n > 0) {
+            self.heap[0] = last;
+            var i = 0;
+            var on = true;
+            while (on) {
+                var least = i;
+                for (c in [2 * i + 1, 2 * i + 2]) {
+                    if (c < n and self._less(self.heap[c], self.heap[least])) { least = c; }
+                }
+                on = least != i;
+                if (on) {
+                    let x = self.heap[least];
+                    self.heap[least] = self.heap[i];
+                    self.heap[i] = x;
+                    i = least;
+                }
+            }
+        }
+        return first;
+    }
+}
