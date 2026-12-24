@@ -23,6 +23,7 @@ Ported by behaviour, as far as RabbitMQ uses it: Raft (Ra 3.2.0), the metadata s
 ## Order
 
 1. AMQP 0-9-1 with exchanges, bindings and classic queues, in memory. **Done.**
-2. Durable storage, users and permissions, policies, configuration files. **Done** for one node and classic queues.
-3. Raft, the metadata store, quorum queues, clustering.
+2. Durable storage, users and permissions, policies, configuration files. **Done.**
+3. Raft, the metadata store, quorum queues, clustering. **Done**, but for changing members, which comes with the command line
+   tools.
 4. Streams, AMQP 1.0, the management interface, the command line tools, then the other plugins.

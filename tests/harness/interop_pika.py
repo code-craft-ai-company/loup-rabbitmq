@@ -327,6 +327,8 @@ def queue_life(c):
     ch.queue_declare("auto", durable=True, auto_delete=True)
     tag = ch.basic_consume("auto", print)
     ch.basic_cancel(tag)
+    # (the queue answers first and goes then, which shows when it is on another node)
+    time.sleep(0.1)
     refused(404, "no queue 'auto'", lambda: ch.queue_declare("auto", passive=True))
     x.close()
     refused(404, "no queue 'mine'", lambda: c.channel().queue_declare("mine", passive=True))

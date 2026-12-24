@@ -1,7 +1,7 @@
 # Current work
 
-Stages 1 and 2 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker for one node, with durable storage, users and
-permissions, policies and a configuration file.
+Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
+policies, a configuration file, quorum queues and clusters.
 
 ## Works
 
@@ -18,24 +18,60 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
   replies to declarations come after the data is synced. One append-only log for each node, tidied as it goes.
 - Virtual hosts with metadata, users (SHA-256, SHA-512 and MD5 password hashes), permissions, topic permissions, limits of
   users, virtual hosts and the node.
-- Policies and operator policies for classic queues and exchanges.
+- Policies and operator policies for queues and exchanges.
+- Quorum queues: replicated by Raft (`source/ra/`), with delivery limits, priorities, length and byte limits, TTL, single
+  active consumer, dead lettering at most once and at least once, delayed retries. What of upstream's queue arguments and
+  policy keys is not ported is refused.
+- Clusters: definitions are kept by a Raft group of all nodes. Any queue can be used from any node, direct reply-to
+  included. Quorum queues go on while more than half of their members are there. New queues are placed as
+  `queue_leader_locator` and `x-queue-leader-locator` say.
 - Definition files (`load_definitions`, a file or a directory), as RabbitMQ exports them.
 - `rabbitmq.conf` (`--config` or `RABBITMQ_CONFIG_FILE`; a file or a directory of `.conf` files). All of upstream's keys are
   known. One that does nothing here yet is logged as a warning; TLS, other authentication backends and what else would
   leave a node less safe than it looks stop the start.
 
-Checked with unit tests (`tools/test.sh`, `tools/test-native.sh`) and real clients (`tests/harness/`).
+Checked with unit tests (`tools/test.sh`, `tools/test-native.sh`) and real clients (`tests/harness/`). `cluster.py` kills nodes
+and cuts them off at random while clients publish, and looks for every confirmed message; `in_cluster.py` runs the suites for
+one node against a follower of three.
+
+## A cluster
+
+Each node needs a name, a node port that the others reach, and the same cookie:
+
+```
+RABBITMQ_NODENAME=rabbit@host1       # rabbit@localhost if not set
+RABBITMQ_DIST_PORT=25672             # the default
+RABBITMQ_ERLANG_COOKIE=...           # or .erlang.cookie in the data directory or the home directory
+```
+
+and in `rabbitmq.conf` of all of them:
+
+```
+cluster_formation.classic_config.nodes.1 = rabbit@host1
+cluster_formation.classic_config.nodes.2 = rabbit@host2:25673   # a port if it is not the usual one
+```
+
+A node without data joins the cluster that any of them is in; if there is none, the first by name begins one. Without a
+cookie the node port stays closed.
+
+- Links between nodes prove the cookie (HMAC-SHA256) but are **not encrypted**: use them in a network you trust.
+- Host names are looked up in `/etc/hosts`, then with the name servers of `/etc/resolv.conf`, over TCP; IPv4 only from there.
+- A node that is cut off without a word counts as down after 6 seconds. A leader that is killed is replaced in about 0.3.
+- A node that lost its data cannot come back under its name: it first has to be removed from the cluster, which needs the
+  command line tools (stage 4). So do adding members to a quorum queue and removing them.
+- Limits of connections for users and virtual hosts count on each node by itself.
+- An operation on definitions fails after 30 seconds without a majority, as upstream's does.
 
 ## Does not work yet
 
 - Users, permissions, policies and virtual hosts change only through the configuration and definition files: the command line
   tools and the management interface come in stage 4.
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
-- No memory or disk alarms, TLS, consumer timeouts, `advanced.config`, encrypted values or clean shutdown (a stop is like a crash).
+- No memory or disk alarms, TLS, consumer timeouts of classic queues, `advanced.config`, encrypted values or clean shutdown (a stop is like a crash).
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
-- Quorum queues and streams are refused; AMQP 1.0, MQTT, STOMP, the management interface and the command line tools do not
+- Streams are refused; AMQP 1.0, MQTT, STOMP, the management interface and the command line tools do not
   exist. Upstream's own test suites cannot run here yet: they need Erlang.
 - Deleting a queue or an exchange looks through all bindings of the exchanges it is bound to.
 
@@ -44,6 +80,10 @@ Checked with unit tests (`tools/test.sh`, `tools/test-native.sh`) and real clien
 Each of these leaks memory; the code works around them.
 
 - An enum with an object in it, held in an optional field of a class.
+- A list or dict that crosses an interface, as argument or result; wrap it in an object, and bind that before use.
+- A list that an early return leaves behind.
+- Two objects that refer to each other; break the circle.
+- `io.fs.readText` (about 150 bytes each time).
 - A list literal of new objects given straight to a call; bind it first.
 - A list from `split` returned as it is; copy it.
 - An object assigned to an outer variable inside a `safe` block of an async function; use a function of its own.
@@ -52,6 +92,8 @@ Each of these leaks memory; the code works around them.
 
 Also:
 
+- `net.tcp` cannot set `TCP_NODELAY`; `source/rabbit/socket_options.loup` does.
+- There is no name lookup and no UDP; `source/rabbit/node_names.loup` asks over TCP.
 - `dict.remove` takes time proportional to the size of the dict.
 - `bytes` take about 14 times their length; read files into a `Buffer`.
 - `DirHandle.osHandle()` is an `O_PATH` descriptor, which cannot be synced.
@@ -60,4 +102,4 @@ Also:
 
 ## Next
 
-Stage 3: Raft, the metadata store, quorum queues, clustering.
+Stage 4: streams, AMQP 1.0, the management interface, the command line tools, then the other plugins.
