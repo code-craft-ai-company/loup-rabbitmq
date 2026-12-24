@@ -29,6 +29,8 @@ from rabbit.rabbit_definitions import (exportDefinitions);
 from rabbit.rabbit_fifo_msg import (PURGE, plainCommand);
 from rabbit.rabbit_khepri import (OpWaiter, queueDeleteOp);
 from rabbit.rabbit_policy import (patternOf);
+from rabbit.queue_members import (HandOver, Job, MemberJob, countJob, criticalRows, growJob, localPeek, localReplicas,
+    matchingQueues, missingRow, promotableRows, raftRow, shrinkJob, statusNamed);
 from rabbit.rabbit_vhost import (VHost);
 
 const GATHER_MS: int = 10000;
@@ -36,7 +38,12 @@ const GATHER_MS: int = 10000;
 const GATHERED: list[string] = ["list_queues local_queues", "delete_queue local_queues", "purge_queue local_purge",
     "list_connections local_connections", "close_all_connections local_connections", "close_connection local_close",
     "close_all_user_connections local_close", "list_channels local_channels", "list_consumers local_consumers",
-    "cluster_status local_status", "metadata_store_status local_metadata", "check_for_quorum_queues_without_an_elected_leader local_queues"];
+    "cluster_status local_status", "metadata_store_status local_metadata", "check_for_quorum_queues_without_an_elected_leader local_queues",
+    "quorum_status local_raft", "peek local_peek", "force_checkpoint local_checkpoint", "transfer_leadership local_transfer",
+    "rebalance local_queues", "check_if_node_is_quorum_critical local_replicas"];
+# What is about one queue, which must be a quorum queue.
+const OF_QUORUM_QUEUE: list[string] = ["quorum_status", "peek", "reclaim_quorum_memory", "add_member", "delete_member",
+    "transfer_leadership"];
 
 func gathered(command: string): string {
     for (g in GATHERED) { if (g.startsWith(command + " ")) { return g.substring(command.length() + 1, g.length()); } }
@@ -49,6 +56,12 @@ safe func arguments(args: list[string]): FieldValue {
     let m = MapOf();
     m.add("args", l.value());
     return m.value();
+}
+
+# (An interface's value straight in a list loses what it is, natively in Loup 1.36.1.)
+class AtWork {
+    pub let job: Job;
+    pub func constructor(job: Job) { self.job = job; }
 }
 
 # A question to all nodes.
@@ -101,15 +114,33 @@ class QueueGone implements OpWaiter {
     }
 }
 
+# What this node itself has to say to a question to all nodes, if that takes a while.
+class Here implements Asker {
+    let desk: ControlDesk;
+    let number: int;
+    pub func constructor(desk: ControlDesk, number: int) {
+        self.desk = desk;
+        self.number = number;
+    }
+    pub safe modifier func answer(v: FieldValue): void {
+        let d = self.desk;
+        d.hereSays(self.number, v);
+    }
+}
+
 pub class ControlDesk implements Desk {
     let broker: Broker;
     let facts: NodeFacts;
     var gathers: dict[int, Gather];
+    var jobs: list[AtWork];
+    var isRebalancing: bool;
     var last: int;
     pub func constructor(broker: Broker, facts: NodeFacts) {
         self.broker = broker;
         self.facts = facts;
         self.gathers = {};
+        self.jobs = [];
+        self.isRebalancing = false;
         self.last = 0;
     }
 
@@ -160,6 +191,10 @@ pub class ControlDesk implements Desk {
         if (command.startsWith("set_vm_memory") or command.startsWith("set_disk_free") or command.endsWith("_disk_space_monitoring")) {
             return Some(self._limit(command, r));
         }
+        if (command == "local_transfer") {
+            self._transfer(r, by);
+            return None;
+        }
         if (command.startsWith("local_")) { return Some(sayValue(self._local(command, r))); }
         if (command == "delete_queue" or command == "purge_queue") {
             match self._queue(r) {
@@ -170,6 +205,10 @@ pub class ControlDesk implements Desk {
         if (command == "close_all_connections" and r.has("per_connection_delay") and r.option("per_connection_delay") != "0") {
             throw AdminError("a delay between connections is not supported by this broker");
         }
+        match self._ofMembers(command, r, by) {
+            Some(x) => { return x.said; }
+            None => {}
+        }
         let what = gathered(command);
         if (what != "") {
             self._gather(command, what, r, by);
@@ -177,6 +216,116 @@ pub class ControlDesk implements Desk {
         }
         return Some(sayError(textOf("this broker does not have '" + command + "' yet")));
     }
+
+    # What is about the members of quorum queues, or none if it is not, or has to be asked of all nodes.
+    safe modifier func _ofMembers(command: string, r: Request, by: Asker): Said? {
+        let b = self.broker;
+        if (OF_QUORUM_QUEUE.contains(command)) {
+            match self._queue(r) {
+                Some(q) => {
+                    if (q.kind != QUORUM) { return Some(Said(Some(wrongKind(command)))); }
+                    if (command == "reclaim_quorum_memory") { return Some(Said(Some(sayOk()))); }
+                    if (command == "add_member" or command == "delete_member") { return Some(Said(self._member(command, q, r, by))); }
+                    if (command == "transfer_leadership" and b.fifoLeader(q) == r.arg(1)) {
+                        return Some(Said(Some(sayError(atomOf("already_leader")))));
+                    }
+                }
+                None => { return Some(Said(Some(noQueue(r)))); }
+            }
+        }
+        if (command == "grow" or command == "shrink") {
+            let node = r.arg(0);
+            if (command == "grow" and not b.clusterMembers().contains(node)) {
+                return Some(Said(Some(sayWrong("not_a_cluster_member", node))));
+            }
+            if (not self._up().contains(node)) { return Some(Said(Some(sayError(notRunning(node))))); }
+            if (command == "grow") { self.begin(growJob(b, r, by)); } else { self.begin(shrinkJob(b, node, r.on("errors_only"), by)); }
+            return Some(Said(None));
+        }
+        if (command == "grow_to_count") {
+            match parseInt(r.arg(0)) {
+                Ok(n) => { self.begin(countJob(b, r, n, self._up(), by)); }
+                Err(e) => { throw AdminError("bad argument"); }
+            }
+            return Some(Said(None));
+        }
+        if (command == "check_if_new_quorum_queue_replicas_have_finished_initial_sync") {
+            return Some(Said(Some(sayValue(promotableRows(b)))));
+        }
+        if (command == "check_if_node_is_quorum_critical") {
+            if (b.clusterMembers().length() == 1) { return Some(Said(Some(sayValue(atomOf("single_node_cluster"))))); }
+            if (b.realm.isDrained(b.nodeName)) { return Some(Said(Some(sayValue(atomOf("under_maintenance"))))); }
+        }
+        if (command == "has_reached_target_cluster_size") {
+            let m = MapOf();
+            m.number("online", self._up().length());
+            m.number("members", b.clusterMembers().length());
+            m.number("target", b.settings.targetClusterSize);
+            return Some(Said(Some(sayValue(m.value()))));
+        }
+        if (command == "rebalance") {
+            if (self.isRebalancing) { return Some(Said(Some(sayError(atomOf("rebalance_in_progress"))))); }
+            self.isRebalancing = true;
+        }
+        return None;
+    }
+    safe modifier func _member(command: string, q: AmqQueue, r: Request, by: Asker): FieldValue? {
+        let b = self.broker;
+        let node = r.arg(1);
+        if (command == "add_member") {
+            if (not b.clusterMembers().contains(node)) { return Some(sayWrong("not_a_cluster_member", node)); }
+            if (q.nodes.contains(node)) { return Some(sayOk()); }
+            if (not self._up().contains(node)) { return Some(sayError(atomOf("nodedown"))); }
+        } else {
+            if (not q.nodes.contains(node)) { return Some(sayOk()); }
+            if (q.nodes.length() == 1) { return Some(sayError(atomOf("last_node"))); }
+        }
+        var patience = 0;
+        match parseInt(r.option("timeout")) {
+            Ok(n) => { patience = n; }
+            Err(e) => {}
+        }
+        let j = MemberJob(b, by, command == "add_member", false, false, patience);
+        j.add(q, node, statusNamed(r.option("membership")));
+        self.begin(j);
+        return None;
+    }
+    ## Looks after it until it is done.
+    pub modifier func begin(j: Job): void { self.jobs.push(AtWork(j)); }
+
+    # The leader is asked to let another member lead: "" from those that do not lead.
+    safe modifier func _transfer(r: Request, by: Asker): void {
+        let b = self.broker;
+        let to = by;
+        match self._queue(Request(purgeRequest(r))) {
+            Some(q) => {
+                match b.member(q.id) {
+                    Some(m) => {
+                        if (m.leading_) {
+                            self.begin(HandOver(m, r.arg(2), b, by));
+                            return;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        to.answer(sayValue(textOf("")));
+    }
+    ## Has the queue led from another node; `by` gets the node that leads then.
+    pub safe modifier func transfer(q: AmqQueue, node: string, by: Asker): void {
+        let args = [q.name, node];
+        let a = ListOf();
+        for (x in args) { a.text(x); }
+        let o = MapOf();
+        o.text("vhost", q.vhost);
+        let m = MapOf();
+        m.add("args", a.value());
+        m.add("options", o.value());
+        self._gather("transfer_leadership", "local_transfer", Request(m.value()), by);
+    }
+    pub safe modifier func hereSays(number: int, v: FieldValue): void { self.peerAnswers(self.broker.nodeName, number, v); }
 
     safe func _login(r: Request): FieldValue {
         let o = self.broker.accessControl().checkLogin(r.arg(0), r.arg(1));
@@ -253,6 +402,10 @@ pub class ControlDesk implements Desk {
         if (command == "local_channels") { return localChannels(b); }
         if (command == "local_consumers") { return localConsumers(b, r.arg(0)); }
         if (command == "local_metadata") { return localMetadata(b); }
+        if (command == "local_replicas") { return localReplicas(b); }
+        if (command == "local_raft" or command == "local_peek" or command == "local_checkpoint") {
+            return self._ofQueue(command, r);
+        }
         if (command == "local_purge") {
             match self._queue(Request(purgeRequest(r))) {
                 Some(q) => { self._purge(q); }
@@ -266,6 +419,39 @@ pub class ControlDesk implements Desk {
             return intOf(0);
         }
         throw AdminError("nodes do not ask each other for '" + command + "'");
+    }
+    safe func _ofQueue(command: string, r: Request): FieldValue {
+        let b = self.broker;
+        if (command == "local_checkpoint") {
+            for (q in matchingQueues(b, r)) {
+                match b.member(q.id) {
+                    Some(m) => {
+                        match m.raft() {
+                            Some(s) => { s.takeSnapshot(); }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            return intOf(0);
+        }
+        match self._queue(Request(purgeRequest(r))) {
+            Some(q) => {
+                if (command == "local_raft") {
+                    match b.member(q.id) {
+                        Some(m) => { return raftRow(b.nodeName, m.raft(), 0); }
+                        None => { return raftRow(b.nodeName, None, 0); }
+                    }
+                }
+                match parseInt(r.arg(2)) {
+                    Ok(n) => { return localPeek(b, q, n); }
+                    Err(e) => {}
+                }
+            }
+            None => {}
+        }
+        return textOf("");
     }
     safe modifier func _purge(q: AmqQueue): void {
         match q.classic {
@@ -364,10 +550,12 @@ pub class ControlDesk implements Desk {
         var args = [""];
         if (what == "local_queues" or what == "local_consumers") { args = [r.vhost()]; }
         if (command.startsWith("check_for_quorum") and r.on("across_all_vhosts")) { args = [""]; }
-        if (what == "local_purge") { args = [r.vhost(), r.arg(0)]; }
+        if (what == "local_purge" or what == "local_raft") { args = [r.vhost(), r.arg(0)]; }
+        if (what == "local_peek" or what == "local_transfer") { args = [r.vhost(), r.arg(0), r.arg(1)]; }
         if (command == "close_connection") { args = [r.arg(1), "", r.arg(0)]; }
         if (command == "close_all_user_connections") { args = [r.arg(1), r.arg(0)]; }
-        let request = arguments(args);
+        var request = arguments(args);
+        if (what == "local_checkpoint") { request = r.all; }
         let alone = r.on("local") or (command == "close_all_connections" and r.on("global"));
         g.wait(b.nodeName);
         if (not alone) {
@@ -375,6 +563,11 @@ pub class ControlDesk implements Desk {
                 g.wait(n);
                 b.askPeer(n, number, what, request);
             }
+        }
+        if (what == "local_transfer") {
+            self.gathers[number] = g;
+            self._transfer(Request(request), Here(self, number));
+            return;
         }
         if (what == "local_status") {
             g.hear(b.nodeName, sayValue(self._localStatus()));
@@ -398,13 +591,30 @@ pub class ControlDesk implements Desk {
         self._finish(g);
     }
     pub safe modifier func tick(): void {
+        self._work();
         if (self.gathers.length() == 0) { return; }
         let b = self.broker;
         let now = b.nowMs();
         for (number in self.gathers.keys()) {
-            let g = self.gathers[number];
-            for (n in g.waits.keys()) { if (now >= g.until or not b.links.isUp(n)) { g.giveUp(n); } }
-            self._look(number, g);
+            match self.gathers.get(number) {
+                Some(g) => {
+                    for (n in g.waits.keys()) {
+                        if (now >= g.until or (n != b.nodeName and not b.links.isUp(n))) { g.giveUp(n); }
+                    }
+                    self._look(number, g);
+                }
+                None => {}
+            }
+        }
+    }
+    safe modifier func _work(): void {
+        if (self.jobs.length() == 0) { return; }
+        let all = self.jobs;
+        # (what one leads to may be another)
+        self.jobs = [];
+        for (a in all) {
+            let j = a.job;
+            if (not j.look()) { self.jobs.push(a); }
         }
     }
 
@@ -425,6 +635,18 @@ pub class ControlDesk implements Desk {
         if (c == "list_queues") { return Some(self._queues(g)); }
         if (c == "check_for_quorum_queues_without_an_elected_leader") { return Some(self._leaderless(g)); }
         if (c == "delete_queue") { return self._deleteQueue(g); }
+        if (c == "quorum_status") { return Some(sayResult(self._quorumStatus(g))); }
+        if (c == "transfer_leadership") { return Some(transferred(g)); }
+        if (c == "peek") { return Some(peeked(g)); }
+        if (c == "force_checkpoint") { return Some(sayResult(checkpointRows(matchingQueues(self.broker, r)))); }
+        if (c == "check_if_node_is_quorum_critical") {
+            return Some(sayValue(criticalRows(self.broker, g.answers, self._up().length())));
+        }
+        if (c == "rebalance") {
+            let work = Rebalance(self, self.broker, g.by, matchingQueues(self.broker, r), self._live(g), self._up());
+            work.next();
+            return None;
+        }
         if (c == "close_all_connections") { return Some(self._closeAll(g)); }
         if (c == "cluster_status") { return Some(sayValue(self._clusterStatus(g))); }
         if (c == "close_connection" or c == "close_all_user_connections" or c == "purge_queue") { return Some(sayOk()); }
@@ -461,6 +683,22 @@ pub class ControlDesk implements Desk {
         }
         return sayResult(out.value());
     }
+    safe func _quorumStatus(g: Gather): FieldValue {
+        let out = ListOf();
+        match self._queue(g.r) {
+            Some(q) => {
+                for (n in sortedTexts(q.nodes)) {
+                    match lookupField(g.answers.items, n) {
+                        Some(x) => { out.add(x); }
+                        None => { out.add(missingRow(n)); }
+                    }
+                }
+            }
+            None => {}
+        }
+        return out.value();
+    }
+    pub modifier func rebalanced(): void { self.isRebalancing = false; }
     safe func _leaderless(g: Gather): FieldValue {
         let live = self._live(g);
         let out = ListOf();
@@ -475,7 +713,7 @@ pub class ControlDesk implements Desk {
                         m.text("readable_name", q.rs());
                         m.text("name", n);
                         m.text("virtual_host", v.name);
-                        m.text("type", "quorum");
+                        m.text("type", "rabbit_quorum_queue");
                         out.add(m.value());
                     }
                 }
@@ -569,6 +807,145 @@ pub class ControlDesk implements Desk {
         m.add("partitions", none.value());
         m.add("feature_flags", featureFlags());
         return m.value();
+    }
+}
+
+# An answer, or none if it comes later.
+class Said {
+    pub let said: FieldValue?;
+    pub func constructor(said: FieldValue?) { self.said = said; }
+}
+safe func notRunning(node: string): FieldValue {
+    let l = ListOf();
+    l.atom("node_not_running");
+    l.atom(node);
+    return l.value();
+}
+safe func noQueue(r: Request): FieldValue {
+    let l = ListOf();
+    l.atom("not_found");
+    l.atom("queue");
+    l.text(r.vhost());
+    l.text(r.arg(0));
+    if (r.has("bare_not_found")) { return sayError(atomOf("not_found")); }
+    return sayError(l.value());
+}
+safe func wrongKind(command: string): FieldValue {
+    if (command == "peek" or command == "reclaim_quorum_memory") { return sayError(atomOf("classic_queue_not_supported")); }
+    let l = ListOf();
+    l.atom("unsupported");
+    l.atom("rabbit_classic_queue");
+    return sayError(l.value());
+}
+# What the one node said that leads the queue.
+safe func transferred(g: Gather): FieldValue {
+    for (a in g.answers.items) { if (a.value.text != "") { return sayValue(atomOf(a.value.text)); } }
+    return sayError(atomOf("timeout"));
+}
+safe func peeked(g: Gather): FieldValue {
+    for (a in g.answers.items) {
+        if (isList(a.value)) { return sayResult(a.value); }
+        if (a.value.text != "") { return sayError(atomOf(a.value.text)); }
+    }
+    return sayError(atomOf("timeout"));
+}
+safe func checkpointRows(queues: list[AmqQueue]): FieldValue {
+    let out = ListOf();
+    for (q in queues) {
+        let m = MapOf();
+        m.text("vhost", q.vhost);
+        m.text("name", q.name);
+        m.text("result", "ok");
+        out.add(m.value());
+    }
+    return out.value();
+}
+
+# One queue of those that a rebalancing may move.
+class Movable {
+    pub let queue: AmqQueue;
+    pub var leader: string;
+    ## It was moved, or could not be.
+    pub var isDone: bool;
+    pub func constructor(queue: AmqQueue, leader: string) {
+        self.queue = queue;
+        self.leader = leader;
+        self.isDone = false;
+    }
+    pub modifier func to(node: string): void {
+        self.leader = node;
+        self.isDone = true;
+    }
+}
+# Moves leaders, one after the other, from nodes that have more than their share to those that have the least.
+class Rebalance implements Asker {
+    let desk: ControlDesk;
+    let broker: Broker;
+    let by: Asker;
+    let nodes: list[string];
+    var all: list[Movable];
+    var most: int;
+    var moving: Movable?;
+    pub safe func constructor(desk: ControlDesk, broker: Broker, by: Asker, queues: list[AmqQueue], live: LiveQueues, up: list[string]) {
+        self.desk = desk;
+        self.broker = broker;
+        self.by = by;
+        self.nodes = [];
+        self.all = [];
+        self.moving = None;
+        self.most = 0;
+        for (n in sortedTexts(up)) { if (not broker.realm.isDrained(n)) { self.nodes.push(n); } }
+        for (q in queues) {
+            match live.of(q) {
+                Some(x) => { self.all.push(Movable(q, textAt(x, "node"))); }
+                None => {}
+            }
+        }
+        let n = self.nodes.length();
+        if (n > 0) { self.most = (self.all.length() + n - 1) / n; }
+    }
+    func _led(node: string): int {
+        var n = 0;
+        for (m in self.all) { if (m.leader == node) { n = n + 1; } }
+        return n;
+    }
+    pub safe modifier func next(): void {
+        for (m in self.all) {
+            if (not m.isDone and self._led(m.leader) > self.most) {
+                var best = "";
+                for (n in m.queue.nodes) {
+                    if (n != m.leader and self.nodes.contains(n) and (best == "" or self._led(n) < self._led(best))) { best = n; }
+                }
+                if (best != "") {
+                    self.moving = Some(m);
+                    let d = self.desk;
+                    d.transfer(m.queue, best, self);
+                    return;
+                }
+                m.to(m.leader);
+            }
+        }
+        let d = self.desk;
+        d.rebalanced();
+        let out = ListOf();
+        for (n in self.nodes) {
+            let count = self._led(n);
+            if (count > 0) {
+                let row = MapOf();
+                row.atom("Node name", n);
+                row.number("Number of quorum queues", count);
+                out.add(row.value());
+            }
+        }
+        let by = self.by;
+        by.answer(sayValue(out.value()));
+    }
+    pub safe modifier func answer(v: FieldValue): void {
+        match self.moving {
+            Some(m) => { if (textAt(v, "value") == "") { m.to(m.leader); } else { m.to(textAt(v, "value")); } }
+            None => {}
+        }
+        self.next();
     }
 }
 

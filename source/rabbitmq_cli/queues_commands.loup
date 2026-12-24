@@ -1,0 +1,215 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/add_member_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/delete_member_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/force_checkpoint_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/grow_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/grow_to_count_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/peek_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/quorum_status_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/rebalance_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/reclaim_quorum_memory_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/shrink_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/transfer_leadership_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/check_if_node_is_quorum_critical_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/check_if_new_quorum_queue_replicas_have_finished_initial_sync.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/queues/commands/check_if_node_is_mirror_sync_critical_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/upgrade/commands/await_online_quorum_plus_one_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/upgrade/commands/post_upgrade_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/upgrade/commands/has_reached_target_cluster_size_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/upgrade/commands/drain_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/upgrade/commands/revive_command.ex
+
+# The commands of rabbitmq-queues and rabbitmq-upgrade: quorum queues' members, and what to know before a node stops.
+
+from system.text import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isAtom, isText, numberAt, textAt, textOf);
+from rabbitmq_cli.command_spec import (Given);
+from rabbitmq_cli.diagnostics import (failed, failedAsError, messageMap, passed);
+from rabbitmq_cli.formatters import (inspected);
+from rabbitmq_cli.outcome import (EXIT_USAGE, Got, Outcome, Step, defaultOutcome, errorIn, errorTag, isJson, isQuiet);
+
+const STRATEGIC: list[string] = ["grow", "grow_to_count"];
+const MEMBERSHIPS: list[string] = ["promotable", "non_voter", "voter"];
+const REBALANCED: list[string] = ["all", "quorum", "stream"];
+const SAMPLING_MS: int = 200;
+
+# `Integer.parse`: what follows the digits does not matter. -1 if there are none.
+func leadingNumber(s: string): int {
+    var n = 0;
+    while (n < s.length() and n < 15 and s.byteAt(n) >= 48 and s.byteAt(n) <= 57) { n = n + 1; }
+    match parseInt(s.substring(0, n)) {
+        Ok(x) => { return x; }
+        Err(e) => { return -1; }
+    }
+}
+## What is wrong with the arguments, "" if nothing is.
+pub func queuesProblem(command: string, args: list[string], o: Given): string {
+    if (STRATEGIC.contains(command)) {
+        if (args[1] != "all" and args[1] != "even") { return "strategy '" + args[1] + "' is not recognised."; }
+        if (command == "grow_to_count") {
+            let n = leadingNumber(args[0]);
+            if (n < 0 or n.to_string() != args[0]) { return "node count '" + args[0] + "' must be an integer."; }
+            if (n == 0) { return "node count '0' must be greater than 0."; }
+        }
+    }
+    if ((STRATEGIC.contains(command) or command == "add_member") and not MEMBERSHIPS.contains(o.text("membership"))) {
+        return "voter status '" + o.text("membership") + "' is not recognised.";
+    }
+    if (command == "peek" and leadingNumber(args[1]) < 1) { return "position value must be a positive integer"; }
+    if (command == "rebalance" and not REBALANCED.contains(args[0])) {
+        return "type " + args[0] + " is not supported. Try one of all, quorum, stream.";
+    }
+    return "";
+}
+
+safe func jsonFailure(text: string): Outcome {
+    let m = MapOf();
+    m.text("result", "error");
+    m.text("message", text);
+    return Outcome.jsonError(m.value());
+}
+const NOT_QUORUM: string = "Cannot transfer leadership of a non-quorum queue";
+
+## The command's own words for an error, if it has any.
+pub safe func queuesError(command: string, args: list[string], e: FieldValue, o: Given): Outcome? {
+    let tag = errorTag(e);
+    if (command == "peek" or command == "reclaim_quorum_memory") {
+        var text = "";
+        if (tag == "not_found") { text = "Target queue was not found in virtual host '" + o.text("vhost") + "'"; }
+        if (tag == "no_message_at_pos" and command == "peek") { text = "Target queue does not have a message at that position"; }
+        if (tag == "classic_queue_not_supported") {
+            text = "Cannot peek into a classic queue";
+            if (command != "peek") { text = "This operation is not applicable to classic queues"; }
+            if (isJson(o)) { text = "Failed to perform the operation: " + text; }
+        }
+        if (text == "") { return None; }
+        if (isJson(o)) { return Some(jsonFailure(text)); }
+        return Some(Outcome.failed(text));
+    }
+    if (command == "transfer_leadership") {
+        if (tag == "unsupported") { return Some(Outcome.failed(NOT_QUORUM)); }
+        if (tag == "already_leader") { return Some(Outcome.failed("The target node is already the leader of this queue")); }
+    }
+    if (tag == "not_a_cluster_member") {
+        return Some(Outcome.bare(EXIT_USAGE, "Error: node " + e.items[1].value.text + " is not a member of the cluster"));
+    }
+    if (tag == "timeout" and isText(e)) { return Some(Outcome.failed("timeout")); }
+    return None;
+}
+
+safe func appliesNot(o: Given, what: string, why: string): Outcome {
+    if (isJson(o)) {
+        let m = messageMap("Target node seems to be " + why + ", the check does not apply");
+        m.text("result", "ok");
+        return Outcome.value_(m.value());
+    }
+    return passed(o, what + " seems to be " + why + ", the check does not apply");
+}
+const ALONE: string = "the only one in a single node cluster";
+
+safe func criticalOutcome(o: Given, v: FieldValue): Outcome {
+    let node = "Node " + o.text("node");
+    if (v.text == "single_node_cluster") { return appliesNot(o, node, ALONE); }
+    if (v.text == "under_maintenance") { return appliesNot(o, node, "in maintenance mode"); }
+    if (v.items.length() == 0) { return passed(o, node + " reported no queues/streams with minimum quorum"); }
+    let m = messageMap(node + " reported local queues with minimum online quorum");
+    m.add("queues", v);
+    var lines: list[string] = [];
+    for (q in v.items) {
+        lines.push(textAt(q.value, "readable_name") + " will become unavailable if node " + o.text("node") + " stops");
+    }
+    return failed(o, lines.join("\n"), m);
+}
+safe func syncOutcome(o: Given, v: FieldValue): Outcome {
+    let node = "Node " + o.text("node");
+    if (v.items.length() == 0) { return passed(o, node + " reported no queues with promotable replicas"); }
+    let m = messageMap(node + " reported local queues promotable replicas");
+    m.add("queues", v);
+    var lines: list[string] = [];
+    for (q in v.items) {
+        lines.push(textAt(q.value, "readable_name") + " hasn't finished synchronization with " + o.text("node") + ".");
+    }
+    return failed(o, lines.join("\n"), m);
+}
+safe func sizeOutcome(o: Given, v: FieldValue): Outcome {
+    let online = numberAt(v, "online", 0);
+    let target = numberAt(v, "target", 0);
+    if (numberAt(v, "members", 0) >= target) { return passed(o, "Target cluster size has been reached on node " + o.text("node")); }
+    let text = "Target cluster size on node " + o.text("node") + " has not been reached: " + online.to_string() + " of "
+        + target.to_string() + " nodes are online";
+    let m = messageMap(text);
+    m.number("online", online);
+    m.number("target", target);
+    return failedAsError(o, text, m);
+}
+safe func peekedOutcome(o: Given, rows: FieldValue): Outcome {
+    if (not isJson(o)) { return Outcome.list_(rows); }
+    let all = MapOf();
+    for (r in rows.items) { all.add(textAt(r.value, "keys"), fieldNamed(r.value, "values")!); }
+    let m = MapOf();
+    m.text("result", "ok");
+    m.add("message", all.value());
+    return Outcome.value_(m.value());
+}
+
+## What came of it, unless it is shown as most commands are.
+pub safe func queuesOutcome(command: string, o: Given, answer: FieldValue): Outcome? {
+    if (command == "check_if_node_is_mirror_sync_critical") {
+        if (isJson(o)) { return Some(passed(o, "ok")); }
+        return Some(Outcome.text("ok"));
+    }
+    match fieldNamed(answer, "value") {
+        Some(v) => {
+            if (command == "check_if_node_is_quorum_critical") { return Some(criticalOutcome(o, v)); }
+            if (command == "check_if_new_quorum_queue_replicas_have_finished_initial_sync") { return Some(syncOutcome(o, v)); }
+            if (command == "has_reached_target_cluster_size") { return Some(sizeOutcome(o, v)); }
+        }
+        None => {}
+    }
+    if (command == "peek") {
+        match fieldNamed(answer, "result") {
+            Some(v) => { return Some(peekedOutcome(o, v)); }
+            None => {}
+        }
+    }
+    return None;
+}
+
+## `await_online_quorum_plus_one` asks for the critical queues again and again. `was`: the step before, with how long it took
+## so far.
+pub safe func awaitQuorum(o: Given, was: Step, got: Got): Step {
+    var gone = 0;
+    match parseInt(was.note) {
+        Ok(n) => { gone = n; }
+        Err(e) => {}
+    }
+    if (was.kind == "sleep") {
+        let none = MapOf();
+        let s = Step.ask("check_if_node_is_quorum_critical", none.value());
+        s.remember(gone.to_string());
+        return s;
+    }
+    if (errorIn(got.value) != None) { return Step.end(defaultOutcome("await_online_quorum_plus_one", got.value, o)); }
+    let v = fieldNamed(got.value, "value")!;
+    if (v.text == "single_node_cluster") {
+        if (isJson(o)) { return Step.end(appliesNot(o, "", ALONE)); }
+        if (isQuiet(o)) { return Step.end(Outcome.ok()); }
+        return Step.end(Outcome.text("Target node seems to be the only one in a single node cluster, the command does not apply"));
+    }
+    if (v.items.length() == 0) { return Step.end(Outcome.ok()); }
+    if (gone >= o.number("timeout", 120000)) {
+        let late = "time is up, no quorum + 1 online replicas came online for at least some quorum queues or streams";
+        if (not isJson(o)) { return Step.end(Outcome.failed(late)); }
+        let m = messageMap(late);
+        m.text("result", "error");
+        m.text("node", o.text("node"));
+        return Step.end(Outcome.jsonError(m.value()));
+    }
+    let s = Step.sleep(SAMPLING_MS);
+    s.remember((gone + SAMPLING_MS).to_string());
+    return s;
+}

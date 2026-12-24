@@ -12,7 +12,7 @@ from io.buffer import (Buffer, BufferView);
 from rabbit_common.rabbit_binary_parser import (WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit.rabbit_store import (LogEntries, LogEntry, LogEntryMap, Store);
-from ra.ra_msg import (Member, RaMessage, VOTE, VOTE_REPLY);
+from ra.ra_msg import (Member, PROMOTABLE, RaMessage, VOTE, VOTER, VOTE_REPLY);
 from ra.ra_server import (LEADER, RaMachine, RaNet, RaServer);
 
 class Dice {
@@ -153,7 +153,9 @@ class Node implements RaNet {
     pub var server: RaServer?;
     pub var files: dict[int, Buffer];
     pub var unsaid: list[Unsaid];
+    pub var since: int;
     pub func constructor(world: World, number: int) {
+        self.since = 0;
         self.world = world;
         self.number = number;
         self.name = "n" + number.to_string();
@@ -178,10 +180,16 @@ class Node implements RaNet {
         self.up = true;
         let r = RaServer(5, self.name, members, s, self, self.machine);
         r.setTail(self.world.tail);
+        r.setSince(self.since);
         let m = self.machine;
         m.setServer(r);
         s.releaseLogs();
         self.server = Some(r);
+    }
+    ## All it had is lost; it is member number `since` from now on.
+    pub modifier func wipe(since: int): void {
+        self.files = {};
+        self.since = since;
     }
     pub modifier func stop(): void {
         self.up = false;
@@ -406,7 +414,7 @@ safe func trouble(seed: int, size: int, tail: int, steps: int, rate: int): void 
     for (var i = 0; i < size; i = i + 1) {
         let n = Node(w, i);
         w.add(n);
-        members.push(Member(n.name, true));
+        members.push(Member(n.name, VOTER, 0));
     }
     for (n in w.nodes) { n.start(members); }
     w.setLoss(d.roll(6));
@@ -454,7 +462,7 @@ safe func test_members_come_and_go(): void {
         let w = World(s, 2);
         let d = w.dice;
         for (var i = 0; i < 3; i = i + 1) { w.add(Node(w, i)); }
-        let first = [Member("n0", true)];
+        let first = [Member("n0", VOTER, 0)];
         let none: list[Member] = [];
         w.nodes[0].start(first);
         w.nodes[1].start(none);
@@ -472,12 +480,20 @@ safe func test_members_come_and_go(): void {
                 let at = w.leaders();
                 if (at.length() == 1) {
                     let r: RaServer = w.nodes[at[0]].server!;
-                    if (stage == 0 and r.addMember("n1")) { stage = 1; }
-                    if (stage == 1 and r.isMember("n1") and r.addMember("n2")) { stage = 2; }
+                    if (stage == 0 and r.addMember("n1", PROMOTABLE, 1)) { stage = 1; }
+                    if (stage == 1 and r.isMember("n1") and r.addMember("n2", PROMOTABLE, 2)) { stage = 2; }
                     var voters = 0;
-                    for (m in r.members) { if (m.voter) { voters = voters + 1; } }
+                    for (m in r.members) { if (m.votes()) { voters = voters + 1; } }
                     if (stage == 2 and voters == 3 and i > 9000 and r.removeMember("n0")) { stage = 3; }
-                    if (stage == 3 and not r.isMember("n0") and r.addMember("n0")) { stage = 4; }
+                    if (stage == 3 and not r.isMember("n0") and r.isSettled() and r.addMember("n0", PROMOTABLE, 3)) {
+                        stage = 4;
+                        let gone = w.nodes[0];
+                        gone.stop();
+                        w.tellAll(0, false);
+                        gone.wipe(3);
+                        gone.start(none);
+                        w.tellAll(0, true);
+                    }
                 }
             }
         }
@@ -486,6 +502,85 @@ safe func test_members_come_and_go(): void {
         calmDown(w, none, 3);
         promisesKept(w);
     }
+}
+
+func leaderOf(w: World): int {
+    let at = w.leaders();
+    if (at.length() != 1) { return -1; }
+    let r: RaServer = w.nodes[at[0]].server!;
+    if (not r.isReady) { return -1; }
+    return at[0];
+}
+
+# The leader names another one to lead, again and again, while commands keep coming.
+safe func test_leaders_hand_over(): void {
+    var asked = 0;
+    var moved = 0;
+    for (var s = 500; s <= 504; s = s + 1) {
+        let w = World(s, 2);
+        var members: list[Member] = [];
+        for (var i = 0; i < 3; i = i + 1) {
+            w.add(Node(w, i));
+            members.push(Member("n" + i.to_string(), VOTER, 0));
+        }
+        for (n in w.nodes) { n.start(members); }
+        for (var round = 0; round < 12; round = round + 1) {
+            for (var i = 0; i < 3000 and leaderOf(w) < 0; i = i + 1) { step(w); }
+            let was = leaderOf(w);
+            expect(was >= 0, "there is a leader");
+            let r: RaServer = w.nodes[was].server!;
+            let to = (was + 1 + w.dice.roll(2)) % 3;
+            expect(r.handOverTo("n" + to.to_string()), "it can be asked");
+            asked = asked + 1;
+            r.flush();
+            for (var i = 0; i < 1500 and leaderOf(w) != to; i = i + 1) { step(w); }
+            if (leaderOf(w) == to) { moved = moved + 1; }
+        }
+        calmDown(w, members, 3);
+        promisesKept(w);
+    }
+    expect(moved * 10 >= asked * 9, "leadership went where it should: " + moved.to_string() + " of " + asked.to_string());
+}
+
+# A quiet member does not lead unless it has to be asked; one that is left alone can go on by itself.
+safe func test_quiet_and_alone(): void {
+    let w = World(600, 2);
+    var members: list[Member] = [];
+    for (var i = 0; i < 3; i = i + 1) {
+        w.add(Node(w, i));
+        members.push(Member("n" + i.to_string(), VOTER, 0));
+    }
+    for (n in w.nodes) { n.start(members); }
+    let q: RaServer = w.nodes[2].server!;
+    q.setQuiet(true);
+    for (var i = 0; i < 4000; i = i + 1) {
+        step(w);
+        expect(not w.leaders().contains(2), "a quiet member does not lead");
+    }
+    for (var i = 0; i < 2; i = i + 1) {
+        let n = w.nodes[i];
+        n.stop();
+        w.tellAll(i, false);
+    }
+    q.setQuiet(false);
+    for (var i = 0; i < 4000; i = i + 1) { step(w); }
+    expectEq(w.leaders().length(), 0, "one of three cannot lead");
+    let before = q.applied;
+    q.standAlone();
+    for (var i = 0; i < 2000; i = i + 1) { step(w); }
+    expectEq(leaderOf(w), 2, "it leads");
+    expectEq(q.members.length(), 1, "it is alone");
+    expect(q.applied > before + 20, "it goes on");
+    let n = w.nodes[2];
+    n.sync();
+    let sum = n.machine.sum;
+    n.stop();
+    n.start(members);
+    let again: RaServer = n.server!;
+    expectEq(again.members.length(), 1, "it is alone after a restart too");
+    again.beginElection();
+    n.sync();
+    expectEq(again.role, LEADER, "and leads again");
 }
 
 func granted(w: World, to: int): string {
@@ -505,7 +600,7 @@ safe func test_a_vote_is_remembered(): void {
     var members: list[Member] = [];
     for (var i = 0; i < 3; i = i + 1) {
         w.add(Node(w, i));
-        members.push(Member("n" + i.to_string(), true));
+        members.push(Member("n" + i.to_string(), VOTER, 0));
     }
     for (n in w.nodes) { n.start(members); }
     let n = w.nodes[0];

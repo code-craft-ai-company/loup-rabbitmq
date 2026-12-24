@@ -1,0 +1,418 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_queue_type_ra.erl (partial)
+# Ports: deps/rabbit/src/rabbit_upgrade_preparation.erl (partial)
+
+# What administrators do with the members of quorum queues. Which nodes a queue is on is a definition: it is changed there,
+# the leader of the queue's group makes the group so (see `QuorumMember._arrange`) and says when that is done. The work here
+# waits for that.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, intOf, isList, numberAt, sayError, sayOk, sayResult, sayValue, textAt, textOf);
+from ra.ra_msg import (NON_VOTER, PROMOTABLE, VOTER);
+from ra.ra_server import (CANDIDATE, FOLLOWER, LEADER, RaServer, roleName);
+from rabbit.amqqueue import (AmqQueue, JOINING, LEAVING, QUORUM, QueuePlace);
+from rabbit.desk import (Asker);
+from rabbit.mc import (propertyList);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_ctl import (Request);
+from rabbit.rabbit_khepri import (OpWaiter, queuePlaceOp);
+from rabbit.rabbit_policy import (Policy, patternOf);
+from rabbit.rabbit_quorum_queue import (QuorumMember);
+from rabbit.rabbit_store import (readMessage);
+
+## Something that takes a while.
+pub interface Job {
+    ## Time passed; whether it is done, and its asker answered.
+    func look(): bool;
+}
+
+const JOIN_MS: int = 5000;
+const LEAVE_MS: int = 15000;
+const PEEKED: int = 64;
+
+pub func statusNamed(name: string): int {
+    if (name == "voter") { return VOTER; }
+    if (name == "non_voter") { return NON_VOTER; }
+    return PROMOTABLE;
+}
+
+class Change1 implements OpWaiter {
+    pub let queue: AmqQueue;
+    pub let node: string;
+    pub let joins: bool;
+    ## How many nodes the queue was on.
+    pub let size: int;
+    pub var isDone: bool;
+    pub var problem: string;
+    pub func constructor(queue: AmqQueue, node: string, joins: bool) {
+        self.queue = queue;
+        self.node = node;
+        self.joins = joins;
+        self.size = queue.nodes.length();
+        self.isDone = false;
+        self.problem = "";
+    }
+    pub modifier func failed(why: string): void {
+        self.isDone = true;
+        self.problem = why;
+    }
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        if (name != "" and not self.isDone) { self.failed(name); }
+    }
+    pub modifier func look(): void {
+        if (self.isDone) { return; }
+        match self.queue.place(self.node) {
+            Some(p) => { self.isDone = self.joins and p.state != JOINING; }
+            None => { self.isDone = not self.joins; }
+        }
+        if (self.queue.closed) { self.failed("not_found"); }
+    }
+    pub func sizeNow(): int {
+        if (self.problem != "") { return self.size; }
+        if (self.joins) { return self.size + 1; }
+        return self.size - 1;
+    }
+}
+
+## Members that come, or go.
+pub class MemberJob implements Job {
+    let broker: Broker;
+    let by: Asker;
+    let joins: bool;
+    ## Whether it is about many queues, with a row for each.
+    let rows: bool;
+    let errorsOnly: bool;
+    let until: int;
+    pub var changes: list[Change1];
+    pub func constructor(broker: Broker, by: Asker, joins: bool, rows: bool, errorsOnly: bool, patience: int) {
+        self.broker = broker;
+        self.by = by;
+        self.joins = joins;
+        self.rows = rows;
+        self.errorsOnly = errorsOnly;
+        var ms = patience;
+        if (ms <= 0) { if (joins) { ms = JOIN_MS; } else { ms = LEAVE_MS; } }
+        self.until = broker.nowMs() + ms;
+        self.changes = [];
+    }
+    pub safe modifier func add(q: AmqQueue, node: string, status: int): void {
+        let c = Change1(q, node, self.joins);
+        self.changes.push(c);
+        if (q.isChanging()) {
+            if (q.place(node) == None or not self.joins) {
+                c.failed("{error,non_stable_members}");
+                return;
+            }
+        }
+        let b = self.broker;
+        var state = LEAVING;
+        if (self.joins) { state = JOINING; }
+        let n = b.submit(queuePlaceOp(q, QueuePlace(node, status, 0, state)), c);
+    }
+    pub safe modifier func look(): bool {
+        let late = self.broker.nowMs() >= self.until;
+        for (c in self.changes) {
+            c.look();
+            if (not c.isDone) {
+                if (not late) { return false; }
+                c.failed("timeout");
+                # it may come true yet, unless it is taken back
+                if (self.joins) {
+                    let b = self.broker;
+                    let back = Change1(c.queue, c.node, false);
+                    let n = b.submit(queuePlaceOp(c.queue, QueuePlace(c.node, PROMOTABLE, 0, LEAVING)), back);
+                }
+            }
+        }
+        let by = self.by;
+        if (self.rows) { by.answer(sayResult(self._rows())); } else { by.answer(self._one()); }
+        return true;
+    }
+    safe func _one(): FieldValue {
+        for (c in self.changes) { if (c.problem != "") { return sayError(atomOf(c.problem)); } }
+        return sayOk();
+    }
+    safe func _rows(): FieldValue {
+        let out = ListOf();
+        for (c in self.changes) {
+            if (c.problem != "" or not self.errorsOnly) {
+                let m = MapOf();
+                m.text("vhost", c.queue.vhost);
+                m.text("name", c.queue.name);
+                if (c.problem == "timeout") { m.text("size", "?"); } else { m.number("size", c.sizeNow()); }
+                m.text("result", resultText(c.problem));
+                out.add(m.value());
+            }
+        }
+        return out.value();
+    }
+}
+func resultText(problem: string): string {
+    if (problem == "") { return "ok"; }
+    if (problem == "last_node") { return "error: the last node cannot be removed"; }
+    if (problem == "timeout") { return "error: the operation timed out and may not have been completed"; }
+    return "error: " + problem;
+}
+
+## The quorum queues that the patterns fit.
+pub safe func matchingQueues(b: Broker, r: Request): list[AmqQueue] {
+    let vhosts = patternOf(patternIn(r, "vhost_pattern"));
+    let queues = patternOf(patternIn(r, "queue_pattern"));
+    var out: list[AmqQueue] = [];
+    for (v in b.realm.allVhosts()) {
+        if (vhosts.coversQueue(v.name, true)) {
+            for (n in v.queueNames()) {
+                let q = v.queue(n)!;
+                if (q.kind == QUORUM and queues.coversQueue(n, true)) { out.push(q); }
+            }
+        }
+    }
+    return out;
+}
+func patternIn(r: Request, name: string): string {
+    if (r.has(name)) { return r.option(name); }
+    return ".*";
+}
+func fitsStrategy(q: AmqQueue, strategy: string): bool { return strategy != "even" or q.nodes.length() % 2 == 0; }
+
+pub safe func growJob(b: Broker, r: Request, by: Asker): MemberJob {
+    let j = MemberJob(b, by, true, true, r.on("errors_only"), 0);
+    for (q in matchingQueues(b, r)) {
+        if (q.place(r.arg(0)) == None and fitsStrategy(q, r.arg(1))) { j.add(q, r.arg(0), statusNamed(r.option("membership"))); }
+    }
+    return j;
+}
+pub safe func shrinkJob(b: Broker, node: string, errorsOnly: bool, by: Asker): MemberJob {
+    let j = MemberJob(b, by, false, true, errorsOnly, 0);
+    for (v in b.realm.allVhosts()) {
+        for (q in v.allQueues()) { if (q.kind == QUORUM and q.nodes.contains(node)) { j.add(q, node, PROMOTABLE); } }
+    }
+    return j;
+}
+## So many nodes for each queue, if there are so many that run. (Upstream takes any of those; here the ones with the fewest
+## members come first.)
+pub safe func countJob(b: Broker, r: Request, wanted: int, up: list[string], by: Asker): MemberJob {
+    let j = MemberJob(b, by, true, true, r.on("errors_only"), 0);
+    var has: dict[string, int] = {};
+    for (n in up) { has[n] = 0; }
+    for (v in b.realm.allVhosts()) {
+        for (q in v.allQueues()) { if (q.kind == QUORUM) { for (n in q.nodes) { if (has.contains(n)) { has[n] = has[n] + 1; } } } }
+    }
+    for (q in matchingQueues(b, r)) {
+        var size = q.nodes.length();
+        var free: list[string] = [];
+        for (n in up) { if (q.place(n) == None) { free.push(n); } }
+        while (size < wanted and free.length() > 0 and (r.arg(1) != "even" or size % 2 == 0)) {
+            var best = 0;
+            for ((i, n) in free.enumerate()) { if (has[n] < has[free[best]]) { best = i; } }
+            let node = free[best];
+            has[node] = has[node] + 1;
+            var left: list[string] = [];
+            for (n in free) { if (n != node) { left.push(n); } }
+            free = left;
+            j.add(q, node, statusNamed(r.option("membership")));
+            size = size + 1;
+        }
+    }
+    return j;
+}
+
+## The leader, which is here, lets another member lead.
+pub class HandOver implements Job {
+    let member: QuorumMember;
+    let to: string;
+    let broker: Broker;
+    let until: int;
+    let by: Asker;
+    pub func constructor(member: QuorumMember, to: string, broker: Broker, by: Asker) {
+        self.member = member;
+        self.to = to;
+        self.broker = broker;
+        self.until = broker.nowMs() + JOIN_MS;
+        self.by = by;
+    }
+    pub safe modifier func look(): bool {
+        let leader = self.member.leader();
+        let by = self.by;
+        if (leader == self.to or (leader != "" and leader != self.broker.nodeName)) {
+            by.answer(sayValue(atomOf(leader)));
+            return true;
+        }
+        if (self.broker.nowMs() < self.until) {
+            if (self.member.leading_) { let asked = self.member.handOverTo(self.to); }
+            return false;
+        }
+        by.answer(sayError(atomOf("timeout")));
+        return true;
+    }
+}
+
+# ---- what this node knows of its members
+
+## The state of each member here, by the number of its queue.
+pub safe func localReplicas(b: Broker): FieldValue {
+    let out = ListOf();
+    for (v in b.realm.allVhosts()) {
+        for (q in v.allQueues()) {
+            match b.member(q.id) {
+                Some(m) => {
+                    let row = MapOf();
+                    row.number("id", q.id);
+                    row.text("state", m.standing(b.nodeName));
+                    out.add(row.value());
+                }
+                None => {}
+            }
+        }
+    }
+    return out.value();
+}
+
+const HEADINGS: list[string] = ["Membership", "Last Log Index", "Last Written", "Last Applied", "Commit Index", "Snapshot Index", "Term"];
+
+## A row for `quorum_status` and `metadata_store_status`.
+pub safe func raftRow(node: string, server: RaServer?, version: int): FieldValue {
+    let m = MapOf();
+    m.atom("Node Name", node);
+    match server {
+        Some(s) => {
+            m.atom("Raft State", roleName(s.role));
+            var kind = "unknown";
+            for (x in s.members) { if (x.node == node) { kind = x.membership(); } }
+            m.atom("Membership", kind);
+            m.number("Last Log Index", s.lastIndex());
+            m.number("Last Written", s.lastIndex());
+            m.number("Last Applied", s.applied);
+            m.number("Commit Index", s.commit);
+            m.number("Snapshot Index", s.snapshotIndex());
+            m.number("Term", s.term);
+        }
+        None => {
+            m.atom("Raft State", "noproc");
+            for (h in HEADINGS) { m.text(h, ""); }
+        }
+    }
+    m.number("Machine Version", version);
+    return m.value();
+}
+## The row of a node that does not answer.
+pub safe func missingRow(node: string): FieldValue {
+    let m = MapOf();
+    m.atom("Node Name", node);
+    m.atom("Raft State", "unknown");
+    for (h in HEADINGS) { m.text(h, ""); }
+    m.text("Machine Version", "");
+    return m.value();
+}
+
+## The message at `pos`, from 1 on, if the queue's leader is here: maps with `keys` and `values`; "" if it is not, and a word
+## that says what is wrong.
+pub safe func localPeek(b: Broker, q: AmqQueue, pos: int): FieldValue {
+    match b.member(q.id) {
+        Some(m) => {
+            if (not m.leading_) { return textOf(""); }
+            match m.fifo.messageAt(pos) {
+                Some(d) => {
+                    let x = readMessage(WireReader(d.data));
+                    let first = ListOf();
+                    let rest = ListOf();
+                    var n = x.body.length();
+                    if (n > PEEKED) { n = PEEKED; }
+                    let keys = ListOf();
+                    for (k in x.routingKeys) { keys.text(k); }
+                    rest.add(pair("routing_keys", keys.value()));
+                    rest.add(pair("exchange", textOf(x.exchange)));
+                    rest.add(pair("payload (max 64 bytes)", textOf(x.body.slice(0, n).toText())));
+                    var late: list[FieldValue] = [];
+                    for (e in propertyList(x.props)) {
+                        if (e.key == "headers") {
+                            for (h in e.value.items) { rest.add(pair("header." + h.key, h.value)); }
+                        } else {
+                            late.push(pair(e.key, e.value));
+                        }
+                    }
+                    rest.add(pair("header.x-delivery-count", intOf(d.failed)));
+                    # (upstream shows them so: the last property first)
+                    for (var i = late.length() - 1; i >= 0; i = i - 1) { first.add(late[i]); }
+                    for (e in rest.items) { first.add(e.value); }
+                    return first.value();
+                }
+                None => { return atomOf("no_message_at_pos"); }
+            }
+        }
+        None => { return textOf(""); }
+    }
+}
+safe func pair(key: string, v: FieldValue): FieldValue {
+    let m = MapOf();
+    m.text("keys", key);
+    m.add("values", v);
+    return m.value();
+}
+
+## The queues that are lost if this node goes, and a row for the metadata store if that is. `states`: what each node said of
+## its members (`localReplicas`).
+pub safe func criticalRows(b: Broker, states: MapOf, up: int): FieldValue {
+    var there: dict[int, int] = {};
+    for (n in states.items) {
+        for (e in n.value.items) {
+            let state = textAt(e.value, "state");
+            if (state == "leader" or state == "follower" or (n.key == b.nodeName and (state == "promotable" or state == "non_voter"))) {
+                let id = numberAt(e.value, "id", 0);
+                match there.get(id) {
+                    Some(k) => { there[id] = k + 1; }
+                    None => { there[id] = 1; }
+                }
+            }
+        }
+    }
+    let out = ListOf();
+    for (v in b.realm.allVhosts()) {
+        for (n in v.queueNames()) {
+            let q = v.queue(n)!;
+            if (q.kind == QUORUM and q.nodes.contains(b.nodeName)) {
+                var alive = 0;
+                match there.get(q.id) {
+                    Some(k) => { alive = k; }
+                    None => {}
+                }
+                if (alive <= q.nodes.length() / 2 + 1) { out.add(printable(q)); }
+            }
+        }
+    }
+    if (up <= b.clusterMembers().length() / 2 + 1) {
+        let m = MapOf();
+        m.text("readable_name", "rabbitmq_metadata");
+        m.text("name", "rabbitmq_metadata");
+        m.text("virtual_host", "(not applicable)");
+        m.atom("type", "process");
+        out.add(m.value());
+    }
+    return out.value();
+}
+pub safe func printable(q: AmqQueue): FieldValue {
+    let m = MapOf();
+    m.text("readable_name", q.rs());
+    m.text("name", q.name);
+    m.text("virtual_host", q.vhost);
+    m.atom("type", "rabbit_quorum_queue");
+    return m.value();
+}
+## Quorum queues whose member here has yet to catch up.
+pub safe func promotableRows(b: Broker): FieldValue {
+    let out = ListOf();
+    for (v in b.realm.allVhosts()) {
+        for (n in v.queueNames()) {
+            let q = v.queue(n)!;
+            match b.member(q.id) {
+                Some(m) => { if (m.standing(b.nodeName) == "promotable") { out.add(printable(q)); } }
+                None => {}
+            }
+        }
+    }
+    return out.value();
+}

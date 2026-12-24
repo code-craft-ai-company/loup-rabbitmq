@@ -14,8 +14,8 @@ from io.buffer import (Buffer, BufferView);
 from rabbit_common.rabbit_binary_parser import (WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit.rabbit_store import (FoundLog, LogEntries, LogEntry, LogEntryMap, Store);
-from ra.ra_msg import (APPEND, APPEND_REPLY, Member, PRE_VOTE, PRE_VOTE_REPLY, RaMessage, SNAPSHOT, SNAPSHOT_REPLY, VOTE,
-    VOTE_REPLY, readMembers, writeMembers);
+from ra.ra_msg import (APPEND, APPEND_REPLY, HAND_OVER, Member, PRE_VOTE, PRE_VOTE_REPLY, PROMOTABLE, RaMessage, SNAPSHOT,
+    SNAPSHOT_REPLY, VOTE, VOTE_REPLY, VOTER, readMembers, writeMembers);
 
 pub const FOLLOWER: int = 0;
 pub const PRE_CANDIDATE: int = 1;
@@ -34,6 +34,8 @@ pub const MEMBERS: int = 2;
 pub const BEAT_MS: int = 5000;
 pub const SILENCE_MS: int = 16000;
 pub const ELECTION_MS: int = 150;
+# So long a leader tries to let another one lead. New commands wait meanwhile.
+const HAND_OVER_MS: int = 600;
 
 const MOST_ENTRIES: int = 512;
 const MOST_BYTES: int = 1048576;
@@ -175,23 +177,24 @@ class Transfer {
 # What a leader knows of another member.
 class Peer {
     pub let node: string;
-    pub var voter: bool;
+    ## It is to get a vote.
+    pub var promotable: bool;
     pub var next: int;
     pub var match_: int;
     pub var commit: int;
     ## Something has yet to be said, though there are no entries to send.
     pub var due: bool;
     pub var transfer: Transfer?;
-    pub func constructor(node: string, voter: bool, next: int) {
+    pub func constructor(node: string, promotable: bool, next: int) {
         self.node = node;
-        self.voter = voter;
+        self.promotable = promotable;
         self.next = next;
         self.match_ = 0;
         self.commit = 0;
         self.due = true;
         self.transfer = None;
     }
-    pub modifier func setVoter(on: bool): void { self.voter = on; }
+    pub modifier func setPromotable(on: bool): void { self.promotable = on; }
     pub modifier func sent(next: int, commit: int): void {
         self.next = next;
         self.commit = commit;
@@ -262,6 +265,12 @@ pub class RaServer {
     var incomingAt: int;
     # Goes up when the log is given up for a snapshot that it does not match: what the store has from before is void.
     var era: int;
+    var since: int;
+    var quiet: bool;
+    # Leading: who is to lead instead, for as long as that is tried.
+    var heir: string;
+    var heirUntil: int;
+    var held: list[BufferView];
     ## Entries before a snapshot that stay in memory.
     var tail: int;
 
@@ -300,6 +309,11 @@ pub class RaServer {
         self.nextPart = 0;
         self.incomingAt = 0;
         self.era = 0;
+        self.since = 0;
+        self.quiet = false;
+        self.heir = "";
+        self.heirUntil = 0;
+        self.held = [];
         self.tail = TAIL;
         if (store.value(termKey(group)) == None) {
             self._keepTerm();
@@ -444,7 +458,7 @@ pub class RaServer {
         return false;
     }
     func _isVoter(node: string): bool {
-        for (m in self.members) { if (m.node == node) { return m.voter; } }
+        for (m in self.members) { if (m.node == node) { return m.votes(); } }
         return false;
     }
     # More than half of the voters are among `there`.
@@ -452,7 +466,7 @@ pub class RaServer {
         var all = 0;
         var n = 0;
         for (m in self.members) {
-            if (m.voter) {
+            if (m.votes()) {
                 all = all + 1;
                 if (there.contains(m.node)) { n = n + 1; }
             }
@@ -467,22 +481,41 @@ pub class RaServer {
             if (m.node != self.node) {
                 match self.peers.get(m.node) {
                     Some(p) => {
-                        p.setVoter(m.voter);
+                        p.setPromotable(m.status == PROMOTABLE);
                         left[m.node] = p;
                     }
-                    None => { left[m.node] = Peer(m.node, m.voter, log.last() + 1); }
+                    None => { left[m.node] = Peer(m.node, m.status == PROMOTABLE, log.last() + 1); }
                 }
             }
         }
         self.peers = left;
     }
 
-    ## Leading: a new member, which votes once it has caught up. False while another change is under way.
-    pub safe modifier func addMember(node: string): bool {
+    ## Leading: a new member (`status`: PROMOTABLE gets its vote once it has caught up). False while another change is under
+    ## way.
+    pub safe modifier func addMember(node: string, status: int, since: int): bool {
         if (self.isMember(node)) { return true; }
         var next = self.members;
-        next.push(Member(node, false));
+        next.push(Member(node, status, since));
         return self._changeMembers(next);
+    }
+    ## The last change of the members is agreed on.
+    pub func isSettled(): bool { return self.membersAt <= self.commit; }
+    ## This member itself was added to the group: it has no say before it knows of that.
+    pub modifier func setSince(n: int): void { self.since = n; }
+    func _knowsItself(): bool {
+        if (self.since == 0) { return true; }
+        for (m in self.members) { if (m.node == self.node) { return m.since == self.since; } }
+        return false;
+    }
+    ## This member alone is the group from now on, whatever the others know: what only they know is lost.
+    pub safe modifier func standAlone(): void {
+        let me = [Member(self.node, VOTER, self.since)];
+        self.members = me;
+        self._stand();
+        let w = WireWriter(128);
+        writeMembers(edits: w, me);
+        let index = self._propose(MEMBERS, w.view());
     }
     pub safe modifier func removeMember(node: string): bool {
         if (not self.isMember(node)) { return true; }
@@ -500,12 +533,44 @@ pub class RaServer {
     # A member that has all, or nearly, gets its vote.
     safe modifier func _promote(who: Peer): void {
         let p = who;
-        if (p.voter or not self.isReady or self.membersAt > self.commit) { return; }
+        if (not p.promotable or not self.isReady or self.membersAt > self.commit) { return; }
         if (p.match_ < self.commit) { return; }
         var next: list[Member] = [];
-        for (m in self.members) { next.push(Member(m.node, m.voter or m.node == p.node)); }
+        for (m in self.members) { if (m.node == p.node) { next.push(Member(m.node, VOTER, m.since)); } else { next.push(m); } }
         let done = self._changeMembers(next);
     }
+
+    ## Leading: another voter is to lead, as soon as it has all that this member has, or nearly.
+    pub safe modifier func handOverTo(node: string): bool {
+        if (self.role != LEADER or not self.isReady or not self._isVoter(node)) { return false; }
+        match self.peers.get(node) {
+            Some(p) => {
+                if (self.heir == node) { return true; }
+                self.heir = node;
+                self.heirUntil = self.net.nowMs() + HAND_OVER_MS;
+                self._handOver(p);
+                p.speak();
+                let n = self.net;
+                n.wants(self);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    safe modifier func _handOver(p: Peer): void {
+        if (p.node != self.heir) { return; }
+        if (p.match_ < self.log.last()) { return; }
+        let n = self.net;
+        n.send(p.node, RaMessage(HAND_OVER, self.group, self.term), 0);
+    }
+    safe modifier func _keepLeading(): void {
+        self.heir = "";
+        let some = self.held;
+        self.held = [];
+        for (d in some) { let index = self._propose(COMMAND, d); }
+    }
+    ## Quiet members do not want to lead.
+    pub modifier func setQuiet(on: bool): void { self.quiet = on; }
 
     # ---- time, and who is there
 
@@ -521,6 +586,7 @@ pub class RaServer {
             if (self.applied - self.snapshotAt >= IDLE_ENTRIES or self.bytesSince >= IDLE_BYTES) { self._maybeSnapshot(); }
         }
         if (self.role == LEADER) {
+            if (self.heir != "" and now >= self.heirUntil) { self._keepLeading(); }
             if (now >= self.nextBeat) {
                 self.nextBeat = now + BEAT_MS;
                 for (p in self.peers.values()) {
@@ -534,7 +600,7 @@ pub class RaServer {
                 let n = self.net;
                 n.wants(self);
             }
-        } else if (now >= self.deadline and self._isVoter(self.node)) {
+        } else if (now >= self.deadline and self._isVoter(self.node) and not self.quiet) {
             self.leader = "";
             self._askForVotes();
         }
@@ -575,6 +641,9 @@ pub class RaServer {
         self.role = FOLLOWER;
         self.leader = leader;
         self.isReady = false;
+        self.heir = "";
+        # (as with commands that are in the log of a leader that is one no more, who gave them has to give them again)
+        self.held = [];
         if (led) {
             self.peers = {};
             self.marks = [];
@@ -586,7 +655,7 @@ pub class RaServer {
 
     safe modifier func _toMembers(m: RaMessage, lsn: int): void {
         let n = self.net;
-        for (x in self.members) { if (x.node != self.node and x.voter) { n.send(x.node, m, lsn); } }
+        for (x in self.members) { if (x.node != self.node and x.votes()) { n.send(x.node, m, lsn); } }
     }
 
     safe modifier func _askForVotes(): void {
@@ -655,7 +724,7 @@ pub class RaServer {
             return;
         }
         let content = self.leader != "" and self.leader != from_ and n.isUp(self.leader);
-        let granted = self.isMember(from_) and m.term > self.term and not content and self._isUpToDate(m);
+        let granted = self.isMember(from_) and self._knowsItself() and m.term > self.term and not content and self._isUpToDate(m);
         var term = self.term;
         if (granted) { term = m.term; }
         let a = RaMessage(PRE_VOTE_REPLY, self.group, term);
@@ -666,7 +735,7 @@ pub class RaServer {
     safe modifier func _onVote(from_: string, m: RaMessage): void {
         if (m.term > self.term) { self._setTerm(m.term); }
         let granted = m.term == self.term and (self.votedFor == "" or self.votedFor == from_) and self._isUpToDate(m)
-            and self.role == FOLLOWER;
+            and self.role == FOLLOWER and self._knowsItself();
         if (granted and self.votedFor == "") {
             self.votedFor = from_;
             self._keepTerm();
@@ -714,6 +783,8 @@ pub class RaServer {
             if (m.term > self.term) { self._setTerm(m.term); }
             if (self.role != FOLLOWER or self.leader != from_) { self._follow(from_); } else { self._wait(SILENCE_MS); }
             if (kind == APPEND) { self._onAppend(from_, m); } else { self._onSnapshot(from_, m); }
+        } else if (kind == HAND_OVER) {
+            if (m.term == self.term and self.role == FOLLOWER and self.leader == from_ and self._isVoter(self.node)) { self._stand(); }
         } else if (kind == APPEND_REPLY or kind == SNAPSHOT_REPLY) {
             if (m.term > self.term) {
                 self._setTerm(m.term);
@@ -854,6 +925,10 @@ pub class RaServer {
     ## Leading: takes a command. Its index, or -1 when this member does not lead.
     pub safe modifier func propose(data: BufferView): int {
         if (self.role != LEADER or self.gone) { return -1; }
+        if (self.heir != "") {
+            self.held.push(data);
+            return self.log.last() + self.held.length();
+        }
         return self._propose(COMMAND, data);
     }
 
@@ -898,7 +973,7 @@ pub class RaServer {
     safe modifier func _advance(): void {
         var all: list[int] = [];
         for (m in self.members) {
-            if (m.voter) {
+            if (m.votes()) {
                 var has = self.ownMatch;
                 if (m.node != self.node) {
                     has = 0;
@@ -941,7 +1016,10 @@ pub class RaServer {
                 None => {}
             }
             self._advance();
-            if (self.role == LEADER) { self._promote(p); }
+            if (self.role == LEADER) {
+                self._promote(p);
+                self._handOver(p);
+            }
         } else {
             var next = m.index + 1;
             if (next > p.next) { next = p.next; }

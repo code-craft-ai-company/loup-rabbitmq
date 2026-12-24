@@ -9,7 +9,8 @@
 
 from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
-from rabbit.amqqueue import (AmqQueue);
+from rabbit.amqqueue import (AmqQueue, IN, JOINING, LEAVING, QueuePlace);
+from rabbit.rabbit_khepri import (GONE);
 from rabbit.rabbit_amqqueue import (QueueSettings, hasArg, lowerOf, numberArg, textArg, textSetting);
 from rabbit.rabbit_fifo import (FifoHost, QuorumFifo);
 from rabbit.rabbit_fifo_msg import (ASK_COUNTS, CLOCK, COUNTS, DELIVERY, DLX_AT_LEAST_ONCE, DLX_AT_MOST_ONCE, FifoConfig,
@@ -19,6 +20,8 @@ from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_store import (LogEntry);
 from ra.ra_server import (LEADER, RaServer, roleName);
 
+# What was said to the metadata store is said again after so long, if nothing came of it.
+const ARRANGE_AGAIN_MS: int = 1000;
 const DEFAULT_DELIVERY_LIMIT: int = 20;
 
 ## What a member needs from its node.
@@ -36,6 +39,9 @@ pub interface QuorumHome {
     ## What the names of the node's clients begin with, "" if it cannot be reached.
     func clientPrefix(node: string): string;
     func deleteQueue(q: AmqQueue): void;
+    ## The queue's group has taken a node in, or let go of it (`GONE`).
+    func placeChanged(q: AmqQueue, p: QueuePlace): void;
+    func isNodeUp(node: string): bool;
 }
 
 # Of a policy's and the queue's own, the policy's.
@@ -139,6 +145,8 @@ pub class QuorumMember implements FifoHost {
     # Commands proposed last, by index: not again before they are applied.
     var configAt: int;
     var clockAt: int;
+    # When it was last said who came or went.
+    var arrangedAt: int;
     # What it gives dead letters.
     var letters: QueueSettings;
 
@@ -150,6 +158,7 @@ pub class QuorumMember implements FifoHost {
         self.leading_ = false;
         self.configAt = 0;
         self.clockAt = 0;
+        self.arrangedAt = 0;
         self.letters = QueueSettings(queue.args, queue.policy);
         self.fifo = QuorumFifo(self);
     }
@@ -169,10 +178,28 @@ pub class QuorumMember implements FifoHost {
     pub safe func voters(): Voters {
         let v = Voters();
         match self.server {
-            Some(s) => { for (m in s.members) { v.add(m.node, m.voter); } }
+            Some(s) => { for (m in s.members) { v.add(m.node, m.votes()); } }
             None => {}
         }
         return v;
+    }
+    ## As `role`, but "promotable" or "non_voter" for one without a vote.
+    pub func standing(node: string): string {
+        match self.server {
+            Some(s) => {
+                for (m in s.members) { if (m.node == node and not m.votes()) { return m.membership(); } }
+                return roleName(s.role);
+            }
+            None => { return "noproc"; }
+        }
+    }
+    pub func raft(): RaServer? { return self.server; }
+    ## False if it cannot be tried now.
+    pub safe func handOverTo(node: string): bool {
+        match self.server {
+            Some(s) => { return s.handOverTo(node); }
+            None => { return false; }
+        }
     }
     ## What this member is in its group: "leader", "follower", "candidate" and so on; "noproc" if it does not run.
     pub func role(): string {
@@ -270,10 +297,61 @@ pub class QuorumMember implements FifoHost {
         }
     }
 
+    # The group gets the members that it is to have, one at a time.
+    safe modifier func _arrange(server: RaServer): void {
+        let s = server;
+        let q = self.queue;
+        if (not s.isReady or not s.isSettled()) { return; }
+        for (m in s.members) {
+            var stays = false;
+            match q.place(m.node) {
+                Some(p) => { stays = p.state != LEAVING and p.since == m.since; }
+                None => {}
+            }
+            if (not stays and s.members.length() > 1) {
+                # (better than leading itself out: then there is no leader for a while)
+                if (m.node == s.node and self._handOn(s)) { return; }
+                if (s.removeMember(m.node)) { return; }
+            }
+        }
+        let now = self.home.nowMs();
+        if (now < self.arrangedAt + ARRANGE_AGAIN_MS) { return; }
+        let h = self.home;
+        for (p in q.places) {
+            let there = s.isMember(p.node);
+            if (p.state == LEAVING and not there) {
+                self.arrangedAt = now;
+                h.placeChanged(q, p.to(GONE));
+            } else if (p.state != LEAVING and not there) {
+                if (s.addMember(p.node, p.status, p.since)) { return; }
+            } else if (p.state == JOINING) {
+                self.arrangedAt = now;
+                h.placeChanged(q, p.to(IN));
+            }
+        }
+    }
+    # Another voter that stays is asked to lead.
+    safe func _handOn(server: RaServer): bool {
+        let s = server;
+        for (m in s.members) {
+            if (m.votes() and m.node != s.node and self.home.isNodeUp(m.node)) {
+                match self.queue.place(m.node) {
+                    Some(p) => { if (p.state != LEAVING) { return s.handOverTo(m.node); } }
+                    None => {}
+                }
+            }
+        }
+        return false;
+    }
+
     ## Time passed.
     pub safe modifier func tick(): void {
         if (not self.leading_) { return; }
         self.configure();
+        match self.server {
+            Some(s) => { self._arrange(s); }
+            None => {}
+        }
         let now = self.home.wallMs();
         let due = self.fifo.dueAt();
         if (due >= 0 and due <= now and self.clockAt <= self._applied()) {

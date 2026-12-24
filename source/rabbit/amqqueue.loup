@@ -8,6 +8,7 @@
 # a member of its Raft group on several.
 
 from io.buffer import (BufferView);
+from ra.ra_msg import (VOTER);
 from rabbit_common.rabbit_binary_parser import (TableEntry, WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit_common.rabbit_misc import (AmqpError, assertArgsEquivalence, assertBoolEquivalence, rsQueue);
@@ -37,6 +38,30 @@ pub class NodeNames {
     pub func constructor(all: list[string]) { self.all = all; }
 }
 
+# How a node stands with a queue.
+pub const IN: int = 0;
+## The queue's group has yet to take it in.
+pub const JOINING: int = 1;
+## The queue's group has yet to let go of it: until then it keeps what it has.
+pub const LEAVING: int = 2;
+
+## A node that a quorum queue is on, or is to be on.
+pub class QueuePlace {
+    pub let node: string;
+    ## PROMOTABLE, VOTER or NON_VOTER: what it is, or begins as.
+    pub let status: int;
+    ## Which membership this is (see `Member`): 0 for the nodes that the queue was declared on.
+    pub let since: int;
+    pub let state: int;
+    pub func constructor(node: string, status: int, since: int, state: int) {
+        self.node = node;
+        self.status = status;
+        self.since = since;
+        self.state = state;
+    }
+    pub func to(state: int): QueuePlace { return QueuePlace(self.node, self.status, self.since, state); }
+}
+
 pub class AmqQueue {
     pub let vhost: string;
     pub let name: string;
@@ -47,8 +72,9 @@ pub class AmqQueue {
     pub let args: list[TableEntry];
     pub let kind: int;
     pub var id: int;
-    ## The nodes that have it: one for a classic queue.
+    ## The nodes that have it, but for those that are leaving: one for a classic queue.
     pub var nodes: list[string];
+    pub var places: list[QueuePlace];
     ## Exchanges with bindings to this queue.
     pub var sources: dict[string, bool];
     ## The last routing run that came past here.
@@ -70,6 +96,8 @@ pub class AmqQueue {
         self.kind = kind;
         self.id = id;
         self.nodes = nodes;
+        self.places = [];
+        for (n in nodes) { self.places.push(QueuePlace(n, VOTER, 0, IN)); }
         self.sources = {};
         self.seen = 0;
         self.closed = false;
@@ -79,13 +107,26 @@ pub class AmqQueue {
     pub func rs(): string { return rsQueue(self.vhost, self.name); }
     pub modifier func setSeen(run: int): void { self.seen = run; }
     pub modifier func setId(id: int): void { self.id = id; }
-    pub modifier func setNodes(nodes: list[string]): void { self.nodes = nodes; }
+    pub modifier func setPlaces(places: list[QueuePlace]): void {
+        self.places = places;
+        self.nodes = [];
+        for (p in places) { if (p.state != LEAVING) { self.nodes.push(p.node); } }
+    }
+    pub func place(node: string): QueuePlace? {
+        for (p in self.places) { if (p.node == node) { return Some(p); } }
+        return None;
+    }
+    ## Whether nodes come or go just now.
+    pub func isChanging(): bool {
+        for (p in self.places) { if (p.state != IN) { return true; } }
+        return false;
+    }
     pub modifier func setPolicy(settings: list[TableEntry]): void { self.policy = settings; }
     pub modifier func addSource(name: string): void { self.sources[name] = true; }
     pub modifier func dropSource(name: string): void { let gone = self.sources.remove(name); }
     pub modifier func setClassic(q: ClassicQueue): void { self.classic = Some(q); }
     pub func isOn(node: string): bool {
-        for (n in self.nodes) { if (n == node) { return true; } }
+        for (p in self.places) { if (p.node == node) { return true; } }
         return false;
     }
     ## Channels here reach it by a `FifoClient`: it is a quorum queue, or on another node.
@@ -128,13 +169,24 @@ pub class AmqQueue {
         w.u8(flags);
         w.longstr(self.owner);
         w.table(self.args);
-        w.u16(self.nodes.length());
-        for (n in self.nodes) { w.shortstr(n); }
+        w.u16(self.places.length());
+        var changed = false;
+        for (p in self.places) {
+            w.shortstr(p.node);
+            if (p.status != VOTER or p.since > 0 or p.state != IN) { changed = true; }
+        }
+        if (changed) {
+            for (p in self.places) {
+                w.u8(p.status);
+                w.u64(p.since);
+                w.u8(p.state);
+            }
+        }
         return w.view();
     }
 }
 
-pub func readQueue(r: WireReader): AmqQueue {
+pub safe func readQueue(r: WireReader): AmqQueue {
     let vhost = r.longstr();
     let name = r.longstr();
     let id = r.u64();
@@ -145,5 +197,15 @@ pub func readQueue(r: WireReader): AmqQueue {
     var nodes: list[string] = [];
     let n = r.u16();
     for (var i = 0; i < n; i = i + 1) { nodes.push(r.shortstr()); }
-    return AmqQueue(vhost, name, flags % 2 == 1, flags >= 2, owner, args, kind, id, nodes);
+    let q = AmqQueue(vhost, name, flags % 2 == 1, flags >= 2, owner, args, kind, id, nodes);
+    if (r.left() > 0) {
+        var places: list[QueuePlace] = [];
+        for (node in nodes) {
+            let status = r.u8();
+            let since = r.u64();
+            places.push(QueuePlace(node, status, since, r.u8()));
+        }
+        q.setPlaces(places);
+    }
+    return q;
 }

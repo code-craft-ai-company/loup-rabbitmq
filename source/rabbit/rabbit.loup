@@ -15,10 +15,10 @@ from system.text import (parseInt);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, lookupField);
-from ra.ra_msg import (Member, RaMessage);
+from ra.ra_msg import (Member, PROMOTABLE, RaMessage, VOTER);
 from ra.ra_server import (RaServer, isRaKey);
 from ra.ra_system import (RaHost, RaLinks, RaSystem);
-from rabbit.amqqueue import (AmqQueue, CLASSIC, NodeNames, QUORUM, readQueue);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, IN, JOINING, LEAVING, NodeNames, QUORUM, QueuePlace, readQueue);
 from rabbit.mc import (Message);
 from rabbit.rabbit_amqqueue import (QueueSettings, deliveryTime, textArg);
 from rabbit.rabbit_channel import (nodeDown);
@@ -30,11 +30,11 @@ from rabbit.rabbit_dist import (NodeHome, NodeLink, NodeLinks);
 from rabbit.rabbit_db import (Pairs, readBinding, readExchange);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoPost, FifoUser);
 from rabbit.rabbit_fifo_dlx_worker import (DeadLetterHome, DeadLetterWorker);
-from rabbit.rabbit_fifo_msg import (ENDED, FOUND, FifoEvent, FifoParcel, TAKEN, enqueueCommand, nodeOf);
+from rabbit.rabbit_fifo_msg import (ENDED, FOUND, FifoEvent, FifoParcel, NOT_LEADER, TAKEN, enqueueCommand, nodeOf);
 from rabbit.rabbit_peer_discovery import (Discovery, DiscoveryHome);
 from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, MetadataStore, OP_BIND, OP_CHANGE, OP_EXCHANGE_ADD,
-    OP_EXCHANGE_DELETE, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OpWaiter, changeOp, nodeStartedOp,
-    ownerGoneOp, queueDeleteOp);
+    OP_EXCHANGE_DELETE, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OP_QUEUE_PLACE, OpWaiter, changeOp,
+    nodeStartedOp, ownerGoneOp, queueDeleteOp, queuePlaceOp);
 from rabbit.rabbit_quorum_queue import (QuorumHome, QuorumMember);
 from rabbit.rabbit_alarm import (Alarms, ResourceMonitor, sourcesOf);
 from rabbit.rabbit_reader import (Connection, ConnectionHome);
@@ -386,7 +386,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     safe modifier func _startMetadata(members: list[Member]): RaServer {
         let ra = self.ra;
         let meta = self.meta;
-        let s = ra.start(METADATA_GROUP, members, meta);
+        let s = ra.start(METADATA_GROUP, members, 0, meta);
         meta.setServer(s);
         # when this comes back, so has everything before it
         self._sayStarted();
@@ -398,7 +398,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     pub safe modifier func beginCluster(): void {
         self.discovery = None;
-        let me = [Member(self.nodeName, true)];
+        let me = [Member(self.nodeName, VOTER, 0)];
         let s = self._startMetadata(me);
         s.beginElection();
         self.wake();
@@ -539,11 +539,13 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.members[q.id] = m;
         let isNew = not RaServer.isKept(self.store, q.id);
         var nodes: list[Member] = [];
-        for (n in q.nodes) { nodes.push(Member(n, true)); }
+        # (one that comes later hears from the others who they are)
+        let since = q.place(self.nodeName)!.since;
+        if (since == 0) { for (p in q.places) { if (p.since == 0) { nodes.push(Member(p.node, VOTER, 0)); } } }
         let ra = self.ra;
-        let s = ra.start(q.id, nodes, m.fifo);
+        let s = ra.start(q.id, nodes, since, m.fifo);
         m.setServer(s);
-        if ((isNew and q.nodes[0] == self.nodeName) or (s.members.length() == 1 and s.isMember(self.nodeName))) {
+        if ((isNew and since == 0 and q.places[0].node == self.nodeName) or (s.members.length() == 1 and s.isMember(self.nodeName))) {
             s.beginElection();
         }
         self.wake();
@@ -565,15 +567,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         if (q.kind == CLASSIC) { self.classics[q.id] = q; } else if (self.membersStart) { self._startMember(q); }
     }
     pub safe modifier func queueGone(q: AmqQueue): void {
-        match self.members.remove(q.id) {
-            Some(m) => {
-                self._stopWorker(q.id);
-                let ra = self.ra;
-                ra.destroy(q.id);
-                m.end();
-            }
-            None => {}
-        }
+        self._stopMember(q.id);
         match self.classics.remove(q.id) {
             Some(c) => { for (v in self.visitors.values()) { if (v.queue.id == q.id) { self._visitorGone(v); } } }
             None => {}
@@ -583,6 +577,25 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             None => {}
         }
         self.wake();
+    }
+    pub safe modifier func queueMoved(q: AmqQueue): void {
+        if (q.kind != QUORUM or not self.membersStart) { return; }
+        if (q.isOn(self.nodeName)) { self._startMember(q); } else { self._stopMember(q.id); }
+        self.wake();
+    }
+    safe modifier func _stopMember(id: int): void {
+        match self.members.remove(id) {
+            Some(m) => {
+                self._stopWorker(id);
+                let ra = self.ra;
+                ra.destroy(id);
+                m.end();
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func placeChanged(q: AmqQueue, p: QueuePlace): void {
+        let n = self.submit(queuePlaceOp(q, p), NoWaiter());
     }
     pub safe modifier func queueSettings(q: AmqQueue): void {
         match self.members.get(q.id) {
@@ -723,7 +736,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
         match self.members.get(queue) {
             Some(m) => { if (not m.propose(data)) { m.sayNotLeader(client); } }
-            None => {}
+            None => { self._sayNoMember(queue, client); }
         }
     }
     pub safe modifier func askFifo(queue: int, node: string, client: string, kind: int, number: int, tag: string,
@@ -743,8 +756,15 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
         match self.members.get(queue) {
             Some(m) => { m.answer(client, kind, number, tag, last); }
-            None => {}
+            None => { self._sayNoMember(queue, client); }
         }
+    }
+    # The queue has no member here, any more or yet: the client should ask another node.
+    safe modifier func _sayNoMember(queue: int, client: string): void {
+        if (client == "") { return; }
+        let e = FifoEvent(NOT_LEADER, client, 0);
+        e.say("", false, 0, 0);
+        self.fifoTells(queue, e);
     }
 
     # What quorum queues said goes to their clients.
@@ -799,7 +819,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             wanted = size;
             if (size == 0) { wanted = self.settings.quorumSize; }
         }
-        let all = self._clusterMembers();
+        let all = self.clusterMembers();
         if (all.length() <= 1 or (wanted == 1 and how == "client-local")) { return NodeNames([self.nodeName]); }
         # how many of these queues each has, and how many it leads
         var has: dict[string, int] = {};
@@ -859,7 +879,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
         return q.nodes[0];
     }
-    func _clusterMembers(): list[string] {
+    pub func clusterMembers(): list[string] {
         var out: list[string] = [];
         match self.meta.server {
             Some(s) => { for (m in s.members) { out.push(m.node); } }
@@ -992,12 +1012,49 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 Some(q) => { if (q.id == r.u64()) { v.deleteQueue(q); } }
                 None => {}
             }
+        } else if (kind == OP_QUEUE_PLACE) {
+            match v.queue(name) {
+                Some(q) => {
+                    if (q.id == r.u64()) {
+                        let node = r.shortstr();
+                        let status = r.u8();
+                        let since = r.u64();
+                        self._place(v, q, QueuePlace(node, status, since, r.u8()), index);
+                    }
+                }
+                None => {}
+            }
         } else if (kind == OP_BIND) {
             v.bind(readBinding(r), name);
         } else {
             v.unbind(readBinding(r), name);
         }
         v.settle();
+    }
+
+    safe modifier func _place(of: VHost, q: AmqQueue, p: QueuePlace, index: int): void {
+        let v = of;
+        let was = q.place(p.node);
+        if (p.state == JOINING) {
+            match was {
+                Some(x) => { if (x.state == LEAVING) { v.putPlace(q, x.to(JOINING)); } }
+                None => { v.putPlace(q, QueuePlace(p.node, p.status, index, JOINING)); }
+            }
+            return;
+        }
+        match was {
+            Some(x) => {
+                if (p.state == LEAVING) {
+                    if (x.state != LEAVING and q.nodes.length() < 2) { throw AmqpError("last_node", ""); }
+                    v.putPlace(q, x.to(LEAVING));
+                } else if (x.since == p.since and p.state == IN) {
+                    if (x.state == JOINING) { v.putPlace(q, x.to(IN)); }
+                } else if (x.since == p.since and x.state == LEAVING) {
+                    v.putPlace(q, x.to(-1));
+                }
+            }
+            None => {}
+        }
     }
 
     # The connection that an exclusive queue is for may have ended before the queue was there.
@@ -1279,7 +1336,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 for (m in s.members) {
                     if (m.node == node) {
                         there = true;
-                        votes = m.voter;
+                        votes = m.votes();
                     }
                 }
                 if (votes and isBlank) {
@@ -1287,7 +1344,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                         + "it promised is a danger to the others: it has to be removed from the cluster before it joins again");
                 } else if (there and isBlank) {
                     let done = s.removeMember(node);
-                } else if (s.addMember(node)) {
+                } else if (s.addMember(node, PROMOTABLE, 0)) {
                     self._sayJoined(node, "");
                 }
             }
