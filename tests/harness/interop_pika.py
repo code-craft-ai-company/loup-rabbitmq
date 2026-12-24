@@ -180,8 +180,8 @@ def connection_errors(c):
     refused(541, "INTERNAL_ERROR - Feature `transient_nonexcl_queues` is deprecated.",
             lambda: x.channel().queue_declare("t"))
     x = connect()
-    refused(540, "NOT_IMPLEMENTED - queue type 'quorum' is not ported",
-            lambda: x.channel().queue_declare("t", durable=True, arguments={"x-queue-type": "quorum"}))
+    refused(540, "NOT_IMPLEMENTED - queue type 'stream' is not ported",
+            lambda: x.channel().queue_declare("t", durable=True, arguments={"x-queue-type": "stream"}))
     x = connect()
     ch = x.channel()
     ch.basic_consume(ch.queue_declare("", exclusive=True).method.queue, print, consumer_tag="t")

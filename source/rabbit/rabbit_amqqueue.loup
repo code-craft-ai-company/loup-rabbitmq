@@ -8,6 +8,7 @@
 # What a queue is declared with: checking the arguments and reading them.
 
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONGSTR, TAG_BOOL);
+from rabbit.mc import (Message);
 from rabbit_common.rabbit_misc import (AmqpError, lookupField, setField, isIntField, fieldTypeName);
 
 const MAX_EXPIRY_MS: int = 315360000000;
@@ -21,10 +22,20 @@ const OTHER_ARGS: list[string] = ["x-dead-letter-strategy", "x-max-in-memory-len
     "x-quorum-initial-group-size", "x-member-placement-tag", "x-delivery-limit", "x-consumer-disconnected-timeout",
     "x-consumer-timeout", "x-delayed-retry-type", "x-delayed-retry-min", "x-delayed-retry-max", "x-max-age",
     "x-stream-max-segment-size-bytes", "x-stream-filter-size-bytes", "x-stream-initial-offset", "x-initial-cluster-size"];
+const QUORUM_ARGS: list[string] = ["x-dead-letter-exchange", "x-dead-letter-routing-key", "x-dead-letter-strategy",
+    "x-expires", "x-max-length", "x-max-length-bytes", "x-max-in-memory-length", "x-max-in-memory-bytes", "x-overflow",
+    "x-single-active-consumer", "x-queue-type", "x-quorum-initial-group-size", "x-member-placement-tag", "x-delivery-limit",
+    "x-message-ttl", "x-queue-leader-locator", "x-consumer-disconnected-timeout", "x-consumer-timeout",
+    "x-delayed-retry-type", "x-delayed-retry-min", "x-delayed-retry-max"];
+const NOT_QUORUM_ARGS: list[string] = ["x-max-priority", "x-queue-mode", "x-queue-version", "x-queue-master-locator",
+    "x-max-age", "x-stream-max-segment-size-bytes", "x-stream-filter-size-bytes", "x-stream-initial-offset",
+    "x-initial-cluster-size"];
+const NOT_QUORUM_CONSUMER_ARGS: list[string] = ["x-stream-offset", "x-stream-filter", "x-stream-match-unfiltered"];
 const OTHER_CONSUMER_ARGS: list[string] = ["x-consumer-timeout", "x-stream-offset", "x-stream-filter",
     "x-stream-match-unfiltered"];
 
 pub func classicQueueArgs(): list[string] { return CLASSIC_ARGS; }
+pub func quorumQueueArgs(): list[string] { return QUORUM_ARGS; }
 
 pub const OVERFLOW_DROP_HEAD: int = 0;
 pub const OVERFLOW_REJECT: int = 1;
@@ -64,7 +75,7 @@ pub class QueueSettings {
     }
 }
 
-func lowerOf(args: list[TableEntry], policy: list[TableEntry], name: string): int {
+pub func lowerOf(args: list[TableEntry], policy: list[TableEntry], name: string): int {
     let own = numberArg(args, "x-" + name);
     let theirs = numberArg(policy, name);
     if (own < 0) { return theirs; }
@@ -72,7 +83,7 @@ func lowerOf(args: list[TableEntry], policy: list[TableEntry], name: string): in
     return theirs;
 }
 
-func textOf(args: list[TableEntry], policy: list[TableEntry], name: string): string {
+pub func textOf(args: list[TableEntry], policy: list[TableEntry], name: string): string {
     if (hasArg(args, "x-" + name)) { return textArg(args, "x-" + name); }
     return textArg(policy, name);
 }
@@ -115,6 +126,12 @@ func checkExpiry(v: FieldValue): string {
 }
 func badType(v: FieldValue): string { return "{unacceptable_type," + fieldTypeName(v.tag) + "}"; }
 
+## How the first leader of a queue is chosen.
+pub func isLocator(name: string): bool {
+    for (known in ["client-local", "balanced", "random", "least-leaders", "min-masters"]) { if (name == known) { return true; } }
+    return false;
+}
+
 func checkDeclareArg(key: string, v: FieldValue, args: list[TableEntry]): string {
     if (key == "x-expires") {
         if (isIntField(v.tag) and v.num == 0) { return "{value_zero,0}"; }
@@ -130,7 +147,20 @@ func checkDeclareArg(key: string, v: FieldValue, args: list[TableEntry]): string
         if (not hasArg(args, "x-dead-letter-exchange")) { return "routing_key_but_no_dlx_defined"; }
         return "";
     }
-    if (key == "x-max-length" or key == "x-max-length-bytes") { return checkNonNegative(v); }
+    if (key == "x-dead-letter-strategy") {
+        if (v.tag != TAG_LONGSTR) { return badType(v); }
+        if (v.text == "at-most-once" or v.text == "at-least-once") { return ""; }
+        return "invalid_dlx_strategy";
+    }
+    if (key == "x-quorum-initial-group-size") {
+        if (isIntField(v.tag) and v.num == 0) { return "{value_zero,0}"; }
+        return checkNonNegative(v);
+    }
+    if (key == "x-delivery-limit" or key == "x-delayed-retry-min" or key == "x-delayed-retry-max") { return checkInt(v); }
+    if (key == "x-max-length" or key == "x-max-length-bytes" or key == "x-max-in-memory-length"
+            or key == "x-max-in-memory-bytes" or key == "x-consumer-timeout" or key == "x-consumer-disconnected-timeout") {
+        return checkNonNegative(v);
+    }
     if (key == "x-max-priority") {
         let e = checkNonNegative(v);
         if (e == "" and v.num > MAX_PRIORITY) { return "{max_value_exceeded," + v.num.to_string() + "}"; }
@@ -152,9 +182,7 @@ func checkDeclareArg(key: string, v: FieldValue, args: list[TableEntry]): string
     }
     if (key == "x-queue-leader-locator") {
         if (v.tag != TAG_LONGSTR) { return badType(v); }
-        for (known in ["client-local", "balanced", "random", "least-leaders", "min-masters"]) {
-            if (v.text == known) { return ""; }
-        }
+        if (isLocator(v.text)) { return ""; }
         return "invalid_queue_locator_arg";
     }
     return "";
@@ -177,18 +205,20 @@ pub func checkDeclareArguments(rs: string, args: list[TableEntry]): void {
     match lookupField(args, "x-queue-type") {
         Some(v) => {
             if (v.tag != TAG_LONGSTR) { throw invalidArg("x-queue-type", rs, badType(v)); }
-            if (v.text == "quorum" or v.text == "stream") {
+            if (v.text == "stream") {
                 throw AmqpError("not_implemented", "queue type '" + v.text + "' is not ported to loup-rabbitmq yet");
             }
-            if (v.text != "classic") {
+            if (v.text != "classic" and v.text != "quorum") {
                 throw invalidArg("x-queue-type", rs, "\"unsupported queue type '" + v.text + "'\"");
             }
         }
         None => {}
     }
-    for (key in ["x-expires", "x-message-ttl", "x-dead-letter-exchange", "x-dead-letter-routing-key", "x-max-length",
-            "x-max-length-bytes", "x-max-priority", "x-overflow", "x-queue-version", "x-single-active-consumer",
-            "x-queue-leader-locator"]) {
+    for (key in ["x-expires", "x-message-ttl", "x-dead-letter-exchange", "x-dead-letter-routing-key",
+            "x-dead-letter-strategy", "x-max-length", "x-max-length-bytes", "x-max-in-memory-length",
+            "x-max-in-memory-bytes", "x-max-priority", "x-overflow", "x-queue-version", "x-single-active-consumer",
+            "x-consumer-timeout", "x-consumer-disconnected-timeout", "x-quorum-initial-group-size",
+            "x-queue-leader-locator", "x-delivery-limit", "x-delayed-retry-min", "x-delayed-retry-max"]) {
         match lookupField(args, key) {
             Some(v) => {
                 let why = checkDeclareArg(key, v, args);
@@ -197,27 +227,61 @@ pub func checkDeclareArguments(rs: string, args: list[TableEntry]): void {
             None => {}
         }
     }
-    refuseOthers(rs, args, OTHER_ARGS);
+    if (isQuorum(args)) {
+        refuseOthers(rs, args, NOT_QUORUM_ARGS, "rabbit_quorum_queue");
+        if (hasArg(args, "x-member-placement-tag")) {
+            throw AmqpError("not_implemented", "placing queue members by tag is not ported to loup-rabbitmq yet");
+        }
+    } else {
+        refuseOthers(rs, args, OTHER_ARGS, "rabbit_classic_queue");
+    }
 }
 
-func refuseOthers(rs: string, args: list[TableEntry], others: list[string]): void {
+## In milliseconds since 1970, when the message may be delivered (`x-opt-delivery-time`); -1 for at once.
+pub func deliveryTime(m: Message): int {
+    if (not m.parsed.hasHeaders) { return -1; }
+    match lookupField(m.parsed.headers, "x-opt-delivery-time") {
+        Some(v) => { if (isIntField(v.tag)) { return v.num; } }
+        None => {}
+    }
+    return -1;
+}
+
+pub func isQuorum(args: list[TableEntry]): bool { return textArg(args, "x-queue-type") == "quorum"; }
+
+## A quorum queue lasts: it is durable, belongs to no connection and does not delete itself.
+pub func checkQuorumFits(rs: string, durable: bool, exclusive: bool, autoDelete: bool): void {
+    var what = "";
+    if (not durable) { what = "non-durable"; }
+    if (exclusive) { what = "exclusive-owner"; }
+    if (autoDelete) { what = "auto-delete"; }
+    if (what != "") { throw AmqpError("precondition_failed", "invalid property '" + what + "' for " + rs); }
+}
+
+func refuseOthers(rs: string, args: list[TableEntry], others: list[string], type_: string): void {
     for (e in args) {
         for (o in others) {
             if (o == e.key) {
-                throw AmqpError("precondition_failed", "invalid arg '" + o + "' for " + rs
-                    + " of queue type rabbit_classic_queue");
+                throw AmqpError("precondition_failed", "invalid arg '" + o + "' for " + rs + " of queue type " + type_);
             }
         }
     }
 }
 
-pub func checkConsumeArguments(rs: string, args: list[TableEntry]): void {
-    match lookupField(args, "x-priority") {
-        Some(v) => {
-            let why = checkInt(v);
-            if (why != "") { throw invalidArg("x-priority", rs, why); }
+pub func checkConsumeArguments(rs: string, args: list[TableEntry], quorum: bool): void {
+    for (key in ["x-priority", "x-consumer-timeout"]) {
+        match lookupField(args, key) {
+            Some(v) => {
+                var why = checkInt(v);
+                if (key == "x-consumer-timeout") { why = checkNonNegative(v); }
+                if (why != "") { throw invalidArg(key, rs, why); }
+            }
+            None => {}
         }
-        None => {}
     }
-    refuseOthers(rs, args, OTHER_CONSUMER_ARGS);
+    if (quorum) {
+        refuseOthers(rs, args, NOT_QUORUM_CONSUMER_ARGS, "rabbit_quorum_queue");
+    } else {
+        refuseOthers(rs, args, OTHER_CONSUMER_ARGS, "rabbit_classic_queue");
+    }
 }

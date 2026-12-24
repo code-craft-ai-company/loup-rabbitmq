@@ -256,6 +256,80 @@ def test_policies():
         c.close()
 
 
+def test_quorum_queues():
+    """What definitions, policies and the configuration say of them."""
+    def policy(name, pattern, definition, priority=0, apply_to="all"):
+        return {"vhost": "/", "name": name, "pattern": pattern, "definition": definition, "priority": priority,
+                "apply-to": apply_to}
+    quorum = {"x-queue-type": "quorum"}
+    d = {"users": [{"name": "guest", "password": "guest", "tags": "administrator"}], "vhosts": [{"name": "/"}],
+         "permissions": [everything("guest")],
+         "queues": [{"name": "made", "vhost": "/", "durable": True, "auto_delete": False,
+                     "arguments": {"x-queue-type": "quorum", "x-max-length": 4}}],
+         "policies": [policy("q", "^p", {"max-length": 3}, 5, "quorum_queues"),
+                      policy("c", "^p", {"max-length": 6}, 9, "classic_queues"),
+                      policy("late", "^late", {"delayed-retry-type": "all", "delayed-retry-min": 400}),
+                      policy("drop", "^drop", {"delivery-limit": 0, "dead-letter-exchange": "", "dead-letter-routing-key": "dead"})]}
+    conf = "consumer_timeout = 300\nconsumer_timeout_response = close_channel\nquorum_queue.initial_cluster_size = 5\n"
+    with Setup("quorum", conf, d) as s:
+        c = s.connect()
+        ch = c.channel()
+        ch.confirm_delivery()
+
+        def holds(queue, args=None):
+            if args is not None:
+                ch.queue_declare(queue, durable=True, arguments=args)
+            for i in range(12):
+                ch.basic_publish("", queue, b"%d" % i)
+            return ch.queue_declare(queue, passive=True).method.message_count
+        assert holds("made") == 4
+        assert holds("p1", quorum) == 3
+        assert holds("p2", {}) == 6
+        # a message that comes back waits
+        ch.queue_declare("late", durable=True, arguments=quorum)
+        ch.basic_publish("", "late", b"x")
+        ch.basic_nack(ch.basic_get("late")[0].delivery_tag)
+        assert ch.basic_get("late")[0] is None
+        time.sleep(0.5)
+        m = ch.basic_get("late")[0]
+        assert m and m.redelivered
+        ch.basic_ack(m.delivery_tag)
+        # not a single delivery may fail
+        ch.queue_declare("dead", durable=True)
+        ch.queue_declare("drop", durable=True, arguments=quorum)
+        ch.basic_publish("", "drop", b"x")
+        k = c.channel()
+        k.basic_get("drop")
+        k.close()
+        eventually(lambda: ch.queue_declare("dead", passive=True).method.message_count == 1)
+        # a consumer that takes too long
+        ch.queue_declare("slow", durable=True, arguments=quorum)
+        ch.basic_publish("", "slow", b"x")
+        k = c.channel()
+        k.basic_consume("slow", lambda *a: 0)
+
+        def wait():
+            end = time.time() + 5
+            while time.time() < end:
+                c.process_data_events(0.1)
+        refused(ex.ChannelClosedByBroker, "delivery acknowledgement on channel 2 timed out", wait)
+        # policies change for queues that are there
+        d["policies"] = [policy("q", "^p", {"max-length": 2}, 5, "quorum_queues")]
+        s.define(d)
+        c.close()
+        s.broker.restart()
+        c = s.connect()
+        ch = c.channel()
+        eventually(lambda: ch.queue_declare("p1", passive=True).method.message_count == 2)
+        c.close()
+    for key, value in (("delayed-retry-type", "some"), ("delayed-retry-type", "all"), ("delayed-retry-min", 0)):
+        try:
+            with Setup("quorum-bad", "", dict(d, policies=[policy("x", "x", {key: value})])):
+                raise AssertionError("taken: %s %s" % (key, value))
+        except RuntimeError:
+            pass
+
+
 def test_limits():
     d = {"users": [{"name": "few", "password": "x", "tags": "", "limits": {"max-connections": 2, "max-channels": 3}},
                    {"name": "guest", "password": "guest", "tags": ""}],

@@ -16,10 +16,10 @@ from rabbit_common.rabbit_json import (jsonOf);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, formatFieldTerm, lookupField, rsQueue, rsExchange);
 from io.buffer import (BufferView);
 from rabbit.mc import (Message, deadLettered, isDeathCycle);
-from rabbit.rabbit_amqqueue import (hasArg, textArg);
+from rabbit.rabbit_amqqueue import (QueueSettings, hasArg, textArg);
 from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY, Policy, PolicySet, effectiveSettings, policyFrom);
 from rabbit.rabbit_amqqueue_process import (ClassicQueue, QueueHost);
-from rabbit.amqqueue import (AmqQueue, CLASSIC);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM);
 from rabbit.rabbit_db import (Definitions, PARAMETER_KEY, VHOST_KEY, bindingKey, bindingValue, definitionKey, exchangeKey,
     exchangeValue, queueKey, writeFlag);
 from rabbit.rabbit_store import (Place, Store, Stored, readTexts, writeTexts);
@@ -37,17 +37,40 @@ pub interface BrokerHost {
     func wake(): void;
 }
 
+## What becomes of quorum queues, which are on several nodes at once.
+pub interface QueueLinks {
+    ## A member of the queue is to be on this node.
+    func queueHere(q: AmqQueue): void;
+    ## The queue is deleted.
+    func queueGone(q: AmqQueue): void;
+    ## Policies say something else of it.
+    func queueSettings(q: AmqQueue): void;
+    ## A message for the queue that nobody waits for.
+    func passOn(q: AmqQueue, m: Message): void;
+}
+## For a virtual host on trial.
+pub class NoLinks implements QueueLinks {
+    pub func constructor() {}
+    pub func queueHere(q: AmqQueue): void {}
+    pub func queueGone(q: AmqQueue): void {}
+    pub func queueSettings(q: AmqQueue): void {}
+    pub func passOn(q: AmqQueue, m: Message): void {}
+}
+
 ## A consumer of `amq.rabbitmq.reply-to`.
 pub interface ReplyClient {
     func deliverReply(m: Message): void;
 }
 
 class DeadLetter {
-    pub let queue: ClassicQueue;
+    # The queue it died in.
+    pub let queue: string;
+    pub let settings: QueueSettings;
     pub let message: Message;
     pub let reason: string;
-    pub func constructor(queue: ClassicQueue, message: Message, reason: string) {
+    pub func constructor(queue: string, settings: QueueSettings, message: Message, reason: string) {
         self.queue = queue;
+        self.settings = settings;
         self.message = message;
         self.reason = reason;
     }
@@ -69,8 +92,8 @@ pub class Route {
         self.replies = [];
     }
     pub func isEmpty(): bool { return self.queues.length() == 0 and self.replies.length() == 0; }
-    modifier func addQueue(q: AmqQueue): void { self.queues.push(q); }
-    modifier func addReply(r: ReplyClient): void { self.replies.push(r); }
+    pub modifier func addQueue(q: AmqQueue): void { self.queues.push(q); }
+    pub modifier func addReply(r: ReplyClient): void { self.replies.push(r); }
 }
 
 const REPLY_PREFIX: string = "amq.rabbitmq.reply-to";
@@ -150,6 +173,7 @@ pub class VHost implements QueueHost {
     let definitions: Definitions;
     # This node; "" if the virtual host is only on trial, without anything in its queues.
     let node: string;
+    let links: QueueLinks;
     ## How far the log must be synced for the last message delivered to be safe.
     pub var deliveredAt: int;
     var exchanges: dict[string, Exchange];
@@ -168,7 +192,9 @@ pub class VHost implements QueueHost {
     pub var maxConnections: int;
     pub var maxQueues: int;
 
-    pub func constructor(name: string, host: BrokerHost, store: Store, definitions: Definitions, node: string) {
+    pub func constructor(name: string, host: BrokerHost, store: Store, definitions: Definitions, node: string,
+            links: QueueLinks) {
+        self.links = links;
         self.definitions = definitions;
         self.node = node;
         self.name = name;
@@ -208,6 +234,7 @@ pub class VHost implements QueueHost {
     pub func hasExchange(name: string): bool { return self.exchanges.contains(name); }
     pub func exchange(name: string): Exchange? { return self.exchanges.get(name); }
     pub func queue(name: string): AmqQueue? { return self.queues.get(name); }
+    pub func allQueues(): list[AmqQueue] { return self.queues.values(); }
     pub func queueCount(): int { return self.queues.length(); }
     pub func exchangeCount(): int { return self.exchanges.length(); }
 
@@ -242,7 +269,7 @@ pub class VHost implements QueueHost {
     pub safe modifier func putQueue(made: AmqQueue): void {
         let q = made;
         self.queues[q.name] = q;
-        q.setPolicy(effectiveSettings(self.policies.forQueue(q.name), self.operatorPolicies.forQueue(q.name)));
+        q.setPolicy(self._policyFor(q));
         if (q.owner != "") {
             match self.exclusive.get(q.owner) {
                 Some(names) => { names.add(q.name); }
@@ -259,7 +286,14 @@ pub class VHost implements QueueHost {
             q.setClassic(c);
             if (q.policy.length() > 0) { c.applyPolicy(q.policy); }
             self.watch(c);
+        } else {
+            let l = self.links;
+            l.queueHere(q);
         }
+    }
+    func _policyFor(q: AmqQueue): list[TableEntry] {
+        let quorum = q.kind == QUORUM;
+        return effectiveSettings(self.policies.forQueue(q.name, quorum), self.operatorPolicies.forQueue(q.name, quorum));
     }
 
     ## Time matters to the queue: `tick` looks after it.
@@ -291,6 +325,10 @@ pub class VHost implements QueueHost {
             if (none) { let done = self.exclusive.remove(q.owner); }
         }
         q.close();
+        if (q.kind == QUORUM) {
+            let l = self.links;
+            l.queueGone(q);
+        }
         match q.classic {
             Some(c) => {
                 let timed = self.timed.remove(c.id);
@@ -462,7 +500,11 @@ pub class VHost implements QueueHost {
     ## Policies changed: everything takes what now is for it.
     pub safe modifier func applyPolicies(): void {
         for (q in self.queues.values()) {
-            q.setPolicy(effectiveSettings(self.policies.forQueue(q.name), self.operatorPolicies.forQueue(q.name)));
+            q.setPolicy(self._policyFor(q));
+            if (q.kind == QUORUM) {
+                let l = self.links;
+                l.queueSettings(q);
+            }
             match q.classic {
                 Some(c) => {
                     c.applyPolicy(q.policy);
@@ -674,7 +716,7 @@ pub class VHost implements QueueHost {
         }
     }
 
-    ## Puts `m` into the queues of its route; false when one refused it.
+    ## Puts `m` into the classic queues of its route; false when one refused it.
     pub safe modifier func deliver(m: Message, to: Route): bool {
         var taken = true;
         var stored: Stored? = None;
@@ -703,7 +745,26 @@ pub class VHost implements QueueHost {
 
     ## Dead letters wait until the operation that made them is over: `settle` sends them on.
     pub safe modifier func deadLetter(q: ClassicQueue, m: Message, reason: string): void {
-        self.dead.push(DeadLetter(q, m, reason));
+        self.dead.push(DeadLetter(q.name, q.settings, m, reason));
+    }
+    pub safe modifier func deadLetterFrom(queue: string, settings: QueueSettings, m: Message, reason: string): void {
+        self.dead.push(DeadLetter(queue, settings, m, reason));
+    }
+
+    ## Where a dead letter goes: not to where it has been, if none refused it in between.
+    pub safe modifier func routeDead(x: Exchange, m: Message): Route {
+        let all = self.route(x, m);
+        let to = Route();
+        for (o in all.queues) {
+            if (isDeathCycle(m, o.name)) {
+                self.host.log("warning", "Message dropped because the following list of queues (ordered by"
+                    + " death recency) contains a dead letter cycle without reason 'rejected'. " + o.rs());
+            } else {
+                to.addQueue(o);
+            }
+        }
+        for (r in all.replies) { to.addReply(r); }
+        return to;
     }
 
     pub safe modifier func settle(): void {
@@ -711,23 +772,18 @@ pub class VHost implements QueueHost {
             let batch = self.dead;
             self.dead = [];
             for (d in batch) {
-                let q = d.queue;
-                let s = q.settings;
+                let s = d.settings;
                 match self.exchanges.get(s.dlx) {
                     Some(x) => {
-                        let m = deadLettered(d.message, d.reason, q.name, s.dlx, s.hasDlxKey, s.dlxKey, self.host.wallMs());
-                        let all = self.route(x, m);
-                        let to = Route();
-                        for (o in all.queues) {
-                            if (isDeathCycle(m, o.name)) {
-                                self.host.log("warning", "Message dropped because the following list of queues (ordered by"
-                                    + " death recency) contains a dead letter cycle without reason 'rejected'. " + o.rs());
-                            } else {
-                                to.addQueue(o);
+                        let m = deadLettered(d.message, d.reason, d.queue, s.dlx, s.hasDlxKey, s.dlxKey, self.host.wallMs());
+                        let to = self.routeDead(x, m);
+                        let ok = self.deliver(m, to);
+                        for (o in to.queues) {
+                            if (o.kind == QUORUM) {
+                                let l = self.links;
+                                l.passOn(o, m);
                             }
                         }
-                        for (r in all.replies) { to.addReply(r); }
-                        let ok = self.deliver(m, to);
                     }
                     None => {}
                 }

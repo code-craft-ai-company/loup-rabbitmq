@@ -17,12 +17,12 @@
 from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_parser import (TableEntry, WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
-from rabbit.rabbit_store import (LogEntry);
+from rabbit.rabbit_store import (LogEntries, LogEntry, LogEntryMap);
 from ra.ra_server import (COMMAND, RaMachine);
 from rabbit.rabbit_fifo_pq import (DEFAULT_PRIORITY, DelayedList, FifoMessage, MessageList, PRIORITIES, PriorityList,
     headExpiry, popExpired, sooner);
 from rabbit.rabbit_fifo_msg import (CANCEL, CHECKOUT, CLOCK, CONFIG, ConsumerSpec, COUNTS, DELIVERY, DEQUEUE, DISCARD,
-    DLX_AT_LEAST_ONCE, DLX_CHECKOUT, DLX_NONE, DLX_SETTLE, DONE, DOWN, ENDED, ENQUEUE, FAILED, FifoConfig, FifoDelivery,
+    DLX_AT_LEAST_ONCE, DLX_CHECKOUT, DLX_NONE, DLX_SETTLE, DONE, DOWN, ENDED, ENQUEUE, FAILED, FifoConfig, FifoDelivery, FifoParcel,
     FifoEvent, GOT, NEW_LEADER, NODE_DOWN, NODE_GONE, NODE_UP, NOT_TAKEN, PURGE, REGISTER, RELEASED, RETRY_ALL,
     RETRY_DISABLED, RETRY_FAILED, RETRY_RETURNED, RETURN, SETTLE, STATUS, TAKEN, nodeOf, writeBool);
 
@@ -45,7 +45,7 @@ pub interface FifoHost {
     ## The machine is done with an entry. (This and what follows happens on all members.)
     func release(e: LogEntry): void;
     ## Messages to be dead-lettered at most once. Only on the leader.
-    func bury(messages: list[FifoDelivery]): void;
+    func bury(messages: FifoParcel): void;
     ## This member leads now, or no longer does.
     func leading(on: bool): void;
 }
@@ -178,8 +178,18 @@ func deliveryOf(m: FifoMessage): FifoDelivery {
     return FifoDelivery(m.id, m.acquired, m.failed, m.data(), m.reason);
 }
 
+# When the queue is gone.
+class NoHost implements FifoHost {
+    pub func constructor() {}
+    pub func tell(e: FifoEvent): void {}
+    pub func taken(client: string, number: int): void {}
+    pub func release(e: LogEntry): void {}
+    pub func bury(messages: FifoParcel): void {}
+    pub func leading(on: bool): void {}
+}
+
 pub class QuorumFifo implements RaMachine {
-    let host: FifoHost;
+    var host: FifoHost;
     pub var config: FifoConfig;
     let messages: PriorityList;
     let returns: MessageList;
@@ -549,7 +559,10 @@ pub class QuorumFifo implements RaMachine {
                 h.release(m.entry);
             }
         }
-        if (parcel.length() > 0) { h.bury(parcel); }
+        if (parcel.length() > 0) {
+            let all = FifoParcel(parcel);
+            h.bury(all);
+        }
     }
 
     # ---- consumers
@@ -1102,6 +1115,16 @@ pub class QuorumFifo implements RaMachine {
 
     # ---- what the leader is asked
 
+    ## The number of the next message for a consumer, -1 if there is no such consumer.
+    pub safe func nextFor(client: string, tag: string): int {
+        if (client == self.deadWorker) { return self.deadNext; }
+        match self._consumer(keyOf(client, tag)) {
+            Some(c) => { return c.nextId; }
+            None => {}
+        }
+        for (w in self.waiting) { if (w.client == client and w.tag == tag) { return w.nextId; } }
+        return -1;
+    }
     ## What a consumer has beyond the message it saw last.
     pub safe func checkedOutAfter(client: string, tag: string, last: int): list[FifoDelivery] {
         var out: list[FifoDelivery] = [];
@@ -1121,6 +1144,8 @@ pub class QuorumFifo implements RaMachine {
         self.says = self.speaks;
         for (c in self._clients()) { self._tell(FifoEvent(ENDED, c, 0)); }
         self._letGo();
+        # (the host has this, too: without the circle both can go)
+        self.host = NoHost();
     }
     safe func _clients(): list[string] {
         var seen: dict[string, bool] = {};
@@ -1190,10 +1215,10 @@ pub class QuorumFifo implements RaMachine {
         return out;
     }
 
-    pub safe func neededEntries(): list[LogEntry] {
+    pub safe func neededEntries(): LogEntries {
         var out: list[LogEntry] = [];
         for (g in self._all()) { for (m in g.messages) { out.push(m.entry); } }
-        return sortedEntries(out);
+        return LogEntries(sortedEntries(out));
     }
 
     pub safe func snapshot(): BufferView {
@@ -1222,29 +1247,31 @@ pub class QuorumFifo implements RaMachine {
         return w.view();
     }
 
-    pub safe modifier func restore(state: BufferView, entries: dict[int, LogEntry]): void {
+    pub safe modifier func restore(state: BufferView, entries: LogEntryMap): void {
         self._letGo();
+        # (a group that has no snapshot yet)
+        if (state.length() == 0) { return; }
         let r = WireReader(state);
         self.config = FifoConfig.read(r);
         self.lastActive = r.u64();
         self.lastTime = r.u64();
-        for (m in readMessages(r, entries)) {
+        for (m in readMessages(r, entries.all)) {
             self.messages.push(m);
             self.bytes = self.bytes + m.size;
         }
-        for (m in readMessages(r, entries)) {
+        for (m in readMessages(r, entries.all)) {
             self.returns.push(m);
             self.bytes = self.bytes + m.size;
         }
-        for (m in readMessages(r, entries)) {
+        for (m in readMessages(r, entries.all)) {
             self.delayed.push(m);
             self.bytes = self.bytes + m.size;
         }
-        for (m in readMessages(r, entries)) {
+        for (m in readMessages(r, entries.all)) {
             self.dead.push(m);
             self.deadBytes = self.deadBytes + m.size;
         }
-        for (m in readMessages(r, entries)) {
+        for (m in readMessages(r, entries.all)) {
             self.deadOut.push(m);
             self.deadBytes = self.deadBytes + m.size;
         }
@@ -1257,12 +1284,12 @@ pub class QuorumFifo implements RaMachine {
             let next = r.u64();
             self.enqueuers[client] = Enqueuer(client, next, r.u8() == 1);
         }
-        for (c in readConsumers(r, entries)) {
+        for (c in readConsumers(r, entries.all)) {
             self.consumers[c.key()] = c;
             self.out = self.out + c.checked.length;
             for (m in c.checked.all()) { self.bytesOut = self.bytesOut + m.size; }
         }
-        self.waiting = readConsumers(r, entries);
+        self.waiting = readConsumers(r, entries.all);
         let k = r.u32();
         for (var i = 0; i < k; i = i + 1) {
             match self._consumer(r.longstr()) {

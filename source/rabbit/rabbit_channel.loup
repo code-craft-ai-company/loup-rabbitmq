@@ -10,7 +10,7 @@
 # transactions, and direct reply-to.
 
 from io.buffer import (BufferView);
-from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONGSTR);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, TAG_LONGSTR, WireReader);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, MethodRecord, amqpErrorCode, amqpErrorText,
     AccessRequestOk, BasicAck, BasicCancel, BasicCancelOk, BasicConsume, BasicConsumeOk, BasicGetEmpty, BasicGetOk,
     BasicNack, BasicPublish, BasicQosOk, BasicRecoverOk, BasicReturn, ChannelCloseOk, ChannelFlowOk, ChannelOpenOk,
@@ -18,17 +18,22 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, MethodRecord, a
     ExchangeUnbindOk, QueueBindOk, QueueDeclare, QueueDeclareOk, QueueDelete, QueueDeleteOk, QueuePurgeOk, QueueUnbindOk,
     TxCommitOk, TxRollbackOk, TxSelectOk);
 from rabbit_common.rabbit_misc import (AmqpError, base64, fieldTypeName, guidName, lookupField, rsExchange, rsQueue,
-    sortFields, stripCrLf, withoutField);
+    setField, sortFields, stripCrLf, withoutField);
 from rabbit.mc import (Message, Properties, decodeProperties, newMessage, rebuildProperties);
 from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkResourceAccess, checkTopicAccess, checkAnyResourceAccess,
     checkUserId);
-from rabbit.rabbit_amqqueue import (augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments, numberArg);
-from rabbit.amqqueue import (AmqQueue, CLASSIC);
+from rabbit.rabbit_amqqueue import (augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments, checkQuorumFits,
+    deliveryTime, isQuorum, textArg);
+from rabbit.amqqueue import (AmqQueue, NodeNames, QUORUM, kindFor);
 from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, QueueClient, QueuedMessage);
 from rabbit.rabbit_db import (exchangeValue);
 from rabbit.rabbit_exchange import (Binding, Exchange, isExchangeType);
+from rabbit.rabbit_fifo_client import (FifoClient, FifoSubscription, FifoUser, Unconfirmed);
+from rabbit.rabbit_fifo_msg import (ConsumerSpec, FAILED, FifoDelivery, FifoEvent);
 from rabbit.rabbit_khepri import (OpWaiter, bindOp, exchangeAddOp, exchangeDeleteOp, queueAddOp, queueDeleteOp);
+from rabbit.rabbit_quorum_queue import (consumerTimeout, rejectsWhenFull);
 from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_store import (readMessage, sortedInts);
 from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, isReplyName);
 from rabbit.rabbit_writer import (ConnOutput);
 
@@ -47,15 +52,29 @@ const OP_DISCARD: int = 2;
 # A message the client has.
 class PendingAck {
     pub let tag: int;
-    pub let queue: ClassicQueue;
-    pub let item: QueuedMessage;
+    # From a classic queue: the queue and what it calls the message.
+    pub let queue: ClassicQueue?;
+    pub let item: QueuedMessage?;
+    # From a quorum queue: this channel's side of it, the consumer and the message's number there.
+    pub let fifo: FifoClient?;
+    pub let wireTag: string;
+    pub let id: int;
     pub var next: PendingAck?;
-    pub func constructor(tag: int, queue: ClassicQueue, item: QueuedMessage) {
+    pub func constructor(tag: int, queue: ClassicQueue?, item: QueuedMessage?, fifo: FifoClient?, wireTag: string, id: int) {
         self.tag = tag;
         self.queue = queue;
         self.item = item;
+        self.fifo = fifo;
+        self.wireTag = wireTag;
+        self.id = id;
         self.next = None;
     }
+}
+func classicAck(tag: int, queue: ClassicQueue, item: QueuedMessage): PendingAck {
+    return PendingAck(tag, Some(queue), Some(item), None, "", 0);
+}
+func quorumAck(tag: int, c: FifoClient, wireTag: string, id: int): PendingAck {
+    return PendingAck(tag, None, None, Some(c), wireTag, id);
 }
 
 # What the client has, by ascending delivery tag. Like upstream's this is a chain and not a map: clients acknowledge
@@ -182,12 +201,23 @@ class PendingAcks {
 }
 
 class Subscription {
-    pub let queue: ClassicQueue;
-    pub let consumer: Consumer;
-    pub func constructor(queue: ClassicQueue, consumer: Consumer) {
+    pub let tag: string;
+    # At a classic queue, or at a quorum queue.
+    pub let queue: ClassicQueue?;
+    pub let consumer: Consumer?;
+    pub let fifo: FifoClient?;
+    pub let to: FifoSubscription?;
+    ## By when a client that was told to must have cancelled it, -1 if it was not.
+    pub var deadline: int;
+    pub func constructor(tag: string, queue: ClassicQueue?, consumer: Consumer?, fifo: FifoClient?, to: FifoSubscription?) {
+        self.tag = tag;
         self.queue = queue;
         self.consumer = consumer;
+        self.fifo = fifo;
+        self.to = to;
+        self.deadline = -1;
     }
+    pub modifier func setDeadline(at: int): void { self.deadline = at; }
 }
 
 class TxPublish {
@@ -228,6 +258,14 @@ pub interface ChannelHome {
     ## A queue goes for a reason of its own.
     func deleteQueue(q: AmqQueue): void;
     func homeNode(): string;
+    ## The channel's side of a quorum queue.
+    func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient;
+    ## The nodes for a new quorum queue of `size` members; `locator` says how its first leader is chosen.
+    func placeQuorum(size: int, locator: string): NodeNames;
+    ## The channel has something to say that no method of the client's led to.
+    func channelHasNews(number: int): void;
+    ## Something went wrong that no method of the client's led to.
+    func channelFails(number: int, e: AmqpError): void;
 }
 
 # (An interface's value straight in an optional field loses what it is, natively in Loup 1.36.1.)
@@ -240,8 +278,20 @@ class Answer {
 const THEN_REPLY: int = 0;
 const THEN_DECLARE_QUEUE: int = 1;
 const THEN_DECLARE_EXCHANGE: int = 2;
+# What comes after a quorum queue answered.
+const THEN_GET: int = 3;
+const THEN_PURGE: int = 4;
+const THEN_COUNTS: int = 5;
+const THEN_DELETE: int = 6;
+const THEN_COMMIT: int = 7;
 
-pub class Channel implements QueueClient, ReplyClient, OpWaiter {
+# (`waitsFor` when it is not a change of the definitions that is waited for)
+const FOR_QUEUES: int = -1;
+
+# So long has a client to cancel a consumer that took too long.
+const CANCEL_OK_TIMEOUT_MS: int = 10000;
+
+pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser {
     pub let number: int;
     # The connection's number, and its name in the definitions.
     let connection: int;
@@ -269,11 +319,26 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
     let unacked: PendingAcks;
     var prefetch: int;
     var consumers: dict[string, Subscription];
+    # This channel's side of quorum queues, by queue.
+    var fifos: dict[int, FifoClient];
+    # The queue whose answer is waited for, its question's number, and the answer.
+    var asked: string;
+    var askedFor: int;
+    var answer: FifoEvent?;
+    var askedQueue: AmqQueue?;
+    var noReply: bool;
+    var noAck: bool;
     var lastQueue: string;
     var confirming: bool;
     var publishSeq: int;
     var confirmed: list[int];
     var rejected: list[int];
+    # Messages that quorum queues have yet to take, by ascending number; those before `firstOut` are done with.
+    var outstanding: list[Unconfirmed];
+    var firstOut: int;
+    # A transaction's: how many are left, and whether one was refused.
+    var txLeft: int;
+    var txRefused: bool;
     # How far the log must be safe before `confirmed` may be sent.
     var confirmAt: int;
     var inTx: bool;
@@ -308,6 +373,17 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         self.unacked = PendingAcks();
         self.prefetch = 0;
         self.consumers = {};
+        self.fifos = {};
+        self.asked = "";
+        self.askedFor = 0;
+        self.answer = None;
+        self.askedQueue = None;
+        self.noReply = false;
+        self.noAck = false;
+        self.outstanding = [];
+        self.firstOut = 0;
+        self.txLeft = 0;
+        self.txRefused = false;
         self.lastQueue = "";
         self.confirming = false;
         self.publishSeq = 1;
@@ -336,7 +412,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         self.nextTag = tag + 1;
         if (c.ackRequired) {
             let u = self.unacked;
-            u.push(PendingAck(tag, q, m));
+            u.push(classicAck(tag, q, m));
         }
         let o = self.out;
         o.deliver(self.number, c.tag, tag, m.redelivered, m.message);
@@ -358,10 +434,137 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
     ## The connection has sent what it had: consumers that waited for that go on.
     pub safe modifier func resume(): void {
         for (s in self.consumers.values()) {
-            let q = s.queue;
-            q.resume(s.consumer);
+            match s.queue {
+                Some(q) => { q.resume(s.consumer!); }
+                None => {}
+            }
         }
+        for (f in self.fifos.values()) { f.resume(); }
     }
+
+    # ---- what quorum queues tell the channel
+
+    safe modifier func _fifo(q: AmqQueue): FifoClient {
+        match self.fifos.get(q.id) {
+            Some(f) => { return f; }
+            None => {}
+        }
+        let h = self.home;
+        let f = h.fifoOpen(q, self);
+        self.fifos[q.id] = f;
+        return f;
+    }
+
+    ## Quorum queues are far behind with what this channel published.
+    pub func isCrowded(): bool {
+        for (f in self.fifos.values()) { if (f.isCrowded()) { return true; } }
+        return false;
+    }
+
+    pub safe func fifoIsBlocked(): bool { return self.isBlocked(); }
+    pub safe func fifoHasNews(): void {
+        let h = self.home;
+        h.channelHasNews(self.number);
+    }
+
+    pub safe modifier func fifoSettled(u: Unconfirmed, taken: bool): void {
+        if (u.done) { return; }
+        let x = u;
+        if (not taken) {
+            x.finish();
+            if (u.seq > 0) { self.rejected.push(u.seq); }
+        } else if (u.left == 0) {
+            x.finish();
+            if (u.seq > 0) { self._confirmed(u.seq, u.at); }
+        } else {
+            return;
+        }
+        if (u.seq > 0) { return; }
+        self.txLeft = self.txLeft - 1;
+        if (not taken) { self.txRefused = true; }
+        if (self.txLeft == 0 and self.waitsFor == FOR_QUEUES and self.then == THEN_COMMIT) { self._isReady(); }
+    }
+    modifier func _confirmed(seq: int, at: int): void {
+        if (at > self.confirmAt) { self.confirmAt = at; }
+        self.confirmed.push(seq);
+    }
+
+    pub safe modifier func fifoDelivers(c: FifoClient, to: FifoSubscription, d: FifoDelivery): void {
+        if (self.state != CHANNEL_RUNNING) { return; }
+        let tag = self.nextTag;
+        self.nextTag = tag + 1;
+        if (to.ack) {
+            let u = self.unacked;
+            u.push(quorumAck(tag, c, to.wireTag, d.id));
+        }
+        let o = self.out;
+        o.deliver(self.number, to.tag, tag, d.acquired > 0, messageOf(d));
+    }
+
+    safe modifier func _isReady(): void {
+        self.error = "";
+        let h = self.home;
+        h.channelReady(self.number);
+    }
+    # Everything else waits until the queue has answered; `then` says what comes after that.
+    safe modifier func _await(c: FifoClient, number: int, then: int): void {
+        self.asked = c.name;
+        self.askedFor = number;
+        self.answer = None;
+        self.then = then;
+        self.waitsFor = FOR_QUEUES;
+    }
+    pub safe modifier func fifoAnswers(c: FifoClient, number: int, e: FifoEvent): void {
+        if (self.waitsFor != FOR_QUEUES or c.name != self.asked or number != self.askedFor or self.state != CHANNEL_RUNNING) {
+            return;
+        }
+        self.answer = Some(e);
+        self._isReady();
+    }
+
+    pub safe modifier func fifoEnded(gone: FifoClient): void {
+        let last = self.fifos.remove(gone.queue.id);
+        for (s in self.consumers.values()) {
+            match s.fifo {
+                Some(f) => { if (f.name == gone.name) { self.consumerCancelled(s.tag); } }
+                None => {}
+            }
+        }
+        let c = gone;
+        c.close();
+    }
+
+    pub safe modifier func fifoReleased(c: FifoClient, to: FifoSubscription): void {
+        if (self.state != CHANNEL_RUNNING) { return; }
+        if (self.settings.timeoutCancels and self.cancelNotify) {
+            match self.consumers.get(to.tag) {
+                Some(s) => {
+                    if (s.deadline < 0) {
+                        s.setDeadline(self.host.nowMs() + CANCEL_OK_TIMEOUT_MS);
+                        self._send(BasicCancel(to.tag, true));
+                    }
+                    return;
+                }
+                None => {}
+            }
+        }
+        self.host.log("warning", "Consumer '" + to.tag + "' on channel " + self.number.to_string() + " and " + c.queue.rs()
+            + " has timed out waiting for a consumer acknowledgement of a delivery. This timeout value can be configured, "
+            + "see consumers doc guide to learn more");
+        let h = self.home;
+        h.channelFails(self.number, refused("delivery acknowledgement on channel " + self.number.to_string()
+            + " timed out. This timeout value can be configured, see consumers doc guide to learn more"));
+    }
+
+    ## Time passed.
+    pub safe modifier func tick(): void {
+        if (self.state != CHANNEL_RUNNING) { return; }
+        let now = self.host.nowMs();
+        for (s in self.consumers.values()) { if (s.deadline >= 0 and s.deadline <= now) { self._drop(s.tag); } }
+    }
+
+    ## Sends the acknowledgements to quorum queues that gathered.
+    pub safe modifier func flushAcks(): void { for (f in self.fifos.values()) { f.flush(); } }
 
     # ---- answers
 
@@ -406,6 +609,14 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         self.reply = None;
         self.queueToDeclare = None;
         self.exchangeToDeclare = None;
+        if (self.then >= THEN_GET) {
+            let e = self.answer;
+            let q = self.askedQueue;
+            self.answer = None;
+            self.askedQueue = None;
+            self._goOnAfter(e, q);
+            return;
+        }
         if (self.error == "timeout") { throw AmqpError("internal_error", self.timeoutText); }
         if (self.error != "") { throw AmqpError(self.error, self.explanation); }
         if (self.then == THEN_DECLARE_QUEUE) {
@@ -423,11 +634,77 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         v.settle();
     }
 
+    # What a quorum queue answered, or that it did not.
+    safe modifier func _goOnAfter(e: FifoEvent?, of: AmqQueue?): void {
+        if (self.then == THEN_COMMIT) {
+            self._committed();
+            return;
+        }
+        let q: AmqQueue = of!;
+        let a: FifoEvent = e!;
+        if (self.then == THEN_COUNTS and a.kind == FAILED) {
+            throw AmqpError("not_found", "no " + q.rs());
+        } else if (self.then == THEN_COUNTS) {
+            self._queueStands(q.name, self.noReply, a.first, a.second);
+        } else if (self.then == THEN_DELETE) {
+            self._changeThenReply(queueDeleteOp(q.vhost, q.name, q.id), QUEUE_DELETION_TIMED_OUT, self.noReply, QueueDeleteOk(a.first));
+        } else if (a.kind == FAILED and a.tag == "single_active_consumer") {
+            throw AmqpError("resource_locked", "cannot obtain access to locked " + q.rs()
+                + ". basic.get operations are not supported by quorum queues with single active consumer");
+        } else if (a.kind == FAILED and a.tag == "ended") {
+            throw AmqpError("not_found", "no " + q.rs());
+        } else if (a.kind == FAILED and self.then == THEN_GET) {
+            throw AmqpError("internal_error", "Cannot get a message from queue '" + q.rs() + "': " + a.tag);
+        } else if (a.kind == FAILED) {
+            throw AmqpError("internal_error", "Cannot purge " + q.rs() + ": " + a.tag);
+        } else if (self.then == THEN_PURGE) {
+            self._reply(self.noReply, QueuePurgeOk(a.first));
+        } else if (a.messages.length() == 0) {
+            self._send(BasicGetEmpty(""));
+        } else {
+            let d = a.messages[0];
+            let tag = self.nextTag;
+            self.nextTag = tag + 1;
+            if (not self.noAck) {
+                match self.fifos.get(q.id) {
+                    Some(f) => {
+                        let u = self.unacked;
+                        u.push(quorumAck(tag, f, a.tag, d.id));
+                    }
+                    None => {}
+                }
+            }
+            let msg = messageOf(d);
+            let o = self.out;
+            o.content(self.number, BasicGetOk(tag, d.acquired > 0, msg.exchange, msg.routingKey(), a.first), msg);
+        }
+    }
+
+    # The lowest number that a quorum queue has yet to take, 0 if there is none.
+    safe modifier func _lowestOut(): int {
+        while (self.firstOut < self.outstanding.length() and self.outstanding[self.firstOut].done) {
+            self.firstOut = self.firstOut + 1;
+        }
+        if (self.firstOut == self.outstanding.length()) {
+            if (self.firstOut > 0) { self.outstanding = []; }
+            self.firstOut = 0;
+            return 0;
+        }
+        if (self.firstOut > 1024 and self.firstOut * 2 > self.outstanding.length()) {
+            var left: list[Unconfirmed] = [];
+            for (var i = self.firstOut; i < self.outstanding.length(); i = i + 1) { left.push(self.outstanding[i]); }
+            self.outstanding = left;
+            self.firstOut = 0;
+        }
+        return self.outstanding[self.firstOut].seq;
+    }
+
     ## Sends the confirms that gathered.
     pub safe modifier func flushConfirms(): void {
         if (self.confirmed.length() == 0 and self.rejected.length() == 0) { return; }
-        let yes = self.confirmed;
-        let no = self.rejected;
+        let least = self._lowestOut();
+        let yes = ascending(self.confirmed);
+        let no = ascending(self.rejected);
         self.confirmed = [];
         self.rejected = [];
         if (self.state != CHANNEL_RUNNING) { return; }
@@ -440,11 +717,13 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         } else if (yes.length() > 1) {
             var cut = yes[yes.length() - 1] + 1;
             if (no.length() > 0 and no[0] < cut) { cut = no[0]; }
+            if (least > 0 and least < cut) { cut = least; }
             self._coalesce(yes, cut, true);
         }
         if (no.length() > 0) {
             var cut = no[no.length() - 1] + 1;
             if (yes.length() > 0 and yes[0] < cut) { cut = yes[0]; }
+            if (least > 0 and least < cut) { cut = least; }
             self._coalesce(no, cut, false);
         }
     }
@@ -508,7 +787,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
             AmqpMethod.BasicGet(x) => { self._get(self._queueName(x.queue), x.noAck); }
             AmqpMethod.BasicConsume(x) => { self._consume(x); }
             AmqpMethod.BasicCancel(x) => { self._cancel(x.consumerTag, x.nowait); }
-            AmqpMethod.BasicCancelOk(x) => {}
+            AmqpMethod.BasicCancelOk(x) => { self._cancelOk(x.consumerTag); }
             AmqpMethod.BasicQos(x) => {
                 if (x.prefetchSize != 0) {
                     throw AmqpError("not_implemented", "prefetch_size!=0 (" + x.prefetchSize.to_string() + ")");
@@ -550,6 +829,13 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
                 self._allow(READ, "queue", name);
                 let r = self.vhost.queueOrFail(name);
                 r.checkExclusiveAccess(self.key, false);
+                if (r.kind == QUORUM) {
+                    let f = self._fifo(r);
+                    self._await(f, f.purge(), THEN_PURGE);
+                    self.askedQueue = Some(r);
+                    self.noReply = x.nowait;
+                    return;
+                }
                 let q = here(r);
                 self._reply(x.nowait, QueuePurgeOk(q.purge()));
             }
@@ -606,9 +892,16 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         self.consumers = {};
         let v = self.vhost;
         for (s in subs) {
-            let q = s.queue;
-            if (q.cancel(s.consumer)) { self._deleteUnused(q); }
+            match s.queue {
+                Some(q) => { if (q.cancel(s.consumer!)) { self._deleteUnused(q); } }
+                None => {}
+            }
         }
+        # (quorum queues take back what the channel had when they hear that it is gone)
+        for (f in self.fifos.values()) { f.close(); }
+        self.fifos = {};
+        self.outstanding = [];
+        self.firstOut = 0;
         let u = self.unacked;
         var back = u.takeAll();
         for (t in self.txAcks) { for (a in t.acks) { back.push(a); } }
@@ -659,10 +952,33 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
             return;
         }
         let taken = self._deliverTo(m, to, x.mandatory);
-        if (self.confirming) {
-            if (v.deliveredAt > self.confirmAt) { self.confirmAt = v.deliveredAt; }
-            if (taken) { self.confirmed.push(self.publishSeq); } else { self.rejected.push(self.publishSeq); }
-            self.publishSeq = self.publishSeq + 1;
+        let quorum = quorumQueuesIn(to);
+        if (not self.confirming) {
+            if (quorum > 0) { self._enqueue(m, to, None); }
+            return;
+        }
+        let seq = self.publishSeq;
+        self.publishSeq = seq + 1;
+        if (quorum == 0) {
+            if (taken) { self._confirmed(seq, v.deliveredAt); } else { self.rejected.push(seq); }
+            return;
+        }
+        let u = Unconfirmed(seq, quorum, v.deliveredAt);
+        if (not taken) {
+            u.finish();
+            self.rejected.push(seq);
+        }
+        self.outstanding.push(u);
+        self._enqueue(m, to, Some(u));
+    }
+    # Into the quorum queues of the route.
+    safe modifier func _enqueue(m: Message, to: Route, u: Unconfirmed?): void {
+        let due = deliveryTime(m);
+        for (q in to.queues) {
+            if (q.kind == QUORUM) {
+                let f = self._fifo(q);
+                f.enqueue(m, due, rejectsWhenFull(q), u);
+            }
         }
     }
 
@@ -688,9 +1004,27 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         self.txPublishes = [];
         self.txAcks = [];
         var all = true;
-        for (p in publishes) { if (not self._deliverTo(p.message, p.route, p.mandatory)) { all = false; } }
+        self.txLeft = 0;
+        self.txRefused = false;
+        for (p in publishes) {
+            if (not self._deliverTo(p.message, p.route, p.mandatory)) { all = false; }
+            let quorum = quorumQueuesIn(p.route);
+            if (quorum > 0) {
+                self.txLeft = self.txLeft + 1;
+                self._enqueue(p.message, p.route, Some(Unconfirmed(0, quorum, 0)));
+            }
+        }
         for (t in acks) { self._perform(t.op, t.acks); }
-        if (not all) { throw refused("partial tx completion"); }
+        if (not all) { self.txRefused = true; }
+        if (self.txLeft > 0) {
+            self.then = THEN_COMMIT;
+            self.waitsFor = FOR_QUEUES;
+            return;
+        }
+        self._committed();
+    }
+    safe modifier func _committed(): void {
+        if (self.txRefused) { throw refused("partial tx completion"); }
         let o = self.out;
         let log = self.vhost.store;
         o.hold(log.lsn);
@@ -736,20 +1070,39 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
     safe modifier func _perform(op: int, acks: list[PendingAck]): void {
         if (acks.length() == 0) { return; }
         if (acks.length() == 1) {
-            let q = acks[0].queue;
-            self._performOn(q, op, [acks[0].item]);
-            return;
+            match acks[0].queue {
+                Some(q) => {
+                    self._performOn(q, op, [acks[0].item!]);
+                    return;
+                }
+                None => {}
+            }
         }
         var queues: dict[int, ClassicQueue] = {};
         var batches: dict[int, Batch] = {};
         for (a in acks) {
-            let q = a.queue;
-            if (not queues.contains(q.id)) {
-                queues[q.id] = q;
-                batches[q.id] = Batch();
+            match a.queue {
+                Some(q) => {
+                    if (not queues.contains(q.id)) {
+                        queues[q.id] = q;
+                        batches[q.id] = Batch();
+                    }
+                    let b = batches[q.id];
+                    b.add(a.item!);
+                }
+                None => {
+                    let f: FifoClient = a.fifo!;
+                    if (self.state == CHANNEL_RUNNING) {
+                        if (op == OP_ACK) {
+                            f.settle(a.wireTag, a.id);
+                        } else if (op == OP_REQUEUE) {
+                            f.giveBack(a.wireTag, a.id);
+                        } else {
+                            f.discard(a.wireTag, a.id);
+                        }
+                    }
+                }
             }
-            let b = batches[q.id];
-            b.add(a.item);
         }
         for (id in queues.keys()) {
             let q = queues[id];
@@ -780,6 +1133,14 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         self._allow(READ, "queue", name);
         let r = self.vhost.queueOrFail(name);
         r.checkExclusiveAccess(self.key, false);
+        if (r.kind == QUORUM) {
+            let none: list[TableEntry] = [];
+            let f = self._fifo(r);
+            self._await(f, f.get(not noAck, consumerTimeout(r, none, self.settings)), THEN_GET);
+            self.askedQueue = Some(r);
+            self.noAck = noAck;
+            return;
+        }
         let q = here(r);
         match q.fetch(not noAck) {
             Some(m) => {
@@ -787,7 +1148,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
                 self.nextTag = tag + 1;
                 if (not noAck) {
                     let u = self.unacked;
-                    u.push(PendingAck(tag, q, m));
+                    u.push(classicAck(tag, q, m));
                 }
                 let msg = m.message;
                 let o = self.out;
@@ -816,16 +1177,24 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         if (tag == "") { tag = guidName("amq.ctag", self.host.randomBytes(16)); }
         let r = self.vhost.queueOrFail(name);
         r.checkExclusiveAccess(self.key, false);
-        let q = here(r);
-        checkConsumeArguments(q.rs(), x.arguments);
+        checkConsumeArguments(r.rs(), x.arguments, r.kind == QUORUM);
         var priority = 0;
         match lookupField(x.arguments, "x-priority") {
             Some(v) => { priority = v.num; }
             None => {}
         }
+        if (r.kind == QUORUM) {
+            let f = self._fifo(r);
+            self._reply(x.nowait, BasicConsumeOk(tag));
+            let spec = ConsumerSpec(not x.noAck, self.prefetch, priority, consumerTimeout(r, x.arguments, self.settings),
+                x.exclusive, self.user.name, x.arguments);
+            self.consumers[tag] = Subscription(tag, None, None, Some(f), Some(f.subscribe(tag, spec)));
+            return;
+        }
+        let q = here(r);
         let c = Consumer(self, tag, not x.noAck, self.prefetch, priority, x.exclusive, x.arguments);
         q.addConsumer(c);
-        self.consumers[tag] = Subscription(q, c);
+        self.consumers[tag] = Subscription(tag, Some(q), Some(c), None, None);
         self._reply(x.nowait, BasicConsumeOk(tag));
         q.run();
     }
@@ -860,8 +1229,13 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         } else {
             match self.consumers.remove(tag) {
                 Some(s) => {
-                    let q = s.queue;
-                    if (q.cancel(s.consumer)) { gone = self.vhost.queue(q.name); } else { q.run(); }
+                    match s.queue {
+                        Some(q) => { if (q.cancel(s.consumer!)) { gone = self.vhost.queue(q.name); } else { q.run(); } }
+                        None => {
+                            let f: FifoClient = s.fifo!;
+                            f.unsubscribe(s.to!);
+                        }
+                    }
                 }
                 None => {}
             }
@@ -878,7 +1252,32 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         self._reply(nowait, BasicCancelOk(tag));
     }
 
+    # The client knows that a consumer is no more that took too long.
+    safe modifier func _cancelOk(tag: string): void {
+        match self.consumers.get(tag) {
+            Some(s) => { if (s.deadline >= 0) { self._drop(tag); } }
+            None => {}
+        }
+    }
+    safe modifier func _drop(tag: string): void {
+        match self.consumers.remove(tag) {
+            Some(s) => {
+                let f: FifoClient = s.fifo!;
+                f.unsubscribe(s.to!);
+            }
+            None => {}
+        }
+    }
+
     # ---- queues
+
+    # Answers a declaration when a quorum queue has said how many messages and consumers it has.
+    safe modifier func _queueCounts(r: AmqQueue, nowait: bool, then: int): void {
+        let f = self._fifo(r);
+        self._await(f, f.askCounts(), then);
+        self.askedQueue = Some(r);
+        self.noReply = nowait;
+    }
 
     safe modifier func _queueStands(name: string, nowait: bool, messages: int, consumers: int): void {
         self.lastQueue = name;
@@ -897,6 +1296,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
             checkAnyResourceAccess(self.user, "queue", v.name, name);
             let r = v.queueOrFail(name);
             r.checkExclusiveAccess(self.key, false);
+            if (r.kind == QUORUM) {
+                self._queueCounts(r, x.nowait, THEN_COUNTS);
+                return;
+            }
             let q = here(r);
             q.touch();
             self._queueStands(name, x.nowait, q.messageCount(), q.consumerCount());
@@ -915,22 +1318,33 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         let given = withoutField(x.arguments, "x-name-prefix");
         let args = augmentDeclareArgs(given, self._defaultQueueType(), durable and not x.autoDelete);
         if (name == "") {
+            if (isQuorum(args)) { throw refused("Cannot declare a server-named queue for type rabbit_quorum_queue"); }
             name = guidName(self._namePrefix(x.arguments), self.host.randomBytes(16));
         } else if (v.queue(name) == None) {
             checkReservedName("queue", name);
         }
         self._allow(CONFIGURE, "queue", name);
         match v.queue(name) {
-            Some(r) => {
-                r.assertEquivalence(durable, x.autoDelete, owner, args);
-                let q = here(r);
-                q.touch();
-                q.dropExpired();
-                self._queueStands(name, x.nowait, q.messageCount(), q.consumerCount());
-                return;
-            }
-            None => {}
+            Some(r) => { self._declareAgain(x, name, r, owner, args); }
+            None => { self._declareNew(x, name, owner, args); }
         }
+    }
+    # (Functions of their own: compiled by Loup 1.36.1, one that returns before it would have given `args` away never lets
+    # go of it.)
+    safe modifier func _declareAgain(x: QueueDeclare, name: string, r: AmqQueue, owner: string, args: list[TableEntry]): void {
+        r.assertEquivalence(x.durable and not x.exclusive, x.autoDelete, owner, args, self.settings.relaxedQuorum);
+        if (r.kind == QUORUM) {
+            self._queueCounts(r, x.nowait, THEN_COUNTS);
+            return;
+        }
+        let q = here(r);
+        q.touch();
+        q.dropExpired();
+        self._queueStands(name, x.nowait, q.messageCount(), q.consumerCount());
+    }
+    safe modifier func _declareNew(x: QueueDeclare, name: string, owner: string, args: list[TableEntry]): void {
+        let v = self.vhost;
+        let durable = x.durable and not x.exclusive;
         let rs = rsQueue(v.name, name);
         let dlx = self._exchangeArg(args, "x-dead-letter-exchange", rs);
         match dlx {
@@ -950,11 +1364,28 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
             throw refused("cannot declare queue '" + name + "': queue limit in cluster (" + self.settings.queueMax.to_string()
                 + ") is reached");
         }
-        let nodes = [self.home.homeNode()];
-        let q = AmqQueue(v.name, name, durable, x.autoDelete, owner, args, CLASSIC, 0, nodes);
+        let kind = kindFor(args);
+        if (kind == QUORUM) { checkQuorumFits(rs, x.durable, x.exclusive, x.autoDelete); }
+        let nodes = self._nodesFor(kind, args);
+        let q = AmqQueue(v.name, name, durable, x.autoDelete, owner, args, kind, 0, nodes.all);
         self._change(queueAddOp(v.name, name, q.value()), "failed to perform operation on " + rs + " due to timeout",
             THEN_DECLARE_QUEUE);
         self.queueToDeclare = Some(QueueDeclare(0, name, false, x.durable, x.exclusive, x.autoDelete, x.nowait, x.arguments));
+    }
+
+    func _nodesFor(kind: int, args: list[TableEntry]): NodeNames {
+        let h = self.home;
+        if (kind == QUORUM) {
+            var size = self.settings.quorumSize;
+            match lookupField(args, "x-quorum-initial-group-size") {
+                Some(v) => { size = v.num; }
+                None => {}
+            }
+            var locator = textArg(args, "x-queue-leader-locator");
+            if (locator == "") { locator = self.settings.leaderLocator; }
+            return h.placeQuorum(size, locator);
+        }
+        return NodeNames([h.homeNode()]);
     }
 
     func _defaultQueueType(): string {
@@ -1007,6 +1438,16 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
         match v.queue(name) {
             Some(r) => {
                 r.checkExclusiveAccess(self.key, false);
+                if (r.kind == QUORUM) {
+                    for (what in ["if-unused", "if-empty"]) {
+                        if ((what == "if-unused" and x.ifUnused) or (what == "if-empty" and x.ifEmpty)) {
+                            throw AmqpError("not_implemented", "cannot delete " + r.rs() + ". queue.delete operations with "
+                                + what + " flag set are not supported by quorum queues");
+                        }
+                    }
+                    self._queueCounts(r, x.nowait, THEN_DELETE);
+                    return;
+                }
                 let q = here(r);
                 q.dropExpired();
                 if (x.ifEmpty and q.messageCount() > 0) { throw refused(q.rs() + " not empty"); }
@@ -1108,6 +1549,32 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter {
 }
 
 const QUEUE_DELETION_TIMED_OUT: string = "The operation to delete the queue from the metadata store timed out";
+
+# A message of a quorum queue, with how often it was delivered before.
+func messageOf(d: FifoDelivery): Message {
+    let m = readMessage(WireReader(d.data));
+    if (d.acquired <= 0) { return m; }
+    let p = m.parsed;
+    var headers = setField(p.headers, "x-acquired-count", FieldValue.number(TAG_LONG, d.acquired));
+    if (d.failed > 0) { headers = setField(headers, "x-delivery-count", FieldValue.number(TAG_LONG, d.failed)); }
+    let props = rebuildProperties(m.props, true, headers, "", false);
+    let parsed = Properties(true, headers, p.deliveryMode, p.priority, p.ttl, p.replyTo, p.hasUserId, p.userId);
+    return Message(m.exchange, m.routingKeys, m.bccKeys, props, m.body, parsed, m.deaths);
+}
+
+func quorumQueuesIn(to: Route): int {
+    var n = 0;
+    for (q in to.queues) { if (q.kind == QUORUM) { n = n + 1; } }
+    return n;
+}
+
+# They nearly always are already.
+safe func ascending(xs: list[int]): list[int] {
+    var sorted = true;
+    for (var i = 1; i < xs.length(); i = i + 1) { if (xs[i] < xs[i - 1]) { sorted = false; } }
+    if (sorted) { return xs; }
+    return sortedInts(xs);
+}
 
 # The queue itself.
 func here(r: AmqQueue): ClassicQueue {

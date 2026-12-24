@@ -22,8 +22,9 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, amqpErrorCode, 
     ConnectionOpenOk, ConnectionStart, ConnectionStartOk, ConnectionTune, ConnectionTuneOk, ConnectionUpdateSecretOk);
 from rabbit_common.rabbit_misc import (AmqpError, fieldIsTrue, lookupField, sortFields);
 from rabbit.rabbit_access_control import (AccessControl, LoginOutcome, User, checkVhostAccess);
-from rabbit.amqqueue import (AmqQueue);
+from rabbit.amqqueue import (AmqQueue, NodeNames);
 from rabbit.rabbit_channel import (Channel, ChannelHome, CHANNEL_GONE);
+from rabbit.rabbit_fifo_client import (FifoClient, FifoUser);
 from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
 from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_vhost import (BrokerHost, VHost);
@@ -69,6 +70,8 @@ pub interface ConnectionHome {
     func submit(op: BufferView, waiter: OpWaiter): int;
     func deleteQueue(q: AmqQueue): void;
     func homeNode(): string;
+    func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient;
+    func placeQuorum(size: int, locator: string): NodeNames;
 }
 
 # This much may wait for channels that are busy with something else before the client is held up.
@@ -203,6 +206,8 @@ pub class Connection implements ChannelHome, OpWaiter {
     var heartbeat: int;
     var slots: dict[int, ChannelSlot];
     var confirming: list[ChannelSlot];
+    # A channel that published more to quorum queues than they have taken yet.
+    var crowded: Channel?;
     var heldBytes: int;
     # The client wants to go, but its exclusive queues are still there.
     var closeOkWaits: bool;
@@ -238,6 +243,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.heartbeat = 0;
         self.slots = {};
         self.confirming = [];
+        self.crowded = None;
         self.done = false;
         self.receivedAt = host.nowMs();
         self.sentAt = host.nowMs();
@@ -298,6 +304,7 @@ pub class Connection implements ChannelHome, OpWaiter {
             s.list(false);
             let c = s.channel;
             c.flushConfirms();
+            c.flushAcks();
         }
     }
 
@@ -565,14 +572,20 @@ pub class Connection implements ChannelHome, OpWaiter {
         c.handle(m, props, body);
         if (c.state == CHANNEL_GONE) {
             let gone = self.slots.remove(c.number);
-        } else if (not s.listed) {
-            s.list(true);
-            self.confirming.push(s);
+        } else {
+            self._list(s);
+            if (c.isCrowded()) { self.crowded = Some(c); }
         }
     }
 
     ## So much waits for channels that the client should.
-    pub func isHeld(): bool { return self.heldBytes > MOST_HELD; }
+    pub func isHeld(): bool {
+        if (self.heldBytes > MOST_HELD) { return true; }
+        match self.crowded {
+            Some(c) => { return c.isCrowded(); }
+            None => { return false; }
+        }
+    }
 
     pub safe modifier func submit(op: BufferView, waiter: OpWaiter): int {
         let h = self.home;
@@ -583,6 +596,27 @@ pub class Connection implements ChannelHome, OpWaiter {
         h.deleteQueue(q);
     }
     pub func homeNode(): string { return self.home.homeNode(); }
+    pub safe modifier func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient {
+        let h = self.home;
+        return h.fifoOpen(q, user);
+    }
+    pub func placeQuorum(size: int, locator: string): NodeNames { return self.home.placeQuorum(size, locator); }
+
+    pub safe modifier func channelHasNews(number: int): void {
+        match self.slots.get(number) {
+            Some(s) => { self._list(s); }
+            None => {}
+        }
+        self._flush();
+    }
+    pub safe modifier func channelFails(number: int, e: AmqpError): void { self._channelFailed(number, e, 0, false); }
+    # It has something to send off when all is read that came.
+    safe modifier func _list(slot: ChannelSlot): void {
+        if (slot.listed) { return; }
+        let s = slot;
+        s.list(true);
+        self.confirming.push(s);
+    }
 
     ## What a channel waited for has come: it goes on, and then with what came for it meanwhile.
     pub safe modifier func channelReady(number: int): void {
@@ -724,6 +758,12 @@ pub class Connection implements ChannelHome, OpWaiter {
     ## Time passed: heartbeats and deadlines.
     pub safe modifier func tick(): void {
         let now = self.host.nowMs();
+        if (self.state == RUNNING) {
+            for (s in self.slots.values()) {
+                let c = s.channel;
+                c.tick();
+            }
+        }
         if (self.deadline >= 0 and now >= self.deadline) {
             if (self.state < CLOSED) {
                 self._log("error", "closing AMQP connection " + self.name + ": handshake timeout");

@@ -1,0 +1,282 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_quorum_queue.erl (partial)
+
+# A quorum queue's member on this node: the queue's state (rabbit_fifo.loup) and the Raft server that keeps it, and what
+# the leading member sees to: the queue's settings, time, nodes that come and go.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (TableEntry);
+from rabbit.amqqueue import (AmqQueue);
+from rabbit.rabbit_amqqueue import (QueueSettings, hasArg, lowerOf, numberArg, textArg, textOf);
+from rabbit.rabbit_fifo import (FifoHost, QuorumFifo);
+from rabbit.rabbit_fifo_msg import (ASK_COUNTS, CLOCK, COUNTS, DELIVERY, DLX_AT_LEAST_ONCE, DLX_AT_MOST_ONCE, FifoConfig,
+    FifoEvent, FifoParcel, NODE_DOWN, NODE_UP, NOT_LEADER, RETRY_ALL, RETRY_FAILED, RETRY_RETURNED, configCommand,
+    nodeCommand, plainCommand);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_store import (LogEntry);
+from ra.ra_server import (LEADER, RaServer);
+
+const DEFAULT_DELIVERY_LIMIT: int = 20;
+
+## What a member needs from its node.
+pub interface QuorumHome {
+    func nowMs(): int;
+    func wallMs(): int;
+    func log(level: string, text: string): void;
+    ## An event for a client, wherever it is.
+    func fifoTells(queue: int, e: FifoEvent): void;
+    func fifoTook(queue: int, client: string, number: int): void;
+    ## Messages to be dead-lettered.
+    func buryFrom(q: AmqQueue, settings: QueueSettings, messages: FifoParcel): void;
+    ## This member leads now, or no longer does.
+    func memberLeads(m: QuorumMember, on: bool): void;
+    ## What the names of the node's clients begin with, "" if it cannot be reached.
+    func clientPrefix(node: string): string;
+    func deleteQueue(q: AmqQueue): void;
+}
+
+# Of a policy's and the queue's own, the policy's.
+func policyFirst(args: list[TableEntry], policy: list[TableEntry], name: string): string {
+    if (hasArg(policy, name)) { return textArg(policy, name); }
+    return textArg(args, "x-" + name);
+}
+
+# Of two limits the lower, but a negative one is none at all.
+func deliveryLimit(args: list[TableEntry], policy: list[TableEntry]): int {
+    let own = hasArg(args, "x-delivery-limit");
+    let theirs = hasArg(policy, "delivery-limit");
+    if (not own and not theirs) { return DEFAULT_DELIVERY_LIMIT; }
+    let a = numberArg(args, "x-delivery-limit");
+    let b = numberArg(policy, "delivery-limit");
+    if (not theirs) { return a; }
+    if (not own) { return b; }
+    if ((a < 0 or b < 0) == (a > b)) { return a; }
+    return b;
+}
+
+func overflowOf(q: AmqQueue): string { return policyFirst(q.args, q.policy, "overflow"); }
+## Whether the queue refuses messages when it is full.
+pub func rejectsWhenFull(q: AmqQueue): bool { return overflowOf(q) == "reject-publish"; }
+
+## How long a consumer may take to acknowledge a message.
+pub func consumerTimeout(q: AmqQueue, args: list[TableEntry], settings: Settings): int {
+    if (hasArg(args, "x-consumer-timeout")) { return numberArg(args, "x-consumer-timeout"); }
+    let n = lowerOf(q.args, q.policy, "consumer-timeout");
+    if (n >= 0) { return n; }
+    return settings.consumerTimeout;
+}
+
+## What the queue is to do, from its arguments and policies, and in `warnings` what cannot be as they say.
+pub safe func fifoConfig(q: AmqQueue, settings: Settings, edits warnings: list[string]): FifoConfig {
+    let c = FifoConfig();
+    let args = q.args;
+    let policy = q.policy;
+    let rejects = rejectsWhenFull(q);
+    c.limit(lowerOf(args, policy, "max-length"), lowerOf(args, policy, "max-length-bytes"), rejects);
+    if (overflowOf(q) == "reject-publish-dlx") {
+        warnings.push("Invalid overflow strategy reject-publish-dlx for quorum queue: " + q.rs());
+    }
+    c.limitDeliveries(deliveryLimit(args, policy));
+    var gone = lowerOf(args, policy, "consumer-disconnected-timeout");
+    if (gone < 0) { gone = settings.disconnectedTimeout; }
+    c.time(lowerOf(args, policy, "message-ttl"), lowerOf(args, policy, "expires"), gone);
+    c.setSingleActive(numberArg(args, "x-single-active-consumer") == 1);
+    let strategy = textOf(args, policy, "dead-letter-strategy");
+    if (hasArg(args, "x-dead-letter-exchange") or hasArg(policy, "dead-letter-exchange")) {
+        c.setDlx(DLX_AT_MOST_ONCE);
+        if (strategy == "at-least-once") {
+            if (rejects) {
+                c.setDlx(DLX_AT_LEAST_ONCE);
+            } else {
+                warnings.push("Falling back to dead-letter-strategy at-most-once for " + q.rs() + " because configured "
+                    + "dead-letter-strategy at-least-once is incompatible with effective overflow strategy drop-head. To "
+                    + "enable dead-letter-strategy at-least-once, set overflow strategy to reject-publish.");
+            }
+        }
+    } else if (strategy != "") {
+        warnings.push("Disabling dead-lettering for " + q.rs() + " despite configured dead-letter-strategy '" + strategy
+            + "' because dead-letter-exchange is not configured.");
+    } else if (hasArg(policy, "dead-letter-routing-key")) {
+        warnings.push("Disabling dead-lettering for " + q.rs() + " despite configured dead-letter-routing-key '"
+            + textArg(policy, "dead-letter-routing-key") + "' because dead-letter-exchange is not configured.");
+    }
+    let retry = policyFirst(args, policy, "delayed-retry-type");
+    let least = lowerOf(args, policy, "delayed-retry-min");
+    var most = lowerOf(args, policy, "delayed-retry-max");
+    if (most <= 0) { most = least; }
+    if (least > 0) {
+        if (retry == "all") { c.delayRetries(RETRY_ALL, least, most); }
+        if (retry == "failed") { c.delayRetries(RETRY_FAILED, least, most); }
+        if (retry == "returned") { c.delayRetries(RETRY_RETURNED, least, most); }
+    }
+    return c;
+}
+
+pub class QuorumMember implements FifoHost {
+    pub let queue: AmqQueue;
+    pub let fifo: QuorumFifo;
+    let home: QuorumHome;
+    let settings: Settings;
+    var server: RaServer?;
+    ## This member leads, and has applied all from before.
+    pub var leading_: bool;
+    # Commands proposed last, by index: not again before they are applied.
+    var configAt: int;
+    var clockAt: int;
+    # What it gives dead letters.
+    var letters: QueueSettings;
+
+    pub func constructor(queue: AmqQueue, home: QuorumHome, settings: Settings) {
+        self.queue = queue;
+        self.home = home;
+        self.settings = settings;
+        self.server = None;
+        self.leading_ = false;
+        self.configAt = 0;
+        self.clockAt = 0;
+        self.letters = QueueSettings(queue.args, queue.policy);
+        self.fifo = QuorumFifo(self);
+    }
+    pub modifier func setServer(s: RaServer): void { self.server = Some(s); }
+
+    ## The queue is gone.
+    pub safe modifier func end(): void {
+        self.leading_ = false;
+        self.server = None;
+        let f = self.fifo;
+        f.end();
+    }
+
+    # ---- what the machine wants
+
+    pub safe func tell(e: FifoEvent): void {
+        let h = self.home;
+        h.fifoTells(self.queue.id, e);
+    }
+    pub safe func taken(client: string, number: int): void {
+        let h = self.home;
+        h.fifoTook(self.queue.id, client, number);
+    }
+    pub safe func release(e: LogEntry): void {
+        match self.server {
+            Some(s) => { s.release(e); }
+            None => {
+                let x = e;
+                x.need(false);
+            }
+        }
+    }
+    pub safe func bury(messages: FifoParcel): void {
+        let h = self.home;
+        h.buryFrom(self.queue, self.letters, messages);
+    }
+    pub safe modifier func leading(on: bool): void {
+        self.leading_ = on;
+        self.configAt = 0;
+        self.clockAt = 0;
+        if (on) {
+            self.configure();
+            for (n in self.fifo.clientNodes()) { self.nodeChanged(n); }
+        }
+        let h = self.home;
+        h.memberLeads(self, on);
+    }
+
+    # ---- what the leader does
+
+    ## False if this member does not lead.
+    pub safe func propose(data: BufferView): bool { return self._propose(data) >= 0; }
+    safe func _propose(data: BufferView): int {
+        match self.server {
+            Some(s) => { return s.propose(data); }
+            None => { return -1; }
+        }
+    }
+    ## Who leads, as far as this member knows; "" if it does not, or if it is this member and it has yet to catch up.
+    pub func leader(): string {
+        match self.server {
+            Some(s) => {
+                if (s.role == LEADER and not self.leading_) { return ""; }
+                return s.leader;
+            }
+            None => { return ""; }
+        }
+    }
+    func _applied(): int {
+        match self.server {
+            Some(s) => { return s.applied; }
+            None => { return 0; }
+        }
+    }
+
+    ## Policies may have changed.
+    pub safe modifier func settingsChanged(): void {
+        self.letters = QueueSettings(self.queue.args, self.queue.policy);
+        self.configAt = 0;
+        if (self.leading_) { self.configure(); }
+    }
+    safe modifier func configure(): void {
+        if (self.configAt > self._applied()) { return; }
+        var warnings: list[string] = [];
+        let c = fifoConfig(self.queue, self.settings, edits: warnings);
+        if (c.equals(self.fifo.config)) { return; }
+        for (w in warnings) { self.home.log("warning", w); }
+        self.configAt = self._propose(configCommand(c));
+    }
+
+    ## A node came or went.
+    pub safe modifier func nodeChanged(node: string): void {
+        if (not self.leading_) { return; }
+        let prefix = self.home.clientPrefix(node);
+        if (prefix != "") {
+            let ok = self.propose(nodeCommand(NODE_UP, node, prefix));
+        } else if (self.fifo.countsOn(node)) {
+            let ok = self.propose(nodeCommand(NODE_DOWN, node, ""));
+        }
+    }
+
+    ## Time passed.
+    pub safe modifier func tick(): void {
+        if (not self.leading_) { return; }
+        self.configure();
+        let now = self.home.wallMs();
+        let due = self.fifo.dueAt();
+        if (due >= 0 and due <= now and self.clockAt <= self._applied()) {
+            self.clockAt = self._propose(plainCommand(CLOCK, "", 0));
+        }
+        if (self.fifo.isExpired(now)) {
+            let h = self.home;
+            h.deleteQueue(self.queue);
+        }
+    }
+
+    ## Answers what a client asks beside the log (ASK_COUNTS, ASK_CHECKED_OUT).
+    pub safe func answer(client: string, kind: int, number: int, tag: string, last: int): void {
+        if (not self.leading_) {
+            self.sayNotLeader(client);
+            return;
+        }
+        let f = self.fifo;
+        if (kind == ASK_COUNTS) {
+            let e = FifoEvent(COUNTS, client, number);
+            e.say("", true, f.ready(), f.consumerCount());
+            self.tell(e);
+            return;
+        }
+        let e = FifoEvent(DELIVERY, client, number);
+        e.say(tag, true, 0, f.nextFor(client, tag));
+        let all = f.checkedOutAfter(client, tag, last);
+        e.carry(all);
+        self.tell(e);
+    }
+    ## The client asked here, but this member does not lead.
+    pub safe func sayNotLeader(client: string): void {
+        if (client == "") { return; }
+        let e = FifoEvent(NOT_LEADER, client, 0);
+        e.say(self.leader(), false, 0, 0);
+        self.tell(e);
+    }
+}

@@ -1,0 +1,287 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_fifo_dlx_worker.erl
+# Ports: deps/rabbit/src/rabbit_fifo_dlx_client.erl
+
+# Dead letters of a quorum queue, passed on at least once. It works next to the queue's leader: it takes the dead
+# messages from the queue, puts them where the dead letter exchange sends them, and lets the queue forget them only when
+# all queues there have them.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit.amqqueue import (AmqQueue, QUORUM);
+from rabbit.mc import (Message, deadLettered);
+from rabbit.rabbit_amqqueue import (QueueSettings, deliveryTime);
+from rabbit.rabbit_fifo_client import (FifoClient, FifoSubscription, FifoUser, Unconfirmed);
+from rabbit.rabbit_fifo_msg import (DLX_AT_LEAST_ONCE, DLX_SETTLE, FifoDelivery, FifoEvent, dlxCheckoutCommand, idsCommand);
+from rabbit.rabbit_quorum_queue import (QuorumMember, rejectsWhenFull);
+from rabbit.rabbit_store import (Store, StoreWaiter, readMessage);
+from rabbit.rabbit_vhost import (Route, VHost);
+
+const PREFETCH: int = 32;
+## So long without a confirm, and a message is sent on again.
+const SETTLE_TIMEOUT_MS: int = 180000;
+
+pub interface DeadLetterHome {
+    func nowMs(): int;
+    func wallMs(): int;
+    func wake(): void;
+    func log(level: string, text: string): void;
+    func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient;
+}
+
+# A message on its way.
+class Carried {
+    pub let id: int;
+    pub let message: Message;
+    pub let reason: string;
+    # The queues that have it, and those that are asked to take it, by number.
+    pub var there: dict[int, bool];
+    pub var asked: dict[int, bool];
+    pub var refusals: int;
+    pub var sentAt: int;
+    # How far this node's log must be safe for the classic queues to have it.
+    pub var at: int;
+    pub func constructor(id: int, message: Message, reason: string) {
+        self.id = id;
+        self.message = message;
+        self.reason = reason;
+        self.there = {};
+        self.asked = {};
+        self.refusals = 0;
+        self.sentAt = 0;
+        self.at = 0;
+    }
+    pub modifier func begin(now: int): void {
+        self.sentAt = now;
+        self.refusals = 0;
+    }
+    pub modifier func arrived(queue: int): void {
+        self.there[queue] = true;
+        let gone = self.asked.remove(queue);
+    }
+    pub modifier func refuse(queue: int): void {
+        self.refusals = self.refusals + 1;
+        let gone = self.asked.remove(queue);
+    }
+    pub modifier func ask(queue: int): void { self.asked[queue] = true; }
+    pub modifier func safeAt(lsn: int): void { if (lsn > self.at) { self.at = lsn; } }
+    pub func isDone(): bool { return self.there.length() > 0 and self.asked.length() == 0 and self.refusals == 0; }
+}
+
+# A quorum queue asked to take one.
+class Asked {
+    pub let of: Carried;
+    pub let queue: int;
+    pub func constructor(of: Carried, queue: int) {
+        self.of = of;
+        self.queue = queue;
+    }
+}
+
+pub class DeadLetterWorker implements FifoUser, StoreWaiter {
+    pub let name: string;
+    let member: QuorumMember;
+    let vhost: VHost;
+    let home: DeadLetterHome;
+    let store: Store;
+    # Whether it has asked the queue for messages.
+    var isOn: bool;
+    var next: int;
+    var carried: dict[int, Carried];
+    var asked: dict[int, Asked];
+    var lastSeq: int;
+    var clients: dict[int, FifoClient];
+    # Something may be done with.
+    var isDue: bool;
+    var isCalled: bool;
+    # Said once until it changes.
+    var complaint: string;
+
+    pub func constructor(name: string, member: QuorumMember, vhost: VHost, home: DeadLetterHome) {
+        self.name = name;
+        self.member = member;
+        self.vhost = vhost;
+        self.home = home;
+        self.store = vhost.store;
+        self.isOn = false;
+        self.next = 0;
+        self.carried = {};
+        self.asked = {};
+        self.lastSeq = 0;
+        self.clients = {};
+        self.isDue = false;
+        self.isCalled = false;
+        self.complaint = "";
+    }
+
+    ## What the queue says.
+    pub safe modifier func handle(e: FifoEvent): void {
+        for (d in e.messages) {
+            if (d.id >= self.next) {
+                self.next = d.id + 1;
+                let c = Carried(d.id, readMessage(WireReader(d.data)), d.reason);
+                self.carried[d.id] = c;
+                self._send(c);
+            }
+        }
+        self.finish();
+    }
+
+    safe modifier func _complain(text: string): void {
+        if (text != "" and text != self.complaint) { self.home.log("warning", text); }
+        self.complaint = text;
+    }
+
+    safe modifier func _send(what: Carried): void {
+        let c = what;
+        let q = self.member.queue;
+        let v = self.vhost;
+        c.begin(self.home.nowMs());
+        let s = QueueSettings(q.args, q.policy);
+        match v.exchange(s.dlx) {
+            Some(x) => {
+                let m = deadLettered(c.message, c.reason, q.name, s.dlx, s.hasDlxKey, s.dlxKey, self.home.wallMs());
+                let to = v.routeDead(x, m);
+                if (to.isEmpty()) {
+                    # (what took it before may not be bound any more: then all is well)
+                    if (c.there.length() == 0) {
+                        c.refuse(0);
+                        self._complain("Cannot forward any dead-letter messages from source quorum " + q.rs()
+                            + " with configured dead-letter-exchange " + x.rs() + " and configured dead-letter-routing-key '"
+                            + s.dlxKey + "'. This can happen either if the dead-letter routing topology is misconfigured "
+                            + "(for example no queue bound to dead-letter-exchange or wrong dead-letter-routing-key "
+                            + "configured) or if dead-letter cycles are detected.");
+                    }
+                    return;
+                }
+                self._complain("");
+                for (o in to.queues) {
+                    if (not c.there.contains(o.id) and not c.asked.contains(o.id)) { self._sendTo(c, m, o); }
+                }
+                if (to.replies.length() > 0) {
+                    let r = Route();
+                    for (y in to.replies) { r.addReply(y); }
+                    let ok = v.deliver(m, r);
+                    c.arrived(0);
+                }
+            }
+            None => {
+                c.refuse(0);
+                self._complain("Cannot forward any dead-letter messages from source quorum " + q.rs()
+                    + " because its configured dead-letter-exchange exchange '" + s.dlx + "' in vhost '" + q.vhost
+                    + "' does not exist. Either create the configured dead-letter-exchange or re-configure the "
+                    + "dead-letter-exchange policy for the source quorum queue to prevent dead-lettered messages from "
+                    + "piling up in the source quorum queue.");
+            }
+        }
+    }
+    safe modifier func _sendTo(what: Carried, m: Message, q: AmqQueue): void {
+        let c = what;
+        if (q.kind != QUORUM) {
+            let v = self.vhost;
+            let r = Route();
+            r.addQueue(q);
+            if (v.deliver(m, r)) {
+                c.arrived(q.id);
+                c.safeAt(v.deliveredAt);
+            } else {
+                c.refuse(q.id);
+            }
+            return;
+        }
+        c.ask(q.id);
+        self.lastSeq = self.lastSeq + 1;
+        self.asked[self.lastSeq] = Asked(c, q.id);
+        let f = self._client(q);
+        f.enqueue(m, deliveryTime(m), rejectsWhenFull(q), Some(Unconfirmed(self.lastSeq, 1, 0)));
+    }
+    safe modifier func _client(q: AmqQueue): FifoClient {
+        match self.clients.get(q.id) {
+            Some(f) => { return f; }
+            None => {}
+        }
+        let h = self.home;
+        let f = h.fifoOpen(q, self);
+        self.clients[q.id] = f;
+        return f;
+    }
+
+    ## Lets the queue forget what has arrived.
+    pub safe modifier func finish(): void {
+        self.isDue = false;
+        var ids: list[int] = [];
+        var waits = false;
+        for (c in self.carried.values()) {
+            if (c.isDone()) { if (c.at <= self.store.synced) { ids.push(c.id); } else { waits = true; } }
+        }
+        for (id in ids) { let gone = self.carried.remove(id); }
+        if (ids.length() > 0) {
+            let m = self.member;
+            let ok = m.propose(idsCommand(DLX_SETTLE, self.name, 0, "", ids));
+        }
+        if (waits and not self.isCalled) {
+            self.isCalled = true;
+            let s = self.store;
+            s.callWhenSynced(self);
+        }
+    }
+    pub safe modifier func storeCalls(): void {
+        self.isCalled = false;
+        self.isDue = true;
+        let h = self.home;
+        h.wake();
+    }
+
+    pub safe modifier func tick(): void {
+        let wanted = self.member.fifo.config.dlx == DLX_AT_LEAST_ONCE;
+        if (wanted != self.isOn) {
+            self.isOn = wanted;
+            self.carried = {};
+            self.asked = {};
+            self.next = 0;
+            if (wanted) {
+                let m = self.member;
+                let ok = m.propose(dlxCheckoutCommand(self.name, PREFETCH));
+            }
+        }
+        if (self.isDue) { self.finish(); }
+        let now = self.home.nowMs();
+        var again: list[Carried] = [];
+        for (c in self.carried.values()) { if (c.refusals > 0 and now - c.sentAt >= SETTLE_TIMEOUT_MS) { again.push(c); } }
+        for (c in again) { self._send(c); }
+        if (again.length() > 0) { self.finish(); }
+    }
+
+    ## The queue's leader is elsewhere now, or the queue is gone.
+    pub safe modifier func stop(): void {
+        for (c in self.clients.values()) { c.close(); }
+        self.clients = {};
+        self.carried = {};
+        self.asked = {};
+    }
+
+    # ---- what the quorum queues say
+
+    pub func fifoIsBlocked(): bool { return false; }
+    pub safe modifier func fifoSettled(u: Unconfirmed, taken: bool): void {
+        match self.asked.remove(u.seq) {
+            Some(a) => {
+                let c = a.of;
+                if (taken) { c.arrived(a.queue); } else { c.refuse(a.queue); }
+            }
+            None => {}
+        }
+    }
+    pub func fifoDelivers(c: FifoClient, to: FifoSubscription, d: FifoDelivery): void {}
+    pub func fifoAnswers(c: FifoClient, number: int, e: FifoEvent): void {}
+    pub func fifoReleased(c: FifoClient, to: FifoSubscription): void {}
+    pub safe modifier func fifoEnded(c: FifoClient): void {
+        let gone = self.clients.remove(c.queue.id);
+        let x = c;
+        x.close();
+    }
+    pub safe modifier func fifoHasNews(): void { self.finish(); }
+}

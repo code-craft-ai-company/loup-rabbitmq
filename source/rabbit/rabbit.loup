@@ -10,22 +10,29 @@
 # `run` does what has gathered: it is to be called some time after `BrokerHost.wake`, and never from within the broker.
 
 from io.buffer import (BufferView);
-from rabbit_common.rabbit_binary_parser import (FieldValue, WireReader);
+from system.text import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError);
 from ra.ra_msg import (Member, RaMessage);
-from ra.ra_server import (RaServer);
+from ra.ra_server import (RaServer, isRaKey);
 from ra.ra_system import (RaHost, RaLinks, RaSystem);
-from rabbit.amqqueue import (AmqQueue, readQueue);
+from rabbit.amqqueue import (AmqQueue, NodeNames, QUORUM, readQueue);
+from rabbit.mc import (Message);
+from rabbit.rabbit_amqqueue import (QueueSettings, deliveryTime);
 from rabbit.rabbit_access_control import (AccessControl, User);
-from rabbit.rabbit_db import (readBinding, readExchange);
+from rabbit.rabbit_db import (Pairs, readBinding, readExchange);
+from rabbit.rabbit_fifo_client import (FifoClient, FifoPost, FifoUser);
+from rabbit.rabbit_fifo_dlx_worker import (DeadLetterHome, DeadLetterWorker);
+from rabbit.rabbit_fifo_msg import (ENDED, FOUND, FifoEvent, FifoParcel, TAKEN, enqueueCommand);
 from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, MetadataStore, OP_BIND, OP_CHANGE, OP_EXCHANGE_ADD,
     OP_EXCHANGE_DELETE, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OpWaiter, changeOp, nodeStartedOp,
     ownerGoneOp, queueDeleteOp);
+from rabbit.rabbit_quorum_queue import (QuorumHome, QuorumMember);
 from rabbit.rabbit_reader import (Connection, ConnectionHome);
 from rabbit.rabbit_realm import (Closing, Realm);
 from rabbit.rabbit_settings import (Settings);
-from rabbit.rabbit_store import (Store);
-from rabbit.rabbit_vhost import (BrokerHost, VHost);
+from rabbit.rabbit_store import (Store, readMessage);
+from rabbit.rabbit_vhost import (BrokerHost, QueueLinks, VHost);
 from rabbit.rabbit_writer import (ConnOutput, Waker);
 
 # This much may wait to be written to the disk before clients are held up.
@@ -119,7 +126,30 @@ class NoWaiter implements OpWaiter {
 
 const HEX: string = "0123456789abcdef";
 
-pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWaiter {
+# What a quorum queue says to a client on this node.
+class Letter {
+    pub let queue: int;
+    pub let from_: string;
+    pub let event: FifoEvent;
+    pub func constructor(queue: int, from_: string, event: FifoEvent) {
+        self.queue = queue;
+        self.from_ = from_;
+        self.event = event;
+    }
+}
+
+# The clients of one queue.
+class ClientList {
+    pub var all: dict[string, FifoClient];
+    pub func constructor() { self.all = {}; }
+    pub modifier func add(c: FifoClient): void { self.all[c.name] = c; }
+    pub modifier func remove(c: FifoClient): void { let gone = self.all.remove(c.name); }
+}
+
+# Clients of quorum queues look after what they have sent this often.
+const CLIENT_TICK_MS: int = 100;
+
+pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWaiter, QueueLinks, QuorumHome, FifoPost, DeadLetterHome {
     let host: BrokerHost;
     pub let nodeName: string;
     ## Which run of the node this is.
@@ -132,6 +162,21 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     var results: list[Result];
     let going: Going;
     var connections: dict[int, Connection];
+    # Quorum queues: this node's members, by queue; the workers of those that lead; the clients on this node.
+    var members: dict[int, QuorumMember];
+    var workers: dict[int, DeadLetterWorker];
+    var workersByName: dict[string, DeadLetterWorker];
+    var clients: dict[string, FifoClient];
+    var clientsOf: dict[int, ClientList];
+    var lastClient: int;
+    var clientsTickAt: int;
+    # What quorum queues say, until `run` hands it out: which messages they took, by client, and the rest.
+    var taken: dict[string, Letter];
+    var letters: list[Letter];
+    # Virtual hosts with dead letters to send on.
+    var unsettled: dict[string, bool];
+    # Whether members may start: not before it is known which queues there still are.
+    var membersStart: bool;
     var lastId: int;
     ## Everything is there: clients may come.
     pub var isReady: bool;
@@ -150,11 +195,22 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.boot = boot;
         self.store = store;
         self.settings = settings;
-        let realm = Realm(host, nodeName, nodeName, store, settings);
+        let realm = Realm(host, nodeName, nodeName, store, settings, self);
         self.realm = realm;
         self.results = [];
         self.going = Going();
         self.connections = {};
+        self.members = {};
+        self.workers = {};
+        self.workersByName = {};
+        self.clients = {};
+        self.clientsOf = {};
+        self.lastClient = 0;
+        self.clientsTickAt = 0;
+        self.taken = {};
+        self.letters = [];
+        self.unsettled = {};
+        self.membersStart = false;
         self.lastId = 0;
         self.isReady = false;
         self.failure = "";
@@ -188,7 +244,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         for (v in self.realm.allVhosts()) { for (id in v.restoreMessages()) { queues.push(id); } }
         let s = self.store;
         s.recovered(queues);
+        self.membersStart = true;
+        for (v in self.realm.allVhosts()) { for (q in v.allQueues()) { if (q.kind == QUORUM and q.isOn(self.nodeName)) { self._startMember(q); } } }
         s.releaseLogs();
+        self._dropOldGroups();
         for (v in self.realm.allVhosts()) { v.settle(); }
         self.administer(FirstWork(self));
     }
@@ -207,6 +266,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         while (on) {
             ra.run();
             meta.sendPending();
+            self._handOut();
             for (c in realm.takeClosings()) { self.closeConnections(c.user, c.vhost, c.why); }
             let some = self.results;
             self.results = [];
@@ -214,7 +274,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 let w = x.waiter;
                 w.opDone(x.number, x.name, x.explanation);
             }
-            on = self.results.length() > 0 or realm.closings.length() > 0 or ra.hasWork();
+            on = self.results.length() > 0 or self.letters.length() > 0 or self.taken.length() > 0 or self.unsettled.length() > 0
+                or realm.closings.length() > 0 or ra.hasWork();
         }
     }
 
@@ -225,7 +286,234 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         ra.tick();
         let meta = self.meta;
         meta.tick();
+        for (m in self.members.values()) { m.tick(); }
+        for (w in self.workers.values()) { w.tick(); }
+        let now = self.nowMs();
+        if (now - self.clientsTickAt >= CLIENT_TICK_MS) {
+            self.clientsTickAt = now;
+            for (c in self.clients.values()) { c.tick(); }
+        }
     }
+
+    # ---- quorum queues
+
+    # Their logs are in the store under the queues' numbers.
+    safe modifier func _startMember(q: AmqQueue): void {
+        if (self.members.contains(q.id)) { return; }
+        let m = QuorumMember(q, self, self.settings);
+        self.members[q.id] = m;
+        let isNew = not RaServer.isKept(self.store, q.id);
+        var nodes: list[Member] = [];
+        for (n in q.nodes) { nodes.push(Member(n, true)); }
+        let ra = self.ra;
+        let s = ra.start(q.id, nodes, m.fifo);
+        m.setServer(s);
+        if ((isNew and q.nodes[0] == self.nodeName) or (s.members.length() == 1 and s.isMember(self.nodeName))) {
+            s.beginElection();
+        }
+        self.wake();
+    }
+    # Groups in the store whose queue is gone.
+    safe modifier func _dropOldGroups(): void {
+        let s = self.store;
+        for (k in s.keys()) {
+            if (isRaKey(k)) {
+                match parseInt(k.substring(1, k.length())) {
+                    Ok(id) => { if (id != METADATA_GROUP and not self.members.contains(id)) { s.drop(k); } }
+                    Err(e) => {}
+                }
+            }
+        }
+    }
+
+    pub safe modifier func queueHere(q: AmqQueue): void { if (self.membersStart) { self._startMember(q); } }
+    pub safe modifier func queueGone(q: AmqQueue): void {
+        match self.members.remove(q.id) {
+            Some(m) => {
+                self._stopWorker(q.id);
+                let ra = self.ra;
+                ra.destroy(q.id);
+                m.end();
+            }
+            None => {}
+        }
+        match self.clientsOf.get(q.id) {
+            Some(cs) => { for (c in cs.all.values()) { self.letters.push(Letter(q.id, self.nodeName, FifoEvent(ENDED, c.name, 0))); } }
+            None => {}
+        }
+        self.wake();
+    }
+    pub safe modifier func queueSettings(q: AmqQueue): void {
+        match self.members.get(q.id) {
+            Some(m) => { m.settingsChanged(); }
+            None => {}
+        }
+    }
+    pub safe modifier func passOn(q: AmqQueue, m: Message): void {
+        let to = self.fifoLeader(q);
+        if (to != "") { self.sendFifo(q.id, to, "", enqueueCommand("", 0, m, deliveryTime(m))); }
+    }
+
+    # What members want.
+    pub safe modifier func fifoTells(queue: int, e: FifoEvent): void {
+        self.letters.push(Letter(queue, self.nodeName, e));
+        self.wake();
+    }
+    pub safe modifier func fifoTook(queue: int, client: string, number: int): void {
+        if (client == "") { return; }
+        match self.taken.get(client) {
+            Some(l) => {
+                let e = l.event;
+                e.say("", true, 0, number);
+            }
+            None => {
+                let e = FifoEvent(TAKEN, client, 0);
+                e.say("", true, 0, number);
+                self.taken[client] = Letter(queue, self.nodeName, e);
+                self.wake();
+            }
+        }
+    }
+    pub safe modifier func buryFrom(q: AmqQueue, settings: QueueSettings, messages: FifoParcel): void {
+        match self.realm.vhostNamed(q.vhost) {
+            Some(v) => {
+                for (d in messages.all) { v.deadLetterFrom(q.name, settings, readMessage(WireReader(d.data)), d.reason); }
+                self.unsettled[q.vhost] = true;
+                self.wake();
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func memberLeads(m: QuorumMember, on: bool): void {
+        let id = m.queue.id;
+        self._stopWorker(id);
+        if (not on) { return; }
+        match self.realm.vhostNamed(m.queue.vhost) {
+            Some(v) => {
+                let w = DeadLetterWorker(self._clientName(), m, v, self);
+                self.workers[id] = w;
+                self.workersByName[w.name] = w;
+            }
+            None => {}
+        }
+        match self.clientsOf.get(id) {
+            Some(cs) => { for (c in cs.all.values()) { self.letters.push(Letter(id, self.nodeName, FifoEvent(FOUND, c.name, 0))); } }
+            None => {}
+        }
+        self.wake();
+    }
+    safe modifier func _stopWorker(queue: int): void {
+        match self.workers.remove(queue) {
+            Some(w) => {
+                let gone = self.workersByName.remove(w.name);
+                w.stop();
+            }
+            None => {}
+        }
+    }
+    pub func clientPrefix(node: string): string {
+        if (node == self.nodeName) { return self.connectionPrefix(); }
+        return "";
+    }
+
+    # What clients want.
+    modifier func _clientName(): string {
+        self.lastClient = self.lastClient + 1;
+        return self.connectionPrefix() + self.lastClient.to_string();
+    }
+    pub safe modifier func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient {
+        let c = FifoClient(self._clientName(), q, user, self);
+        self.clients[c.name] = c;
+        match self.clientsOf.get(q.id) {
+            Some(cs) => { cs.add(c); }
+            None => {
+                let cs = ClientList();
+                cs.add(c);
+                self.clientsOf[q.id] = cs;
+            }
+        }
+        return c;
+    }
+    pub safe modifier func dropFifo(c: FifoClient): void {
+        let gone = self.clients.remove(c.name);
+        var last = false;
+        match self.clientsOf.get(c.queue.id) {
+            Some(cs) => {
+                cs.remove(c);
+                last = cs.all.length() == 0;
+            }
+            None => {}
+        }
+        if (last) { let none = self.clientsOf.remove(c.queue.id); }
+    }
+    pub func fifoLeader(q: AmqQueue): string {
+        match self.members.get(q.id) {
+            Some(m) => {
+                let n = m.leader();
+                if (n != "" and self.isUp(n)) { return n; }
+                return "";
+            }
+            None => {}
+        }
+        for (n in q.nodes) { if (self.isUp(n)) { return n; } }
+        return "";
+    }
+    pub safe modifier func sendFifo(queue: int, node: string, client: string, data: BufferView): void {
+        if (node != self.nodeName) { return; }
+        match self.members.get(queue) {
+            Some(m) => { if (not m.propose(data)) { m.sayNotLeader(client); } }
+            None => {}
+        }
+    }
+    pub safe modifier func askFifo(queue: int, node: string, client: string, kind: int, number: int, tag: string,
+            last: int): void {
+        if (node != self.nodeName) { return; }
+        match self.members.get(queue) {
+            Some(m) => { m.answer(client, kind, number, tag, last); }
+            None => {}
+        }
+    }
+
+    # What quorum queues said goes to their clients.
+    safe modifier func _handOut(): void {
+        for (name in self.unsettled.keys()) {
+            match self.realm.vhostNamed(name) {
+                Some(v) => { v.settle(); }
+                None => {}
+            }
+        }
+        self.unsettled = {};
+        if (self.taken.length() == 0 and self.letters.length() == 0) { return; }
+        let taken = self.taken;
+        let others = self.letters;
+        self.taken = {};
+        self.letters = [];
+        var touched: dict[string, FifoClient] = {};
+        for (l in taken.values()) { self._deliver(l, edits: touched); }
+        for (l in others) { self._deliver(l, edits: touched); }
+        for (c in touched.values()) {
+            let u = c.user;
+            u.fifoHasNews();
+        }
+    }
+    safe modifier func _deliver(l: Letter, edits touched: dict[string, FifoClient]): void {
+        let e = l.event;
+        match self.clients.get(e.client) {
+            Some(c) => {
+                if (e.kind == FOUND) { c.found(l.from_); } else { c.handle(l.from_, e); }
+                touched[c.name] = c;
+                return;
+            }
+            None => {}
+        }
+        match self.workersByName.get(e.client) {
+            Some(w) => { w.handle(e); }
+            None => {}
+        }
+    }
+
+    ## The nodes for a new quorum queue, the first of which is to lead it.
+    pub func placeQuorum(size: int, locator: string): NodeNames { return NodeNames([self.nodeName]); }
 
     # ---- changing definitions
 
@@ -265,9 +553,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.results.push(Result(waiter, number, name, explanation));
         self.wake();
     }
-    pub safe modifier func replaceDefinitions(pairs: dict[string, BufferView]): void {
+    pub safe modifier func replaceDefinitions(by: Pairs): void {
         let r = self.realm;
-        r.become(pairs);
+        r.become(by.all);
     }
 
     pub func homeNode(): string { return self.nodeName; }

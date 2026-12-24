@@ -1,0 +1,657 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_fifo_client.erl (partial)
+
+# One user's side of a quorum queue: a channel has one of these for every quorum queue it uses.
+#
+# What it sends can get lost, when the queue's leader changes or a node goes. So it keeps every command until it hears
+# what came of it, and sends it again to whoever leads then: messages have consecutive numbers by which the queue knows
+# those it already has, and the other commands do no harm when they are carried out twice.
+
+from io.buffer import (BufferView);
+from rabbit.amqqueue import (AmqQueue);
+from rabbit.mc import (Message);
+from rabbit.rabbit_fifo_msg import (ASK_CHECKED_OUT, ASK_COUNTS, CANCEL, ConsumerSpec, COUNTS, DELIVERY, DISCARD, DONE, DOWN,
+    ENDED, FAILED, FifoDelivery, FifoEvent, GOT, NEW_LEADER, NOT_LEADER, NOT_TAKEN, PURGE, REGISTER, RELEASED, RETURN,
+    SETTLE, STATUS, TAKEN, cancelCommand, checkoutCommand, dequeueCommand, enqueueCommand, idsCommand, plainCommand);
+
+## A message that a publisher waits for, in however many queues it goes to.
+pub class Unconfirmed {
+    pub let seq: int;
+    ## How many queues have yet to take it.
+    pub var left: int;
+    ## Its publisher has been told.
+    pub var done: bool;
+    ## How far the log of this node must be safe as well.
+    pub var at: int;
+    pub func constructor(seq: int, left: int, at: int) {
+        self.seq = seq;
+        self.left = left;
+        self.done = false;
+        self.at = at;
+    }
+    pub modifier func took(): void { self.left = self.left - 1; }
+    pub modifier func finish(): void { self.done = true; }
+}
+
+## Who uses the queue.
+pub interface FifoUser {
+    ## No more messages now, if it can be helped; the user calls `resume` later.
+    func fifoIsBlocked(): bool;
+    ## A queue took the message, or refused it, or is gone. (`left` is counted down already.)
+    func fifoSettled(u: Unconfirmed, taken: bool): void;
+    ## A message for the consumer.
+    func fifoDelivers(c: FifoClient, to: FifoSubscription, d: FifoDelivery): void;
+    ## What came of `get`, `purge` or `askCounts`: GOT, DONE, COUNTS or FAILED ("timeout" when nothing came).
+    func fifoAnswers(c: FifoClient, number: int, e: FifoEvent): void;
+    ## The consumer took too long to acknowledge what it has.
+    func fifoReleased(c: FifoClient, to: FifoSubscription): void;
+    ## The queue is deleted.
+    func fifoEnded(c: FifoClient): void;
+    ## That was all for now.
+    func fifoHasNews(): void;
+}
+
+## How it reaches the queue.
+pub interface FifoPost {
+    func nowMs(): int;
+    func sendFifo(queue: int, node: string, client: string, data: BufferView): void;
+    func askFifo(queue: int, node: string, client: string, kind: int, number: int, tag: string, last: int): void;
+    ## Who leads the queue as far as this node knows, "" if it does not.
+    func fifoLeader(q: AmqQueue): string;
+    ## The client has nothing more to say.
+    func dropFifo(c: FifoClient): void;
+}
+
+pub class FifoSubscription {
+    ## What the client calls it, and what the queue does: that name is used only once.
+    pub let tag: string;
+    pub let wireTag: string;
+    pub let ack: bool;
+    ## The number of the next message.
+    pub var next: int;
+    # Since when an answer is awaited on what there is beyond the last message, -1 if none is.
+    pub var askedAt: int;
+    # Without acknowledgements: what the client was sent, but not told the queue, for the client is slow.
+    var held: list[int];
+    pub func constructor(tag: string, wireTag: string, ack: bool) {
+        self.tag = tag;
+        self.wireTag = wireTag;
+        self.ack = ack;
+        self.next = 0;
+        self.askedAt = -1;
+        self.held = [];
+    }
+    modifier func setNext(n: int): void { self.next = n; }
+    modifier func setAsked(at: int): void { self.askedAt = at; }
+    modifier func hold(id: int): void { self.held.push(id); }
+    modifier func takeHeld(): list[int] {
+        let all = self.held;
+        self.held = [];
+        return all;
+    }
+}
+
+# A command on its way.
+class Sent {
+    pub let number: int;
+    pub let data: BufferView;
+    ## The publisher's, if one waits for this message.
+    pub let unconfirmed: Unconfirmed?;
+    pub var done: bool;
+    pub func constructor(number: int, data: BufferView, unconfirmed: Unconfirmed?) {
+        self.number = number;
+        self.data = data;
+        self.unconfirmed = unconfirmed;
+        self.done = false;
+    }
+    pub modifier func finish(): void { self.done = true; }
+}
+
+# Commands on their way; their numbers have no gaps.
+class Window {
+    var items: list[Sent];
+    var at: int;
+    pub var bytes: int;
+    # When the first of them was sent last.
+    pub var since: int;
+    pub func constructor() {
+        self.items = [];
+        self.at = 0;
+        self.bytes = 0;
+        self.since = 0;
+    }
+    pub func length(): int { return self.items.length() - self.at; }
+    pub func item(i: int): Sent { return self.items[self.at + i]; }
+    pub modifier func touch(now: int): void { self.since = now; }
+    pub safe modifier func push(s: Sent, now: int): void {
+        if (self.length() == 0) { self.since = now; }
+        self.items.push(s);
+        self.bytes = self.bytes + s.data.length();
+    }
+    # The one with this number is done with; none if it was before.
+    pub safe modifier func take(number: int, now: int): Sent? {
+        if (self.length() == 0) { return None; }
+        let i = number - self.item(0).number;
+        if (i < 0 or i >= self.length()) { return None; }
+        let s = self.item(i);
+        if (s.done) { return None; }
+        s.finish();
+        self.since = now;
+        while (self.length() > 0 and self.item(0).done) {
+            self.bytes = self.bytes - self.item(0).data.length();
+            self.at = self.at + 1;
+        }
+        if (self.at > 64 and self.at * 2 > self.items.length()) {
+            var left: list[Sent] = [];
+            for (var k = self.at; k < self.items.length(); k = k + 1) { left.push(self.items[k]); }
+            self.items = left;
+            self.at = 0;
+        }
+        return Some(s);
+    }
+}
+
+# A message that waits for word on whether the queue takes any.
+class Waiting {
+    pub let message: Message;
+    pub let due: int;
+    pub let unconfirmed: Unconfirmed?;
+    pub func constructor(message: Message, due: int, unconfirmed: Unconfirmed?) {
+        self.message = message;
+        self.due = due;
+        self.unconfirmed = unconfirmed;
+    }
+}
+
+# So long without an answer, and everything is sent again.
+const PATIENCE_MS: int = 5000;
+const SEARCH_MS: int = 100;
+const COMMAND_TIMEOUT_MS: int = 30000;
+const COUNTS_TIMEOUT_MS: int = 250;
+# With this much on its way, the publisher is held up.
+const MOST_MESSAGES: int = 1024;
+const MOST_BYTES: int = 16777216;
+
+const UNKNOWN: int = 0;
+const ASKED: int = 1;
+const TAKES: int = 2;
+const REFUSES: int = 3;
+
+pub class FifoClient {
+    pub let name: string;
+    pub let queue: AmqQueue;
+    pub let user: FifoUser;
+    let post: FifoPost;
+    # Who is thought to lead, "" for nobody.
+    var leader: string;
+    let messages: Window;
+    let commands: Window;
+    var lastMessage: int;
+    var lastCommand: int;
+    var lastTag: int;
+    # What the user waits for: a command's number or a question's, and until when.
+    var lastQuestion: int;
+    var wants: int;
+    var wantsCounts: bool;
+    var wantsUntil: int;
+    var isAsked: bool;
+    var subscriptions: dict[string, FifoSubscription];
+    # Whether the queue takes messages.
+    var status: int;
+    var waiting: list[Waiting];
+    # The number that the queue said it misses, as it is said again for every message after it.
+    var missed: int;
+    # Acknowledgements of one kind and consumer, to be sent together.
+    var gathering: int;
+    var gatheredFor: string;
+    var gathered: list[int];
+    # The user is gone.
+    var closing: bool;
+    # The last command is sent.
+    var leaving: bool;
+    # When to look for a leader again.
+    var searchAt: int;
+    ## The queue is deleted, or everything about this client is over.
+    pub var ended: bool;
+
+    pub func constructor(name: string, queue: AmqQueue, user: FifoUser, post: FifoPost) {
+        self.name = name;
+        self.queue = queue;
+        self.user = user;
+        self.post = post;
+        self.leader = post.fifoLeader(queue);
+        self.messages = Window();
+        self.commands = Window();
+        self.lastMessage = 0;
+        self.lastCommand = 0;
+        self.lastTag = 0;
+        self.lastQuestion = 0;
+        self.wants = 0;
+        self.wantsCounts = false;
+        self.wantsUntil = 0;
+        self.isAsked = false;
+        self.subscriptions = {};
+        self.status = UNKNOWN;
+        self.waiting = [];
+        self.missed = -1;
+        self.gathering = 0;
+        self.gatheredFor = "";
+        self.gathered = [];
+        self.closing = false;
+        self.leaving = false;
+        self.searchAt = 0;
+        self.ended = false;
+    }
+
+    ## Too much is on its way: the user should wait.
+    pub func isCrowded(): bool {
+        return self.messages.length() + self.waiting.length() > MOST_MESSAGES or self.messages.bytes > MOST_BYTES;
+    }
+
+    # ---- what the user does
+
+    ## Puts a message into the queue. `rejects`: it is a queue that refuses messages when it is full.
+    pub safe modifier func enqueue(m: Message, due: int, rejects: bool, u: Unconfirmed?): void {
+        if (self.ended) {
+            self._settled(u, true);
+            return;
+        }
+        if (self.status == UNKNOWN and rejects) {
+            self.status = ASKED;
+            self._command(plainCommand(REGISTER, self.name, self._nextCommand()));
+        }
+        if (self.status == ASKED) {
+            self.waiting.push(Waiting(m, due, u));
+        } else if (self.status == REFUSES) {
+            self._settled(u, false);
+        } else {
+            self._enqueue(m, due, u);
+        }
+    }
+    safe modifier func _enqueue(m: Message, due: int, u: Unconfirmed?): void {
+        self.lastMessage = self.lastMessage + 1;
+        let s = Sent(self.lastMessage, enqueueCommand(self.name, self.lastMessage, m, due), u);
+        let w = self.messages;
+        w.push(s, self.post.nowMs());
+        self._send(s);
+    }
+
+    pub safe modifier func subscribe(tag: string, spec: ConsumerSpec): FifoSubscription {
+        self.flush();
+        let s = FifoSubscription(tag, self._newTag(tag), spec.ack);
+        self.subscriptions[s.wireTag] = s;
+        self._command(checkoutCommand(self.name, self._nextCommand(), s.wireTag, spec));
+        return s;
+    }
+    ## The consumer goes; what it has can still be settled.
+    pub safe modifier func unsubscribe(s: FifoSubscription): void {
+        self._settleHeld(s);
+        let gone = self.subscriptions.remove(s.wireTag);
+        self._command(cancelCommand(self.name, self._nextCommand(), s.wireTag, false));
+    }
+
+    ## Asks for one message; the command's number.
+    pub safe modifier func get(ack: bool, timeout: int): int {
+        self.flush();
+        let tag = self._newTag("");
+        let n = self._nextCommand();
+        self._command(dequeueCommand(self.name, n, tag, ack, timeout));
+        self._wait(n, false, COMMAND_TIMEOUT_MS);
+        return n;
+    }
+    pub safe modifier func purge(): int {
+        self.flush();
+        let n = self._nextCommand();
+        self._command(plainCommand(PURGE, self.name, n));
+        self._wait(n, false, COMMAND_TIMEOUT_MS);
+        return n;
+    }
+    ## Asks how many messages and consumers there are.
+    pub safe modifier func askCounts(): int {
+        self.lastQuestion = self.lastQuestion + 1;
+        let n = self.lastQuestion;
+        self._wait(n, true, COUNTS_TIMEOUT_MS);
+        if (self.leader == "") { self.leader = self.post.fifoLeader(self.queue); }
+        self._ask();
+        return n;
+    }
+    safe modifier func _ask(): void {
+        if (self.wants == 0 or not self.wantsCounts or self.leader == "") { return; }
+        self.isAsked = true;
+        let p = self.post;
+        p.askFifo(self.queue.id, self.leader, self.name, ASK_COUNTS, self.wants, "", 0);
+    }
+    modifier func _wait(number: int, counts: bool, ms: int): void {
+        self.wants = number;
+        self.wantsCounts = counts;
+        self.wantsUntil = self.post.nowMs() + ms;
+        self.isAsked = false;
+    }
+    safe modifier func _answer(e: FifoEvent): void {
+        let n = self.wants;
+        self.wants = 0;
+        let u = self.user;
+        if (not self.closing) { u.fifoAnswers(self, n, e); }
+    }
+    safe modifier func _noAnswer(): void {
+        var e = FifoEvent(FAILED, self.name, self.wants);
+        if (self.wantsCounts) { e = FifoEvent(COUNTS, self.name, self.wants); } else { e.say("timeout", false, 0, 0); }
+        self._answer(e);
+    }
+
+    pub safe modifier func settle(wireTag: string, id: int): void { self._gather(SETTLE, wireTag, id); }
+    pub safe modifier func giveBack(wireTag: string, id: int): void { self._gather(RETURN, wireTag, id); }
+    pub safe modifier func discard(wireTag: string, id: int): void { self._gather(DISCARD, wireTag, id); }
+
+    safe modifier func _gather(kind: int, wireTag: string, id: int): void {
+        if (self.ended) { return; }
+        if (kind != self.gathering or wireTag != self.gatheredFor) {
+            self.flush();
+            self.gathering = kind;
+            self.gatheredFor = wireTag;
+        }
+        self.gathered.push(id);
+    }
+    ## Sends the acknowledgements that gathered.
+    pub safe modifier func flush(): void {
+        if (self.gathered.length() == 0) { return; }
+        let ids = self.gathered;
+        self.gathered = [];
+        self._command(idsCommand(self.gathering, self.name, self._nextCommand(), self.gatheredFor, ids));
+    }
+
+    ## The user can take more messages.
+    pub safe modifier func resume(): void { for (s in self.subscriptions.values()) { self._settleHeld(s); } }
+    safe modifier func _settleHeld(of: FifoSubscription): void {
+        let s = of;
+        for (id in s.takeHeld()) { self.settle(s.wireTag, id); }
+        self.flush();
+    }
+
+    ## The user goes. What it published still gets to the queue, and what it had goes back.
+    pub safe modifier func close(): void {
+        if (self.closing) { return; }
+        self.resume();
+        self.flush();
+        self.closing = true;
+        if (self.ended) {
+            self._drop();
+            return;
+        }
+        for (w in self.waiting) { self._enqueue(w.message, w.due, w.unconfirmed); }
+        self.waiting = [];
+        if (self.messages.length() == 0) {
+            self._leave();
+            return;
+        }
+        for (s in self.subscriptions.values()) {
+            self._command(cancelCommand(self.name, self._nextCommand(), s.wireTag, true));
+        }
+        self.subscriptions = {};
+    }
+    # The last command: the queue forgets this client.
+    safe modifier func _leave(): void {
+        self.subscriptions = {};
+        if (self.lastCommand == 0 and self.lastMessage == 0) {
+            self._drop();
+            return;
+        }
+        self.leaving = true;
+        self._command(plainCommand(DOWN, self.name, self._nextCommand()));
+    }
+    safe modifier func _drop(): void {
+        self.ended = true;
+        let p = self.post;
+        p.dropFifo(self);
+    }
+
+    ## The queue is deleted.
+    pub safe modifier func end(): void {
+        if (self.ended) { return; }
+        self.ended = true;
+        for (var i = 0; i < self.messages.length(); i = i + 1) {
+            let s = self.messages.item(i);
+            if (not s.done) { self._settled(s.unconfirmed, true); }
+        }
+        for (w in self.waiting) { self._settled(w.unconfirmed, true); }
+        self.waiting = [];
+        self.gathered = [];
+        if (self.wants != 0) {
+            var e = FifoEvent(FAILED, self.name, self.wants);
+            e.say("ended", false, 0, 0);
+            self._answer(e);
+        }
+        if (self.closing) {
+            self._drop();
+        } else {
+            let u = self.user;
+            u.fifoEnded(self);
+        }
+    }
+
+    # ---- sending
+
+    modifier func _nextCommand(): int {
+        self.lastCommand = self.lastCommand + 1;
+        return self.lastCommand;
+    }
+    modifier func _newTag(tag: string): string {
+        self.lastTag = self.lastTag + 1;
+        return self.lastTag.to_string() + ":" + tag;
+    }
+    # A command with the last number.
+    safe modifier func _command(data: BufferView): void {
+        if (self.ended) { return; }
+        let s = Sent(self.lastCommand, data, None);
+        let w = self.commands;
+        w.push(s, self.post.nowMs());
+        self._send(s);
+    }
+    safe modifier func _send(s: Sent): void {
+        if (self.leader == "") {
+            self.leader = self.post.fifoLeader(self.queue);
+            if (self.leader == "") { return; }
+        }
+        let p = self.post;
+        p.sendFifo(self.queue.id, self.leader, self.name, s.data);
+    }
+
+    safe modifier func _sendAgain(): void {
+        let now = self.post.nowMs();
+        let m = self.messages;
+        let c = self.commands;
+        m.touch(now);
+        c.touch(now);
+        self.missed = -1;
+        for (var i = 0; i < m.length(); i = i + 1) { if (not m.item(i).done) { self._send(m.item(i)); } }
+        for (var i = 0; i < c.length(); i = i + 1) { if (not c.item(i).done) { self._send(c.item(i)); } }
+        for (s in self.subscriptions.values()) { self._askFor(s); }
+        self._ask();
+    }
+    safe func _askFor(of: FifoSubscription): void {
+        if (self.leader == "") { return; }
+        let s = of;
+        s.setAsked(self.post.nowMs());
+        let p = self.post;
+        p.askFifo(self.queue.id, self.leader, self.name, ASK_CHECKED_OUT, 0, s.wireTag, s.next - 1);
+    }
+
+    ## Time passed.
+    pub safe modifier func tick(): void {
+        if (self.ended) { return; }
+        let now = self.post.nowMs();
+        if (self.wants != 0 and now >= self.wantsUntil) {
+            self._noAnswer();
+            let u = self.user;
+            u.fifoHasNews();
+        }
+        let m = self.messages;
+        let c = self.commands;
+        let late = (m.length() > 0 and now - m.since > PATIENCE_MS) or (c.length() > 0 and now - c.since > PATIENCE_MS);
+        let known = self.post.fifoLeader(self.queue);
+        if (late or (self.leader == "" and known != "" and now >= self.searchAt)) {
+            if (known != "") { self.leader = known; }
+            if (late and known == "") { self._tryNext(); }
+            self._sendAgain();
+            return;
+        }
+        for (s in self.subscriptions.values()) {
+            if (s.askedAt >= 0 and now - s.askedAt > PATIENCE_MS) { self._askFor(s); }
+        }
+    }
+    ## A member on this node leads now.
+    pub safe modifier func found(node: string): void {
+        if (self.ended or self.leader != "") { return; }
+        self.leader = node;
+        self._sendAgain();
+    }
+    # Nobody here knows who leads: another member may.
+    modifier func _tryNext(): void {
+        let nodes = self.queue.nodes;
+        for (var i = 0; i < nodes.length(); i = i + 1) {
+            if (nodes[i] == self.leader) {
+                self.leader = nodes[(i + 1) % nodes.length()];
+                return;
+            }
+        }
+        self.leader = nodes[0];
+    }
+
+    ## A node came or went.
+    pub safe modifier func nodeChanged(node: string, isUp: bool): void {
+        if (self.ended) { return; }
+        if (isUp) {
+            if (node == self.leader or self.leader == "") { self._sendAgain(); }
+        } else if (node == self.leader) {
+            self.leader = "";
+        }
+    }
+
+    # ---- what the queue says
+
+    safe func _settled(u: Unconfirmed?, taken: bool): void {
+        match u {
+            Some(x) => {
+                x.took();
+                let to = self.user;
+                if (not self.closing) { to.fifoSettled(x, taken); }
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func handle(from_: string, e: FifoEvent): void {
+        if (self.ended) { return; }
+        let k = e.kind;
+        let now = self.post.nowMs();
+        if (k == NOT_LEADER) {
+            if (from_ != self.leader or e.tag == self.leader) { return; }
+            self.leader = e.tag;
+            # (without a better idea, `tick` tries again)
+            self.searchAt = now + SEARCH_MS;
+            if (e.tag != "") { self._sendAgain(); }
+            return;
+        }
+        if (k == NEW_LEADER) {
+            self.leader = from_;
+            self._sendAgain();
+            return;
+        }
+        if (k == TAKEN) {
+            let w = self.messages;
+            self.missed = -1;
+            # (the queue takes them in order, so it has all before these too)
+            while (w.length() > 0 and w.item(0).number <= e.second) {
+                match w.take(w.item(0).number, now) {
+                    Some(s) => { self._settled(s.unconfirmed, true); }
+                    None => {}
+                }
+            }
+            if (self.closing and not self.leaving and w.length() == 0) { self._leave(); }
+        } else if (k == NOT_TAKEN) {
+            if (self.missed == e.first) { return; }
+            self.missed = e.first;
+            let w = self.messages;
+            for (var i = 0; i < w.length(); i = i + 1) { if (w.item(i).number >= e.first) { self._send(w.item(i)); } }
+        } else if (k == STATUS) {
+            self._heard(e.number, now);
+            self._setStatus(e.on);
+        } else if (k == DONE or k == GOT or k == FAILED) {
+            let known = self._heard(e.number, now);
+            if (self.closing) {
+                if (self.leaving and self.commands.length() == 0) { self._drop(); }
+            } else if (known) {
+                if (self.wants == e.number and not self.wantsCounts) { self._answer(e); }
+            }
+        } else if (k == COUNTS) {
+            if (self.wants == e.number and self.wantsCounts) { self._answer(e); }
+        } else if (k == DELIVERY) {
+            self._delivery(e);
+        } else if (k == RELEASED) {
+            match self.subscriptions.get(e.tag) {
+                Some(s) => {
+                    let u = self.user;
+                    u.fifoReleased(self, s);
+                }
+                None => {}
+            }
+        } else if (k == ENDED) {
+            self.end();
+        }
+    }
+    # False if it was heard before.
+    safe modifier func _heard(number: int, now: int): bool {
+        let w = self.commands;
+        match w.take(number, now) {
+            Some(s) => { return true; }
+            None => { return false; }
+        }
+    }
+
+    safe modifier func _setStatus(open: bool): void {
+        if (open) { self.status = TAKES; } else { self.status = REFUSES; }
+        let all = self.waiting;
+        self.waiting = [];
+        for (w in all) { if (open) { self._enqueue(w.message, w.due, w.unconfirmed); } else { self._settled(w.unconfirmed, false); } }
+    }
+
+    safe modifier func _delivery(e: FifoEvent): void {
+        match self.subscriptions.get(e.tag) {
+            Some(s) => {
+                # an answer has everything there is; other deliveries only what comes next
+                var wants = s.next;
+                for (d in e.messages) {
+                    if (d.id >= wants) {
+                        if (d.id > wants and not e.on) {
+                            if (s.askedAt < 0) { self._askFor(s); }
+                            break;
+                        }
+                        wants = d.id + 1;
+                        s.setNext(wants);
+                        self._give(s, d);
+                    }
+                }
+                if (e.on) {
+                    s.setAsked(-1);
+                    if (e.second > s.next) { s.setNext(e.second); }
+                }
+                if (not s.ack and not self.user.fifoIsBlocked()) { self._settleHeld(s); }
+            }
+            None => {
+                # the consumer is cancelled, and the queue has yet to hear of it
+                if (self.leaving) { return; }
+                for (d in e.messages) { self.giveBack(e.tag, d.id); }
+                self.flush();
+            }
+        }
+    }
+    safe modifier func _give(to: FifoSubscription, d: FifoDelivery): void {
+        let s = to;
+        let u = self.user;
+        u.fifoDelivers(self, s, d);
+        if (not s.ack) { s.hold(d.id); }
+    }
+}
