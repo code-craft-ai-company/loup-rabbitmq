@@ -1,7 +1,7 @@
 # Current work
 
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
-policies, a configuration file, quorum queues and clusters.
+policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools are done in part.
 
 ## Works
 
@@ -29,6 +29,8 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
 - `rabbitmq.conf` (`--config` or `RABBITMQ_CONFIG_FILE`; a file or a directory of `.conf` files). All of upstream's keys are
   known. One that does nothing here yet is logged as a warning; TLS, other authentication backends and what else would
   leave a node less safe than it looks stop the start.
+- `rabbitmqctl` and `rabbitmq-diagnostics` (`build/`, links to the broker's own program): see below.
+- Memory and disk alarms: publishers of every node are held back while one is short, and told with `connection.blocked`.
 
 Checked with unit tests (`tools/test.sh`, `tools/test-native.sh`) and real clients (`tests/harness/`). `cluster.py` kills nodes
 and cuts them off at random while clients publish, and looks for every confirmed message; `in_cluster.py` runs the suites for
@@ -57,22 +59,39 @@ cookie the node port stays closed.
 - Links between nodes prove the cookie (HMAC-SHA256) but are **not encrypted**: use them in a network you trust.
 - Host names are looked up in `/etc/hosts`, then with the name servers of `/etc/resolv.conf`, over TCP; IPv4 only from there.
 - A node that is cut off without a word counts as down after 6 seconds. A leader that is killed is replaced in about 0.3.
-- A node that lost its data cannot come back under its name: it first has to be removed from the cluster, which needs the
-  command line tools (stage 4). So do adding members to a quorum queue and removing them.
+- A node that lost its data cannot come back under its name: it first has to be removed from the cluster, and the command
+  for that is not ported yet. Nor are those that add members to a quorum queue and remove them.
 - Limits of connections for users and virtual hosts count on each node by itself.
 - An operation on definitions fails after 30 seconds without a majority, as upstream's does.
 
+## The command line tools
+
+They find the node as upstream's do: `-n rabbit@host`, `RABBITMQ_NODENAME`, and the cookie from `--erlang-cookie`,
+`RABBITMQ_ERLANG_COOKIE` or `~/.erlang.cookie`. There is no port mapper: a node on another port than 25672 needs
+`-n rabbit@host:port` or `RABBITMQ_DIST_PORT`.
+
+Users, permissions, virtual hosts, policies, parameters, limits, definitions, the `list_` commands, deleting and purging
+queues, closing connections, `status`, `cluster_status`, feature flags, limits of memory and disk, and the health checks work.
+Upstream's texts, columns, formats (`--formatter json|csv|pretty_table|erlang|...`) and exit codes are kept. Different or
+missing, always with an error where something is asked for that is not there:
+
+- Commands about the Erlang machine (`eval`, `remote_shell`, `erlang_version`, `observer`, ...).
+- Joining and leaving clusters, members of quorum queues, maintenance mode, streams, plugins, tracing, `report`,
+  `environment` and following the log.
+- Definitions in Erlang's term format; passwords hashed with pbkdf2.
+- Titles are not bold, and the `erlang` formatter prints on one line.
+- `consumer_utilisation` and `consumer_capacity` are empty. The memory of queues is an estimate from the sizes of their messages.
+- `close_all_connections --per-connection-delay` with more than 0.
+- The tools do not look for a cookie that lies only in the node's data directory.
+
 ## Does not work yet
 
-- Users, permissions, policies and virtual hosts change only through the configuration and definition files: the command line
-  tools and the management interface come in stage 4.
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
-- No memory or disk alarms, TLS, consumer timeouts of classic queues, `advanced.config`, encrypted values or clean shutdown (a stop is like a crash).
+- No TLS, consumer timeouts of classic queues, `advanced.config`, encrypted values or clean shutdown (a stop is like a crash).
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
-- Streams are refused; AMQP 1.0, MQTT, STOMP, the management interface and the command line tools do not
-  exist. Upstream's own test suites cannot run here yet: they need Erlang.
+- Streams are refused; AMQP 1.0, MQTT, STOMP, and the management interface do not exist. Upstream's own test suites cannot run here yet: they need Erlang.
 - Deleting a queue or an exchange looks through all bindings of the exchanges it is bound to.
 
 ## Loup 1.36.1 pitfalls met here (natively compiled code)
@@ -87,8 +106,12 @@ Each of these leaks memory; the code works around them.
 - A list literal of new objects given straight to a call; bind it first.
 - A list from `split` returned as it is; copy it.
 - An object assigned to an outer variable inside a `safe` block of an async function; use a function of its own.
+- The result of a function, given straight to another call, if another module has a function of the same name, even one that
+  nobody imports there. `tools/check_names.py` keeps names apart.
+- A field of what a function returned (`for (e in c.info().items)`); bind the object first.
+- `env(name)` (about 130 bytes for a dozen names).
 - Each receive from a `sync.channel` (about 40 bytes); `source/rabbit/signal.loup` uses a semaphore.
-- Not worked around: a `bytes` value that passes through two returns (about 170 bytes for each connection).
+- Not worked around: a `bytes` value that passes through two returns (about 170 bytes for each connection of a client, 330 for each run of a tool).
 
 Also:
 
@@ -98,6 +121,8 @@ Also:
 - `bytes` take about 14 times their length; read files into a `Buffer`.
 - `DirHandle.osHandle()` is an `O_PATH` descriptor, which cannot be synced.
 - `system.json` has no tree of nodes yet; `rabbit_json.loup` reads JSON itself.
+- In the interpreter, `if (...) { text = text + ".0"; }` on a text that came from a float can fail with an IndexError; a new
+  name for the result works.
 - The interpreter is slow at loops over bytes: such tests are in `tests/native`.
 
 ## Next

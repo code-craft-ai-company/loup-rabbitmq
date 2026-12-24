@@ -443,7 +443,7 @@ def test_configuration():
                 lambda: [c.channel().queue_declare("more%d" % i, durable=True) for i in range(3)])
         c.close()
         log = open(s.log).read()
-        assert "vm_memory_high_watermark.relative is not ported" in log, log
+        assert "vm_memory_high_watermark" not in log, log
         assert "management.tcp.port is for a plugin" in log, log
         assert "se#cret" not in log and "from-outside" not in log
 

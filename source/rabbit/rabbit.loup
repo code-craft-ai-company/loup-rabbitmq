@@ -24,7 +24,7 @@ from rabbit.rabbit_amqqueue import (QueueSettings, deliveryTime, textArg);
 from rabbit.rabbit_channel import (nodeDown);
 from rabbit.rabbit_classic_visitor import (ClassicVisitor, VisitorHome, visitorPuts);
 from rabbit.rabbit_access_control import (AccessControl, User);
-from rabbit_common.terms import (sayError, textOf);
+from rabbit_common.terms import (numberAt, sayError, textOf);
 from rabbit.desk import (ANSWERS, ASKS, Asker, Desk);
 from rabbit.rabbit_dist import (NodeHome, NodeLink, NodeLinks);
 from rabbit.rabbit_db import (Pairs, readBinding, readExchange);
@@ -36,6 +36,7 @@ from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, Metadat
     OP_EXCHANGE_DELETE, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OpWaiter, changeOp, nodeStartedOp,
     ownerGoneOp, queueDeleteOp);
 from rabbit.rabbit_quorum_queue import (QuorumHome, QuorumMember);
+from rabbit.rabbit_alarm import (Alarms, ResourceMonitor, sourcesOf);
 from rabbit.rabbit_reader import (Connection, ConnectionHome);
 from rabbit.rabbit_realm import (Closing, Realm);
 from rabbit.rabbit_settings import (Settings);
@@ -185,6 +186,7 @@ const SAYS_COMMAND: int = 22;
 const SAYS_ASK: int = 23;
 const SAYS_EVENT: int = 24;
 const SAYS_REPLY: int = 25;
+const SAYS_ALARMS: int = 26;
 
 # In the store: where a node was when it was last heard of.
 const PLACE_KEY: string = "A";
@@ -268,12 +270,14 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     let store: Store;
     pub let settings: Settings;
     pub let realm: Realm;
-    let meta: MetadataStore;
+    pub let meta: MetadataStore;
     let ra: RaSystem;
     pub let links: NodeLinks;
     # While this node has yet to become part of a cluster.
     # Who answers what administrators ask.
     var desk: AtDesk?;
+    let alarms: Alarms;
+    pub let monitor: ResourceMonitor;
     var discovery: Discovery?;
     var results: list[Result];
     let going: Going;
@@ -336,6 +340,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.early = [];
         self.discovery = None;
         self.desk = None;
+        self.alarms = Alarms();
+        self.monitor = ResourceMonitor(settings.memoryLimit, settings.diskLimit);
         self.unsettled = {};
         self.membersStart = false;
         self.lastId = 0;
@@ -497,6 +503,13 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     ## Time passed: messages expire, unused queues go, and what other nodes do not answer is asked again.
     pub safe modifier func tickQueues(): void {
+        match self.desk {
+            Some(d) => {
+                let k = d.desk;
+                k.tick();
+            }
+            None => {}
+        }
         for (v in self.realm.allVhosts()) { for (q in v.tick()) { self.deleteQueue(q); } }
         let l = self.links;
         l.tick();
@@ -658,7 +671,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     pub safe modifier func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient {
         if (q.kind == CLASSIC and not self.isUp(q.nodes[0])) { throw nodeDown(q); }
-        let c = FifoClient(self._clientName(), q, user, self);
+        var name = self._clientName();
+        let place = user.place();
+        if (place != "") { name = name + "." + place; }
+        let c = FifoClient(name, q, user, self);
         self.clients[c.name] = c;
         match self.clientsOf.get(q.id) {
             Some(cs) => { cs.add(c); }
@@ -1045,11 +1061,13 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     pub safe modifier func linkUp(node: string): void {
         self._sayCluster(node);
+        self._sayAlarms(node);
         let ra = self.ra;
         ra.nodeUp(node);
         self._nodeChanged(node, true);
     }
     pub safe modifier func linkDown(node: string): void {
+        self._alarmsAre(node, 0);
         match self.discovery {
             Some(d) => { d.lose(node); }
             None => {}
@@ -1130,6 +1148,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 Some(d) => { d.hear(node, there); }
                 None => {}
             }
+        } else if (kind == SAYS_ALARMS) {
+            self._alarmsAre(node, r.u8());
         } else if (kind == SAYS_JOIN) {
             self._wantsIn(node, r.u8() == 1);
         } else if (kind == SAYS_NODES) {
@@ -1158,7 +1178,63 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
     }
 
+    # ---- alarms
+
+    pub func alarmed(): int { return self.alarms.anywhere(); }
+    ## All of the cluster, or those of one node.
+    pub safe func alarmRows(node: string): FieldValue { return self.alarms.rows(node); }
+    safe func _sayAlarms(node: string): void {
+        let l = self.links;
+        let w = l.frame(SAYS_ALARMS);
+        w.u8(self.alarms.at(self.nodeName));
+        l.post(node);
+    }
+    ## Bytes of memory in all and of the process, and free where the data is, -1 if nobody knows.
+    pub safe modifier func measured(total: int, used: int, free: int): void {
+        let m = self.monitor;
+        var all = total;
+        if (self.settings.totalMemory > 0) { all = self.settings.totalMemory; }
+        m.measured(all, used, free);
+        self.lookAtResources();
+    }
+    pub safe modifier func lookAtResources(): void {
+        let before = self.alarms.at(self.nodeName);
+        let low = self.monitor.low(before);
+        if (low == before) { return; }
+        self._alarmsAre(self.nodeName, low);
+        for (n in self.links.upNodes()) { self._sayAlarms(n); }
+    }
+    safe modifier func _alarmsAre(node: string, bits: int): void {
+        let a = self.alarms;
+        let was = a.at(node);
+        let everywhere = a.anywhere();
+        if (not a.set(node, bits)) { return; }
+        for (s in sourcesOf(bits & (7 - was))) {
+            self.host.log("warning", s + " resource limit alarm set on node " + node + ". Publishers will be blocked until this "
+                + "alarm clears");
+        }
+        for (s in sourcesOf(was & (7 - bits))) { self.host.log("warning", s + " resource limit alarm cleared on node " + node); }
+        for (s in sourcesOf(everywhere & (7 - a.anywhere()))) {
+            self.host.log("warning", s + " resource limit alarm cleared across the cluster");
+        }
+        for (c in self.connections.values()) {
+            c.alarmsChanged();
+            let o = c.out;
+            o.nudge();
+        }
+    }
+
     # ---- what tools and other nodes ask
+
+    ## A question to the desk of another node, which answers with `peerAnswers`.
+    pub safe modifier func askPeer(node: string, number: int, command: string, request: FieldValue): void {
+        let l = self.links;
+        let w = l.frame(ASKS);
+        w.u32(number);
+        w.shortstr(command);
+        w.fieldValue(request);
+        l.post(node);
+    }
 
     pub modifier func setDesk(desk: Desk): void { self.desk = Some(AtDesk(desk)); }
     pub safe modifier func guestSays(link: NodeLink, kind: int, r: WireReader): void {
@@ -1352,11 +1428,37 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             None => { return self.nodeName; }
         }
     }
+    pub func allConnections(): list[Connection] { return self.connections.values(); }
+    ## This node's member of a quorum queue.
+    pub func member(queue: int): QuorumMember? { return self.members.get(queue); }
+    ## Bytes, about, that the queues here take: classic ones, and quorum queues.
+    pub safe func queueMemory(): list[int] {
+        var classic = 0;
+        for (q in self.classics.values()) {
+            match q.classic {
+                Some(c) => { classic = classic + numberAt(c.info(), "memory", 0); }
+                None => {}
+            }
+        }
+        var quorum = 0;
+        for (m in self.members.values()) { quorum = quorum + numberAt(m.info(), "memory", 0); }
+        return [classic, quorum];
+    }
     pub func connectionCount(): int { return self.connections.length(); }
 
     # ---- connections
 
     ## Closes the connections of a user, to a virtual host, or ("" for any) both.
+    ## The connections of these names, with a pid as `list_connections` shows it.
+    pub safe modifier func closeByPid(pids: list[string], why: string): void {
+        for (c in self.connections.values()) {
+            if (pids.contains(c.pid())) {
+                c.terminate(why);
+                let o = c.out;
+                o.nudge();
+            }
+        }
+    }
     pub safe modifier func closeConnections(user: string, vhost: string, why: string): void {
         for (c in self.connections.values()) {
             if (c.isOf(user, vhost)) {

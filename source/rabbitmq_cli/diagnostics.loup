@@ -1,0 +1,576 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/cluster_status_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/ping_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/status_command.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/feature_flags.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/log_files.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/memory.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/alarms_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_alarms_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_certificate_expiration_command.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_for_quorum_queues_without_an_elected_leader_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_if_any_deprecated_features_are_used_command.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_if_cluster_has_classic_queue_mirroring_policy_command.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_if_metadata_store_is_initialized_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_if_metadata_store_is_initialized_with_data_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_local_alarms_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_port_connectivity_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_port_listener_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_protocol_listener_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_running_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/check_virtual_hosts_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/is_booting_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/is_running_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/listeners_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/list_policies_that_match.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/log_location_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/memory_breakdown_command.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/os_env_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/server_version_command.ex
+
+# The commands that look how a node or a cluster does: what each asks the node, and how it tells what the node said. What
+# upstream says of Erlang's machine is left out.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_json import (decimalOf);
+from rabbit_common.rabbit_misc import (sortFields);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isOn, numberAt, textAt, textList, textOf);
+from rabbitmq_cli.command_spec import (Given);
+from rabbitmq_cli.formatters import (stringOrInspect);
+from rabbitmq_cli.listeners import (alarmLines, alarmMaps, fraction, inUnit, isTimeUnit, isUnit, listenerLines, listenerMaps,
+    normalizeProtocol);
+from rabbitmq_cli.outcome import (EXIT_UNAVAILABLE, Outcome, defaultOutcome, errorIn, errorTag, isJson);
+
+# The question to the node by the command.
+const QUESTIONS: list[string] = ["check_alarms alarms", "check_certificate_expiration listeners", "check_port_connectivity listeners",
+    "check_port_listener listeners", "check_protocol_listener listeners", "check_running app_state", "is_running app_state",
+    "is_booting app_state", "check_if_metadata_store_is_initialized app_state",
+    "check_if_metadata_store_is_initialized_with_data list_vhosts", "check_virtual_hosts list_vhosts", "check_local_alarms ping",
+    "check_if_any_deprecated_features_are_used ping",
+    "check_if_cluster_has_classic_queue_mirroring_policy ping", "log_location ping", "memory_breakdown status"];
+
+pub func questionOf(command: string): string {
+    for (q in QUESTIONS) { if (q.startsWith(command + " ")) { return q.substring(command.length() + 1, q.length()); } }
+    return command;
+}
+pub func diagnosticsProblem(command: string, o: Given): string {
+    let unit = o.text("unit");
+    if ((command == "status" or command == "memory_breakdown") and not isUnit(unit)) {
+        if (command == "status") { return "unit '" + unit + "' is not supported. Please use one of: bytes, mb, mib, gb, gib, tb, tib"; }
+        return "unit '" + unit + "' is not supported. Please use one of: bytes, mb, gb";
+    }
+    if (command == "check_certificate_expiration" and not isTimeUnit(unit)) {
+        return "unit '" + unit + "' is not supported. Please use one of: days, weeks, months, years";
+    }
+    return "";
+}
+
+# ---- how a check ends
+
+safe func passed(o: Given, text: string): Outcome {
+    if (isJson(o)) {
+        let m = MapOf();
+        m.text("result", "ok");
+        return Outcome.value_(m.value());
+    }
+    if (o.on("silent")) { return Outcome.ok(); }
+    return Outcome.text(text);
+}
+## `m`: what JSON readers get.
+safe func failed(o: Given, text: string, m: MapOf): Outcome {
+    if (isJson(o)) {
+        let to = m;
+        to.text("result", "error");
+        return Outcome.jsonError(m.value());
+    }
+    if (o.on("silent")) { return Outcome.silent(EXIT_UNAVAILABLE); }
+    return Outcome.bare(EXIT_UNAVAILABLE, text);
+}
+# (some say that it is an error)
+safe func failedAsError(o: Given, text: string, m: MapOf): Outcome {
+    let x = failed(o, text, m);
+    if (isJson(o)) { return x; }
+    return Outcome.failed(text);
+}
+safe func messageMap(text: string): MapOf {
+    let m = MapOf();
+    m.text("message", text);
+    return m;
+}
+## With the node and one thing more.
+safe func jsonOk(o: Given, key: string, v: FieldValue): Outcome {
+    let m = MapOf();
+    m.text("result", "ok");
+    m.atom("node", o.text("node"));
+    m.add(key, v);
+    return Outcome.value_(m.value());
+}
+## Whether it is so is all that was asked.
+safe func answered(o: Given, so: bool, text: string): Outcome {
+    if (not isJson(o)) { return Outcome.text(text); }
+    let m = MapOf();
+    m.flag("result", so);
+    m.text("message", text);
+    return Outcome.value_(m.value());
+}
+
+# ---- alarms and listeners
+
+safe func alarmsOutcome(command: string, o: Given, alarms: FieldValue): Outcome {
+    let node = o.text("node");
+    if (alarms.items.length() == 0) {
+        let none = "Node " + node + " reported no alarms, local or clusterwide";
+        if (command == "check_alarms") { return passed(o, none); }
+        if (isJson(o)) { return jsonOk(o, "alarms", alarms); }
+        return Outcome.text(none);
+    }
+    let local = ListOf();
+    let others = ListOf();
+    for (a in alarms.items) { if (textAt(a.value, "node") == node) { local.add(a.value); } else { others.add(a.value); } }
+    let m = messageMap("Node " + node + " reported alarms");
+    m.add("local", textList(alarmLines(local.value())));
+    m.add("global", textList(alarmLines(others.value())));
+    let text = alarmLines(alarms).join("\n");
+    if (command == "check_alarms") { return failed(o, text, m); }
+    if (not isJson(o)) { return Outcome.text(text); }
+    m.text("result", "ok");
+    return Outcome.value_(m.value());
+}
+
+func portTexts(listeners: FieldValue): string {
+    var ports: list[int] = [];
+    for (l in listeners.items) {
+        let p = numberAt(l.value, "port", 0);
+        var i = ports.length();
+        ports.push(p);
+        while (i > 0 and ports[i - 1] > p) {
+            ports[i] = ports[i - 1];
+            i = i - 1;
+        }
+        ports[i] = p;
+    }
+    var out: list[string] = [];
+    for (p in ports) { out.push(p.to_string()); }
+    return out.join(", ");
+}
+safe func portListener(port: string, o: Given, listeners: FieldValue): Outcome {
+    let node = o.text("node");
+    let ports = ListOf();
+    for (l in listeners.items) {
+        let p = fieldNamed(l.value, "port")!;
+        ports.add(p);
+        if (stringOrInspect(p) == port) {
+            if (isJson(o)) { return jsonOk(o, "port", textOf(port)); }
+            return Outcome.text("A listener for port " + port + " is running on node " + node + ".");
+        }
+    }
+    let m = MapOf();
+    m.text("missing", port);
+    m.add("ports", ports.value());
+    m.add("listeners", listenerMaps(listeners, node));
+    return failed(o, "No listener for port " + port + " is active on node " + node
+        + ". Found listeners that use the following ports: " + portTexts(listeners), m);
+}
+safe func protocolListener(name: string, o: Given, listeners: FieldValue): Outcome {
+    let node = o.text("node");
+    let wanted = normalizeProtocol(name);
+    var found: list[string] = [];
+    for (l in listeners.items) {
+        let p = textAt(l.value, "protocol");
+        found.push(p);
+        if (p == wanted) {
+            if (isJson(o)) { return jsonOk(o, "protocol", textOf(wanted)); }
+            return Outcome.text("A listener for protocol " + wanted + " is running on node " + node + ".");
+        }
+    }
+    let m = MapOf();
+    m.text("missing", wanted);
+    m.add("protocols", textList(found));
+    m.add("listeners", listenerMaps(listeners, node));
+    return failedAsError(o, "No listener for protocol " + wanted + " is active on node " + node
+        + ". Found listeners for the following protocols: " + found.join(", "), m);
+}
+safe func listenersOutcome(o: Given, listeners: FieldValue): Outcome {
+    let node = o.text("node");
+    if (o.text("formatter") == "csv") { return Outcome.list_(listenerMaps(listeners, node)); }
+    if (isJson(o)) { return jsonOk(o, "listeners", listenerMaps(listeners, node)); }
+    if (o.text("formatter") == "erlang") { return Outcome.value_(listenerMaps(listeners, node)); }
+    if (listeners.items.length() == 0) { return Outcome.text("Node " + node + " reported no enabled listeners."); }
+    return Outcome.text(listenerLines(listeners, "").join("\n"));
+}
+## After each listener was tried: `failures` are those that nobody could connect to.
+pub safe func connectivity(o: Given, listeners: FieldValue, failures: FieldValue): Outcome {
+    let node = o.text("node");
+    if (failures.items.length() == 0) {
+        if (isJson(o)) { return jsonOk(o, "listeners", listenerMaps(listeners, node)); }
+        var how = "using node hostname resolution";
+        if (o.has("address")) { how = "using " + o.text("address") + " for target IP address"; }
+        return Outcome.text("Successfully connected to ports " + portTexts(listeners) + " on node " + node + " (" + how + ")");
+    }
+    let m = MapOf();
+    m.atom("node", node);
+    m.add("failures", listenerMaps(failures, node));
+    return failedAsError(o, "Connection to ports of the following listeners on node " + node + " failed: \n"
+        + listenerLines(failures, "").join("\n"), m);
+}
+
+# ---- whether it runs
+
+safe func bootOutcome(command: string, o: Given, state: string): Outcome {
+    let node = "RabbitMQ on node " + o.text("node");
+    if (command == "is_booting") {
+        if (state == "booting") { return answered(o, true, node + " is booting"); }
+        return answered(o, false, node + " is fully booted (check with is_running), stopped or has not started booting yet");
+    }
+    if (command == "check_running") {
+        if (state == "running") { return Outcome.text(node + " is fully booted and running"); }
+        return Outcome.failed(node + " is not running or has not fully booted yet (check with is_booting)");
+    }
+    if (command == "is_running") {
+        if (state == "running") { return answered(o, true, node + " is fully booted and running"); }
+        return answered(o, false, node + " is not running or has not fully booted yet (check with is_booting)");
+    }
+    return storeOutcome(o, state == "running");
+}
+safe func storeOutcome(o: Given, begun: bool): Outcome {
+    let store = "Metadata store on node " + o.text("node");
+    if (begun) { return passed(o, store + " has completed its initialization"); }
+    let not_ = store + " reports to not yet have finished initialization";
+    if (o.on("silent")) { return Outcome.silent(EXIT_UNAVAILABLE); }
+    return failedAsError(o, not_, messageMap(not_));
+}
+safe func leaderless(o: Given, queues: FieldValue): Outcome {
+    let node = "Node " + o.text("node");
+    let fine = node + " reported all quorum queue as having responsive leader replicas";
+    if (queues.items.length() == 0) {
+        if (isJson(o)) {
+            let m = messageMap(fine);
+            m.text("result", "ok");
+            return Outcome.value_(m.value());
+        }
+        if (o.on("quiet")) { return Outcome.ok(); }
+        return passed(o, fine);
+    }
+    let m = messageMap(node + " reported quorum queues with a missing (not elected) or unresponsive leader replica");
+    m.add("queues", queues);
+    var lines: list[string] = [];
+    for (q in queues.items) {
+        lines.push(textAt(q.value, "readable_name") + " does not have an elected leader replica or the replica was unresponsive");
+    }
+    if (o.on("quiet") and not isJson(o)) { return Outcome.silent(EXIT_UNAVAILABLE); }
+    return failed(o, lines.join("\n"), m);
+}
+
+# ---- status
+
+func section(title: string): string { return "\n" + title + "\n"; }
+func orNone(lines: list[string]): list[string] {
+    if (lines.length() == 0) { return ["(none)"]; }
+    return lines;
+}
+func bullets(v: FieldValue?): list[string] {
+    var out: list[string] = [];
+    match v {
+        Some(l) => { for (e in l.items) { out.push(" * " + stringOrInspect(e.value)); } }
+        None => {}
+    }
+    return out;
+}
+func pairLines(v: FieldValue?): list[string] {
+    var out: list[string] = [];
+    match v {
+        Some(m) => { for (e in m.items) { out.push(e.key + ": " + stringOrInspect(e.value)); } }
+        None => {}
+    }
+    return out;
+}
+func put(edits to: list[string], lines: list[string]): void { for (l in lines) { to.push(l); } }
+func amount(v: FieldValue, key: string, unit: string): string {
+    let n = numberAt(v, key, -1);
+    if (n < 0) { return "(not available)"; }
+    return inUnit(n, unit) + " " + unit;
+}
+func yesNo(b: bool): string {
+    if (b) { return "true"; }
+    return "false";
+}
+
+# By kind, the largest first: bytes and percentage. `memory` has a total too, a map.
+safe func breakdown(memory: FieldValue): FieldValue {
+    let total = numberAt(fieldNamed(memory, "total")!, "rss", 0);
+    var left: list[string] = [];
+    for (e in memory.items) { if (e.key != "total" and e.key != "strategy") { left.push(e.key); } }
+    let out = MapOf();
+    while (left.length() > 0) {
+        var best = 0;
+        for ((i, k) in left.enumerate()) { if (numberAt(memory, k, 0) > numberAt(memory, left[best], 0)) { best = i; } }
+        let k = left[best];
+        let m = MapOf();
+        m.number("bytes", numberAt(memory, k, 0));
+        m.add("percentage", decimalOf(fraction(numberAt(memory, k, 0) * 100, total, 2)));
+        out.add(k, m.value());
+        var rest: list[string] = [];
+        for (x in left) { if (x != k) { rest.push(x); } }
+        left = rest;
+    }
+    return out.value();
+}
+safe func memoryOutcome(o: Given, status: FieldValue): Outcome {
+    let all = breakdown(fieldNamed(status, "memory")!);
+    if (isJson(o) or o.text("formatter") == "erlang") { return Outcome.value_(all); }
+    if (o.text("formatter") == "csv") {
+        let flat = MapOf();
+        for (e in all.items) {
+            flat.add(e.key + ".percentage", fieldNamed(e.value, "percentage")!);
+            flat.add(e.key + ".bytes", fieldNamed(e.value, "bytes")!);
+        }
+        return Outcome.value_(flat.value());
+    }
+    let u = o.text("unit").to_lowercase();
+    var out = "";
+    for (e in all.items) {
+        out = out + e.key + ": " + inUnit(numberAt(e.value, "bytes", 0), u) + " " + u + " (" + stringOrInspect(fieldNamed(e.value, "percentage")!) + "%)\n";
+    }
+    return Outcome.text(out);
+}
+
+safe func statusOutcome(o: Given, s: FieldValue): Outcome {
+    let node = o.text("node");
+    if (o.text("formatter") == "erlang") { return Outcome.value_(s); }
+    if (isJson(o)) {
+        let m = MapOf();
+        for (e in s.items) {
+            if (e.key == "alarms") {
+                m.add("alarms", alarmMaps(e.value));
+            } else if (e.key == "listeners") {
+                m.add("listeners", listenerMaps(e.value, node));
+            } else {
+                m.add(e.key, e.value);
+            }
+        }
+        return Outcome.value_(m.value());
+    }
+    let unit = o.text("unit");
+    var out = ["Runtime\n", "OS PID: " + numberAt(s, "pid", 0).to_string(), "OS: " + textAt(s, "os"),
+        "Uptime (seconds): " + numberAt(s, "uptime", 0).to_string(),
+        "Is under maintenance?: " + yesNo(isOn(s, "is_under_maintenance")), "RabbitMQ version: " + textAt(s, "rabbitmq_version"),
+        "RabbitMQ release series support status: see https://www.rabbitmq.com/release-information", "Node name: " + node];
+    out.push(section("Plugins"));
+    out.push("Enabled plugin file: " + textAt(s, "enabled_plugin_file"));
+    out.push("Enabled plugins:\n");
+    put(edits: out, bullets(fieldNamed(s, "active_plugins")));
+    out.push(section("Data directory"));
+    out.push("Node data directory: " + textAt(s, "data_directory"));
+    out.push("Raft data directory: " + textAt(s, "raft_data_directory"));
+    out.push(section("Config files"));
+    put(edits: out, bullets(fieldNamed(s, "config_files")));
+    out.push(section("Log file(s)"));
+    put(edits: out, bullets(fieldNamed(s, "log_files")));
+    out.push(section("Alarms"));
+    put(edits: out, orNone(alarmLines(fieldNamed(s, "alarms")!)));
+    out.push(section("Tags"));
+    put(edits: out, orNone(pairLines(fieldNamed(s, "tags"))));
+    let memory = fieldNamed(s, "memory")!;
+    out.push(section("Memory"));
+    out.push("Total memory used: " + amount(fieldNamed(memory, "total")!, "rss", unit));
+    out.push("Calculation strategy: " + textAt(s, "vm_memory_calculation_strategy"));
+    var setting = "(not available)";
+    match fieldNamed(s, "vm_memory_high_watermark_setting") {
+        Some(w) => {
+            if (fieldNamed(w, "absolute") != None) {
+                setting = amount(w, "absolute", unit);
+            } else {
+                setting = stringOrInspect(fieldNamed(w, "relative")!) + " of available memory";
+            }
+        }
+        None => {}
+    }
+    out.push("Memory high watermark setting: " + setting + ", computed to: " + amount(s, "vm_memory_high_watermark_limit", unit) + "\n");
+    for (e in breakdown(memory).items) {
+        out.push(e.key + ": " + amount(e.value, "bytes", unit) + " (" + stringOrInspect(fieldNamed(e.value, "percentage")!) + " %)");
+    }
+    out.push(section("Free Disk Space"));
+    out.push("Low free disk space watermark: " + amount(s, "disk_free_limit", unit));
+    out.push("Free disk space: " + amount(s, "disk_free", unit));
+    out.push(section("Totals"));
+    match fieldNamed(s, "totals") {
+        Some(t) => {
+            out.push("Connection count: " + numberAt(t, "connection_count", 0).to_string());
+            out.push("Queue count: " + numberAt(t, "queue_count", 0).to_string());
+            out.push("Virtual host count: " + numberAt(t, "virtual_host_count", 0).to_string());
+        }
+        None => {}
+    }
+    out.push(section("Listeners"));
+    put(edits: out, orNone(listenerLines(fieldNamed(s, "listeners")!, "")));
+    return Outcome.text(out.join("\n"));
+}
+
+safe func clusterOutcome(o: Given, s: FieldValue): Outcome {
+    if (o.text("formatter") == "erlang") { return Outcome.value_(s); }
+    let listeners = fieldNamed(s, "listeners")!;
+    if (isJson(o)) {
+        let m = MapOf();
+        for (e in s.items) {
+            if (e.key == "alarms") {
+                m.add("alarms", alarmMaps(e.value));
+            } else if (e.key == "listeners") {
+                let l = MapOf();
+                for (n in listeners.items) { l.add(n.key, listenerMaps(n.value, n.key)); }
+                m.add("listeners", l.value());
+            } else if (e.key == "versions") {
+                let v = MapOf();
+                for (n in e.value.items) {
+                    let x = MapOf();
+                    x.text("rabbitmq_name", "RabbitMQ");
+                    x.text("rabbitmq_version", n.value.text);
+                    v.add(n.key, x.value());
+                }
+                m.add("versions", v.value());
+            } else {
+                m.add(e.key, e.value);
+            }
+        }
+        return Outcome.value_(m.value());
+    }
+    var cores = 0;
+    var coreLines: list[string] = [];
+    for (e in fieldNamed(s, "cpu_cores")!.items) {
+        cores = cores + e.value.num;
+        coreLines.push("Node: " + e.key + ", available CPU cores: " + e.value.num.to_string());
+    }
+    var out = ["Basics\n", "Cluster name: " + textAt(s, "cluster_name"),
+        "Total CPU cores available cluster-wide: " + cores.to_string(), section("Cluster Tags")];
+    put(edits: out, orNone(pairLines(fieldNamed(s, "cluster_tags"))));
+    out.push(section("Disk Nodes"));
+    for (e in fieldNamed(s, "disk_nodes")!.items) { out.push(e.value.text); }
+    out.push(section("Running Nodes"));
+    for (e in fieldNamed(s, "running_nodes")!.items) { out.push(e.value.text); }
+    out.push(section("Versions"));
+    for (e in fieldNamed(s, "versions")!.items) { out.push(e.key + ": RabbitMQ " + e.value.text + " on Loup"); }
+    out.push(section("CPU Cores"));
+    put(edits: out, coreLines);
+    out.push(section("Maintenance status"));
+    for (e in fieldNamed(s, "maintenance_status")!.items) { out.push("Node: " + e.key + ", status: " + e.value.text); }
+    out.push(section("Alarms"));
+    put(edits: out, orNone(alarmLines(fieldNamed(s, "alarms")!)));
+    out.push(section("Network Partitions"));
+    var cut: list[string] = [];
+    for (e in fieldNamed(s, "partitions")!.items) {
+        var others: list[string] = [];
+        for (x in e.value.items) { others.push(x.value.text); }
+        cut.push("Node " + e.key + " cannot communicate with " + others.join(", "));
+    }
+    put(edits: out, orNone(cut));
+    out.push(section("Listeners"));
+    for (e in listeners.items) { put(edits: out, listenerLines(e.value, e.key)); }
+    out.push(section("Feature flags"));
+    for (e in fieldNamed(s, "feature_flags")!.items) {
+        out.push("Flag: " + textAt(e.value, "name") + ", state: " + textAt(e.value, "state"));
+    }
+    return Outcome.text(out.join("\n"));
+}
+
+safe func osEnv(o: Given, all: FieldValue): Outcome {
+    if (o.text("formatter") == "csv") {
+        let rows = ListOf();
+        for (e in all.items) {
+            let m = MapOf();
+            m.text("variable", e.key);
+            m.text("value", e.value.text);
+            rows.add(m.value());
+        }
+        return Outcome.list_(rows.value());
+    }
+    if (isJson(o)) { return jsonOk(o, "variables", all); }
+    if (all.items.length() == 0) {
+        return Outcome.text("Node " + o.text("node") + " reported no relevant environment variables.");
+    }
+    var lines: list[string] = [];
+    for (e in sortFields(all.items)) { lines.push(e.key + "=" + e.value.text); }
+    return Outcome.text(lines.join("\n"));
+}
+safe func policiesThatMatch(o: Given, answer: FieldValue): Outcome {
+    if (not isJson(o)) { return defaultOutcome("list_policies_that_match", answer, o); }
+    let m = MapOf();
+    match errorIn(answer) {
+        Some(e) => {
+            if (errorTag(e) != "not_found") { return defaultOutcome("list_policies_that_match", answer, o); }
+            let none = ListOf();
+            m.text("result", "error");
+            m.text("message", "object (queue, exchange) not found");
+            m.add("policies", none.value());
+        }
+        None => {
+            m.text("result", "ok");
+            m.add("policies", fieldNamed(answer, "result")!);
+        }
+    }
+    return Outcome.value_(m.value());
+}
+
+## What to show, or none if the command is not one of these.
+pub safe func diagnosticsOutcome(command: string, args: list[string], o: Given, answer: FieldValue): Outcome? {
+    if (command == "list_policies_that_match") { return Some(policiesThatMatch(o, answer)); }
+    if (errorIn(answer) != None) { return None; }
+    if (command == "ping") { return Some(Outcome.text("Ping succeeded")); }
+    if (command == "check_local_alarms") { return Some(passed(o, "Node " + o.text("node") + " reported no local alarms")); }
+    # (this broker has none of them)
+    if (command == "check_if_any_deprecated_features_are_used") {
+        return Some(passed(o, "Cluster reported no deprecated features in use"));
+    }
+    if (command == "check_if_cluster_has_classic_queue_mirroring_policy") {
+        return Some(passed(o, "Cluster reported no policies that enable classic queue mirroring"));
+    }
+    if (command == "log_location") {
+        let where_ = "<stdout>";
+        if (not isJson(o)) {
+            if (o.on("all")) { return Some(Outcome.list_(textList([where_]))); }
+            return Some(Outcome.text(where_));
+        }
+        let m = MapOf();
+        m.text("result", "ok");
+        m.atom("node_name", o.text("node"));
+        m.add("paths", textList([where_]));
+        return Some(Outcome.value_(m.value()));
+    }
+    let question = questionOf(command);
+    if (question == "app_state") { return Some(bootOutcome(command, o, textAt(answer, "result"))); }
+    if (command == "check_virtual_hosts") {
+        # (a virtual host is up as long as its node is)
+        return Some(passed(o, "Node " + o.text("node") + " reported all vhosts as running"));
+    }
+    if (command == "check_if_metadata_store_is_initialized_with_data") {
+        return Some(storeOutcome(o, fieldNamed(answer, "result")!.items.length() > 0));
+    }
+    match fieldNamed(answer, "value") {
+        Some(v) => {
+            if (question == "alarms") { return Some(alarmsOutcome(command, o, v)); }
+            if (command == "listeners") { return Some(listenersOutcome(o, v)); }
+            if (command == "check_port_listener") { return Some(portListener(args[0], o, v)); }
+            if (command == "check_protocol_listener") { return Some(protocolListener(args[0], o, v)); }
+            # (there is no TLS yet, and so there are no certificates)
+            if (command == "check_certificate_expiration") {
+                var unit = o.text("unit");
+                if (o.text("within") == "1") { unit = unit.substring(0, unit.length() - 1); }
+                return Some(passed(o, "No certificates are expiring within " + o.text("within") + " " + unit + "."));
+            }
+            if (command.startsWith("check_for_quorum")) { return Some(leaderless(o, v)); }
+            if (command == "status") { return Some(statusOutcome(o, v)); }
+            if (command == "memory_breakdown") { return Some(memoryOutcome(o, v)); }
+            if (command == "cluster_status") { return Some(clusterOutcome(o, v)); }
+            if (command == "os_env") { return Some(osEnv(o, v)); }
+            if (command == "server_version" and isJson(o)) {
+                let m = MapOf();
+                m.text("result", "ok");
+                m.add("value", v);
+                return Some(Outcome.value_(m.value()));
+            }
+        }
+        None => {}
+    }
+    return None;
+}

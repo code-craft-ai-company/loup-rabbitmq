@@ -1,0 +1,611 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit.erl (partial)
+# Ports: deps/rabbit/src/rabbit_networking.erl (partial)
+# Ports: deps/rabbit/src/rabbit_connection_tracking.erl (partial)
+# Ports: deps/rabbit/src/rabbit_db_cluster.erl (partial)
+
+# The desk of a node: does and answers what administrators ask, by the names of the commands of `rabbitmqctl` and by a few of its
+# own (`local_…`), which nodes ask each other. What only the single nodes know is gathered: all that are up are asked, and
+# when their answers are there, or a node went down or let the time pass, they are put together.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY);
+from rabbit_common.rabbit_json import (decimalOf);
+from rabbit_common.rabbit_misc import (AdminError, SERVER_VERSION, lookupField, sortedTexts);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, fieldNamed, intOf, isList, isOn, numberAt, sayError, sayOk, sayResult,
+    sayValue, sayWrong, textAt, textOf, textList);
+from system.text import (parseInt);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM);
+from rabbit.desk import (Asker, Desk, NodeFacts);
+from rabbit.feature_flags import (FEATURE_FLAGS);
+from rabbit.info import (LiveQueues, bindingRows, exchangeRow, localChannels, localConnections, localConsumers, localMetadata,
+    localQueues, queueRow);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_alarm import (Limit, informationUnit, shareOf);
+from rabbit.rabbit_ctl import (CHANGES, Change, LISTS, Lister, Request);
+from rabbit.rabbit_definitions import (exportDefinitions);
+from rabbit.rabbit_fifo_msg import (PURGE, plainCommand);
+from rabbit.rabbit_khepri import (OpWaiter, queueDeleteOp);
+from rabbit.rabbit_policy import (patternOf);
+from rabbit.rabbit_vhost import (VHost);
+
+const GATHER_MS: int = 10000;
+# What is asked of every node for what a command wants.
+const GATHERED: list[string] = ["list_queues local_queues", "delete_queue local_queues", "purge_queue local_purge",
+    "list_connections local_connections", "close_all_connections local_connections", "close_connection local_close",
+    "close_all_user_connections local_close", "list_channels local_channels", "list_consumers local_consumers",
+    "cluster_status local_status", "metadata_store_status local_metadata", "check_for_quorum_queues_without_an_elected_leader local_queues"];
+
+func gathered(command: string): string {
+    for (g in GATHERED) { if (g.startsWith(command + " ")) { return g.substring(command.length() + 1, g.length()); } }
+    return "";
+}
+
+safe func arguments(args: list[string]): FieldValue {
+    let l = ListOf();
+    for (a in args) { l.text(a); }
+    let m = MapOf();
+    m.add("args", l.value());
+    return m.value();
+}
+
+# A question to all nodes.
+class Gather {
+    pub let command: string;
+    pub let r: Request;
+    pub let by: Asker;
+    pub var waits: dict[string, bool];
+    # By node.
+    pub let answers: MapOf;
+    pub let until: int;
+    pub func constructor(command: string, r: Request, by: Asker, until: int) {
+        self.command = command;
+        self.r = r;
+        self.by = by;
+        self.waits = {};
+        self.answers = MapOf();
+        self.until = until;
+    }
+    pub modifier func wait(node: string): void { self.waits[node] = true; }
+    pub safe modifier func hear(node: string, v: FieldValue): void {
+        if (self.waits.remove(node) == None) { return; }
+        match fieldNamed(v, "value") {
+            Some(x) => { self.answers.add(node, x); }
+            None => {}
+        }
+    }
+    pub modifier func giveUp(node: string): void { let gone = self.waits.remove(node); }
+    ## The rows of all nodes.
+    pub safe func rows(): FieldValue {
+        let out = ListOf();
+        for (a in self.answers.items) { for (e in a.value.items) { out.add(e.value); } }
+        return out.value();
+    }
+}
+
+# Tells who asked when a queue is deleted.
+class QueueGone implements OpWaiter {
+    let by: Asker;
+    let messages: int;
+    pub func constructor(by: Asker, messages: int) {
+        self.by = by;
+        self.messages = messages;
+    }
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        let b = self.by;
+        if (name == "") { b.answer(sayValue(intOf(self.messages))); return; }
+        if (name == "timeout") { b.answer(sayError(atomOf("timeout"))); return; }
+        b.answer(sayError(textOf(explanation)));
+    }
+}
+
+pub class ControlDesk implements Desk {
+    let broker: Broker;
+    let facts: NodeFacts;
+    var gathers: dict[int, Gather];
+    var last: int;
+    pub func constructor(broker: Broker, facts: NodeFacts) {
+        self.broker = broker;
+        self.facts = facts;
+        self.gathers = {};
+        self.last = 0;
+    }
+
+    pub safe modifier func ask(command: string, request: FieldValue, by: Asker): void {
+        let to = by;
+        try {
+            match self._now(command, request, by) {
+                Some(v) => { to.answer(v); }
+                None => {}
+            }
+        } catch (AdminError as e) {
+            to.answer(sayError(textOf(e.message)));
+        }
+    }
+
+    # The answer, or none if it comes later.
+    safe modifier func _now(command: string, request: FieldValue, by: Asker): FieldValue? {
+        let b = self.broker;
+        if (command == "app_state") {
+            if (b.isReady) { return Some(sayResult(textOf("running"))); }
+            return Some(sayResult(textOf("booting")));
+        }
+        if (command == "ping") { return Some(sayOk()); }
+        let r = Request(request);
+        if (command == "status") { return Some(sayValue(self._status())); }
+        if (command == "alarms") { return Some(sayValue(b.alarmRows(""))); }
+        if (command == "listeners") { return Some(sayValue(self.facts.listeners())); }
+        if (command == "local_status") { return Some(sayValue(self._localStatus())); }
+        if (command == "os_env") { return Some(sayValue(self._fact("env"))); }
+        if (command == "server_version") { return Some(sayValue(textOf(SERVER_VERSION))); }
+        if (not b.isReady) { return Some(sayWrong("unexpected_boot_state", "booting")); }
+        if (CHANGES.contains(command)) {
+            b.administer(Change(command, r, by, b));
+            return None;
+        }
+        if (LISTS.contains(command)) {
+            let l = Lister(b.realm, b.nodeName, r);
+            return Some(l.run(command));
+        }
+        if (command == "export_definitions") { return Some(sayValue(exportDefinitions(b.realm))); }
+        if (command == "authenticate_user") { return Some(self._login(r)); }
+        if (command == "list_feature_flags") { return Some(sayResult(featureFlags())); }
+        if (command == "enable_feature_flag") { return Some(self._enableFlag(r)); }
+        if (command == "list_exchanges" or command == "list_bindings" or command == "list_unresponsive_queues"
+                or command == "list_policies_that_match") {
+            return Some(self._ofVhost(command, r));
+        }
+        if (command.startsWith("set_vm_memory") or command.startsWith("set_disk_free") or command.endsWith("_disk_space_monitoring")) {
+            return Some(self._limit(command, r));
+        }
+        if (command.startsWith("local_")) { return Some(sayValue(self._local(command, r))); }
+        if (command == "delete_queue" or command == "purge_queue") {
+            match self._queue(r) {
+                Some(q) => { if (command == "delete_queue" and q.owner != "") { return Some(sayError(atomOf("protected"))); } }
+                None => { return Some(sayError(atomOf("not_found"))); }
+            }
+        }
+        if (command == "close_all_connections" and r.has("per_connection_delay") and r.option("per_connection_delay") != "0") {
+            throw AdminError("a delay between connections is not supported by this broker");
+        }
+        let what = gathered(command);
+        if (what != "") {
+            self._gather(command, what, r, by);
+            return None;
+        }
+        return Some(sayError(textOf("this broker does not have '" + command + "' yet")));
+    }
+
+    safe func _login(r: Request): FieldValue {
+        let o = self.broker.accessControl().checkLogin(r.arg(0), r.arg(1));
+        if (o.user != None) { return sayOk(); }
+        let l = ListOf();
+        l.atom("refused");
+        l.text(r.arg(0));
+        l.text(o.refusal);
+        return sayError(l.value());
+    }
+    func _queue(r: Request): AmqQueue? {
+        match self.broker.realm.vhostNamed(r.vhost()) {
+            Some(v) => { return v.queue(r.arg(0)); }
+            None => { return None; }
+        }
+    }
+    func _fact(name: string): FieldValue {
+        match fieldNamed(self.facts.facts(), name) {
+            Some(v) => { return v; }
+            None => { return textOf(""); }
+        }
+    }
+
+    safe func _ofVhost(command: string, r: Request): FieldValue {
+        let out = ListOf();
+        match self.broker.realm.vhostNamed(r.vhost()) {
+            Some(v) => {
+                if (command == "list_bindings") { return sayResult(bindingRows(v)); }
+                if (command == "list_exchanges") { for (n in v.exchangeNames()) { out.add(exchangeRow(v, v.exchange(n)!)); } }
+                if (command == "list_policies_that_match") { return self._matching(v, r); }
+            }
+            None => { return sayWrong("no_such_vhost", r.vhost()); }
+        }
+        # (`list_unresponsive_queues`: a node that answers has no such queues)
+        return sayResult(out.value());
+    }
+    safe func _matching(v: VHost, r: Request): FieldValue {
+        let out = ListOf();
+        let name = r.arg(0);
+        let ofExchange = r.option("object_type") == "exchange";
+        var quorum = false;
+        if (not ofExchange) {
+            match v.queue(name) {
+                Some(q) => { quorum = q.kind == QUORUM; }
+                None => { return sayError(atomOf("not_found")); }
+            }
+        }
+        for (p in v.policiesOf("policy")) {
+            if ((ofExchange and p.coversExchange(name)) or (not ofExchange and p.coversQueue(name, quorum))) {
+                let m = MapOf();
+                m.text("vhost", v.name);
+                m.text("name", p.name);
+                m.text("pattern", p.pattern);
+                m.text("apply-to", p.applyTo);
+                m.add("definition", FieldValue.table(p.settings));
+                m.number("priority", p.priority);
+                out.add(m.value());
+            }
+        }
+        return sayResult(out.value());
+    }
+    safe func _enableFlag(r: Request): FieldValue {
+        if (r.arg(0) == "all") { return sayOk(); }
+        for (f in FEATURE_FLAGS) { if (f[0] == r.arg(0)) { return sayOk(); } }
+        return sayError(atomOf("unsupported"));
+    }
+
+    # ---- this node alone
+
+    safe modifier func _local(command: string, r: Request): FieldValue {
+        let b = self.broker;
+        if (command == "local_queues") { return localQueues(b, r.arg(0)); }
+        if (command == "local_connections") { return localConnections(b); }
+        if (command == "local_channels") { return localChannels(b); }
+        if (command == "local_consumers") { return localConsumers(b, r.arg(0)); }
+        if (command == "local_metadata") { return localMetadata(b); }
+        if (command == "local_purge") {
+            match self._queue(Request(purgeRequest(r))) {
+                Some(q) => { self._purge(q); }
+                None => {}
+            }
+            return intOf(0);
+        }
+        if (command == "local_close") {
+            # why, of which user ("" for these pids), and pids
+            if (r.arg(1) != "") { b.closeConnections(r.arg(1), "", r.arg(0)); } else { b.closeByPid(r.after(2), r.arg(0)); }
+            return intOf(0);
+        }
+        throw AdminError("nodes do not ask each other for '" + command + "'");
+    }
+    safe modifier func _purge(q: AmqQueue): void {
+        match q.classic {
+            Some(c) => { let n = c.purge(); }
+            None => {
+                match self.broker.member(q.id) {
+                    Some(m) => { if (m.leading_) { let ok = m.propose(plainCommand(PURGE, "", 0)); } }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    safe modifier func _limit(command: string, r: Request): FieldValue {
+        let b = self.broker;
+        let m = b.monitor;
+        if (command == "activate_free_disk_space_monitoring" or command == "deactivate_free_disk_space_monitoring") {
+            m.watchDisk(command.startsWith("activate"));
+        } else {
+            var limit: Limit? = None;
+            if (r.arg(0) == "absolute" or r.arg(0) == "mem_relative") {
+                if (r.arg(0) == "absolute") { limit = bytesIn(r.arg(1)); } else { limit = shareOf(r.arg(1)); }
+            } else if (command == "set_disk_free_limit") {
+                limit = bytesIn(r.arg(0));
+            } else {
+                limit = shareOf(r.arg(0));
+            }
+            match limit {
+                Some(l) => { if (command == "set_disk_free_limit") { m.limitDisk(l); } else { m.limitMemory(l); } }
+                None => { throw AdminError("bad argument"); }
+            }
+        }
+        b.lookAtResources();
+        return sayOk();
+    }
+    # What `cluster_status` wants to know of each node.
+    safe func _localStatus(): FieldValue {
+        let m = MapOf();
+        m.add("alarms", self.broker.alarmRows(self.broker.nodeName));
+        m.add("listeners", self.facts.listeners());
+        m.text("version", SERVER_VERSION);
+        m.add("cpu_cores", self._fact("cpu_cores"));
+        m.text("maintenance", "not under maintenance");
+        return m.value();
+    }
+    safe func _status(): FieldValue {
+        let m = MapOf();
+        let b = self.broker;
+        let facts = self.facts.facts();
+        for (e in facts.items) { if (e.key != "env" and e.key != "memory") { m.add(e.key, e.value); } }
+        m.text("raft_data_directory", textAt(facts, "data_directory"));
+        let logs = ["<stdout>"];
+        m.add("log_files", textList(logs));
+        m.text("enabled_plugin_file", "");
+        let plugins: list[string] = [];
+        m.add("active_plugins", textList(plugins));
+        let used = numberAt(facts, "memory", 0);
+        let total = MapOf();
+        total.number("rss", used);
+        let memory = MapOf();
+        let queues_ = b.queueMemory();
+        memory.number("queue_procs", queues_[0]);
+        memory.number("quorum_queue_procs", queues_[1]);
+        memory.number("other_system", used - queues_[0] - queues_[1]);
+        memory.atom("strategy", "rss");
+        memory.add("total", total.value());
+        m.add("memory", memory.value());
+        m.atom("vm_memory_calculation_strategy", "rss");
+        m.add("vm_memory_high_watermark_setting", limitMap(b.monitor.memoryLimit));
+        m.number("vm_memory_high_watermark_limit", b.monitor.memoryWatermark());
+        m.number("disk_free_limit", b.monitor.diskWatermark());
+        m.text("rabbitmq_version", SERVER_VERSION);
+        m.add("alarms", b.alarmRows(b.nodeName));
+        m.add("listeners", self.facts.listeners());
+        m.flag("is_under_maintenance", false);
+        if (b.isReady) {
+            var queues = 0;
+            let all = b.realm.allVhosts();
+            for (v in all) { queues = queues + v.queueCount(); }
+            let t = MapOf();
+            t.number("virtual_host_count", all.length());
+            t.number("connection_count", b.connectionCount());
+            t.number("queue_count", queues);
+            m.add("totals", t.value());
+        }
+        return m.value();
+    }
+
+    # ---- all nodes
+
+    safe modifier func _gather(command: string, what: string, r: Request, by: Asker): void {
+        let b = self.broker;
+        let g = Gather(command, r, by, b.nowMs() + GATHER_MS);
+        self.last = self.last + 1;
+        let number = self.last;
+        var args = [""];
+        if (what == "local_queues" or what == "local_consumers") { args = [r.vhost()]; }
+        if (command.startsWith("check_for_quorum") and r.on("across_all_vhosts")) { args = [""]; }
+        if (what == "local_purge") { args = [r.vhost(), r.arg(0)]; }
+        if (command == "close_connection") { args = [r.arg(1), "", r.arg(0)]; }
+        if (command == "close_all_user_connections") { args = [r.arg(1), r.arg(0)]; }
+        let request = arguments(args);
+        let alone = r.on("local") or (command == "close_all_connections" and r.on("global"));
+        g.wait(b.nodeName);
+        if (not alone) {
+            for (n in b.links.upNodes()) {
+                g.wait(n);
+                b.askPeer(n, number, what, request);
+            }
+        }
+        if (what == "local_status") {
+            g.hear(b.nodeName, sayValue(self._localStatus()));
+        } else {
+            g.hear(b.nodeName, sayValue(self._local(what, Request(request))));
+        }
+        if (g.waits.length() == 0) { self._finish(g); } else { self.gathers[number] = g; }
+    }
+    pub safe modifier func peerAnswers(node: string, number: int, v: FieldValue): void {
+        match self.gathers.get(number) {
+            Some(g) => {
+                g.hear(node, v);
+                self._look(number, g);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _look(number: int, g: Gather): void {
+        if (g.waits.length() > 0) { return; }
+        let gone = self.gathers.remove(number);
+        self._finish(g);
+    }
+    pub safe modifier func tick(): void {
+        if (self.gathers.length() == 0) { return; }
+        let b = self.broker;
+        let now = b.nowMs();
+        for (number in self.gathers.keys()) {
+            let g = self.gathers[number];
+            for (n in g.waits.keys()) { if (now >= g.until or not b.links.isUp(n)) { g.giveUp(n); } }
+            self._look(number, g);
+        }
+    }
+
+    safe modifier func _finish(g: Gather): void {
+        let by = g.by;
+        try {
+            match self._joined(g) {
+                Some(v) => { by.answer(v); }
+                None => {}
+            }
+        } catch (AdminError as e) {
+            by.answer(sayError(textOf(e.message)));
+        }
+    }
+    safe modifier func _joined(g: Gather): FieldValue? {
+        let c = g.command;
+        let r = g.r;
+        if (c == "list_queues") { return Some(self._queues(g)); }
+        if (c == "check_for_quorum_queues_without_an_elected_leader") { return Some(self._leaderless(g)); }
+        if (c == "delete_queue") { return self._deleteQueue(g); }
+        if (c == "close_all_connections") { return Some(self._closeAll(g)); }
+        if (c == "cluster_status") { return Some(sayValue(self._clusterStatus(g))); }
+        if (c == "close_connection" or c == "close_all_user_connections" or c == "purge_queue") { return Some(sayOk()); }
+        return Some(sayResult(g.rows()));
+    }
+
+    func _up(): list[string] {
+        var up = [self.broker.nodeName];
+        for (n in self.broker.links.upNodes()) { up.push(n); }
+        return up;
+    }
+    safe func _live(g: Gather): LiveQueues {
+        let live = LiveQueues();
+        for (a in g.answers.items) { live.add(a.value); }
+        return live;
+    }
+    safe func _queues(g: Gather): FieldValue {
+        let r = g.r;
+        let out = ListOf();
+        let live = self._live(g);
+        let up = self._up();
+        # (without one of the two both are meant)
+        let online = r.on("online") or not r.on("offline");
+        let offline = (r.on("offline") or not r.on("online")) and not r.on("local");
+        match self.broker.realm.vhostNamed(r.vhost()) {
+            Some(v) => {
+                for (n in v.queueNames()) {
+                    let q = v.queue(n)!;
+                    let x = live.of(q);
+                    if ((x != None and online) or (x == None and offline)) { out.add(queueRow(v, q, x, up)); }
+                }
+            }
+            None => { return sayWrong("no_such_vhost", r.vhost()); }
+        }
+        return sayResult(out.value());
+    }
+    safe func _leaderless(g: Gather): FieldValue {
+        let live = self._live(g);
+        let out = ListOf();
+        let pattern = g.r.arg(0);
+        let p = patternOf(pattern);
+        for (v in self.broker.realm.allVhosts()) {
+            if (g.r.on("across_all_vhosts") or v.name == g.r.vhost()) {
+                for (n in v.queueNames()) {
+                    let q = v.queue(n)!;
+                    if (q.kind == QUORUM and p.coversQueue(n, true) and live.of(q) == None) {
+                        let m = MapOf();
+                        m.text("readable_name", q.rs());
+                        m.text("name", n);
+                        m.text("virtual_host", v.name);
+                        m.text("type", "quorum");
+                        out.add(m.value());
+                    }
+                }
+            }
+        }
+        return sayValue(out.value());
+    }
+    safe modifier func _deleteQueue(g: Gather): FieldValue? {
+        let r = g.r;
+        match self._queue(r) {
+            Some(q) => {
+                var messages = 0;
+                match self._live(g).of(q) {
+                    Some(x) => {
+                        messages = numberAt(x, "messages_ready", 0);
+                        if (r.on("if_empty") and numberAt(x, "messages", 0) > 0) { return Some(sayError(atomOf("not_empty"))); }
+                        if (r.on("if_unused") and numberAt(x, "consumers", 0) > 0) { return Some(sayError(atomOf("in_use"))); }
+                    }
+                    None => {
+                        if (r.on("if_empty") or r.on("if_unused")) { throw AdminError(q.rs() + " is not available"); }
+                    }
+                }
+                let b = self.broker;
+                let n = b.submit(queueDeleteOp(q.vhost, q.name, q.id), QueueGone(g.by, messages));
+                return None;
+            }
+            None => { return Some(sayError(atomOf("not_found"))); }
+        }
+    }
+    safe modifier func _closeAll(g: Gather): FieldValue {
+        let r = g.r;
+        let b = self.broker;
+        var args = [r.arg(0), ""];
+        var most = 0;
+        match parseInt(r.option("limit")) {
+            Ok(n) => { most = n; }
+            Err(e) => {}
+        }
+        var n = 0;
+        let rows = g.rows();
+        for (e in rows.items) {
+            if ((r.on("global") or textAt(e.value, "vhost") == r.vhost()) and (most == 0 or n < most)) {
+                args.push(textAt(e.value, "pid"));
+                n = n + 1;
+            }
+        }
+        let request = arguments(args);
+        for (node in b.links.upNodes()) { b.askPeer(node, 0, "local_close", request); }
+        let done = self._local("local_close", Request(request));
+        return sayValue(intOf(n));
+    }
+
+    safe func _clusterStatus(g: Gather): FieldValue {
+        let b = self.broker;
+        let m = MapOf();
+        m.text("cluster_name", b.clusterName());
+        match b.realm.globalParameter("cluster_tags") {
+            Some(t) => { m.add("cluster_tags", t); }
+            None => {}
+        }
+        let disk = ListOf();
+        for (n in b.realm.clusterNodes()) { disk.atom(n.host); }
+        m.add("disk_nodes", disk.value());
+        let running = ListOf();
+        let alarms = ListOf();
+        let listeners = MapOf();
+        let versions = MapOf();
+        let cores = MapOf();
+        let maintenance = MapOf();
+        for (n in sortedTexts(self._up())) {
+            running.atom(n);
+            match lookupField(g.answers.items, n) {
+                Some(x) => {
+                    let its = fieldNamed(x, "alarms")!;
+                    for (e in its.items) { alarms.add(e.value); }
+                    listeners.add(n, fieldNamed(x, "listeners")!);
+                    versions.text(n, textAt(x, "version"));
+                    cores.add(n, fieldNamed(x, "cpu_cores")!);
+                    maintenance.text(n, textAt(x, "maintenance"));
+                }
+                None => {}
+            }
+        }
+        m.add("running_nodes", running.value());
+        m.add("alarms", alarms.value());
+        m.add("listeners", listeners.value());
+        m.add("versions", versions.value());
+        m.add("cpu_cores", cores.value());
+        m.add("maintenance_status", maintenance.value());
+        let none = MapOf();
+        m.add("partitions", none.value());
+        m.add("feature_flags", featureFlags());
+        return m.value();
+    }
+}
+
+func bytesIn(text: string): Limit? {
+    let n = informationUnit(text);
+    if (n < 0) { return None; }
+    return Some(Limit.fixed(n));
+}
+safe func limitMap(l: Limit): FieldValue {
+    let m = MapOf();
+    if (l.relative < 0.0) { m.number("absolute", l.absolute); } else { m.add("relative", decimalOf(l.relative.to_string())); }
+    return m.value();
+}
+
+# (`local_purge` has the virtual host first, and then the queue)
+safe func purgeRequest(r: Request): FieldValue {
+    let l = ListOf();
+    l.text(r.arg(1));
+    let o = MapOf();
+    o.text("vhost", r.arg(0));
+    let m = MapOf();
+    m.add("args", l.value());
+    m.add("options", o.value());
+    return m.value();
+}
+
+safe func featureFlags(): FieldValue {
+    let out = ListOf();
+    for (f in FEATURE_FLAGS) {
+        let m = MapOf();
+        m.text("name", f[0]);
+        m.atom("state", "enabled");
+        m.atom("stability", f[1]);
+        m.atom("provided_by", "rabbit");
+        m.text("desc", f[2]);
+        m.text("doc_url", f[3]);
+        out.add(m.value());
+    }
+    return out.value();
+}

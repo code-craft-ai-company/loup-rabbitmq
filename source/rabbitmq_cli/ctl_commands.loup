@@ -17,18 +17,20 @@
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/set_topic_permissions_command.ex
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/set_user_tags_command.ex
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/update_vhost_metadata_command.ex
-# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/info_keys.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/info_keys.ex (partial)
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/virtual_hosts.ex
 
 # The commands about users, permissions, virtual hosts, policies, parameters and definitions. Most of them are one
 # question to the node, whose answer is shown; here is what they do besides.
 
+from system.text import (parseFloat, parseInt);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
 from rabbit_common.rabbit_json import (parseJson);
 from rabbit_common.rabbit_misc import (AdminError, base64, base64Decode);
-from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isList, isMap, textAt, textOf);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isList, isMap, numberAt, textAt, textOf);
 from rabbit.rabbit_password import (MD5, SHA256, SHA512, saltedHash);
 from rabbitmq_cli.command_spec import (Given);
+from rabbitmq_cli.diagnostics import (connectivity, diagnosticsOutcome, diagnosticsProblem, questionOf);
 from rabbitmq_cli.formatters import (sortedJson, stringOrInspect);
 from rabbitmq_cli.outcome import (EXIT_DATAERR, EXIT_NOUSER, EXIT_SOFTWARE, EXIT_USAGE, Got, Outcome, Step, defaultOutcome,
     errorArgument, errorIn, errorMap, errorTag, isJson, isQuiet);
@@ -67,7 +69,7 @@ pub safe func onlyColumns(rows: FieldValue, args: list[string]): FieldValue {
         for (n in names) {
             match fieldNamed(r.value, n) {
                 Some(v) => { m.add(n, v); }
-                None => {}
+                None => { m.text(n, ""); }
             }
         }
         out.add(m.value());
@@ -131,8 +133,72 @@ pub func ctlProblem(command: string, args: list[string], o: Given): string {
         }
         return "Bad argument: Format should be either json or erlang";
     }
+    if (command == "set_vm_memory_high_watermark") { return watermarkProblem(args); }
+    if (command == "set_disk_free_limit") { return diskLimitProblem(args); }
+    if (command == "close_all_connections" and args.length() == 0) { return "not enough arguments."; }
+    return diagnosticsProblem(command, o);
+}
+const MEMORY_UNITS: list[string] = ["k", "kiB", "M", "MiB", "G", "GiB", "kB", "MB", "GB", ""];
+func digitsAtFront(s: string): int {
+    var n = 0;
+    while (n < s.length() and s.byteAt(n) >= 48 and s.byteAt(n) <= 57) { n = n + 1; }
+    return n;
+}
+func watermarkProblem(args: list[string]): string {
+    if (args[0] == "absolute") {
+        if (args.length() == 1) { return "not enough arguments."; }
+        if (args.length() > 2) { return "too many arguments."; }
+        let n = digitsAtFront(args[1]);
+        if (n == 0) { return "Bad argument."; }
+        let unit = args[1].substring(n, args[1].length());
+        if (MEMORY_UNITS.contains(unit)) { return ""; }
+        if (unit.length() > 1 and unit.startsWith(".") and digitsAtFront(unit.substring(1, 2)) == 1) {
+            return "Bad argument: The threshold should be an integer.";
+        }
+        return "Bad argument: Invalid units.";
+    }
+    if (args.length() > 1) { return "too many arguments."; }
+    match parseFloat(args[0]) {
+        Ok(x) => {
+            if (x < 0.0 or x > 1.0) { return "Bad argument: The threshold should be a fraction between 0.0 and 1.0"; }
+            return "";
+        }
+        Err(e) => { return "Bad argument."; }
+    }
+}
+func diskLimitProblem(args: list[string]): string {
+    if (args[0] == "mem_relative") {
+        if (args.length() == 1) { return "not enough arguments."; }
+        if (args.length() > 2) { return "too many arguments."; }
+        match parseFloat(args[1]) {
+            Ok(x) => { if (x >= 0.0) { return ""; } }
+            Err(e) => {}
+        }
+        return "Bad argument.";
+    }
+    let n = digitsAtFront(args[0]);
+    if (n == 0 or not MEMORY_UNITS.contains(args[0].substring(n, args[0].length()))) { return "Bad argument."; }
+    if (args.length() > 1) { return "too many arguments."; }
     return "";
 }
+# These tools take `G` for 2^30, and the node, as in its configuration file, for 10^9.
+func inBytes(amount: string): string {
+    let n = digitsAtFront(amount);
+    match parseInt(amount.substring(0, n)) {
+        Ok(x) => {
+            var i = 0;
+            while (MEMORY_UNITS[i] != amount.substring(n, amount.length())) { i = i + 1; }
+            var factor = 1;
+            if (i < 6) { factor = 1 << (10 * (i / 2 + 1)); }
+            if (i == 6) { factor = 1000; }
+            if (i == 7) { factor = 1000000; }
+            if (i == 8) { factor = 1000000000; }
+            return (x * factor).to_string();
+        }
+        Err(e) => { return amount; }
+    }
+}
+
 ## A path that has to be there, "" if there is none, and what to say if it is not.
 pub func ctlNeeds(command: string, args: list[string]): list[string] {
     if (command == "export_definitions" and args[0] != "-") {
@@ -171,12 +237,20 @@ pub safe func ctlBegin(command: string, args: list[string], o: Given, salt: list
         if (o.on("pre_hashed_password")) { return Step.line("Hashed and salted password: "); }
         return s;
     }
+    if (command == "set_disk_free_limit" and args[0] != "mem_relative") {
+        let given = [inBytes(args[0])];
+        return askNode(command, given, o);
+    }
+    if (command == "set_vm_memory_high_watermark" and args[0] == "absolute") {
+        let given = [args[0], inBytes(args[1])];
+        return askNode(command, given, o);
+    }
     if (command == "hash_password") { return Step.end(hashed(args[0], o, salt)); }
     if (command == "import_definitions") {
         if (args.length() == 0) { return Step.stdin(); }
         return Step.read(args[0]);
     }
-    return askNode(command, args, o);
+    return askNode(questionOf(command), args, o);
 }
 func hashed(password: string, o: Given, salt: list[int]): Outcome {
     var algorithm = SHA256;
@@ -205,7 +279,31 @@ pub safe func ctlCarryOn(command: string, args: list[string], o: Given, was: Ste
             None => {}
         }
     }
+    if (command == "check_port_connectivity") { return tryPorts(o, was, got); }
     return Step.end(ctlOutcome(command, args, o, got.value));
+}
+
+# Connects to one listener after the other. The step has with it which listeners there are and which could not be reached.
+safe func tryPorts(o: Given, was: Step, got: Got): Step {
+    let failures = ListOf();
+    var listeners = got.value;
+    var i = 0;
+    if (was.kind == "connect") {
+        listeners = fieldNamed(was.value, "listeners")!;
+        i = was.ms + 1;
+        for (f in fieldNamed(was.value, "failures")!.items) { failures.add(f.value); }
+        if (got.kind != "done") { failures.add(listeners.items[i - 1].value); }
+    } else {
+        if (errorIn(got.value) != None) { return Step.end(defaultOutcome("check_port_connectivity", got.value, o)); }
+        listeners = fieldNamed(got.value, "value")!;
+    }
+    if (i >= listeners.items.length()) { return Step.end(connectivity(o, listeners, failures.value())); }
+    var host = o.text("address");
+    if (host == "") { host = o.text("node").substring(o.text("node").indexOf("@") + 1, o.text("node").length()); }
+    let m = MapOf();
+    m.add("listeners", listeners);
+    m.add("failures", failures.value());
+    return Step.connect(host + ":" + numberAt(listeners.items[i].value, "port", 0).to_string(), m.value(), i);
 }
 
 safe func importNext(args: list[string], o: Given, was: Step, got: Got): Step {
@@ -299,6 +397,9 @@ safe func ownError(command: string, e: FieldValue, o: Given): Outcome? {
     return None;
 }
 
+const COLUMNS: list[string] = ["list_vhosts", "list_queues", "list_exchanges", "list_bindings", "list_connections", "list_channels",
+    "list_consumers", "list_unresponsive_queues", "list_feature_flags"];
+
 safe func ctlOutcome(command: string, args: list[string], o: Given, answer: FieldValue): Outcome {
     match errorIn(answer) {
         Some(e) => {
@@ -324,12 +425,19 @@ safe func ctlOutcome(command: string, args: list[string], o: Given, answer: Fiel
     if (command == "delete_queue") {
         return Outcome.text("Queue was successfully deleted with " + stringOrInspect(fieldNamed(answer, "value")!) + " ready messages");
     }
+    if (command == "close_all_connections") {
+        return Outcome.text("Closed " + stringOrInspect(fieldNamed(answer, "value")!) + " connections");
+    }
     if (command == "export_definitions") { return Outcome.text(sortedJson(fieldNamed(answer, "value")!)); }
     if (command == "import_definitions" and not isJson(o)) {
         if (isQuiet(o)) { return Outcome.ok(); }
         return Outcome.text("Successfully started definition import. This process is asynchronous and can take some time. Watch "
             + "target node logs for completion.\n");
     }
-    if (command == "list_vhosts") { return Outcome.list_(onlyColumns(fieldNamed(answer, "result")!, args)); }
+    match diagnosticsOutcome(command, args, o, answer) {
+        Some(x) => { return x; }
+        None => {}
+    }
+    if (COLUMNS.contains(command)) { return Outcome.list_(onlyColumns(fieldNamed(answer, "result")!, args)); }
     return defaultOutcome(command, answer, o);
 }

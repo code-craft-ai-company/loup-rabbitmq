@@ -27,10 +27,11 @@ from rabbit.rabbit_settings import (ListenAddress, Settings, nodeNameProblem);
 from rabbit.rabbit_store import (Store);
 from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
 from rabbit.rabbit_vhost import (BrokerHost);
-from rabbit.socket_options import (sendAtOnce);
+from rabbit.socket_options import (addressText, localEnd, sendAtOnce);
 from rabbit.signal import (Signal, nextCall);
 from rabbit.rabbit_writer import (ConnOutput);
-from rabbit.rabbit_ctl import (ControlDesk);
+from rabbit.control_desk import (ControlDesk);
+from rabbit.node_facts import (Machinery, lookAtMemory);
 from rabbit.tool import (TOOLS, calledAs, runTool);
 
 const QUEUE_TICK_MS: int = 20;
@@ -129,15 +130,17 @@ async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int): Task[v
     try {
         match s.peerEndpoint() {
             Endpoint.Tcp(a) => {
-                peer = a.toString();
+                peer = addressText(a.ip, a.port);
                 loopback = a.ip.isLoopback() or a.ip.toString() == "::ffff:7f00:1";
             }
             _ => {}
         }
     } catch (IoError as e) {}
     let b = broker;
+    var here = localEnd(s);
+    if (here == "") { here = "?:" + port.to_string(); }
     var made: Connection? = None;
-    safe { made = Some(b.connect(peer + " -> " + port.to_string(), loopback, waker)); }
+    safe { made = Some(b.connect(peer + " -> " + here, loopback, waker)); }
     let c: Connection = made!;
     let open = sockets;
     safe { open.add(c.id, s); }
@@ -158,14 +161,17 @@ async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broke
     var on = true;
     try {
         while (on) {
-            if (room._freeLength() == 0) {
+            if (room._freeLength() == 0 and not c.isBlocked()) {
                 # a frame that does not fit
                 let larger = Buffer.allocate(room.capacity() * 2);
                 larger.append(room.filled());
                 room = larger;
             }
-            while (broker.isBehind() or c.isHeld()) { await sleep(Duration.milliseconds(5)); }
-            let n = await s.read(room);
+            let again = c.isBlocked();
+            while (broker.isBehind() or c.isHeld() or c.isBlocked()) { await sleep(Duration.milliseconds(5)); }
+            # (after a break, first what had been read before it)
+            var n = 1;
+            if (not again) { n = await s.read(room); }
             if (n == 0) {
                 on = false;
             } else {
@@ -187,17 +193,19 @@ async func runAll(broker: Broker, machine: Machine): Task[void] {
     }
 }
 
-async func tickAll(broker: Broker, sockets: Sockets): Task[void] {
+async func tickAll(broker: Broker, sockets: Sockets, facts: Machinery): Task[void] {
     let b = broker;
     let open = sockets;
-    var passed = 0;
+    var passed = CONNECTION_TICK_MS;
     while (true) {
         await sleep(Duration.milliseconds(QUEUE_TICK_MS));
         try { safe { b.tickQueues(); } } catch (Exception as e) { broke(e); }
         passed = passed + QUEUE_TICK_MS;
         if (passed >= CONNECTION_TICK_MS) {
             passed = 0;
+            try { await lookAtMemory(facts); } catch (IoError as e) {}
             safe {
+                b.measured(facts.memoryTotal(), facts.memory(), facts.diskFree());
                 for (c in b.tickConnections()) {
                     let o = c.out;
                     o.nudge();
@@ -461,7 +469,10 @@ async func main(): Task[void] {
     let files: StoreFiles = opened!;
     let store: Store = filled!;
     let broker: Broker = made!;
-    safe { broker.setDesk(ControlDesk(broker)); }
+    var files_: list[string] = [];
+    if (o.config != "") { files_ = filesAt(o.config, ".conf"); }
+    let facts = Machinery(o.data, files_);
+    safe { broker.setDesk(ControlDesk(broker, facts)); }
     let sockets = Sockets();
     if (broker.failure != "") {
         println("[critical] cannot start: " + broker.failure);
@@ -475,6 +486,7 @@ async func main(): Task[void] {
             println("[critical] cannot listen for other nodes on port " + settings.nodePort.to_string() + ": " + e.message);
             exit(1);
         }
+        safe { facts.listens("0.0.0.0", settings.nodePort, "clustering"); }
         machine.log("info", "node " + node + " listens for other nodes on port " + settings.nodePort.to_string());
     }
     await group {
@@ -487,12 +499,13 @@ async func main(): Task[void] {
         }
         spawn keepWriting(store, files, Signal());
         spawn runAll(broker, machine);
-        spawn tickAll(broker, sockets);
-        spawn serveAll(store, broker, sockets, settings, machine);
+        spawn tickAll(broker, sockets, facts);
+        spawn serveAll(store, broker, sockets, settings, machine, facts);
     }
 }
 
-async func serveAll(store: Store, broker: Broker, sockets: Sockets, settings: Settings, machine: Machine): Task[void] {
+async func serveAll(store: Store, broker: Broker, sockets: Sockets, settings: Settings, machine: Machine,
+        facts: Machinery): Task[void] {
     # nobody is let in before the broker knows all there is
     while (not broker.isReady) {
         if (broker.failure != "") {
@@ -516,6 +529,9 @@ async func serveAll(store: Store, broker: Broker, sockets: Sockets, settings: Se
         try {
             let at = addressOf(a);
             listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
+            var where_ = at.ip.toString();
+            if (where_.indexOf(":") >= 0) { where_ = "[" + where_ + "]"; }
+            safe { facts.listens(where_, a.port, "amqp"); }
             machine.log("info", "started TCP listener on " + at.toString());
         } catch (Exception as e) {
             println("[critical] cannot listen on " + a.host + ":" + a.port.to_string() + ": " + e.message);

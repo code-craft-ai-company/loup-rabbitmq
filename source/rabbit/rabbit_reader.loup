@@ -18,9 +18,14 @@ from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireRead
 from rabbit_common.rabbit_binary_generator import (WireWriter, FRAME_METHOD, FRAME_HEADER, FRAME_BODY, FRAME_HEARTBEAT,
     FRAME_END, EMPTY_FRAME_SIZE);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, amqpErrorCode, amqpErrorIsHard, amqpErrorText,
-    amqpMethodHasContent, amqpMethodName, decodeAmqpMethod, BasicGetEmpty, BasicPublish, ChannelClose, ConnectionClose, ConnectionCloseOk,
-    ConnectionOpenOk, ConnectionStart, ConnectionStartOk, ConnectionTune, ConnectionTuneOk, ConnectionUpdateSecretOk);
+    amqpMethodHasContent, amqpMethodName, decodeAmqpMethod, BasicGetEmpty, BasicPublish, ChannelClose, ConnectionBlocked, ConnectionClose,
+    ConnectionCloseOk, ConnectionOpenOk, ConnectionStart, ConnectionStartOk, ConnectionTune, ConnectionTuneOk, ConnectionUnblocked,
+    ConnectionUpdateSecretOk);
 from rabbit_common.rabbit_misc import (AmqpError, fieldIsTrue, lookupField, sortFields, SERVER_VERSION);
+from rabbit_common.terms import (ListOf, MapOf, intOf);
+from system.text import (parseInt);
+from rabbit.pid import (pidOfKey);
+from rabbit.rabbit_alarm import (blockedBy);
 from rabbit.rabbit_access_control import (AccessControl, LoginOutcome, User, checkVhostAccess);
 from rabbit.amqqueue import (AmqQueue, NodeNames);
 from rabbit.rabbit_channel import (Channel, ChannelHome, CHANNEL_GONE);
@@ -56,12 +61,27 @@ func stateName(s: int): string {
     return names[s];
 }
 
+# Of `127.0.0.1:5672` or `[::1]:5672`.
+func hostOf(end: string): string {
+    let host = end.substring(0, end.lastIndexOf(":"));
+    if (host.startsWith("[") and host.endsWith("]")) { return host.substring(1, host.length() - 1); }
+    return host;
+}
+func portOf(end: string): int {
+    match parseInt(end.substring(end.lastIndexOf(":") + 1, end.length())) {
+        Ok(n) => { return n; }
+        Err(e) => { return 0; }
+    }
+}
+
 ## What a connection needs from the broker.
 pub interface ConnectionHome {
     func vhostNamed(name: string): VHost?;
     func accessControl(): AccessControl;
     func clusterName(): string;
     func brokerSettings(): Settings;
+    ## What the cluster is low on (`rabbit_alarm`), 0 for nothing: then nobody may publish.
+    func alarmed(): int;
     ## Throws when the user may have no further connection to the virtual host.
     func checkConnectionLimits(user: User, vhost: string): void;
     ## Throws when the user may have no further channel.
@@ -201,6 +221,10 @@ pub class Connection implements ChannelHome, OpWaiter {
     var vhostName: string;
     var mechanism: string;
     var capabilityTable: list[TableEntry];
+    var clientProperties: list[TableEntry];
+    let connectedAt: int;
+    var bytesIn: int;
+    var receives: int;
     var channelMax: int;
     var frameMax: int;
     var heartbeat: int;
@@ -212,6 +236,9 @@ pub class Connection implements ChannelHome, OpWaiter {
     # The client wants to go, but its exclusive queues are still there.
     var closeOkWaits: bool;
     var closeOkOwed: bool;
+    # It published while the cluster is low on something: nothing is read from it until that is over. And its client knows.
+    var blocked: bool;
+    var saidBlocked: bool;
     ## The socket can be closed once `out` is sent.
     pub var done: bool;
     var receivedAt: int;
@@ -225,6 +252,8 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.heldBytes = 0;
         self.closeOkWaits = false;
         self.closeOkOwed = false;
+        self.blocked = false;
+        self.saidBlocked = false;
         self.name = name;
         self.loopback = loopback;
         self.home = home;
@@ -236,6 +265,10 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.vhostName = "";
         self.mechanism = "";
         self.capabilityTable = [];
+        self.clientProperties = [];
+        self.connectedAt = host.wallMs();
+        self.bytesIn = 0;
+        self.receives = 0;
         let settings = home.brokerSettings();
         self.settings = settings;
         self.channelMax = settings.channelMax;
@@ -257,6 +290,57 @@ pub class Connection implements ChannelHome, OpWaiter {
     ## Counts for the limits.
     pub func isOpen(): bool { return self.state == RUNNING; }
     pub func channelCount(): int { return self.slots.length(); }
+    pub func pid(): string { return pidOfKey(self.key, 0); }
+
+    ## By the names of `rabbitmqctl list_connections`.
+    pub safe func info(): FieldValue {
+        let m = MapOf();
+        m.atom("pid", self.pid());
+        m.text("name", self.name);
+        let ends = self.name.split(" -> ");
+        if (ends.length() == 2) {
+            m.text("host", hostOf(ends[1]));
+            m.number("port", portOf(ends[1]));
+            m.text("peer_host", hostOf(ends[0]));
+            m.number("peer_port", portOf(ends[0]));
+        }
+        m.flag("ssl", false);
+        var state = stateName(self.state);
+        if (self.blocked) {
+            state = "blocked";
+        } else if (self.state == RUNNING and self.home.alarmed() != 0) {
+            state = "blocking";
+        }
+        m.atom("state", state);
+        m.number("channels", self.slots.length());
+        if (self.state == HANDSHAKE) {
+            m.atom("protocol", "none");
+        } else {
+            let v = ListOf();
+            v.add(intOf(0));
+            v.add(intOf(9));
+            v.add(intOf(1));
+            m.add("protocol", v.value());
+        }
+        m.text("auth_mechanism", self.mechanism);
+        m.text("user", self._userName());
+        m.text("vhost", self.vhostName);
+        m.number("timeout", self.heartbeat);
+        m.number("frame_max", self.frameMax);
+        m.number("channel_max", self.channelMax);
+        m.add("client_properties", FieldValue.table(self.clientProperties));
+        m.number("recv_oct", self.bytesIn);
+        m.number("recv_cnt", self.receives);
+        m.number("send_oct", self.out.bytesOut);
+        m.number("send_cnt", self.out.sends);
+        m.number("send_pend", self.out.length());
+        m.number("connected_at", self.connectedAt);
+        return m.value();
+    }
+    pub safe func channelInfo(to: ListOf): void {
+        let out = to;
+        for (s in self.slots.values()) { out.add(s.channel.info(self.name)); }
+    }
     func _userName(): string {
         match self.user {
             Some(u) => { return u.name; }
@@ -276,7 +360,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         var at = 0;
         let n = data.length();
         var on = true;
-        while (on and not self.done) {
+        while (on and not self.done and not self.blocked) {
             var used = 0;
             if (self.state == DEAD) {
                 used = n - at;
@@ -292,6 +376,8 @@ pub class Connection implements ChannelHome, OpWaiter {
             on = used > 0 and at < n;
         }
         self._flush();
+        self.bytesIn = self.bytesIn + at;
+        self.receives = self.receives + 1;
         return at;
     }
 
@@ -458,6 +544,7 @@ pub class Connection implements ChannelHome, OpWaiter {
                 let m = decodeAmqpMethod(id, r);
                 if (amqpMethodHasContent(id)) {
                     s.beginContent(id, m);
+                    self._publishing();
                 } else {
                     let none = payload.slice(0, 0);
                     assembling = false;
@@ -576,6 +663,32 @@ pub class Connection implements ChannelHome, OpWaiter {
             self._list(s);
             if (c.isCrowded()) { self.crowded = Some(c); }
         }
+    }
+
+    # ---- alarms: who publishes is held up
+
+    pub func isBlocked(): bool { return self.blocked and self.state == RUNNING and not self.done; }
+    safe modifier func _publishing(): void {
+        let low = self.home.alarmed();
+        if (low == 0 or self.state != RUNNING) { return; }
+        self.blocked = true;
+        if (not self.saidBlocked and fieldIsTrue(self.capabilityTable, "connection.blocked")) {
+            self.saidBlocked = true;
+            let o = self.out;
+            o.method(0, ConnectionBlocked(blockedBy(low)));
+        }
+    }
+    ## An alarm was set or cleared.
+    pub safe modifier func alarmsChanged(): void {
+        if (not self.blocked or self.home.alarmed() != 0) { return; }
+        self.blocked = false;
+        # (its heartbeats were not read either)
+        self.receivedAt = self.host.nowMs();
+        if (self.saidBlocked and self.state == RUNNING) {
+            let o = self.out;
+            o.method(0, ConnectionUnblocked());
+        }
+        self.saidBlocked = false;
     }
 
     ## So much waits for channels that the client should.
@@ -782,7 +895,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         }
         if (self.heartbeat <= 0 or (self.state != RUNNING and self.state != OPENING)) { return; }
         if (now - self.sentAt >= self.heartbeat * 500) { o.heartbeat(); }
-        if (now - self.receivedAt >= self.heartbeat * 2000) {
+        if (not self.blocked and now - self.receivedAt >= self.heartbeat * 2000) {
             self._log("error", "closing AMQP connection " + self._what() + ":\nmissed heartbeats from client, timeout: "
                 + self.heartbeat.to_string() + "s");
             self._shutDown();
@@ -856,6 +969,7 @@ pub class Connection implements ChannelHome, OpWaiter {
     }
 
     safe modifier func _startOk(x: ConnectionStartOk): void {
+        self.clientProperties = x.clientProperties;
         match lookupField(x.clientProperties, "capabilities") {
             Some(v) => { if (v.tag == TAG_TABLE) { self.capabilityTable = v.items; } }
             None => {}

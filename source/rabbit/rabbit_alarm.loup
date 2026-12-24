@@ -1,0 +1,166 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_alarm.erl
+# Ports: deps/rabbit/src/rabbit_disk_monitor.erl (partial)
+# Ports: deps/rabbit/src/vm_memory_monitor.erl (partial)
+# Ports: deps/rabbit_common/src/rabbit_resource_monitor_misc.erl
+
+# When a node of the cluster has little memory or disk space left, an alarm is set there, and whoever publishes anywhere in
+# the cluster is held up until it is cleared.
+
+from system.text import (parseFloat, parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (sortedTexts);
+from rabbit_common.terms import (ListOf, MapOf);
+
+pub const MEMORY: string = "memory";
+pub const DISK: string = "disk";
+
+const FACTORS: string = "kmgtp";
+
+## Bytes in `2GB`, `100MiB` or `1024`; -1 if it is none.
+pub func informationUnit(text: string): int {
+    var n = 0;
+    while (n < text.length() and text.byteAt(n) >= 48 and text.byteAt(n) <= 57) { n = n + 1; }
+    let unit = text.substring(n, text.length());
+    if (n == 0 or n > 18 or unit.length() > 3) { return -1; }
+    var factor = 1;
+    if (unit != "") {
+        let low = unit.to_lowercase();
+        let at = FACTORS.indexOf(low.substring(0, 1));
+        let rest = low.substring(1, low.length());
+        if (at < 0 or (rest != "" and rest != "b" and rest != "i" and rest != "ib")) { return -1; }
+        # (one letter: T alone is not there, nor are forms like `mI`)
+        if (rest == "" and low == "t") { return -1; }
+        var by = 1000;
+        if (rest == "i" or rest == "ib") { by = 1024; }
+        for (var i = 0; i <= at; i = i + 1) { factor = factor * by; }
+    }
+    match parseInt(text.substring(0, n)) {
+        Ok(x) => {
+            if (x > 9000000000000000000 / factor) { return -1; }
+            return x * factor;
+        }
+        Err(e) => { return -1; }
+    }
+}
+
+## A limit as it was set: a fraction of the memory there is, or so many bytes.
+pub class Limit {
+    ## -1.0 if it is absolute.
+    pub let relative: float;
+    pub let absolute: int;
+    pub func constructor(relative: float, absolute: int) {
+        self.relative = relative;
+        self.absolute = absolute;
+    }
+    pub static func share(of: float): Limit { return Limit(of, 0); }
+    pub static func fixed(n: int): Limit { return Limit(-1.0, n); }
+    pub func of(total: int): int {
+        if (self.relative < 0.0) { return self.absolute; }
+        return (self.relative * total as float) as int;
+    }
+}
+## Of `0.4`; none if it is no number that is at least 0.
+pub func shareOf(text: string): Limit? {
+    match parseFloat(text) {
+        Ok(x) => { if (x >= 0.0) { return Some(Limit.share(x)); } }
+        Err(e) => {}
+    }
+    return None;
+}
+
+## The alarms of all nodes that are up.
+pub class Alarms {
+    # By node: the bits of what is low there, 1 for the disk and 2 for memory.
+    var low: dict[string, int];
+    pub func constructor() { self.low = {}; }
+    pub func at(node: string): int {
+        match self.low.get(node) {
+            Some(x) => { return x; }
+            None => { return 0; }
+        }
+    }
+    ## Whether that changed something.
+    pub modifier func set(node: string, bits: int): bool {
+        if (self.at(node) == bits) { return false; }
+        if (bits == 0) { let gone = self.low.remove(node); } else { self.low[node] = bits; }
+        return true;
+    }
+    pub func anywhere(): int {
+        var all = 0;
+        for (x in self.low.values()) { all = all | x; }
+        return all;
+    }
+    ## Maps with `resource` and `node`; only those of one node unless `node` is "".
+    pub safe func rows(node: string): FieldValue {
+        let out = ListOf();
+        for (n in sortedTexts(self.low.keys())) {
+            if (node == "" or n == node) {
+                for (r in sourcesOf(self.at(n))) {
+                    let m = MapOf();
+                    m.atom("resource", r);
+                    m.atom("node", n);
+                    out.add(m.value());
+                }
+            }
+        }
+        return out.value();
+    }
+}
+pub func bitOf(source: string): int {
+    if (source == DISK) { return 1; }
+    return 2;
+}
+pub func sourcesOf(bits: int): list[string] {
+    var out: list[string] = [];
+    if ((bits & 1) != 0) { out.push(DISK); }
+    if ((bits & 2) != 0) { out.push(MEMORY); }
+    return out;
+}
+## What the client of a connection that is held up is told.
+pub func blockedBy(bits: int): string { return "low on " + sourcesOf(bits).join(" & "); }
+
+## Compares what there is with the limits, for one node.
+pub class ResourceMonitor {
+    pub var memoryLimit: Limit;
+    pub var diskLimit: Limit;
+    pub var watchesDisk: bool;
+    ## 0 as long as it is not known.
+    pub var totalMemory: int;
+    pub var memoryUsed: int;
+    ## -1 if it cannot be told.
+    pub var diskFree: int;
+    pub func constructor(memoryLimit: Limit, diskLimit: Limit) {
+        self.memoryLimit = memoryLimit;
+        self.diskLimit = diskLimit;
+        self.watchesDisk = true;
+        self.totalMemory = 0;
+        self.memoryUsed = 0;
+        self.diskFree = -1;
+    }
+    pub modifier func limitMemory(l: Limit): void { self.memoryLimit = l; }
+    pub modifier func limitDisk(l: Limit): void { self.diskLimit = l; }
+    pub modifier func watchDisk(on: bool): void { self.watchesDisk = on; }
+    pub modifier func measured(total: int, used: int, free: int): void {
+        self.totalMemory = total;
+        self.memoryUsed = used;
+        self.diskFree = free;
+    }
+    pub func memoryWatermark(): int {
+        let n = self.memoryLimit.of(self.totalMemory);
+        if (n > self.totalMemory) { return self.totalMemory; }
+        return n;
+    }
+    pub func diskWatermark(): int { return self.diskLimit.of(self.totalMemory); }
+    ## What is low, when `before` was. (What is not watched stays as it was.)
+    pub func low(before: int): int {
+        var bits = 0;
+        if (self.totalMemory > 0 and self.memoryUsed > self.memoryWatermark()) { bits = 2; }
+        if (not self.watchesDisk) { return bits | (before & 1); }
+        if (self.diskFree >= 0 and self.diskFree < self.diskWatermark()) { bits = bits | 1; }
+        return bits;
+    }
+}

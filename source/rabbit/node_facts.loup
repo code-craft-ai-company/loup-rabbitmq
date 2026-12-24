@@ -1,0 +1,192 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/vm_memory_monitor.erl (partial)
+# Ports: deps/rabbit/src/rabbit_disk_monitor.erl (partial)
+# Ports: deps/rabbit_common/src/rabbit_env.erl (partial)
+
+# What the machine says of the broker's process, by Linux system calls and /proc.
+
+from io.buffer import (Buffer);
+from io.fs import (DirHandle, DirRights, FileHandle, OpenMode, directory, readText);
+from system.text import (parseInt);
+from system.time import (monotonicNs);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (ListOf, MapOf);
+from rabbit.desk import (NodeFacts);
+from rabbit.rabbit_store_files import (systemCall);
+
+const GETPID: int = 39;
+const FSTATFS: int = 138;
+const SCHED_GETAFFINITY: int = 204;
+const PAGE: int = 4096;
+
+## Those that this broker reads, and what else is worth knowing.
+const VARIABLES: list[string] = ["RABBITMQ_CLI_ALIASES_FILE", "RABBITMQ_CONFIG_FILE", "RABBITMQ_DIST_PORT", "RABBITMQ_NODENAME",
+    "RABBITMQ_ENABLED_PLUGINS_FILE"];
+
+# Word `k` of what a system call fills in at its third argument, or its second for `fstatfs`; -1 if it fails. (The room is on the
+# stack, and empty at first.)
+func filledWord(nr: int, a: int, b: int, k: int): int {
+    var r = 0;
+    asm {
+        "sub rsp, 512"
+        "mov rdx, rsp"
+        "xor r10d, r10d"
+        "2:"
+        "mov qword ptr [rsp + r10 * 8], 0"
+        "add r10, 1"
+        "cmp r10, 32"
+        "jne 2b"
+        "cmp rax, 138"
+        "cmove rsi, rdx"
+        "syscall"
+        "test rax, rax"
+        "js 3f"
+        "mov rax, [rsp + r8 * 8]"
+        "jmp 4f"
+        "3:"
+        "mov rax, -1"
+        "4:"
+        "add rsp, 512"
+        out: r = "=rax"
+        in: "rax" = nr, "rdi" = a, "rsi" = b, "r8" = k
+        clobbers: ["rcx", "r11", "r10", "rdx", "memory", "cc"]
+    }
+    return r;
+}
+
+func cpuCores(): int {
+    var n = 0;
+    for (var k = 0; k < 16; k = k + 1) {
+        var w = filledWord(SCHED_GETAFFINITY, 0, 128, k);
+        for (var i = 0; i < 64; i = i + 1) { if (((w >> i) & 1) == 1) { n = n + 1; } }
+    }
+    if (n == 0) { return 1; }
+    return n;
+}
+func memoryTotal(): int {
+    try {
+        for (line in readText("/proc/meminfo").split("\n")) {
+            if (line.startsWith("MemTotal:")) {
+                match parseInt(line.substring(9, line.length()).replace("kB", "").trim()) {
+                    Ok(n) => { return n * 1024; }
+                    Err(e) => {}
+                }
+            }
+        }
+    } catch (IoError as e) {}
+    return 0;
+}
+
+# (from the shell's word for it: Loup 1.36.1 cannot ask natively for the directory that a program runs in)
+func wholePath(path: string): string {
+    if (path.startsWith("/")) { return path; }
+    match env("PWD") {
+        Some(d) => { return d + "/" + path; }
+        None => { return path; }
+    }
+}
+
+# The variables that are set, which stay as they are (asking for one leaks a little).
+safe func variables(): FieldValue {
+    let e = MapOf();
+    for (n in VARIABLES) {
+        match env(n) {
+            Some(v) => { if (v != "") { e.text(n, v); } }
+            None => {}
+        }
+    }
+    return e.value();
+}
+
+pub class Machinery implements NodeFacts {
+    let begun: int;
+    let dir: DirHandle;
+    let dataPath: string;
+    let configFiles: list[string];
+    pub let statm: FileHandle?;
+    pub let room: Buffer;
+    var used: int;
+    let total: int;
+    let cores: int;
+    let open: ListOf;
+    let environment: FieldValue;
+    pub func constructor(data: string, configFiles: list[string]) {
+        self.begun = monotonicNs();
+        self.dir = directory(data, DirRights.Read);
+        self.dataPath = wholePath(data);
+        self.configFiles = configFiles;
+        var f: FileHandle? = None;
+        try { f = Some(directory("/proc/self", DirRights.Read).open("statm", OpenMode.Read)); } catch (IoError as e) {}
+        self.statm = f;
+        self.room = Buffer.allocate(256);
+        self.used = 0;
+        self.total = memoryTotal();
+        self.cores = cpuCores();
+        self.open = ListOf();
+        self.environment = variables();
+    }
+
+    ## Clients (or nodes, or tools) can connect there.
+    pub safe func listens(interface_: string, port: int, protocol: string): void {
+        let m = MapOf();
+        m.text("interface", interface_);
+        m.number("port", port);
+        m.text("protocol", protocol);
+        self.open.add(m.value());
+    }
+    pub safe func listeners(): FieldValue { return self.open.value(); }
+
+    ## Bytes of memory that the process has, as `lookAtMemory` saw it last.
+    pub func memory(): int { return self.used; }
+    pub modifier func uses(bytes_: int): void { self.used = bytes_; }
+    pub func memoryTotal(): int { return self.total; }
+    ## What a program may still write where the data is; -1 if that cannot be told.
+    pub func diskFree(): int {
+        let blocks = filledWord(FSTATFS, self.dir.osHandle(), 0, 4);
+        if (blocks < 0) { return -1; }
+        return blocks * filledWord(FSTATFS, self.dir.osHandle(), 0, 1);
+    }
+
+    pub safe func facts(): FieldValue {
+        let m = MapOf();
+        m.number("pid", systemCall(GETPID, 0, 0));
+        m.text("os", "Linux");
+        m.number("uptime", (monotonicNs() - self.begun) / 1000000000);
+        m.number("memory", self.memory());
+        m.number("memory_total", self.total);
+        m.number("disk_free", self.diskFree());
+        m.number("cpu_cores", self.cores);
+        m.text("data_directory", self.dataPath);
+        let files = ListOf();
+        for (f in self.configFiles) { files.text(f); }
+        m.add("config_files", files.value());
+        m.add("env", self.environment);
+        return m.value();
+    }
+}
+
+pub async func lookAtMemory(of: Machinery): Task[void] {
+    let m = of;
+    match m.statm {
+        Some(f) => {
+            let b = m.room;
+            b.clear();
+            let n = await f.readAt(b, 0);
+            # the second of the numbers
+            var at = 0;
+            let v = b.filled();
+            while (at < n and v.byteAt(at) != 32) { at = at + 1; }
+            at = at + 1;
+            var pages = 0;
+            while (at < n and v.byteAt(at) != 32) {
+                pages = pages * 10 + v.byteAt(at) - 48;
+                at = at + 1;
+            }
+            safe { m.uses(pages * PAGE); }
+        }
+        None => {}
+    }
+}

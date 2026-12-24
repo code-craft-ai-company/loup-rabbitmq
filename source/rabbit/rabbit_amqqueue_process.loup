@@ -8,11 +8,15 @@
 
 # A classic queue: its messages, its consumers, and who gets the next message.
 
-from rabbit_common.rabbit_binary_parser import (TableEntry);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
 from rabbit_common.rabbit_misc import (AmqpError, rsQueue, assertBoolEquivalence, assertArgsEquivalence);
-from rabbit.mc import (Message);
+from rabbit_common.terms import (ListOf, MapOf);
+from rabbit.mc import (Message, PERSISTENT, timestampOf);
 from rabbit.rabbit_store import (Place, Stored);
 from rabbit.rabbit_amqqueue import (QueueSettings, classicQueueArgs, OVERFLOW_DROP_HEAD, OVERFLOW_REJECT_DLX);
+
+# What a message takes in memory besides its body, about.
+const MESSAGE_COST: int = 700;
 
 ## Messages that go somewhere together (adding to a list inside a dict would copy it each time).
 pub class Batch {
@@ -49,6 +53,10 @@ pub class QueuedMessage {
 pub interface QueueClient {
     ## No more deliveries now; the channel calls `resume` later.
     func isBlocked(): bool;
+    ## The channel that it is, or stands for: see pid.loup.
+    func pid(): string;
+    ## What the client calls the consumer that has this tag here.
+    func tagOf(tag: string): string;
     func deliver(c: Consumer, q: ClassicQueue, m: QueuedMessage): void;
     ## The queue is gone and the consumer with it.
     func consumerCancelled(tag: string): void;
@@ -195,6 +203,10 @@ pub class ClassicQueue {
     var nextSeq: int;
     # How many messages clients have.
     var unacked: int;
+    var unackedBytes: int;
+    # Of all that are here or with clients, those that were published as persistent.
+    var persistent: int;
+    var persistentBytes: int;
     pub var consumers: list[Consumer];
     var ring: Consumer?;
     var active: Consumer?;
@@ -223,6 +235,9 @@ pub class ClassicQueue {
         self.readyBytes = 0;
         self.nextSeq = 1;
         self.unacked = 0;
+        self.unackedBytes = 0;
+        self.persistent = 0;
+        self.persistentBytes = 0;
         self.consumers = [];
         self.ring = None;
         self.active = None;
@@ -268,9 +283,16 @@ pub class ClassicQueue {
         self.dropExpired();
     }
 
+    modifier func _count(m: Message, by: int): void {
+        if (m.parsed.deliveryMode != PERSISTENT) { return; }
+        self.persistent = self.persistent + by;
+        self.persistentBytes = self.persistentBytes + by * m.size();
+    }
+
     # The queue is done with a message.
     safe modifier func _release(what: QueuedMessage): void {
         let q = what;
+        self._count(q.message, -1);
         match q.place {
             Some(p) => {
                 q.place = None;
@@ -298,6 +320,7 @@ pub class ClassicQueue {
                     let q = QueuedMessage(p.seq, m, self._laneOf(m), expiry, Some(p));
                     # nobody knows whether a client had it
                     q.redelivered = true;
+                    self._count(m, 1);
                     self._enqueue(q);
                 }
                 None => {}
@@ -336,6 +359,7 @@ pub class ClassicQueue {
             }
         }
         let q = QueuedMessage(seq, m, self._laneOf(m), expiry, place);
+        self._count(m, 1);
         if (self.ready == 0 and self._deliverOne(q)) { return true; }
         if (q.expiry >= 0) { self.expiring = true; }
         self._enqueue(q);
@@ -498,6 +522,7 @@ pub class ClassicQueue {
         if (c.ackRequired) {
             q.holder = Some(c);
             self.unacked = self.unacked + 1;
+            self.unackedBytes = self.unackedBytes + q.message.size();
             if (c.prefetch > 0) { c.credit = c.credit - 1; }
         } else {
             self._release(q);
@@ -540,7 +565,12 @@ pub class ClassicQueue {
         self.dropExpired();
         match self._pop() {
             Some(q) => {
-                if (ackRequired) { self.unacked = self.unacked + 1; } else { self._release(q); }
+                if (ackRequired) {
+                    self.unacked = self.unacked + 1;
+                    self.unackedBytes = self.unackedBytes + q.message.size();
+                } else {
+                    self._release(q);
+                }
                 return Some(q);
             }
             None => { return None; }
@@ -551,6 +581,7 @@ pub class ClassicQueue {
     safe modifier func _settled(m: QueuedMessage): void {
         let q = m;
         self.unacked = self.unacked - 1;
+        self.unackedBytes = self.unackedBytes - q.message.size();
         match q.holder {
             Some(c) => {
                 q.holder = None;
@@ -705,6 +736,79 @@ pub class ClassicQueue {
         self.run();
     }
 
+    # ---- what there is to tell
+
+    ## How things stand, by the names that `rabbitmqctl list_queues` has for it.
+    pub safe func info(): FieldValue {
+        let m = MapOf();
+        let all = self.ready + self.unacked;
+        let bytes = self.readyBytes + self.unackedBytes;
+        m.number("messages_ready", self.ready);
+        m.number("messages_unacknowledged", self.unacked);
+        m.number("messages", all);
+        # (all of them are in memory)
+        m.number("messages_ready_ram", self.ready);
+        m.number("messages_unacknowledged_ram", self.unacked);
+        m.number("messages_ram", all);
+        m.number("messages_persistent", self.persistent);
+        m.number("message_bytes", bytes);
+        m.number("message_bytes_ready", self.readyBytes);
+        m.number("message_bytes_unacknowledged", self.unackedBytes);
+        m.number("message_bytes_ram", bytes);
+        m.number("message_bytes_persistent", self.persistentBytes);
+        var stamp = -1;
+        var i = self.lanes.length() - 1;
+        while (i >= 0 and stamp < 0) {
+            match self.lanes[i].first() {
+                Some(q) => {
+                    stamp = timestampOf(q.message.props);
+                    i = 0;
+                }
+                None => {}
+            }
+            i = i - 1;
+        }
+        if (stamp >= 0) { m.number("head_message_timestamp", stamp); }
+        m.number("consumers", self.consumers.length());
+        m.number("memory", bytes + all * MESSAGE_COST);
+        m.atom("state", "running");
+        match self.active {
+            Some(c) => { self._name(m, c, "single_active_consumer"); }
+            None => { for (c in self.consumers) { if (c.exclusive) { self._name(m, c, "exclusive_consumer"); } } }
+        }
+        return m.value();
+    }
+    safe func _name(to: MapOf, c: Consumer, what: string): void {
+        let m = to;
+        m.atom(what + "_pid", c.client.pid());
+        m.text(what + "_tag", c.client.tagOf(c.tag));
+    }
+    ## Its consumers, by the names of `rabbitmqctl list_consumers`.
+    pub safe func consumerInfo(to: ListOf): void {
+        let out = to;
+        for (c in self.consumers) {
+            let m = MapOf();
+            m.text("queue_name", self.name);
+            m.atom("channel_pid", c.client.pid());
+            m.text("consumer_tag", c.client.tagOf(c.tag));
+            m.flag("ack_required", c.ackRequired);
+            m.number("prefetch_count", c.prefetch);
+            var status = "up";
+            if (self.settings.singleActive) {
+                status = "waiting";
+                match self.active {
+                    Some(a) => { if (a.tag == c.tag and a.client.pid() == c.client.pid()) { status = "single_active"; } }
+                    None => {}
+                }
+            }
+            m.flag("active", status != "waiting");
+            m.atom("activity_status", status);
+            m.add("arguments", FieldValue.table(c.args));
+            m.flag("exclusive", c.exclusive);
+            out.add(m.value());
+        }
+    }
+
     ## The queue is deleted: its consumers hear of it and nothing stays.
     pub safe modifier func close(): void {
         self.closed = true;
@@ -718,6 +822,7 @@ pub class ClassicQueue {
         self.ring = None;
         let n = self.purge();
         self.unacked = 0;
+        self.unackedBytes = 0;
         for (c in old) {
             let client = c.client;
             client.consumerCancelled(c.tag);

@@ -5,4 +5,6 @@ cd "$(dirname "$0")/.."
 . tools/env.sh
 python3 -I tools/gen_framing.py --check
 python3 -I tools/gen_schema_keys.py --check
+python3 -I tools/gen_feature_flags.py --check
+python3 -I tools/check_names.py
 exec loup test --strict --jobs "${JOBS:-4}" "${@:-tests/unit}"
