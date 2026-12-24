@@ -1,0 +1,202 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_stream/src/rabbit_stream_utils.erl (partial)
+
+# Small helpers of the stream protocol: names, permissions, what a publish frame holds, what subscriptions ask for.
+
+from io.buffer import (BufferView);
+from system.text import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireError, WireReader, TAG_LONGSTR);
+from rabbit_common.rabbit_misc import (isIntField, lookupField);
+from rabbit.rabbit_access_control import (CONFIGURE, READ, User, WRITE);
+from rabbit.rabbit_exchange import (Binding);
+
+const MAX_KNOWN_COMPRESSION_TYPE: int = 4;
+
+## Names of publishers and consumers are as short as short strings.
+pub func isLongReference(name: string): bool { return name.byteLength() > 255; }
+
+## The name as it is taken, without line breaks; "" if it cannot be one.
+pub func correctName(name: string): string {
+    let n = name.replace("\n", "").replace("\r", "");
+    if (n.startsWith("amq.")) { return ""; }
+    return n;
+}
+
+# ---- permissions
+
+pub func mayReadOrWrite(u: User, kind: string, vhost: string, name: string): bool {
+    return u.may(READ, vhost, name) or u.may(WRITE, vhost, name);
+}
+func mayAll(u: User, what: int, vhost: string, names: list[string]): bool {
+    for (n in names) { if (not u.may(what, vhost, n)) { return false; } }
+    return true;
+}
+## To create or delete a super stream with these partitions.
+pub func mayManageSuperStream(u: User, vhost: string, name: string, partitions: list[string]): bool {
+    return u.may(CONFIGURE, vhost, name) and mayAll(u, CONFIGURE, vhost, partitions) and u.may(READ, vhost, name)
+        and mayAll(u, WRITE, vhost, partitions);
+}
+pub func mayWriteAll(u: User, vhost: string, names: list[string]): bool { return mayAll(u, WRITE, vhost, names); }
+
+# ---- publishing
+
+## What there is in a publish frame, one message after the other.
+pub class PublishScan {
+    ## Those that are fine, which are the first ones, and how many bytes they take.
+    pub var ids: list[int];
+    pub var bytes: int;
+    ## Those from the first one on that cannot be taken: there may be no gap in the publishing ids.
+    pub var rejected: list[int];
+    pub var why: string;
+    pub func constructor() {
+        self.ids = [];
+        self.bytes = 0;
+        self.rejected = [];
+        self.why = "";
+    }
+    pub modifier func add(id: int, end: int): void {
+        self.ids.push(id);
+        self.bytes = end;
+    }
+    pub modifier func reject(id: int, why: string): void {
+        self.rejected.push(id);
+        if (self.why == "") { self.why = why; }
+    }
+}
+
+## `version` is that of the frame. Throws a `WireError` if the messages are not what they should be.
+pub safe func scanMessages(messages: BufferView, version: int, maxBatch: int): PublishScan {
+    let out = PublishScan();
+    let r = WireReader(messages);
+    while (r.left() > 0) {
+        let id = r.u64();
+        if (version == 2) {
+            let n = r.u16();
+            if (n != 65535) { r.skip(n); }
+        }
+        let kind = r.view.byteAt(r.position()) as int;
+        var why = "";
+        if (kind >= 128) {
+            # several messages in one entry
+            if (version == 2) { throw WireError("a batch in a frame with filter values"); }
+            r.skip(1);
+            let count = r.u16();
+            let size = r.u32();
+            let n = r.u32();
+            r.skip(n);
+            why = wrongBatch((kind >> 4) & 7, count, size, n, maxBatch);
+        } else {
+            r.skip(r.u32());
+        }
+        if (why != "" or out.rejected.length() > 0) { out.reject(id, why); } else { out.add(id, r.position()); }
+    }
+    return out;
+}
+func wrongBatch(compression: int, count: int, uncompressed: int, size: int, maxBatch: int): string {
+    if (maxBatch >= 0 and uncompressed > maxBatch) {
+        return "{uncompressed_size_exceeds_limit," + uncompressed.to_string() + "," + maxBatch.to_string() + "}";
+    }
+    if (count == 0) { return "zero_message_count"; }
+    if (count * 4 > uncompressed) {
+        return "{message_count_exceeds_uncompressed_size," + count.to_string() + "," + uncompressed.to_string() + "}";
+    }
+    if (compression > MAX_KNOWN_COMPRESSION_TYPE) { return "{unknown_compression_type," + compression.to_string() + "}"; }
+    if (size == 0 and compression != 0) { return "empty_batch_with_compression"; }
+    return "";
+}
+
+# ---- super streams
+
+## The place of a partition among the others, -1 if its binding does not say.
+pub func partitionOrder(args: list[TableEntry]): int {
+    match lookupField(args, "x-stream-partition-order") {
+        Some(v) => {
+            if (isIntField(v.tag)) { return v.num; }
+            if (v.tag == TAG_LONGSTR) {
+                match parseInt(v.text) {
+                    Ok(n) => { return n; }
+                    Err(e) => {}
+                }
+            }
+        }
+        None => {}
+    }
+    return -1;
+}
+## By that place; those without one come last.
+pub func sortPartitions(all: list[Binding]): list[Binding] {
+    var out: list[Binding] = [];
+    var taken: list[bool] = [];
+    for (b in all) { taken.push(false); }
+    while (out.length() < all.length()) {
+        var best = -1;
+        var least = 0;
+        for ((i, b) in all.enumerate()) {
+            let n = partitionOrder(b.args);
+            if (not taken[i] and (best < 0 or (n >= 0 and (least < 0 or n < least)))) {
+                best = i;
+                least = n;
+            }
+        }
+        taken[best] = true;
+        out.push(all[best]);
+    }
+    return out;
+}
+pub func streamsFromPartitions(name: string, partitions: int): list[string] {
+    var out: list[string] = [];
+    for (i in 0..partitions) { out.push(name + "-" + i.to_string()); }
+    return out;
+}
+pub func streamsFromBindingKeys(name: string, keys: list[string]): list[string] {
+    var out: list[string] = [];
+    for (k in keys) { out.push(name + "-" + k); }
+    return out;
+}
+pub func routingKeysFor(partitions: int): list[string] {
+    var out: list[string] = [];
+    for (i in 0..partitions) { out.push(i.to_string()); }
+    return out;
+}
+## Of `a, b`.
+pub func bindingKeysIn(text: string): list[string] {
+    var out: list[string] = [];
+    for (k in text.split(",")) {
+        let t = k.trim();
+        if (t != "") { out.push(t); }
+    }
+    return out;
+}
+
+# ---- subscriptions
+
+pub func propertyOf(properties: dict[string, string], name: string): string {
+    match properties.get(name) {
+        Some(v) => { return v; }
+        None => { return ""; }
+    }
+}
+pub func filterValuesIn(properties: dict[string, string]): list[string] {
+    var out: list[string] = [];
+    for (k in properties.keys()) { if (k.startsWith("filter.")) { out.push(properties[k]); } }
+    return out;
+}
+pub func activityStatus(active: bool, isSingle: bool): string {
+    if (not isSingle) { return "up"; }
+    if (active) { return "single_active"; }
+    return "waiting";
+}
+## Where a subscription is, as tools show it: `counted` is the offset after `consumed` messages, `listens` the one that it
+## waits for, -1 if it does not.
+pub func consumerOffset(counted: int, consumed: int, listens: int): int {
+    if (counted == 0 and consumed == 0 and listens > 0) { return listens; }
+    return counted;
+}
+pub func offsetLag(committed: int, counted: int, consumed: int, listens: int): int {
+    if (committed == -1) { return 0; }
+    if (counted == 0 and consumed == 0 and listens > 0) { return 0; }
+    return committed - counted;
+}

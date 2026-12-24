@@ -1,0 +1,190 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_stream/src/rabbit_stream_reader.erl (partial)
+
+# A subscription of the stream protocol: sends the chunks of this node's member as they are, as far as the client's credit
+# goes.
+
+from io.buffer import (BufferView);
+from osiris.osiris_bloom import (FilterMatcher);
+from osiris.osiris_log import (Chunk);
+from osiris.osiris_reader import (READ_END, READ_FILE, StreamReader);
+from rabbit.rabbit_stream_queue import (StreamListener, StreamMember, StreamReadWaiter);
+from rabbitmq_stream.rabbit_stream_utils import (consumerOffset, filterValuesIn, offsetLag, propertyOf);
+
+## The connection, to its subscriptions.
+pub interface ChunkSink {
+    func sendsChunk(s: StreamSubscription, c: Chunk): void;
+    ## Whether so much waits to be sent that this has to wait; the connection says when it goes on.
+    func isStalled(): bool;
+    ## This node's member of the stream is no more, or not what it was.
+    func streamLost(stream: string): void;
+}
+
+pub class StreamSubscription implements StreamListener, StreamReadWaiter {
+    pub let id: int;
+    pub let stream: string;
+    pub let member: StreamMember;
+    ## Where to start, as `FROM_FIRST` and the like have it.
+    pub let from_: int;
+    pub let value: int;
+    pub let properties: dict[string, string];
+    pub var credit: int;
+    # Nothing is sent until the credit is above this: a chunk at a time would not be worth it.
+    let sendLimit: int;
+    let sink: ChunkSink;
+    ## Of a group of which only one gets messages; whether it is the one.
+    pub let isSingle: bool;
+    pub let name: string;
+    pub var active: bool;
+    # Which of the member's listeners it is, 0 for none.
+    var number: int;
+    var reader: StreamReader?;
+    var begun: bool;
+    var startsAt: int;
+    var startValue: int;
+    var isReading: bool;
+    var goesOn: bool;
+    var closed: bool;
+    pub var consumed: int;
+    # The last offset that was sent, and the one that is waited for.
+    var counted: int;
+    var listens: int;
+
+    pub func constructor(id: int, stream: string, member: StreamMember, from_: int, value: int, credit: int,
+            properties: dict[string, string], sink: ChunkSink) {
+        self.id = id;
+        self.stream = stream;
+        self.member = member;
+        self.from_ = from_;
+        self.value = value;
+        self.properties = properties;
+        self.credit = credit;
+        self.sendLimit = credit / 2;
+        self.sink = sink;
+        self.isSingle = propertyOf(properties, "single-active-consumer") == "true";
+        self.name = propertyOf(properties, "name");
+        self.active = true;
+        self.number = 0;
+        self.reader = None;
+        self.begun = false;
+        self.startsAt = from_;
+        self.startValue = value;
+        self.isReading = false;
+        self.goesOn = false;
+        self.closed = false;
+        self.consumed = 0;
+        self.counted = 0;
+        self.listens = -1;
+    }
+    ## After the constructor.
+    pub safe modifier func begin(): void {
+        let m = self.member;
+        self.number = m.listen(self);
+    }
+    pub modifier func setActive(on: bool): void { self.active = on; }
+    pub func isOpen(): bool { return self.reader != None; }
+
+    ## Messages may go, from there on.
+    pub safe modifier func open(from_: int, value: int): void {
+        self.reader = Some(StreamReader(FilterMatcher(filterValuesIn(self.properties),
+            propertyOf(self.properties, "match-unfiltered") == "true"), propertyOf(self.properties, "chunk_selector") == "all"));
+        self.startsAt = from_;
+        self.startValue = value;
+        self.begun = false;
+        self.goesOn = false;
+        self.feed();
+    }
+    pub safe modifier func shut(): void { self.reader = None; }
+    pub safe modifier func close(): void {
+        if (self.closed) { return; }
+        self.closed = true;
+        self.reader = None;
+        let m = self.member;
+        m.unlisten(self.number);
+    }
+    pub safe modifier func give(n: int): void {
+        self.credit = self.credit + n;
+        self.feed();
+    }
+
+    ## Sends what there is and may be.
+    pub safe modifier func feed(): void {
+        let m = self.member;
+        if (self.closed or self.isReading or not m.isKnown()) { return; }
+        match self.reader {
+            Some(r) => { self._feed(m, r); }
+            None => {}
+        }
+    }
+    safe modifier func _feed(member: StreamMember, reader: StreamReader): void {
+        let m = member;
+        let r = reader;
+        let log = m.log;
+        if (not self.begun) {
+            self.begun = true;
+            r.start(log, self.startsAt, self.startValue, m.committed);
+        }
+        if (not self.goesOn and self.credit <= self.sendLimit) { return; }
+        self.goesOn = false;
+        let to = self.sink;
+        while (self.credit > 0 and not self.closed) {
+            if (to.isStalled()) {
+                self.goesOn = true;
+                return;
+            }
+            let what = r.next(log, m.committed);
+            if (what == READ_END) {
+                self.listens = r.offset;
+                return;
+            }
+            if (what == READ_FILE) {
+                self.isReading = true;
+                self.goesOn = true;
+                m.read(r.file(), r.position, r.amount, self);
+                return;
+            }
+            let c = r.chunk!;
+            self.credit = self.credit - 1;
+            self.consumed = self.consumed + c.entries;
+            self.counted = c.id + c.entries - 1;
+            to.sendsChunk(self, c);
+        }
+    }
+    pub safe modifier func readDone(view: BufferView): void {
+        self.isReading = false;
+        if (self.closed) { return; }
+        match self.reader {
+            Some(r) => {
+                if (self.begun and not r.took(view)) {
+                    # the file went, or is not that long yet
+                    r.reset();
+                    let m = self.member;
+                    m.callLater(self.number);
+                    return;
+                }
+            }
+            None => {}
+        }
+        self.feed();
+    }
+    pub safe modifier func streamMoved(): void {
+        if (self.closed) { return; }
+        if (self.member.ended) {
+            let to = self.sink;
+            to.streamLost(self.stream);
+        } else {
+            self.feed();
+        }
+    }
+
+    # ---- as tools show it
+
+    pub func offset(): int { return consumerOffset(self.counted, self.consumed, self.listens); }
+    pub func lag(): int {
+        if (self.reader == None) { return 0; }
+        return offsetLag(self.member.committed - 1, self.counted, self.consumed, self.listens);
+    }
+}

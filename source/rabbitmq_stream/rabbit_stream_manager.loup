@@ -1,0 +1,355 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_stream/src/rabbit_stream_manager.erl
+
+# Streams and super streams, as the stream protocol and the tools create, find and delete them. A super stream is an exchange
+# with streams bound to it, its partitions.
+
+from io.buffer import (BufferView);
+from system.text import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG);
+from rabbit_common.rabbit_misc import (AdminError, AmqpError, rsQueue);
+from rabbit.amqqueue import (AmqQueue, STREAM);
+from rabbit.mc import (Properties, newMessage);
+from rabbit.rabbit_amqqueue import (ageMs, checkDeclareArguments, checkStreamFits, groupSizeIn, hasArg, isLocator, numberArg, textArg);
+from rabbit.rabbit_exchange import (Binding, Exchange);
+from rabbit.rabbit_realm import (AdminWork, Realm);
+from rabbit.rabbit_vhost import (VHost);
+from rabbitmq_stream.rabbit_stream_utils import (correctName, partitionOrder, sortPartitions);
+from rabbitmq_stream_common.rabbit_stream_core import (STREAM_ALREADY_EXISTS, STREAM_DOES_NOT_EXIST, STREAM_INTERNAL_ERROR, STREAM_OK,
+    STREAM_PRECONDITION_FAILED);
+
+const MAX_STREAM_INITIAL_OFFSET: int = 4611686018427387903;
+const MAX_AGE_ARG_BYTES: int = 255;
+const NUMBERS: list[string] = ["max-length-bytes", "stream-max-segment-size-bytes", "initial-cluster-size",
+    "stream-filter-size-bytes", "stream-initial-offset"];
+const WORDS: list[string] = ["max-age", "queue-leader-locator"];
+
+# ---- finding
+
+pub func findStream(v: VHost, name: string): AmqQueue? {
+    match v.queue(name) {
+        Some(q) => { if (q.kind == STREAM) { return Some(q); } }
+        None => {}
+    }
+    return None;
+}
+
+func streamBindings(v: VHost, superStream: string): list[Binding] {
+    var out: list[Binding] = [];
+    match v.exchange(superStream) {
+        Some(x) => {
+            let e = x;
+            safe { for (b in e.allBindings()) { if (b.toQueue and findStream(v, b.destination) != None) { out.push(b); } } }
+        }
+        None => {}
+    }
+    return out;
+}
+## In their order; none, too, if there is no such super stream (see `hasExchange`).
+pub func partitionsOf(v: VHost, superStream: string): list[string] {
+    var out: list[string] = [];
+    for (b in sortPartitions(streamBindings(v, superStream))) { out.push(b.destination); }
+    return out;
+}
+## Which partition `stream` is, -1 if nothing says that.
+pub func partitionIndex(v: VHost, superStream: string, stream: string): int {
+    for (b in sortPartitions(streamBindings(v, superStream))) {
+        if (b.destination == stream) {
+            let n = partitionOrder(b.args);
+            if (n >= 0) { return n; }
+            match parseInt(stream.substring(stream.lastIndexOf("-") + 1, stream.length())) {
+                Ok(i) => { if (stream.indexOf("-") >= 0) { return i; } }
+                Err(e) => {}
+            }
+            return -1;
+        }
+    }
+    return -1;
+}
+## The partitions that a routing key leads to.
+pub safe func routesOf(into: VHost, superStream: string, key: string): list[string] {
+    let v = into;
+    var out: list[string] = [];
+    match v.exchange(superStream) {
+        Some(x) => {
+            let nothing = BufferView.of(b"");
+            let none: list[TableEntry] = [];
+            let m = newMessage(superStream, key, BufferView.of(b"\0\0"), nothing, Properties(false, none, 1, -1, -1, "", false, ""));
+            for (q in v.route(x, m).queues) { if (q.kind == STREAM) { out.push(q.name); } }
+        }
+        None => {}
+    }
+    return out;
+}
+
+# ---- arguments
+
+# What a stream is declared with, from the arguments of the protocol (`max-age` for `x-max-age`). Others mean nothing.
+func queueArguments(given: dict[string, string], locator: string): list[TableEntry] {
+    var out: list[TableEntry] = [TableEntry("x-queue-type", FieldValue.longstr("stream"))];
+    for (k in WORDS) {
+        match given.get(k) {
+            Some(v) => { out.push(TableEntry("x-" + k, FieldValue.longstr(v))); }
+            None => {}
+        }
+    }
+    if (locator != "" and not given.contains("queue-leader-locator")) {
+        out.push(TableEntry("x-queue-leader-locator", FieldValue.longstr(locator)));
+    }
+    for (k in NUMBERS) {
+        match given.get(k) {
+            Some(v) => {
+                match parseInt(v) {
+                    Ok(n) => { out.push(TableEntry("x-" + k, FieldValue.number(TAG_LONG, n))); }
+                    Err(e) => { throw AdminError(k + " is no number: " + v); }
+                }
+            }
+            None => {}
+        }
+    }
+    return out;
+}
+func areValid(args: list[TableEntry]): bool {
+    if (hasArg(args, "x-max-age")) {
+        let age = textArg(args, "x-max-age");
+        if (age.byteLength() > MAX_AGE_ARG_BYTES or ageMs(age) < 0) { return false; }
+    }
+    if (hasArg(args, "x-initial-cluster-size") and numberArg(args, "x-initial-cluster-size") <= 0) { return false; }
+    if (hasArg(args, "x-queue-leader-locator") and not isLocator(textArg(args, "x-queue-leader-locator"))) { return false; }
+    if (hasArg(args, "x-stream-filter-size-bytes")) {
+        let n = numberArg(args, "x-stream-filter-size-bytes");
+        if (n < 16 or n > 255) { return false; }
+    }
+    if (hasArg(args, "x-stream-initial-offset")) {
+        let n = numberArg(args, "x-stream-initial-offset");
+        if (n < 0 or n > MAX_STREAM_INITIAL_OFFSET) { return false; }
+    }
+    return true;
+}
+
+# ---- creating and deleting
+
+## Who hears how such work went: `code` is one of the stream protocol's.
+pub interface StreamWorkWaiter {
+    func streamWorkDone(code: int, why: string): void;
+}
+
+## What went wrong and how the protocol says that.
+class StreamRefusal {
+    pub var code: int;
+    pub func constructor() { self.code = STREAM_OK; }
+    pub modifier func because(code: int, why: string): AdminError {
+        self.code = code;
+        return AdminError(why);
+    }
+    pub modifier func clear(): void { self.code = STREAM_OK; }
+    ## (What failed otherwise is the broker's fault.)
+    pub func tell(to: StreamWorkWaiter, why: string): void {
+        let w = to;
+        var code = self.code;
+        if (why != "" and code == STREAM_OK) { code = STREAM_INTERNAL_ERROR; }
+        if (why == "") { code = STREAM_OK; }
+        safe { w.streamWorkDone(code, why); }
+    }
+}
+
+safe func createStream(on: Realm, into: VHost, name: string, args: list[TableEntry], user: string, refusal: StreamRefusal): void {
+    let b = on;
+    let v = into;
+    let no = refusal;
+    if (not areValid(args)) { throw no.because(STREAM_PRECONDITION_FAILED, "invalid arguments"); }
+    match v.queue(name) {
+        Some(q) => {
+            try {
+                q.assertEquivalence(true, false, "", args, false);
+            } catch (AmqpError as e) {
+                throw no.because(STREAM_PRECONDITION_FAILED, e.explanation);
+            }
+            throw no.because(STREAM_ALREADY_EXISTS, "there is already a queue named " + name);
+        }
+        None => {}
+    }
+    let most = b.settings.queueMax;
+    if (most >= 0 and v.queueCount() >= most) {
+        throw no.because(STREAM_PRECONDITION_FAILED, "queue limit in cluster (" + most.to_string() + ") is reached");
+    }
+    try {
+        checkDeclareArguments(rsQueue(v.name, name), args);
+        checkStreamFits(args);
+        let nodes = b.placeQueue(STREAM, groupSizeIn(args), textArg(args, "x-queue-leader-locator"));
+        let q = AmqQueue(v.name, name, true, false, "", args, STREAM, b.newId(), nodes.all);
+        q.by(user);
+        v.addQueue(q);
+    } catch (AmqpError as e) {
+        throw no.because(STREAM_PRECONDITION_FAILED, e.explanation);
+    }
+}
+
+pub class StreamCreation implements AdminWork {
+    let vhost: string;
+    pub let name: string;
+    let given: dict[string, string];
+    let user: string;
+    let waiter: StreamWorkWaiter;
+    let refusal: StreamRefusal;
+    pub func constructor(vhost: string, name: string, given: dict[string, string], user: string, waiter: StreamWorkWaiter) {
+        self.vhost = vhost;
+        self.name = name;
+        self.given = given;
+        self.user = user;
+        self.waiter = waiter;
+        self.refusal = StreamRefusal();
+    }
+    pub safe func work(on: Realm): void {
+        let no = self.refusal;
+        no.clear();
+        var args: list[TableEntry] = [];
+        try { args = queueArguments(self.given, ""); } catch (AdminError as e) {
+            throw no.because(STREAM_PRECONDITION_FAILED, e.message);
+        }
+        createStream(on, on.vhostOrFail(self.vhost), self.name, args, self.user, no);
+    }
+    pub safe func finished(why: string): void { self.refusal.tell(self.waiter, why); }
+}
+
+pub class StreamDeletion implements AdminWork {
+    let vhost: string;
+    pub let name: string;
+    let waiter: StreamWorkWaiter;
+    let refusal: StreamRefusal;
+    pub func constructor(vhost: string, name: string, waiter: StreamWorkWaiter) {
+        self.vhost = vhost;
+        self.name = name;
+        self.waiter = waiter;
+        self.refusal = StreamRefusal();
+    }
+    pub safe func work(on: Realm): void {
+        let no = self.refusal;
+        no.clear();
+        let v = on.vhostOrFail(self.vhost);
+        match findStream(v, self.name) {
+            Some(q) => { v.deleteQueue(q); }
+            None => { throw no.because(STREAM_DOES_NOT_EXIST, "reference_not_found"); }
+        }
+    }
+    pub safe func finished(why: string): void { self.refusal.tell(self.waiter, why); }
+}
+
+pub class SuperStreamCreation implements AdminWork {
+    let vhost: string;
+    pub let name: string;
+    pub let partitions: list[string];
+    let keys: list[string];
+    let given: dict[string, string];
+    let user: string;
+    let waiter: StreamWorkWaiter;
+    let refusal: StreamRefusal;
+    pub func constructor(vhost: string, name: string, partitions: list[string], keys: list[string], given: dict[string, string],
+            user: string, waiter: StreamWorkWaiter) {
+        self.vhost = vhost;
+        self.name = name;
+        self.partitions = partitions;
+        self.keys = keys;
+        self.given = given;
+        self.user = user;
+        self.waiter = waiter;
+        self.refusal = StreamRefusal();
+    }
+    safe func _wrong(why: string): AdminError {
+        let no = self.refusal;
+        return no.because(STREAM_PRECONDITION_FAILED, why);
+    }
+    # The arguments of the partitions.
+    safe func _check(v: VHost, mostPartitions: int): list[TableEntry] {
+        let no = self.refusal;
+        if (self.partitions.length() != self.keys.length()) {
+            throw self._wrong("There must be the same number of partitions and binding keys");
+        }
+        var args: list[TableEntry] = [];
+        try { args = queueArguments(self.given, "balanced"); } catch (AdminError as e) { throw self._wrong("Invalid super stream arguments"); }
+        if (not areValid(args)) { throw self._wrong("Invalid super stream arguments"); }
+        var seen: dict[string, bool] = {};
+        for (p in self.partitions) { seen[p] = true; }
+        if (seen.length() != self.partitions.length()) {
+            throw self._wrong("Duplicate partition names found " + self.partitions.join(""));
+        }
+        for ((i, p) in self.partitions.enumerate()) {
+            if (correctName(p) == "") {
+                var from_: list[string] = [];
+                for ((k, x) in self.partitions.enumerate()) { if (k >= i) { from_.push(x); } }
+                throw self._wrong(from_.join("") + " is not a correct partition names");
+            }
+        }
+        if (mostPartitions >= 0 and self.partitions.length() > mostPartitions) {
+            throw self._wrong("The partition number must not exceed " + mostPartitions.to_string());
+        }
+        if (v.maxQueues >= 0 and v.queueCount() + self.partitions.length() > v.maxQueues) {
+            throw self._wrong("Cannot declare super stream <<\"" + self.name + "\">> with " + self.partitions.length().to_string()
+                + " partition(s) because queue limit " + v.maxQueues.to_string() + " in vhost '<<\"" + v.name + "\">>' is reached");
+        }
+        if (correctName(self.name) == "") { throw self._wrong(self.name + " is not a correct name for a super stream"); }
+        if (v.hasExchange(correctName(self.name))) {
+            throw no.because(STREAM_ALREADY_EXISTS, "there is already an exchange named " + self.name);
+        }
+        for (p in self.partitions) {
+            if (v.queue(correctName(p)) != None) {
+                throw no.because(STREAM_ALREADY_EXISTS, "there is already a queue named " + p);
+            }
+        }
+        return args;
+    }
+    pub safe func work(on: Realm): void {
+        let no = self.refusal;
+        no.clear();
+        let v = on.vhostOrFail(self.vhost);
+        let args = self._check(v, on.settings.stream.maxPartitions);
+        let name = correctName(self.name);
+        let marked: list[TableEntry] = [TableEntry("x-super-stream", FieldValue.bool(true))];
+        let x = v.addExchange(name, "direct", true, false, false, marked);
+        for (p in self.partitions) { createStream(on, v, p, args, self.user, no); }
+        for ((i, p) in self.partitions.enumerate()) {
+            let place: list[TableEntry] = [TableEntry("x-stream-partition-order", FieldValue.number(TAG_LONG, i))];
+            v.bind(Binding(name, true, p, self.keys[i], place), "");
+        }
+    }
+    pub safe func finished(why: string): void { self.refusal.tell(self.waiter, why); }
+}
+
+pub class SuperStreamDeletion implements AdminWork {
+    let vhost: string;
+    pub let name: string;
+    ## Those that it had.
+    pub var partitions: list[string];
+    let waiter: StreamWorkWaiter;
+    let refusal: StreamRefusal;
+    pub func constructor(vhost: string, name: string, waiter: StreamWorkWaiter) {
+        self.vhost = vhost;
+        self.name = name;
+        self.partitions = [];
+        self.waiter = waiter;
+        self.refusal = StreamRefusal();
+    }
+    pub safe modifier func work(on: Realm): void {
+        let no = self.refusal;
+        no.clear();
+        let v = on.vhostOrFail(self.vhost);
+        match v.exchange(self.name) {
+            Some(x) => {
+                self.partitions = partitionsOf(v, self.name);
+                var seen: dict[string, bool] = {};
+                for (p in self.partitions) {
+                    if (not seen.contains(p)) {
+                        seen[p] = true;
+                        v.deleteQueue(findStream(v, p)!);
+                    }
+                }
+                v.deleteExchange(x);
+            }
+            None => { throw no.because(STREAM_DOES_NOT_EXIST, "stream_not_found"); }
+        }
+    }
+    pub safe func finished(why: string): void { self.refusal.tell(self.waiter, why); }
+}

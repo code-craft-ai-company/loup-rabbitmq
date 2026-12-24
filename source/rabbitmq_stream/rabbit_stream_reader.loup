@@ -1,0 +1,1659 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_stream/src/rabbit_stream_reader.erl
+# Ports: deps/rabbitmq_stream/src/rabbit_stream_connection_sup.erl
+
+# A client's connection that speaks the stream protocol. As rabbit_reader.loup does for AMQP 0-9-1, it does no I/O itself.
+#
+# Requests that others have a say in (the metadata store, a stream's leader) are answered later. Until then no further frame
+# of the client is looked at, as with upstream, whose connection waits for them.
+
+from io.buffer import (BufferView);
+from system.text import (parseInt);
+from osiris.osiris_log import (CHUNK_USER, Chunk);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_LONGSTR, TableEntry, WireError);
+from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED);
+from rabbit_common.rabbit_misc import (AmqpError, SERVER_VERSION, fieldIsTrue, sortedTexts);
+from rabbit_common.terms import (ListOf, MapOf);
+from rabbit.amqqueue import (AmqQueue);
+from rabbit.pid import (pidOfKey);
+from rabbit.protocol_connection import (ProtocolConnection, ProtocolHome, StreamClient);
+from rabbit.rabbit_access_control import (CONFIGURE, READ, User, WRITE, checkVhostAccess);
+from rabbit.rabbit_fifo_msg import (COUNTS, ENDED, FAILED, FifoEvent, NEW_LEADER, NOT_LEADER, TAKEN);
+from rabbit.rabbit_khepri import (OpWaiter, consumerGroupOp);
+from rabbit.rabbit_reader import (COPYRIGHT, hostOf, portOf, saslLogin);
+from rabbit.rabbit_stream_msg import (ASKS_OFFSET, ASKS_SEQUENCE, ASKS_START, ASKS_STATS, streamPublishCommand, streamQueryCommand,
+    streamTrackCommand);
+from rabbit.rabbit_stream_sac_coordinator import (SAC_DOWN, SacNews, activateCommand, registerCommand, sacCommand, unregisterCommand);
+from rabbit.rabbit_vhost import (BrokerHost, VHost);
+from rabbit.rabbit_writer import (ConnOutput);
+from rabbitmq_stream.rabbit_stream_manager import (StreamCreation, StreamDeletion, StreamWorkWaiter, SuperStreamCreation,
+    SuperStreamDeletion, findStream, partitionIndex, partitionsOf, routesOf);
+from rabbitmq_stream.rabbit_stream_utils import (PublishScan, activityStatus, correctName, isLongReference, mayManageSuperStream,
+    mayReadOrWrite, mayWriteAll, propertyOf, scanMessages);
+from rabbitmq_stream.stream_settings import (StreamSettings);
+from rabbitmq_stream.stream_subscription import (ChunkSink, StreamSubscription);
+from rabbitmq_stream_common.rabbit_stream_core import (AUTHENTICATION_FAILURE, AUTHENTICATION_FAILURE_LOOPBACK,
+    CANNOT_CHANGE_MECHANISM, CANNOT_CHANGE_USERNAME, CLOSE, CONSUMER_UPDATE, CREATE_STREAM, CREATE_SUPER_STREAM, CREDIT,
+    DECLARE_PUBLISHER, DELETE_PUBLISHER, DELETE_STREAM, DELETE_SUPER_STREAM, DELIVER, EXCHANGE_COMMAND_VERSIONS, FRAME_TOO_LARGE,
+    HEARTBEAT, METADATA, METADATA_UPDATE, NO_OFFSET, OFFSET_NONE, OFFSET_OFFSET, OPEN, PARTITIONS, PEER_PROPERTIES, PUBLISH,
+    PUBLISHER_DOES_NOT_EXIST, PUBLISH_CONFIRM, PUBLISH_ERROR, QUERY_OFFSET, QUERY_PUBLISHER_SEQUENCE, RESOLVE_OFFSET_SPEC, ROUTE,
+    SASL_AUTHENTICATE, SASL_ERROR, SASL_HANDSHAKE, SASL_MECHANISM_NOT_SUPPORTED, STORE_OFFSET, STREAM_ACCESS_REFUSED,
+    STREAM_DOES_NOT_EXIST, STREAM_INTERNAL_ERROR, STREAM_NOT_AVAILABLE, STREAM_OK, STREAM_PRECONDITION_FAILED, STREAM_STATS,
+    SUBSCRIBE, SUBSCRIPTION_ID_ALREADY_EXISTS, SUBSCRIPTION_ID_DOES_NOT_EXIST, StreamCommand, StreamFrame, TUNE, UNKNOWN,
+    UNKNOWN_FRAME, UNSUBSCRIBE, VHOST_ACCESS_FAILURE, commandVersions, highestVersion, readCommand);
+
+const MAX_PUBLISHERS: int = 256;
+const MAX_SUBSCRIPTIONS: int = 256;
+const MAX_SUBSCRIPTION_PROPERTIES: int = 512;
+# How long a client may take for a step until a virtual host is open, and to answer a question.
+const STEP_MS: int = 10000;
+const REQUEST_MS: int = 60000;
+# What was refused is said only after this, so that nobody can try passwords quickly.
+const SILENT_CLOSE_MS: int = 3000;
+# How long the broker's own parts may take to answer.
+const ANSWER_MS: int = 5000;
+
+const TCP_CONNECTED: int = 0;
+const PROPERTIES_EXCHANGED: int = 1;
+const AUTHENTICATING: int = 2;
+const TUNING: int = 3;
+const TUNED: int = 4;
+const OPENED: int = 5;
+# The client is told to close, and what else it says is ignored.
+const CLOSE_SENT: int = 6;
+const SILENT_CLOSE: int = 7;
+const STEPS: list[string] = ["tcp_connected", "peer_properties_exchanged", "authenticating", "tuning", "tuned", "open", "close_sent",
+    "silent_close"];
+
+# ---- what a connection has
+
+class StreamPublisher {
+    pub let id: int;
+    ## Tells it from others that had the same id before.
+    pub let serial: int;
+    ## "" for none.
+    pub let reference: string;
+    pub let link: LeaderLink;
+    pub var published: int;
+    pub var confirmed: int;
+    pub func constructor(id: int, serial: int, reference: string, link: LeaderLink) {
+        self.id = id;
+        self.serial = serial;
+        self.reference = reference;
+        self.link = link;
+        self.published = 0;
+        self.confirmed = 0;
+    }
+    pub modifier func publishes(n: int): void { self.published = self.published + n; }
+    pub modifier func confirms(n: int): void { self.confirmed = self.confirmed + n; }
+}
+
+# A publish frame that is on its way.
+class SentFrame {
+    pub let number: int;
+    pub let publisher: int;
+    pub let serial: int;
+    pub let reference: string;
+    pub let ids: list[int];
+    pub func constructor(number: int, p: StreamPublisher, ids: list[int]) {
+        self.number = number;
+        self.publisher = p.id;
+        self.serial = p.serial;
+        self.reference = p.reference;
+        self.ids = ids;
+    }
+}
+
+# The way to the leader of a stream that this connection publishes to.
+class LeaderLink {
+    pub let stream: string;
+    pub let queue: AmqQueue;
+    pub let node: string;
+    ## What the broker calls it.
+    pub var client: string;
+    var number: int;
+    # Those before `head` are confirmed.
+    var frames: list[SentFrame];
+    var head: int;
+    pub func constructor(stream: string, queue: AmqQueue, node: string) {
+        self.stream = stream;
+        self.queue = queue;
+        self.node = node;
+        self.client = "";
+        self.number = 0;
+        self.frames = [];
+        self.head = 0;
+    }
+    pub func lastNumber(): int { return self.number; }
+    pub modifier func call(name: string): void { self.client = name; }
+    pub modifier func add(p: StreamPublisher, ids: list[int]): int {
+        self.number = self.number + 1;
+        self.frames.push(SentFrame(self.number, p, ids));
+        return self.number;
+    }
+    ## The next frame that is confirmed when all up to `number` are; it is not here any more then.
+    pub modifier func next(number: int): SentFrame? {
+        if (self.head >= self.frames.length() or self.frames[self.head].number > number) { return None; }
+        let f = self.frames[self.head];
+        self.head = self.head + 1;
+        if (self.head * 2 > self.frames.length()) {
+            var rest: list[SentFrame] = [];
+            for (var i = self.head; i < self.frames.length(); i = i + 1) { rest.push(self.frames[i]); }
+            self.frames = rest;
+            self.head = 0;
+        }
+        return Some(f);
+    }
+}
+
+# What the client was asked, and has yet to answer: a consumer became active, or is no more.
+class UpdateRequest {
+    pub let correlation: int;
+    pub let since: int;
+    pub let subscription: int;
+    pub let active: bool;
+    pub let steppingDown: bool;
+    pub func constructor(correlation: int, since: int, n: SacNews) {
+        self.correlation = correlation;
+        self.since = since;
+        self.subscription = n.subscription;
+        self.active = n.active;
+        self.steppingDown = n.steppingDown;
+    }
+}
+
+# What the client waits for.
+const FOR_NOTHING: int = 0;
+const FOR_WORK: int = 1;
+const FOR_LEADERS: int = 2;
+const FOR_GROUP: int = 3;
+const FOR_ANSWER: int = 4;
+class Awaited {
+    pub var what: int;
+    ## The request that is to be answered.
+    pub var kind: int;
+    pub var correlation: int;
+    pub var until: int;
+    ## The number of an operation, or the name that the stream's leader answers to.
+    pub var number: int;
+    pub var client: string;
+    pub var node: string;
+    pub var subscription: StreamSubscription?;
+    ## The streams that are deleted, or lost meanwhile.
+    pub var streams: list[string];
+    ## Those that have no leader yet, by the name that each tells of it with.
+    pub var leaderless: dict[string, string];
+    pub func constructor() {
+        self.what = FOR_NOTHING;
+        self.kind = 0;
+        self.correlation = 0;
+        self.until = 0;
+        self.number = -1;
+        self.client = "";
+        self.node = "";
+        self.subscription = None;
+        self.streams = [];
+        self.leaderless = {};
+    }
+    pub modifier func begin(what: int, c: StreamCommand, until: int): void {
+        self.what = what;
+        self.kind = c.kind;
+        self.correlation = c.correlation;
+        self.until = until;
+        self.number = -1;
+        self.streams = [];
+    }
+    pub modifier func asks(client: string, node: string): void {
+        self.client = client;
+        self.node = node;
+    }
+    pub modifier func submitted(number: int, s: StreamSubscription): void {
+        self.number = number;
+        self.subscription = Some(s);
+    }
+    pub modifier func about(streams: list[string]): void { self.streams = streams; }
+    pub modifier func loses(stream: string): void { if (not self.streams.contains(stream)) { self.streams.push(stream); } }
+    pub modifier func waitsForLeader(client: string, stream: string): void {
+        self.what = FOR_LEADERS;
+        self.leaderless[client] = stream;
+    }
+    pub modifier func leads(client: string): void { let gone = self.leaderless.remove(client); }
+    pub modifier func end(): void {
+        self.what = FOR_NOTHING;
+        self.client = "";
+        self.subscription = None;
+        self.leaderless = {};
+    }
+}
+
+func referenceKey(stream: string, reference: string): string { return stream.byteLength().to_string() + ":" + stream + reference; }
+
+pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter, StreamWorkWaiter, ChunkSink {
+    pub let id: int;
+    let key: string;
+    pub let name: string;
+    let loopback: bool;
+    let home: ProtocolHome;
+    let host: BrokerHost;
+    pub let out: ConnOutput;
+    let settings: StreamSettings;
+    let frame: StreamFrame;
+    pub var done: bool;
+    var step: int;
+    # When the step has to be over, -1 for never; what is said then, if the connection closes in silence.
+    var deadline: int;
+    var lastWords: BufferView;
+    # A frame was too large: where the next one starts, nobody knows.
+    var isDeaf: bool;
+    var clientProperties: dict[string, string];
+    var mechanism: string;
+    var user: User?;
+    var tried: string;
+    var vhost: VHost?;
+    var vhostName: string;
+    var isCounted: bool;
+    # What holds for frames now, and what was agreed on for later.
+    var frameMax: int;
+    var agreedMax: int;
+    var heartbeat: int;
+    var sentAt: int;
+    var receivedAt: int;
+    let connectedAt: int;
+    var bytesIn: int;
+    var receives: int;
+    # Messages that may be on their way.
+    var credits: int;
+    var blocked: bool;
+    var alarm: bool;
+    var deliverVersion: int;
+    var publishers: dict[int, StreamPublisher];
+    # Ids of publishers by stream and name.
+    var references: dict[string, int];
+    var links: dict[string, LeaderLink];
+    var subscriptions: dict[int, StreamSubscription];
+    var updates: dict[int, UpdateRequest];
+    var lastUpdate: int;
+    var lastSerial: int;
+    let awaited: Awaited;
+
+    pub func constructor(id: int, key: string, name: string, loopback: bool, home: ProtocolHome, host: BrokerHost, out: ConnOutput,
+            settings: StreamSettings) {
+        self.id = id;
+        self.key = key;
+        self.name = name;
+        self.loopback = loopback;
+        self.home = home;
+        self.host = host;
+        self.out = out;
+        self.settings = settings;
+        self.frame = StreamFrame();
+        self.done = false;
+        self.step = TCP_CONNECTED;
+        self.deadline = host.nowMs() + STEP_MS;
+        self.lastWords = BufferView.of(b"");
+        self.isDeaf = false;
+        self.clientProperties = {};
+        self.mechanism = "";
+        self.user = None;
+        self.tried = "";
+        self.vhost = None;
+        self.vhostName = "";
+        self.isCounted = false;
+        self.agreedMax = settings.frameMax;
+        self.frameMax = negotiated(settings.initialFrameMax, settings.frameMax);
+        self.heartbeat = 0;
+        self.sentAt = host.nowMs();
+        self.receivedAt = host.nowMs();
+        self.connectedAt = host.wallMs();
+        self.bytesIn = 0;
+        self.receives = 0;
+        self.credits = settings.initialCredits;
+        self.blocked = false;
+        self.alarm = (home.alarmed() & 1) != 0;
+        self.deliverVersion = 1;
+        self.publishers = {};
+        self.references = {};
+        self.links = {};
+        self.subscriptions = {};
+        self.updates = {};
+        self.lastUpdate = -1;
+        self.lastSerial = 0;
+        self.awaited = Awaited();
+    }
+
+    func _log(level: string, text: string): void { self.host.log(level, text); }
+    func _userName(): string {
+        match self.user {
+            Some(u) => { return u.name; }
+            None => { return ""; }
+        }
+    }
+
+    # ---- what goes on around it
+
+    pub func protocolName(): string { return "stream"; }
+    pub func isOf(user: string, vhost: string): bool {
+        if (self.step != OPENED and self.step != CLOSE_SENT) { return false; }
+        return (user == "" or self._userName() == user) and (vhost == "" or self.vhostName == vhost);
+    }
+    pub func isDone(): bool { return self.done; }
+    pub safe modifier func terminate(why: string): void {
+        self._log("info", "Forcing stream connection " + pidOfKey(self.key, 0) + " closing: \"" + why + "\"");
+        self._end();
+    }
+    safe modifier func _end(): void {
+        self.done = true;
+        let o = self.out;
+        o.nudge();
+    }
+    pub func bytesReceived(): int { return self.bytesIn; }
+    pub func bytesSent(): int { return self.out.bytesOut; }
+
+    ## The client cannot publish now, and is not listened to.
+    pub func isBlocked(): bool { return self.blocked and self.step == OPENED and not self.done; }
+    ## It waits for an answer.
+    pub func isHeld(): bool { return self.awaited.what != FOR_NOTHING and not self.done; }
+    # Only publishers are held up.
+    modifier func _weigh(): void {
+        let was = self.blocked;
+        if (self.publishers.length() == 0) {
+            self.blocked = false;
+        } else if (self.alarm or self.credits <= 0) {
+            self.blocked = true;
+        } else if (self.blocked) {
+            self.blocked = self.credits <= self.settings.creditsForUnblocking;
+        }
+        # (heartbeats were not read either)
+        if (was and not self.blocked) { self.receivedAt = self.host.nowMs(); }
+    }
+    pub safe modifier func alarmsChanged(): void {
+        # (of the alarms, only the one about the disk concerns streams)
+        let on = (self.home.alarmed() & 1) != 0;
+        if (on == self.alarm) { return; }
+        self.alarm = on;
+        self._weigh();
+    }
+
+    pub func isStalled(): bool {
+        let o = self.out;
+        safe { return o.isFull(); }
+    }
+    ## What there was to send is sent.
+    pub safe modifier func drained(): void {
+        let o = self.out;
+        if (not o.stalled) { return; }
+        o.clearStalled();
+        for (s in self.subscriptions.values()) { s.feed(); }
+    }
+
+    ## The socket is closed.
+    pub safe modifier func lost(): void {
+        self.done = true;
+        self._letGo();
+        for (s in self.subscriptions.values()) { s.close(); }
+        var isInGroup = false;
+        for (s in self.subscriptions.values()) { if (s.isSingle) { isInGroup = true; } }
+        match self.awaited.subscription {
+            Some(s) => { isInGroup = true; }
+            None => {}
+        }
+        if (isInGroup) {
+            let whom = [self.key];
+            self._group("", "", sacCommand(SAC_DOWN, whom, self.host.wallMs()));
+        }
+        let a = self.awaited;
+        a.end();
+        let h = self.home;
+        for (l in self.links.values()) { h.dropStreamClient(l.client); }
+        self.subscriptions = {};
+        self.links = {};
+        self.publishers = {};
+        self.references = {};
+        self.updates = {};
+        self.vhost = None;
+        if (self.isCounted) {
+            self.isCounted = false;
+            let n = h.coreMetrics();
+            n.connectionClosed(self.id, self.vhostName, self.bytesIn, self.out.bytesOut);
+        }
+    }
+
+    pub safe modifier func tick(): void {
+        if (self.done) { return; }
+        let now = self.host.nowMs();
+        if (self.deadline >= 0 and now >= self.deadline) {
+            if (self.step == SILENT_CLOSE) {
+                let o = self.out;
+                o.streamFrame(self.lastWords);
+            } else {
+                self._log("warning", "Closing connection because of timeout in state '" + STEPS[self.step]
+                    + "' likely due to lack of client action.");
+            }
+            self._end();
+            return;
+        }
+        if (self.isHeld() and now >= self.awaited.until) { self._gaveUp(); }
+        for (u in self.updates.values()) {
+            if (now - u.since > REQUEST_MS) {
+                self._log("info", "Closing stream connection " + pidOfKey(self.key, 0) + " (" + self.name + "): client did not respond within "
+                    + REQUEST_MS.to_string() + "ms to RPC request(s)");
+                self._end();
+                return;
+            }
+        }
+        let o = self.out;
+        if (o.active) {
+            o.clearActive();
+            self.sentAt = now;
+        }
+        if (self.heartbeat <= 0 or (self.step != TUNED and self.step != OPENED)) { return; }
+        if (now - self.sentAt >= self.heartbeat * 500) {
+            let f = self.frame;
+            f.command(HEARTBEAT, 1);
+            self._send();
+        }
+        if (not self.blocked and not self.isHeld() and now - self.receivedAt >= self.heartbeat * 2000) {
+            self._log("debug", "Heartbeat timeout, closing connection");
+            self._end();
+        }
+    }
+
+    # ---- what goes out
+
+    safe func _send(): void {
+        let o = self.out;
+        o.streamFrame(self.frame.view());
+    }
+    safe func _respond(kind: int, correlation: int, code: int): void {
+        let f = self.frame;
+        f.response(kind, correlation, code);
+        self._send();
+    }
+    # A response with a number behind its code.
+    safe func _respondNumber(kind: int, correlation: int, code: int, n: int): void {
+        let f = self.frame;
+        f.response(kind, correlation, code);
+        if (kind == RESOLVE_OFFSET_SPEC) { f.u16(OFFSET_OFFSET); }
+        f.u64(n);
+        self._send();
+    }
+    safe func _respondTexts(kind: int, correlation: int, code: int, all: list[string]): void {
+        let f = self.frame;
+        f.response(kind, correlation, code);
+        f.texts(all);
+        self._send();
+    }
+    safe func _streamGone(stream: string): void {
+        let f = self.frame;
+        f.command(METADATA_UPDATE, 1);
+        f.u16(STREAM_NOT_AVAILABLE);
+        f.text(stream);
+        self._send();
+    }
+    safe modifier func _refuseFrames(code: int, why: string): void {
+        let f = self.frame;
+        f.request(CLOSE, 1);
+        f.u16(code);
+        f.text(why);
+        self._send();
+        self._goTo(CLOSE_SENT);
+    }
+    pub safe func sendsChunk(s: StreamSubscription, c: Chunk): void {
+        let f = self.frame;
+        f.command(DELIVER, self.deliverVersion);
+        f.u8(s.id);
+        if (self.deliverVersion == 2) { f.u64(s.member.committedChunk()); }
+        let head = c.head();
+        let data = c.data();
+        let parts = [head, data];
+        if (c.kind != CHUNK_USER) { parts.push(c.trailer()); }
+        let o = self.out;
+        o.streamChunk(f.view(), parts);
+    }
+
+    # ---- what comes in
+
+    modifier func _goTo(step: int): void {
+        self.step = step;
+        self.deadline = -1;
+        if (step != OPENED) { self.deadline = self.host.nowMs() + STEP_MS; }
+    }
+    ## Handles what is whole of `data`; how many of its bytes are done with.
+    pub safe modifier func feed(data: BufferView): int {
+        let n = data.length();
+        if (n > 0) { self.receivedAt = self.host.nowMs(); }
+        self.receives = self.receives + 1;
+        if (n > 0 and self.step == TCP_CONNECTED and data.byteAt(0) as int == 22) {
+            self._log("error", "Stream protocol detected TLS ClientHello from " + self.name
+                + ": TLS-enabled client is connecting to a non-TLS stream listener");
+            self._end();
+            return n;
+        }
+        var at = 0;
+        while (not self.done and not self.isHeld() and not self.isDeaf and self.step != SILENT_CLOSE and n - at >= 4) {
+            let size = (((data.byteAt(at) as int) << 24) | ((data.byteAt(at + 1) as int) << 16)
+                | ((data.byteAt(at + 2) as int) << 8) | (data.byteAt(at + 3) as int));
+            if (self.frameMax > 0 and size > self.frameMax) {
+                self._tooLarge(size);
+                self.isDeaf = true;
+            } else if (n - at - 4 < size) {
+                break;
+            } else {
+                self._take(readCommand(data.slice(at + 4, at + 4 + size)));
+                at = at + 4 + size;
+            }
+        }
+        if (self.isDeaf or self.step == SILENT_CLOSE) { at = n; }
+        self.bytesIn = self.bytesIn + at;
+        if (self.step == OPENED) { self._weigh(); }
+        return at;
+    }
+    safe modifier func _tooLarge(size: int): void {
+        self._log("error", "Frame size (" + size.to_string() + " bytes) exceeds maximum (" + self.frameMax.to_string() + " bytes)");
+        if (self.step == OPENED) { self._refuseFrames(FRAME_TOO_LARGE, "frame too large"); } else { self._end(); }
+    }
+    safe modifier func _take(c: StreamCommand): void {
+        try {
+            if (self.step == CLOSE_SENT) {
+                if (c.kind == CLOSE and c.isResponse) {
+                    self._log("info", "Received close confirmation from client");
+                    self._end();
+                }
+            } else if (self.step == OPENED) {
+                self._handle(c);
+            } else {
+                self._negotiate(c);
+            }
+        } catch (WireError as e) {
+            self._log("error", "Error on stream connection " + self.name + ": " + e.message);
+            self._end();
+        }
+    }
+
+    # ---- until a virtual host is open
+
+    safe modifier func _wrongStep(to: int): void {
+        self._log("warning", "Closing socket " + self.name + ". Invalid transition from " + STEPS[self.step] + " to " + STEPS[to] + ".");
+        self._end();
+    }
+    safe modifier func _negotiate(c: StreamCommand): void {
+        let k = c.kind;
+        if (k == HEARTBEAT) { return; }
+        if (k == TUNE) {
+            if (self.step != TUNING) {
+                self._wrongStep(TUNED);
+                return;
+            }
+            self.agreedMax = negotiated(c.number, self.settings.frameMax);
+            self.heartbeat = c.heartbeat;
+            self._goTo(TUNED);
+            return;
+        }
+        if (not c.isResponse) {
+            if (k == PEER_PROPERTIES) {
+                self.clientProperties = c.properties;
+                self._sayProperties(c.correlation);
+                if (self.step != TCP_CONNECTED) { self._wrongStep(PROPERTIES_EXCHANGED); } else { self._goTo(PROPERTIES_EXCHANGED); }
+                return;
+            }
+            if (k == SASL_HANDSHAKE) {
+                let main = self.home.brokerSettings();
+                var offered: list[string] = [];
+                for (m in main.mechanisms) { if (main.offers(m)) { offered.push(m); } }
+                self._respondTexts(SASL_HANDSHAKE, c.correlation, STREAM_OK, offered);
+                if (self.step != PROPERTIES_EXCHANGED and self.step != AUTHENTICATING) {
+                    self._wrongStep(AUTHENTICATING);
+                } else if (self.step == PROPERTIES_EXCHANGED) {
+                    self._goTo(AUTHENTICATING);
+                }
+                return;
+            }
+            if (k == SASL_AUTHENTICATE) {
+                if (self.step != AUTHENTICATING) { self._wrongStep(TUNING); } else { self._authenticate(c); }
+                return;
+            }
+            if (k == OPEN) {
+                if (self.step != TUNING and self.step != TUNED) { self._wrongStep(OPENED); } else { self._open(c); }
+                return;
+            }
+        }
+        if (k == UNKNOWN) {
+            self._log("debug", "Received unrecognised data before authentication, closing connection.");
+        } else {
+            self._log("warning", "unknown command " + k.to_string() + ", closing connection.");
+        }
+        self._end();
+    }
+    safe func _sayProperties(correlation: int): void {
+        let f = self.frame;
+        f.response(PEER_PROPERTIES, correlation, STREAM_OK);
+        let names = ["cluster_name", "copyright", "information", "platform", "product", "version"];
+        let values = [self.home.clusterName(), COPYRIGHT, "Licensed under the MPL 2.0. Website: https://rabbitmq.com", "Loup", "RabbitMQ",
+            SERVER_VERSION];
+        f.properties(names, values);
+        self._send();
+    }
+    # The answer comes only after a while, and then the connection closes.
+    safe modifier func _closeSilently(kind: int, correlation: int, code: int): void {
+        let f = self.frame;
+        f.response(kind, correlation, code);
+        self.lastWords = BufferView.of(f.view().toBytes());
+        self.step = SILENT_CLOSE;
+        self.deadline = self.host.nowMs() + SILENT_CLOSE_MS;
+    }
+    safe modifier func _attempted(isIn: bool): void {
+        let metrics = self.home.coreMetrics();
+        let a = metrics.attempts;
+        a.add(hostOf(self.name.split(" -> ")[0]), self.tried, "stream", isIn);
+    }
+    # Who it is; None if that was not to be, and the client was told.
+    safe modifier func _login(c: StreamCommand): User? {
+        let access = self.home.accessControl();
+        let main = self.home.brokerSettings();
+        try {
+            let login = saslLogin(access, main, c.name, c.data.toBytes());
+            self.tried = login.name;
+            match login.outcome.user {
+                Some(u) => { return Some(u); }
+                None => {
+                    self._attempted(false);
+                    self._log("warning", login.outcome.refusal);
+                    self._closeSilently(SASL_AUTHENTICATE, c.correlation, AUTHENTICATION_FAILURE);
+                }
+            }
+        } catch (AmqpError as e) {
+            self.tried = "";
+            self._attempted(false);
+            self._log("warning", e.explanation);
+            self._respond(SASL_AUTHENTICATE, c.correlation, SASL_ERROR);
+            self._end();
+        }
+        return None;
+    }
+    safe modifier func _authenticate(c: StreamCommand): void {
+        if (self.mechanism != "" and c.name != self.mechanism) {
+            self._log("warning", "Cannot change initial auth mechanism " + self.mechanism + " for " + c.name + " during authentication");
+            self._closeSilently(SASL_AUTHENTICATE, c.correlation, CANNOT_CHANGE_MECHANISM);
+            return;
+        }
+        if (not self.home.brokerSettings().offers(c.name)) {
+            self._log("warning", "Unknown authentication mechanism '" + c.name + "'");
+            self._respond(SASL_AUTHENTICATE, c.correlation, SASL_MECHANISM_NOT_SUPPORTED);
+            self._end();
+            return;
+        }
+        self.mechanism = c.name;
+        match self._login(c) {
+            Some(u) => {
+                if (not self.home.accessControl().mayComeFrom(u.name, self.loopback)) {
+                    self._attempted(false);
+                    self._log("warning", "User '" + u.name + "' can only connect via localhost");
+                    self._respond(SASL_AUTHENTICATE, c.correlation, AUTHENTICATION_FAILURE_LOOPBACK);
+                    self._end();
+                    return;
+                }
+                self.user = Some(u);
+                self._attempted(true);
+                self._respond(SASL_AUTHENTICATE, c.correlation, STREAM_OK);
+                let f = self.frame;
+                f.command(TUNE, 1);
+                f.u32(self.settings.frameMax);
+                f.u32(self.settings.heartbeat);
+                self._send();
+                self._goTo(TUNING);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _open(c: StreamCommand): void {
+        let u: User = self.user!;
+        let h = self.home;
+        let v = h.vhostNamed(c.name);
+        try {
+            let most = self.settings.maxConnections;
+            if (most >= 0 and h.connectionsOf("stream") > most) {
+                throw AmqpError("not_allowed", "connection refused: node connection limit (" + most.to_string() + ") is reached");
+            }
+            h.checkUserLimits(u, c.name);
+            checkVhostAccess(u, c.name, v != None);
+        } catch (AmqpError as e) {
+            self._log("warning", "Opening connection failed: " + e.explanation);
+            self._closeSilently(OPEN, c.correlation, VHOST_ACCESS_FAILURE);
+            return;
+        }
+        var host = self.settings.hostFor(h.homeNode());
+        var port = 0;
+        match h.streamEndpoint(h.homeNode()) {
+            Some(e) => { port = e.port; }
+            None => {}
+        }
+        let f = self.frame;
+        f.response(OPEN, c.correlation, STREAM_OK);
+        let names = ["advertised_host", "advertised_port"];
+        let values = [host, port.to_string()];
+        f.properties(names, values);
+        self._send();
+        self.vhost = v;
+        self.vhostName = c.name;
+        self.frameMax = self.agreedMax;
+        self._goTo(OPENED);
+        self.isCounted = true;
+        let n = h.coreMetrics();
+        n.count(CONNECTION_CREATED);
+        self._log("info", "stream connection " + self.name + ": user '" + u.name + "' authenticated and granted access to vhost '"
+            + c.name + "'");
+    }
+
+    # ---- after that
+
+    safe modifier func _handle(c: StreamCommand): void {
+        let k = c.kind;
+        if (c.isResponse) {
+            if (k == CONSUMER_UPDATE) { self._updated(c); } else { self._unknown(c); }
+        } else if (k == PUBLISH) {
+            self._publish(c);
+        } else if (k == CREDIT) {
+            self._credit(c);
+        } else if (k == STORE_OFFSET) {
+            self._storeOffset(c);
+        } else if (k == HEARTBEAT) {
+            return;
+        } else if (k == DECLARE_PUBLISHER) {
+            self._respond(k, c.correlation, self._declarePublisher(c));
+        } else if (k == DELETE_PUBLISHER) {
+            self._respond(k, c.correlation, self._deletePublisher(c.id));
+        } else if (k == SUBSCRIBE) {
+            self._subscribe(c);
+        } else if (k == UNSUBSCRIBE) {
+            if (self.subscriptions.contains(c.id)) {
+                self._dropSubscription(c.id);
+                self._respond(k, c.correlation, STREAM_OK);
+            } else {
+                self._respond(k, c.correlation, SUBSCRIPTION_ID_DOES_NOT_EXIST);
+            }
+        } else if (k == QUERY_PUBLISHER_SEQUENCE or k == QUERY_OFFSET or k == STREAM_STATS or k == RESOLVE_OFFSET_SPEC) {
+            self._query(c);
+        } else if (k == METADATA) {
+            self._metadata(c);
+        } else if (k == ROUTE or k == PARTITIONS) {
+            self._superStream(c);
+        } else if (k == CREATE_STREAM or k == DELETE_STREAM or k == CREATE_SUPER_STREAM or k == DELETE_SUPER_STREAM) {
+            let code = self._manage(c);
+            if (code != STREAM_OK) { self._respond(k, c.correlation, code); }
+        } else if (k == EXCHANGE_COMMAND_VERSIONS) {
+            if (c.deliver == 2) { self.deliverVersion = 2; }
+            let f = self.frame;
+            f.response(k, c.correlation, STREAM_OK);
+            let all = commandVersions();
+            f.u32(all.length());
+            for (x in all) {
+                f.u16(x);
+                f.u16(1);
+                f.u16(highestVersion(x));
+            }
+            self._send();
+        } else if (k == SASL_AUTHENTICATE and not self.alarm) {
+            self._renew(c);
+        } else if (k == CLOSE) {
+            self._respond(k, c.correlation, STREAM_OK);
+            self._end();
+        } else {
+            self._unknown(c);
+        }
+    }
+    safe modifier func _unknown(c: StreamCommand): void {
+        if (c.kind == UNKNOWN) {
+            self._log("warning", "Received unrecognised data after authentication, sending close command.");
+        } else {
+            self._log("warning", "unknown command " + c.kind.to_string() + ", sending close command.");
+        }
+        self._refuseFrames(UNKNOWN_FRAME, "unknown frame");
+    }
+    func _may(what: int, stream: string): bool {
+        let u: User = self.user!;
+        return u.may(what, self.vhostName, stream);
+    }
+    func _stream(name: string): AmqQueue? {
+        match self.vhost {
+            Some(v) => { return findStream(v, name); }
+            None => { return None; }
+        }
+    }
+
+    # Credentials that expire are given anew; the user stays the same, but may have other permissions.
+    safe modifier func _renew(c: StreamCommand): void {
+        let name = self._userName();
+        if (c.name != self.mechanism) {
+            self._log("warning", "User '" + name + "' cannot change initial auth mechanism '" + self.mechanism + "' for '" + c.name + "'");
+            self._closeSilently(SASL_AUTHENTICATE, c.correlation, CANNOT_CHANGE_MECHANISM);
+            return;
+        }
+        match self._login(c) {
+            Some(u) => {
+                if (u.name != name) {
+                    self.tried = name;
+                    self._attempted(false);
+                    self._log("warning", "Not allowed to change username '" + name + "'. Only password");
+                    self._closeSilently(SASL_AUTHENTICATE, c.correlation, CANNOT_CHANGE_USERNAME);
+                    return;
+                }
+                self._attempted(true);
+                if (not u.mayEnter(self.vhostName)) {
+                    self._log("warning", "Stream connection no longer has the permissions to access its target virtual host ('"
+                        + self.vhostName + "') after a secret (token) update");
+                    self._closeSilently(SASL_AUTHENTICATE, c.correlation, VHOST_ACCESS_FAILURE);
+                    return;
+                }
+                self.user = Some(u);
+                self._respond(SASL_AUTHENTICATE, c.correlation, STREAM_OK);
+                var lost: list[string] = [];
+                for (l in self.links.values()) { if (not self._may(WRITE, l.stream)) { lost.push(l.stream); } }
+                for (s in self.subscriptions.values()) {
+                    if (not self._may(READ, s.stream) and not lost.contains(s.stream)) { lost.push(s.stream); }
+                }
+                for (x in lost) {
+                    let any = self._clean(x);
+                    self._streamGone(x);
+                }
+            }
+            None => {}
+        }
+    }
+
+    # ---- publishing
+
+    safe modifier func _declarePublisher(c: StreamCommand): int {
+        if (self.alarm) {
+            self._log("info", "Cannot create publisher " + c.id.to_string() + " on stream <<\"" + c.name
+                + "\">>, connection is blocked because of resource alarm");
+            return STREAM_PRECONDITION_FAILED;
+        }
+        if (self.publishers.length() >= MAX_PUBLISHERS) { return STREAM_PRECONDITION_FAILED; }
+        if (not self._may(WRITE, c.name)) { return STREAM_ACCESS_REFUSED; }
+        if (isLongReference(c.reference)) { return STREAM_PRECONDITION_FAILED; }
+        let key = referenceKey(c.name, c.reference);
+        if (self.publishers.contains(c.id) or self.references.contains(key)) {
+            self._log("warning", "Error while declaring publisher " + c.id.to_string() + " for stream '" + c.name + "', with reference '"
+                + c.reference + "'. ID already taken: " + self.publishers.contains(c.id).to_string() + ". Reference already taken: "
+                + self.references.contains(key).to_string() + ".");
+            return STREAM_PRECONDITION_FAILED;
+        }
+        match self._stream(c.name) {
+            Some(q) => {
+                match self._link(q) {
+                    Some(l) => {
+                        self.lastSerial = self.lastSerial + 1;
+                        self.publishers[c.id] = StreamPublisher(c.id, self.lastSerial, c.reference, l);
+                        if (c.reference != "") { self.references[key] = c.id; }
+                        return STREAM_OK;
+                    }
+                    None => { return STREAM_NOT_AVAILABLE; }
+                }
+            }
+            None => { return STREAM_DOES_NOT_EXIST; }
+        }
+    }
+    safe modifier func _link(q: AmqQueue): LeaderLink? {
+        match self.links.get(q.name) {
+            Some(l) => { return Some(l); }
+            None => {}
+        }
+        let h = self.home;
+        let node = h.fifoLeader(q);
+        if (node == "") { return None; }
+        let l = LeaderLink(q.name, q, node);
+        l.call(h.openStreamClient(q.id, self));
+        self.links[q.name] = l;
+        return Some(l);
+    }
+    safe modifier func _dropPublisher(p: StreamPublisher): void {
+        let gone = self.publishers.remove(p.id);
+        if (p.reference != "") { let its = self.references.remove(referenceKey(p.link.stream, p.reference)); }
+    }
+    safe modifier func _deletePublisher(id: int): int {
+        match self.publishers.get(id) {
+            Some(p) => {
+                self._dropPublisher(p);
+                for (x in self.publishers.values()) { if (x.link.stream == p.link.stream) { return STREAM_OK; } }
+                self._dropLink(p.link);
+                return STREAM_OK;
+            }
+            None => { return PUBLISHER_DOES_NOT_EXIST; }
+        }
+    }
+    safe modifier func _dropLink(of: LeaderLink): void {
+        let l = of;
+        let gone = self.links.remove(l.stream);
+        let h = self.home;
+        h.dropStreamClient(l.client);
+        # what it had on its way is not in anybody's way any more
+        var on = true;
+        while (on) {
+            match l.next(l.lastNumber()) {
+                Some(x) => { self.credits = self.credits + x.ids.length(); }
+                None => { on = false; }
+            }
+        }
+        self._weigh();
+    }
+
+    safe modifier func _publish(c: StreamCommand): void {
+        let scan = scanMessages(c.data, c.version, self.settings.maxBatch);
+        match self.publishers.get(c.id) {
+            Some(p) => {
+                let l = p.link;
+                let n = scan.ids.length();
+                if (n > 0) {
+                    let number = l.add(p, scan.ids);
+                    let h = self.home;
+                    h.sendFifo(l.queue.id, l.node, l.client,
+                        streamPublishCommand(l.client, number, p.reference, c.version, n, c.data.slice(0, scan.bytes)));
+                    self.credits = self.credits - n;
+                }
+                if (scan.rejected.length() > 0) {
+                    self._log("warning", "Rejecting sub-entry batch published to stream '" + l.stream + "' by publisher " + c.id.to_string()
+                        + ": " + scan.why + ". The rest of the publish frame is rejected as well to avoid a gap in the publishing ID"
+                        + " sequence.");
+                    self._publishError(c.id, STREAM_PRECONDITION_FAILED, scan.rejected);
+                }
+                p.publishes(n + scan.rejected.length());
+            }
+            None => {
+                let all = scan.ids;
+                for (x in scan.rejected) { all.push(x); }
+                self._publishError(c.id, PUBLISHER_DOES_NOT_EXIST, all);
+            }
+        }
+    }
+    safe func _publishError(publisher: int, code: int, ids: list[int]): void {
+        let f = self.frame;
+        f.command(PUBLISH_ERROR, 1);
+        f.u8(publisher);
+        f.u32(ids.length());
+        for (x in ids) {
+            f.u64(x);
+            f.u16(code);
+        }
+        self._send();
+    }
+    # All frames up to `number` are safe.
+    safe modifier func _confirm(of: LeaderLink, number: int): void {
+        let l = of;
+        # (those of one publisher that follow on each other go into one frame)
+        var some: list[SentFrame] = [];
+        var on = true;
+        while (on) {
+            match l.next(number) {
+                Some(x) => {
+                    if (some.length() > 0 and some[0].serial != x.serial) {
+                        self._confirmed(l, some);
+                        some = [];
+                    }
+                    some.push(x);
+                }
+                None => { on = false; }
+            }
+        }
+        if (some.length() > 0) { self._confirmed(l, some); }
+        self._weigh();
+    }
+    safe modifier func _confirmed(l: LeaderLink, some: list[SentFrame]): void {
+        var n = 0;
+        for (x in some) { n = n + x.ids.length(); }
+        self.credits = self.credits + n;
+        let first = some[0];
+        var id = first.publisher;
+        if (first.reference != "") {
+            # (one that has the name now, if the one that published is no more)
+            match self.references.get(referenceKey(l.stream, first.reference)) {
+                Some(now) => { id = now; }
+                None => { return; }
+            }
+        }
+        match self.publishers.get(id) {
+            Some(p) => {
+                if (first.reference == "" and p.serial != first.serial) { return; }
+                p.confirms(n);
+                let f = self.frame;
+                f.command(PUBLISH_CONFIRM, 1);
+                f.u8(id);
+                f.u32(n);
+                for (x in some) { for (y in x.ids) { f.u64(y); } }
+                self._send();
+            }
+            None => {}
+        }
+    }
+
+    # ---- streams that go
+
+    # Publishers and subscriptions of the stream are no more; whether there were any.
+    safe modifier func _clean(stream: string): bool {
+        var any = false;
+        for (s in self.subscriptions.values()) {
+            if (s.stream == stream) {
+                self._dropSubscription(s.id);
+                any = true;
+            }
+        }
+        for (p in self.publishers.values()) { if (p.link.stream == stream) { self._dropPublisher(p); } }
+        match self.links.get(stream) {
+            Some(l) => {
+                self._dropLink(l);
+                any = true;
+            }
+            None => {}
+        }
+        return any;
+    }
+    pub safe modifier func streamLost(stream: string): void {
+        if (self.done or self.step != OPENED) { return; }
+        let a = self.awaited;
+        if (a.what == FOR_WORK) {
+            # the client deleted it itself, maybe: then it hears of that first
+            a.loses(stream);
+        } else if (self._clean(stream)) {
+            self._streamGone(stream);
+        }
+    }
+    pub safe modifier func streamSays(client: string, from_: string, e: FifoEvent): void {
+        if (self.done) { return; }
+        let a = self.awaited;
+        if (a.leaderless.contains(client)) {
+            if (e.kind == NEW_LEADER or e.kind == ENDED) { self._leads(client); }
+            return;
+        }
+        if (client == a.client) {
+            if (e.kind == COUNTS) {
+                self._answered(e.first - 1, e.tag);
+            } else if (e.kind == NOT_LEADER or e.kind == NEW_LEADER or e.kind == ENDED or e.kind == FAILED) {
+                self._notAnswered();
+            }
+            return;
+        }
+        for (l in self.links.values()) {
+            if (l.client == client) {
+                if (e.kind == TAKEN) {
+                    self._confirm(l, e.second);
+                } else if (e.kind == NOT_LEADER or e.kind == ENDED or e.kind == FAILED or e.kind == NEW_LEADER) {
+                    self.streamLost(l.stream);
+                }
+                return;
+            }
+        }
+    }
+    pub safe modifier func streamNodeDown(client: string, node: string): void {
+        if (self.done) { return; }
+        if (client == self.awaited.client and node == self.awaited.node) {
+            self._notAnswered();
+            return;
+        }
+        for (l in self.links.values()) { if (l.client == client and l.node == node) { self.streamLost(l.stream); } }
+    }
+
+    # ---- subscriptions
+
+    safe modifier func _subscribe(c: StreamCommand): void {
+        let code = self._maySubscribe(c);
+        if (code != STREAM_OK) {
+            self._respond(SUBSCRIBE, c.correlation, code);
+            return;
+        }
+        let q = self._stream(c.name)!;
+        let m = self.home.streamMember(q.id)!;
+        let s = StreamSubscription(c.id, c.name, m, c.offsetType - 1, c.offset, c.number, c.properties, self);
+        if (not s.isSingle) {
+            self.subscriptions[c.id] = s;
+            s.begin();
+            self._respond(SUBSCRIBE, c.correlation, STREAM_OK);
+            s.open(s.from_, s.value);
+            return;
+        }
+        s.setActive(false);
+        let super_ = propertyOf(c.properties, "super-stream");
+        var index = -1;
+        if (super_ != "") { index = partitionIndex(self.vhost!, super_, c.name); }
+        let a = self.awaited;
+        a.begin(FOR_GROUP, c, self.host.nowMs() + ANSWER_MS);
+        a.submitted(self._group(c.name, s.name, registerCommand(index, self.key, c.id, self.name, self.host.wallMs())), s);
+    }
+    func _maySubscribe(c: StreamCommand): int {
+        if (self.subscriptions.length() >= MAX_SUBSCRIPTIONS or c.properties.length() > MAX_SUBSCRIPTION_PROPERTIES) {
+            return STREAM_PRECONDITION_FAILED;
+        }
+        if (not self._may(READ, c.name)) { return STREAM_ACCESS_REFUSED; }
+        if (isLongReference(propertyOf(c.properties, "name"))) { return STREAM_PRECONDITION_FAILED; }
+        match self._stream(c.name) {
+            Some(q) => {
+                match self.home.streamMember(q.id) {
+                    Some(m) => { if (m.ended) { return STREAM_NOT_AVAILABLE; } }
+                    None => { return STREAM_NOT_AVAILABLE; }
+                }
+            }
+            None => { return STREAM_DOES_NOT_EXIST; }
+        }
+        if (self.subscriptions.contains(c.id)) { return SUBSCRIPTION_ID_ALREADY_EXISTS; }
+        if (propertyOf(c.properties, "single-active-consumer") == "true" and not c.properties.contains("name")) {
+            self._log("warning", "Cannot create subcription " + c.id.to_string() + ", a single active consumer must have a name");
+            return STREAM_PRECONDITION_FAILED;
+        }
+        return STREAM_OK;
+    }
+    safe modifier func _credit(c: StreamCommand): void {
+        var code = SUBSCRIPTION_ID_DOES_NOT_EXIST;
+        match self.subscriptions.get(c.id) {
+            Some(s) => {
+                let isOpen = s.isOpen();
+                s.give(c.number);
+                if (isOpen) { return; }
+                code = STREAM_PRECONDITION_FAILED;
+            }
+            None => { self._log("warning", "Giving credit to unknown subscription: " + c.id.to_string()); }
+        }
+        let f = self.frame;
+        f.creditResponse(code, c.id);
+        self._send();
+    }
+    safe modifier func _dropSubscription(id: int): void {
+        match self.subscriptions.remove(id) {
+            Some(s) => {
+                s.close();
+                if (not s.isSingle) { return; }
+                for (u in self.updates.values()) {
+                    if (u.subscription == id and not u.active and u.steppingDown) {
+                        # it had stopped, but not said so yet
+                        let gone = self.updates.remove(u.correlation);
+                        self._activate(s.stream, s.name);
+                    }
+                }
+                let n = self._group(s.stream, s.name, unregisterCommand(self.key, id, self.host.wallMs()));
+            }
+            None => {}
+        }
+    }
+
+    # ---- groups of which one consumer is active
+
+    safe modifier func _group(stream: string, name: string, command: BufferView): int {
+        let h = self.home;
+        return h.submit(consumerGroupOp(self.vhostName, stream, name, command), self);
+    }
+    safe modifier func _activate(stream: string, name: string): void {
+        let n = self._group(stream, name, activateCommand(self.host.wallMs()));
+    }
+    pub safe modifier func groupTells(n: SacNews): void {
+        if (self.done or self.step != OPENED) { return; }
+        match self.subscriptions.get(n.subscription) {
+            Some(s) => {
+                if (not s.isSingle) {
+                    self._log("warning", "Received SAC event for subscription " + s.id.to_string()
+                        + ", which is not a SAC. Not doing anything.");
+                    return;
+                }
+                s.setActive(n.active);
+                if (not n.active) { s.shut(); }
+                self.lastUpdate = self.lastUpdate + 1;
+                self.updates[self.lastUpdate] = UpdateRequest(self.lastUpdate, self.host.nowMs(), n);
+                let f = self.frame;
+                f.request(CONSUMER_UPDATE, self.lastUpdate);
+                f.u8(s.id);
+                if (n.active) { f.u8(1); } else { f.u8(0); }
+                self._send();
+            }
+            None => { if (not n.active and n.steppingDown) { self._activate(n.stream, n.name); } }
+        }
+    }
+    # The client knows that its consumer is active, and says from where it goes on; or that it is not.
+    safe modifier func _updated(c: StreamCommand): void {
+        if (c.code != STREAM_OK) { self._log("info", "Unexpected consumer update response code: " + c.code.to_string()); }
+        match self.updates.remove(c.correlation) {
+            Some(u) => {
+                match self.subscriptions.get(u.subscription) {
+                    Some(s) => {
+                        if (s.active) {
+                            if (c.offsetType == OFFSET_NONE) { s.open(s.from_, s.value); } else { s.open(c.offsetType - 1, c.offset); }
+                        } else if (u.steppingDown) {
+                            self._activate(s.stream, s.name);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {
+                self._log("warning", "Could not find outstanding consumer update request with correlation ID " + c.correlation.to_string()
+                    + ". No actions taken for the subscription.");
+            }
+        }
+    }
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        let a = self.awaited;
+        if (self.done or a.what != FOR_GROUP or a.number != number) { return; }
+        let s: StreamSubscription = a.subscription!;
+        let correlation = a.correlation;
+        a.end();
+        if (name != "") {
+            self._log("warning", "Cannot create SAC subcription " + s.id.to_string() + ": " + name + " " + explanation);
+            self._respond(SUBSCRIBE, correlation, STREAM_PRECONDITION_FAILED);
+            return;
+        }
+        if (s.member.ended) {
+            let n = self._group(s.stream, s.name, unregisterCommand(self.key, s.id, self.host.wallMs()));
+            self._respond(SUBSCRIBE, correlation, STREAM_NOT_AVAILABLE);
+            return;
+        }
+        self.subscriptions[s.id] = s;
+        s.begin();
+        self._respond(SUBSCRIBE, correlation, STREAM_OK);
+    }
+
+    # ---- offsets and other questions
+
+    safe modifier func _storeOffset(c: StreamCommand): void {
+        var may = self._may(READ, c.name);
+        for (s in self.subscriptions.values()) { if (s.stream == c.name) { may = true; } }
+        if (not may) {
+            self._log("warning", "Not authorized to store offset on stream <<\"" + c.name + "\">>");
+            return;
+        }
+        if (isLongReference(c.reference)) {
+            self._log("warning", "Reference is too long to store offset: " + c.reference.byteLength().to_string());
+            return;
+        }
+        match self._stream(c.name) {
+            Some(q) => {
+                let h = self.home;
+                let leader = h.fifoLeader(q);
+                if (leader != "") {
+                    h.sendFifo(q.id, leader, "", streamTrackCommand(c.reference, c.offset));
+                    return;
+                }
+            }
+            None => {}
+        }
+        self._log("warning", "Could not find leader to store offset on <<\"" + c.name + "\">>");
+    }
+    safe modifier func _query(c: StreamCommand): void {
+        var code = STREAM_OK;
+        if (not self._may(READ, c.name)) {
+            code = STREAM_ACCESS_REFUSED;
+        } else {
+            match self._stream(c.name) {
+                Some(q) => {
+                    let h = self.home;
+                    var node = h.fifoLeader(q);
+                    var what = ASKS_SEQUENCE;
+                    if (c.kind == QUERY_OFFSET) { what = ASKS_OFFSET; }
+                    if (c.kind == STREAM_STATS) { what = ASKS_STATS; }
+                    if (c.kind == RESOLVE_OFFSET_SPEC) { what = ASKS_START; }
+                    if (what == ASKS_STATS or what == ASKS_START) {
+                        # any member knows
+                        match h.streamMember(q.id) {
+                            Some(m) => { if (m.isKnown() and not m.ended) { node = h.homeNode(); } }
+                            None => {}
+                        }
+                    }
+                    if (node != "") {
+                        let a = self.awaited;
+                        a.begin(FOR_ANSWER, c, self.host.nowMs() + ANSWER_MS);
+                        let client = h.openStreamClient(q.id, self);
+                        a.asks(client, node);
+                        var from_ = 0;
+                        if (c.offsetType != OFFSET_NONE) { from_ = c.offsetType - 1; }
+                        h.sendFifo(q.id, node, client, streamQueryCommand(client, 1, what, c.reference, from_, c.offset));
+                        return;
+                    }
+                    code = STREAM_NOT_AVAILABLE;
+                }
+                None => { code = STREAM_DOES_NOT_EXIST; }
+            }
+        }
+        self._sayQuery(c.kind, c.correlation, code, 0, "");
+    }
+    safe modifier func _sayQuery(kind: int, correlation: int, code: int, n: int, text: string): void {
+        if (kind != STREAM_STATS) {
+            self._respondNumber(kind, correlation, code, n);
+            return;
+        }
+        let f = self.frame;
+        f.response(kind, correlation, code);
+        if (code != STREAM_OK) {
+            f.u32(0);
+        } else {
+            let numbers = text.split(" ");
+            let names = ["first_chunk_id", "last_chunk_id", "committed_chunk_id", "committed_offset"];
+            f.u32(names.length());
+            for ((i, name) in names.enumerate()) {
+                f.text(name);
+                match parseInt(numbers[i]) {
+                    Ok(x) => { f.u64(x); }
+                    Err(e) => { f.u64(-1); }
+                }
+            }
+        }
+        self._send();
+    }
+    # Whom it asked, or waits for, is not to answer any more.
+    safe modifier func _letGo(): void {
+        let h = self.home;
+        let a = self.awaited;
+        if (a.client != "") { h.dropStreamClient(a.client); }
+        for (k in a.leaderless.keys()) { h.dropStreamClient(k); }
+    }
+    safe modifier func _answered(n: int, text: string): void {
+        let a = self.awaited;
+        let kind = a.kind;
+        self._letGo();
+        a.end();
+        var code = STREAM_OK;
+        var value = n;
+        if (n < 0 and kind == QUERY_PUBLISHER_SEQUENCE) { value = 0; }
+        if (n < 0 and (kind == QUERY_OFFSET or kind == RESOLVE_OFFSET_SPEC)) {
+            value = 0;
+            code = NO_OFFSET;
+        }
+        self._sayQuery(kind, a.correlation, code, value, text);
+    }
+    safe modifier func _notAnswered(): void {
+        let a = self.awaited;
+        self._letGo();
+        a.end();
+        self._sayQuery(a.kind, a.correlation, STREAM_NOT_AVAILABLE, 0, "");
+    }
+    # Nothing came of what the client waits for.
+    safe modifier func _gaveUp(): void {
+        let a = self.awaited;
+        let what = a.what;
+        if (what == FOR_ANSWER) {
+            self._notAnswered();
+        } else if (what == FOR_LEADERS) {
+            # the streams are there, but nobody leads them yet
+            self._letGo();
+            a.end();
+            self._respond(a.kind, a.correlation, STREAM_OK);
+        } else if (what == FOR_GROUP) {
+            self._log("info", "Stream SAC coordinator call failed with  timeout");
+            self._end();
+        }
+        # (the metadata store itself says when it gives something up)
+    }
+
+    # ---- streams and super streams
+
+    # STREAM_OK if it is under way.
+    safe modifier func _manage(c: StreamCommand): int {
+        let u: User = self.user!;
+        let v: VHost = self.vhost!;
+        let k = c.kind;
+        let h = self.home;
+        let a = self.awaited;
+        var name = c.name;
+        if (k == CREATE_STREAM or k == CREATE_SUPER_STREAM) {
+            name = correctName(c.name);
+            if (name == "") { return STREAM_PRECONDITION_FAILED; }
+        }
+        if (k == CREATE_STREAM or k == DELETE_STREAM) {
+            if (not u.may(CONFIGURE, v.name, name)) { return STREAM_ACCESS_REFUSED; }
+            let its = [name];
+            a.begin(FOR_WORK, c, self.host.nowMs() + ANSWER_MS);
+            a.about(its);
+            if (k == CREATE_STREAM) {
+                h.administer(StreamCreation(v.name, name, c.properties, u.name, self));
+            } else {
+                h.administer(StreamDeletion(v.name, name, self));
+            }
+            return STREAM_OK;
+        }
+        if (k == CREATE_SUPER_STREAM) {
+            if (not mayManageSuperStream(u, v.name, name, c.names)) { return STREAM_ACCESS_REFUSED; }
+            a.begin(FOR_WORK, c, self.host.nowMs() + ANSWER_MS);
+            a.about(c.names);
+            h.administer(SuperStreamCreation(v.name, name, c.names, c.bindingKeys, c.properties, u.name, self));
+            return STREAM_OK;
+        }
+        if (not u.may(CONFIGURE, v.name, name)) { return STREAM_ACCESS_REFUSED; }
+        if (not v.hasExchange(name)) { return STREAM_DOES_NOT_EXIST; }
+        let partitions = partitionsOf(v, name);
+        if (not mayManageSuperStream(u, v.name, name, partitions)) { return STREAM_ACCESS_REFUSED; }
+        a.begin(FOR_WORK, c, self.host.nowMs() + ANSWER_MS);
+        a.about(partitions);
+        h.administer(SuperStreamDeletion(v.name, name, self));
+        return STREAM_OK;
+    }
+    pub safe modifier func streamWorkDone(code: int, why: string): void {
+        let a = self.awaited;
+        if (self.done or a.what != FOR_WORK) { return; }
+        let streams = a.streams;
+        let deletes = a.kind == DELETE_STREAM or a.kind == DELETE_SUPER_STREAM;
+        if (code != STREAM_OK) {
+            self._log("warning", "Error while managing streams: " + why);
+        } else if (not deletes and self._waitsForLeaders(streams)) {
+            return;
+        }
+        a.end();
+        self._respond(a.kind, a.correlation, code);
+        for (x in streams) {
+            if (not deletes or code != STREAM_OK) {
+                match self._stream(x) {
+                    Some(q) => { continue; }
+                    None => {}
+                }
+            }
+            if (self._clean(x)) { self._streamGone(x); }
+        }
+    }
+    # New streams can be used once somebody leads them.
+    safe modifier func _waitsForLeaders(streams: list[string]): bool {
+        let h = self.home;
+        let a = self.awaited;
+        a.end();
+        for (x in streams) {
+            match self._stream(correctName(x)) {
+                Some(q) => { if (h.fifoLeader(q) == "") { a.waitsForLeader(h.openStreamClient(q.id, self), x); } }
+                None => {}
+            }
+        }
+        return a.what == FOR_LEADERS;
+    }
+    safe modifier func _leads(client: string): void {
+        let h = self.home;
+        h.dropStreamClient(client);
+        let a = self.awaited;
+        a.leads(client);
+        if (a.leaderless.length() > 0) { return; }
+        a.end();
+        self._respond(a.kind, a.correlation, STREAM_OK);
+    }
+
+    safe modifier func _superStream(c: StreamCommand): void {
+        let u: User = self.user!;
+        let v: VHost = self.vhost!;
+        var none: list[string] = [];
+        var code = STREAM_ACCESS_REFUSED;
+        if (c.kind == ROUTE and u.may(WRITE, v.name, c.name)) {
+            code = STREAM_DOES_NOT_EXIST;
+            if (v.hasExchange(c.name)) {
+                let found = routesOf(v, c.name, c.reference);
+                code = STREAM_ACCESS_REFUSED;
+                if (mayWriteAll(u, v.name, found)) {
+                    self._respondTexts(c.kind, c.correlation, STREAM_OK, found);
+                    return;
+                }
+            }
+        } else if (c.kind == PARTITIONS and mayReadOrWrite(u, "exchange", v.name, c.name)) {
+            code = STREAM_DOES_NOT_EXIST;
+            if (v.hasExchange(c.name)) {
+                let found = partitionsOf(v, c.name);
+                code = STREAM_OK;
+                for (x in found) { if (not mayReadOrWrite(u, "queue", v.name, x)) { code = STREAM_ACCESS_REFUSED; } }
+                if (code == STREAM_OK) {
+                    self._respondTexts(c.kind, c.correlation, STREAM_OK, found);
+                    return;
+                }
+            }
+        }
+        self._respondTexts(c.kind, c.correlation, code, none);
+    }
+
+    # Where streams are.
+    safe modifier func _metadata(c: StreamCommand): void {
+        let u: User = self.user!;
+        let h = self.home;
+        var streams: list[string] = [];
+        var nodes: list[string] = [];
+        for (x in c.names) {
+            if (streams.contains(x)) { continue; }
+            streams.push(x);
+            if (mayReadOrWrite(u, "queue", self.vhostName, x)) {
+                match self._stream(x) {
+                    Some(q) => { for (n in q.nodes) { if (not nodes.contains(n)) { nodes.push(n); } } }
+                    None => {}
+                }
+            }
+        }
+        # by host and port, and each of those once
+        var places: dict[string, string] = {};
+        for (n in nodes) {
+            if (h.isDrainedNode(n)) { continue; }
+            match h.streamEndpoint(n) {
+                Some(e) => { places[n] = e.host + "\n" + ("00000" + e.port.to_string()).substring(e.port.to_string().length(),
+                    5 + e.port.to_string().length()); }
+                None => {}
+            }
+        }
+        var ends: list[string] = [];
+        for (p in sortedTexts(places.values())) { if (not ends.contains(p)) { ends.push(p); } }
+        let f = self.frame;
+        f.metadataResponse(c.correlation);
+        f.u32(ends.length());
+        for ((i, e) in ends.enumerate()) {
+            let at = e.indexOf("\n");
+            f.u16(i);
+            f.text(e.substring(0, at));
+            match parseInt(e.substring(at + 1, e.length())) {
+                Ok(port) => { f.u32(port); }
+                Err(x) => { f.u32(0); }
+            }
+        }
+        f.u32(streams.length());
+        for (x in streams) {
+            f.text(x);
+            var code = STREAM_ACCESS_REFUSED;
+            var leader = 65535;
+            var replicas: list[int] = [];
+            if (mayReadOrWrite(u, "queue", self.vhostName, x)) {
+                code = STREAM_DOES_NOT_EXIST;
+                match self._stream(x) {
+                    Some(q) => {
+                        code = STREAM_OK;
+                        let leads = h.fifoLeader(q);
+                        for (n in q.nodes) {
+                            match places.get(n) {
+                                Some(p) => {
+                                    for ((i, e) in ends.enumerate()) {
+                                        if (e == p) { if (n == leads) { leader = i; } else { replicas.push(i); } }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            f.u16(code);
+            f.u16(leader);
+            f.u32(replicas.length());
+            for (r in replicas) { f.u16(r); }
+        }
+        self._send();
+    }
+
+    # ---- as tools show it
+
+    func _properties(): list[TableEntry] {
+        var out: list[TableEntry] = [];
+        for (k in sortedTexts(self.clientProperties.keys())) { out.push(TableEntry(k, FieldValue.longstr(self.clientProperties[k]))); }
+        return out;
+    }
+    pub safe func info(): FieldValue {
+        let m = MapOf();
+        m.atom("pid", pidOfKey(self.key, 0));
+        m.text("name", self.name);
+        let ends = self.name.split(" -> ");
+        if (ends.length() == 2) {
+            m.text("host", hostOf(ends[1]));
+            m.number("port", portOf(ends[1]));
+            m.text("peer_host", hostOf(ends[0]));
+            m.number("peer_port", portOf(ends[0]));
+        }
+        m.flag("ssl", false);
+        if (self.isBlocked()) { m.atom("state", "blocked"); } else { m.atom("state", "running"); }
+        m.number("channels", 0);
+        m.text("protocol", "stream");
+        m.text("auth_mechanism", self.mechanism);
+        m.text("user", self._userName());
+        m.text("vhost", self.vhostName);
+        m.number("timeout", self.heartbeat);
+        m.number("frame_max", self.agreedMax);
+        m.number("channel_max", 0);
+        m.number("subscriptions", self.subscriptions.length());
+        m.add("client_properties", FieldValue.table(self._properties()));
+        m.number("recv_oct", self.bytesIn);
+        m.number("recv_cnt", self.receives);
+        m.number("send_oct", self.out.bytesOut);
+        m.number("send_cnt", self.out.sends);
+        m.number("send_pend", self.out.length());
+        m.number("connected_at", self.connectedAt);
+        return m.value();
+    }
+    safe func _row(stream: string): MapOf {
+        let m = MapOf();
+        m.text("stream", stream);
+        m.text("vhost", self.vhostName);
+        m.atom("connection_pid", pidOfKey(self.key, 0));
+        m.text("connection_name", self.name);
+        m.atom("node", self.home.homeNode());
+        return m;
+    }
+    ## `consumers` or `publishers`.
+    pub safe func rows(what: string, to: ListOf): void {
+        let out = to;
+        if (what == "publishers") {
+            for (p in self.publishers.values()) {
+                let m = self._row(p.link.stream);
+                m.number("publisher_id", p.id);
+                m.text("reference", p.reference);
+                m.number("messages_published", p.published);
+                m.number("messages_confirmed", p.confirmed);
+                m.number("messages_errored", 0);
+                out.add(m.value());
+            }
+        }
+        if (what == "consumers") {
+            for (s in self.subscriptions.values()) {
+                let m = self._row(s.stream);
+                m.number("subscription_id", s.id);
+                m.number("credits", s.credit);
+                m.number("messages_consumed", s.consumed);
+                m.number("offset", s.offset());
+                m.number("offset_lag", s.lag());
+                m.flag("active", s.active);
+                m.atom("activity_status", activityStatus(s.active, s.isSingle));
+                var its: list[TableEntry] = [];
+                for (k in sortedTexts(s.properties.keys())) { its.push(TableEntry(k, FieldValue.longstr(s.properties[k]))); }
+                m.add("properties", FieldValue.table(its));
+                out.add(m.value());
+            }
+        }
+    }
+}
+
+# The lower of the two, 0 being none.
+func negotiated(client: int, configured: int): int {
+    if (client == 0) { return configured; }
+    if (configured == 0 or client < configured) { return client; }
+    return configured;
+}

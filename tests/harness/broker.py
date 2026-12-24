@@ -21,6 +21,11 @@ class Broker:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.management_port = s.getsockname()[1]
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.stream_port = s.getsockname()[1]
+        if "rabbitmq_stream" in plugins and "stream.listeners" not in config:
+            config += "stream.listeners.tcp.1 = 127.0.0.1:%d\n" % self.stream_port
         if plugins or config:
             path = os.path.join(self.home, "rabbitmq.conf")
             with open(path, "w") as f:
