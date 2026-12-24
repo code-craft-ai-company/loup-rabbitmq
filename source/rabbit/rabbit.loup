@@ -4,277 +4,398 @@
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
 # Ports: deps/rabbit/src/rabbit.erl (partial)
 # Ports: deps/rabbit/src/rabbit_networking.erl (partial)
-# Ports: deps/rabbit/src/rabbit_vhost_limit.erl
-# Ports: deps/rabbit/src/rabbit_db_vhost_defaults.erl
-# Ports: deps/rabbit/src/rabbit_runtime_parameters.erl (partial)
 
-# The broker: its virtual hosts, users and connections.
+# The broker: what definitions define, this node's connections, and the Raft groups it takes part in.
+#
+# `run` does what has gathered: it is to be called some time after `BrokerHost.wake`, and never from within the broker.
 
-from rabbit.rabbit_access_control import (AccessControl, User);
-from rabbit_common.rabbit_binary_generator import (WireWriter);
+from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_parser import (FieldValue, WireReader);
-from rabbit_common.rabbit_json import (jsonOf, parseJson);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError);
-from rabbit.rabbit_db import (BINDING_KEY, EXCHANGE_KEY, GLOBAL_PARAMETER_KEY, PARAMETER_KEY, PERMISSION_KEY, QUEUE_KEY,
-    SEEDING_KEY, TOPIC_PERMISSION_KEY, USER_KEY, VHOST_KEY, definitionKey);
-from rabbit.rabbit_exchange import (Binding);
-from rabbit.rabbit_policy import (OPERATOR_POLICY);
+from ra.ra_msg import (Member, RaMessage);
+from ra.ra_server import (RaServer);
+from ra.ra_system import (RaHost, RaLinks, RaSystem);
+from rabbit.amqqueue import (AmqQueue, readQueue);
+from rabbit.rabbit_access_control import (AccessControl, User);
+from rabbit.rabbit_db import (readBinding, readExchange);
+from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, MetadataStore, OP_BIND, OP_CHANGE, OP_EXCHANGE_ADD,
+    OP_EXCHANGE_DELETE, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OpWaiter, changeOp, nodeStartedOp,
+    ownerGoneOp, queueDeleteOp);
 from rabbit.rabbit_reader import (Connection, ConnectionHome);
-from rabbit.rabbit_settings import (Settings, limitsFor, operatorPolicyOf);
-from rabbit.rabbit_store import (Store, readTexts, writeTexts);
-from rabbit.rabbit_vhost import (BrokerHost, LIMITS, VHost, VHostMetadata);
+from rabbit.rabbit_realm import (Closing, Realm);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_store import (Store);
+from rabbit.rabbit_vhost import (BrokerHost, VHost);
 from rabbit.rabbit_writer import (ConnOutput, Waker);
 
 # This much may wait to be written to the disk before clients are held up.
 const MOST_PENDING: int = 33554432;
 
-pub class Broker implements ConnectionHome {
+## What an administrator wants done.
+pub interface AdminWork {
+    ## Does it to a copy; throws an `AdminError` or `AmqpError` if it cannot be done. May be called again when something
+    ## else changed meanwhile.
+    func work(on: Realm): void;
+    ## It is done, everywhere, or `why` it is not.
+    func finished(why: string): void;
+}
+
+class AdminTask implements OpWaiter {
+    let broker: Broker;
+    let work: AdminWork;
+    pub func constructor(broker: Broker, work: AdminWork) {
+        self.broker = broker;
+        self.work = work;
+    }
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        let b = self.broker;
+        let w = self.work;
+        if (name == "conflict") {
+            b.administer(w);
+        } else if (name == "timeout") {
+            w.finished("the metadata store operation timed out");
+        } else if (name != "") {
+            w.finished(name + ": " + explanation);
+        } else {
+            w.finished("");
+        }
+    }
+}
+
+# What the broker sees to itself when it starts.
+class FirstWork implements AdminWork {
+    let broker: Broker;
+    pub func constructor(broker: Broker) { self.broker = broker; }
+    pub safe modifier func work(on: Realm): void {
+        let r = on;
+        let t = r.settings;
+        # a new broker gets one virtual host and one user, unless definitions are to say what there is
+        let access = r.accessControl();
+        if (r.vhostNames().length() == 0 and access.userNames().length() == 0 and t.definitions == "") { r.seed(); }
+        if (t.clusterName != "") { r.setGlobal("cluster_name", FieldValue.longstr(t.clusterName)); }
+    }
+    pub safe modifier func finished(why: string): void {
+        let b = self.broker;
+        b.began(why);
+    }
+}
+
+class Result {
+    pub let waiter: OpWaiter;
+    pub let number: int;
+    pub let name: string;
+    pub let explanation: string;
+    pub func constructor(waiter: OpWaiter, number: int, name: string, explanation: string) {
+        self.waiter = waiter;
+        self.number = number;
+        self.name = name;
+        self.explanation = explanation;
+    }
+}
+
+# Queues that are being deleted, by number.
+class Going {
+    pub var all: dict[int, bool];
+    pub func constructor() { self.all = {}; }
+    pub modifier func add(id: int): void { self.all[id] = true; }
+    pub modifier func remove(id: int): void { let gone = self.all.remove(id); }
+}
+class GoingQueue implements OpWaiter {
+    let going: Going;
+    let id: int;
+    pub func constructor(going: Going, id: int) {
+        self.going = going;
+        self.id = id;
+    }
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        let g = self.going;
+        g.remove(self.id);
+    }
+}
+class NoWaiter implements OpWaiter {
+    pub func constructor() {}
+    pub func opDone(number: int, name: string, explanation: string): void {}
+}
+
+const HEX: string = "0123456789abcdef";
+
+pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWaiter {
     let host: BrokerHost;
-    let nodeName: string;
+    pub let nodeName: string;
+    ## Which run of the node this is.
+    pub let boot: string;
     let store: Store;
     pub let settings: Settings;
-    let access: AccessControl;
-    var vhosts: dict[string, VHost];
-    # Runtime parameters that belong to no virtual host.
-    var globals: dict[string, FieldValue];
+    pub let realm: Realm;
+    let meta: MetadataStore;
+    let ra: RaSystem;
+    var results: list[Result];
+    let going: Going;
     var connections: dict[int, Connection];
     var lastId: int;
+    ## Everything is there: clients may come.
+    pub var isReady: bool;
+    ## Why the broker cannot be; "" if nothing is wrong.
+    pub var failure: string;
 
     pub safe func constructor(host: BrokerHost, nodeName: string, store: Store, settings: Settings) {
         self.host = host;
         self.nodeName = nodeName;
+        let random = host.randomBytes(12);
+        var boot = "";
+        for (var i = 0; i < 8; i = i + 1) {
+            let b = random[i] as int;
+            boot = boot + HEX.substring(b >> 4, (b >> 4) + 1) + HEX.substring(b & 15, (b & 15) + 1);
+        }
+        self.boot = boot;
         self.store = store;
         self.settings = settings;
-        self.vhosts = {};
-        self.globals = {};
+        let realm = Realm(host, nodeName, nodeName, store, settings);
+        self.realm = realm;
+        self.results = [];
+        self.going = Going();
         self.connections = {};
         self.lastId = 0;
-        self.access = AccessControl(store, settings.loopbackUsers);
-        self._restore();
-        # a new broker gets one virtual host and one user, unless definitions are to say what there is
-        let isNew = self.vhosts.length() == 0 and self.access.userNames().length() == 0;
-        if ((isNew or store.value(SEEDING_KEY) != None) and settings.definitions == "") { self._seed(); }
-        if (settings.clusterName != "") { self.setGlobal("cluster_name", FieldValue.longstr(settings.clusterName)); }
+        self.isReady = false;
+        self.failure = "";
+        self.meta = MetadataStore(self, nodeName, boot, realm.definitions);
+        self.ra = RaSystem(nodeName, store, self, self, (random[8] as int) * 65536 + (random[9] as int) * 256 + (random[10] as int));
+        self._begin();
+        self.run();
     }
 
-    safe modifier func _seed(): void {
-        let s = self.store;
-        let nothing: list[string] = [];
-        let w = WireWriter(8);
-        writeTexts(edits: w, nothing);
-        s.put(SEEDING_KEY, w.view());
-        let t = self.settings;
-        let m = VHostMetadata();
-        m.describe("Default virtual host");
-        let v = self.addVhost(t.defaultVhost, m);
-        let a = self.access;
-        let u = a.addUser(t.defaultUser, t.defaultPassword, t.hashing, t.defaultTags, self.host.randomBytes(4));
-        let was = a.setPermission(u.name, t.defaultVhost, t.defaultConfigure, t.defaultWrite, t.defaultRead);
-        s.drop(SEEDING_KEY);
+    # ---- starting: the metadata store comes first, and the queues' messages when it is known which queues there are
+
+    safe modifier func _begin(): void {
+        let me: list[Member] = [Member(self.nodeName, true)];
+        let ra = self.ra;
+        let meta = self.meta;
+        let s = ra.start(METADATA_GROUP, me, meta);
+        meta.setServer(s);
+        if (s.members.length() == 1 and s.isMember(self.nodeName)) { s.beginElection(); }
+        # when this comes back, so has everything before it
+        let n = meta.submit(nodeStartedOp(self.nodeName), self);
     }
 
-    # What the log has. Each kind of thing comes after those it depends on.
-    safe modifier func _restore(): void {
-        let s = self.store;
-        let keys = s.keys();
-        let access = self.access;
-        for (k in keys) {
-            if (k.startsWith(VHOST_KEY)) {
-                let r = WireReader(s.value(k)!);
-                let v = VHost(r.longstr(), self.host, self.store);
-                v.restoreMetadata(VHostMetadata.read(r));
-                self.vhosts[v.name] = v;
-            } else if (k.startsWith(USER_KEY)) {
-                access.restoreUser(s.value(k)!);
-            } else if (k.startsWith(GLOBAL_PARAMETER_KEY)) {
-                let x = readTexts(WireReader(s.value(k)!));
-                self.globals[x[0]] = parseJson(x[1]);
-            }
-        }
-        for (k in keys) {
-            if (k.startsWith(PERMISSION_KEY)) {
-                access.restorePermission(s.value(k)!);
-            } else if (k.startsWith(TOPIC_PERMISSION_KEY)) {
-                access.restoreTopicPermission(s.value(k)!);
-            } else if (k.startsWith(PARAMETER_KEY)) {
-                let x = readTexts(WireReader(s.value(k)!));
-                match self.vhosts.get(x[0]) {
-                    Some(v) => { v.restoreParameter(x[1], x[2], parseJson(x[3])); }
-                    None => { s.drop(k); }
-                }
-            }
-        }
-        # (a virtual host that was being deleted when the broker stopped may have left something)
-        for (k in keys) {
-            if (k.startsWith(EXCHANGE_KEY)) {
-                let r = WireReader(s.value(k)!);
-                match self.vhosts.get(r.longstr()) {
-                    Some(v) => {
-                        let name = r.longstr();
-                        let kind = r.longstr();
-                        let autoDelete = r.u8() == 1;
-                        let internal = r.u8() == 1;
-                        v.restoreExchange(name, kind, autoDelete, internal, r.table());
-                    }
-                    None => { s.drop(k); }
-                }
-            } else if (k.startsWith(QUEUE_KEY)) {
-                let r = WireReader(s.value(k)!);
-                match self.vhosts.get(r.longstr()) {
-                    Some(v) => {
-                        let name = r.longstr();
-                        let id = r.u64();
-                        let autoDelete = r.u8() == 1;
-                        v.restoreQueue(id, name, autoDelete, r.table());
-                    }
-                    None => { s.drop(k); }
-                }
-            }
-        }
-        for (k in keys) {
-            if (k.startsWith(BINDING_KEY)) {
-                let r = WireReader(s.value(k)!);
-                match self.vhosts.get(r.longstr()) {
-                    Some(v) => {
-                        let source = r.longstr();
-                        let toQueue = r.u8() == 1;
-                        let destination = r.longstr();
-                        let key = r.longstr();
-                        v.restoreBinding(Binding(source, toQueue, destination, key, r.table()));
-                    }
-                    None => { s.drop(k); }
-                }
-            }
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        let meta = self.meta;
+        if (name != "") {
+            self.log("warning", "still waiting for the metadata store");
+            let n = meta.submit(nodeStartedOp(self.nodeName), self);
+            return;
         }
         var queues: list[int] = [];
-        for (v in self.vhosts.values()) { for (id in v.restoreMessages()) { queues.push(id); } }
+        for (v in self.realm.allVhosts()) { for (id in v.restoreMessages()) { queues.push(id); } }
+        let s = self.store;
         s.recovered(queues);
-        for (v in self.vhosts.values()) { v.settle(); }
+        s.releaseLogs();
+        for (v in self.realm.allVhosts()) { v.settle(); }
+        self.administer(FirstWork(self));
     }
+    modifier func began(why: string): void {
+        self.failure = why;
+        self.isReady = why == "";
+    }
+
+    # ---- what there is to do
+
+    pub safe modifier func run(): void {
+        let ra = self.ra;
+        let realm = self.realm;
+        var on = true;
+        let meta = self.meta;
+        while (on) {
+            ra.run();
+            meta.sendPending();
+            for (c in realm.takeClosings()) { self.closeConnections(c.user, c.vhost, c.why); }
+            let some = self.results;
+            self.results = [];
+            for (x in some) {
+                let w = x.waiter;
+                w.opDone(x.number, x.name, x.explanation);
+            }
+            on = self.results.length() > 0 or realm.closings.length() > 0 or ra.hasWork();
+        }
+    }
+
+    ## Time passed: messages expire, unused queues go, and what other nodes do not answer is asked again.
+    pub safe modifier func tickQueues(): void {
+        for (v in self.realm.allVhosts()) { for (q in v.tick()) { self.deleteQueue(q); } }
+        let ra = self.ra;
+        ra.tick();
+        let meta = self.meta;
+        meta.tick();
+    }
+
+    # ---- changing definitions
+
+    ## An operation (rabbit_khepri.loup); its number, with which `waiter` hears of it.
+    pub safe modifier func submit(op: BufferView, waiter: OpWaiter): int {
+        let meta = self.meta;
+        return meta.submit(op, waiter);
+    }
+    ## A queue goes for a reason of its own.
+    pub safe modifier func deleteQueue(q: AmqQueue): void {
+        let g = self.going;
+        if (q.closed or g.all.contains(q.id)) { return; }
+        g.add(q.id);
+        let n = self.submit(queueDeleteOp(q.vhost, q.name, q.id), GoingQueue(g, q.id));
+    }
+
+    pub safe modifier func administer(what: AdminWork): void {
+        let w = what;
+        let meta = self.meta;
+        let trial = self.realm.trial(meta.version);
+        try {
+            w.work(trial);
+        } catch (AdminError as e) {
+            w.finished(e.message);
+            return;
+        } catch (AmqpError as e) {
+            w.finished(e.name + ": " + e.explanation);
+            return;
+        }
+        match changeOp(self.realm.definitions, trial.definitions, meta.version) {
+            Some(op) => { let n = self.submit(op, AdminTask(self, w)); }
+            None => { w.finished(""); }
+        }
+    }
+
+    pub safe modifier func opResult(waiter: OpWaiter, number: int, name: string, explanation: string): void {
+        self.results.push(Result(waiter, number, name, explanation));
+        self.wake();
+    }
+    pub safe modifier func replaceDefinitions(pairs: dict[string, BufferView]): void {
+        let r = self.realm;
+        r.become(pairs);
+    }
+
+    pub func homeNode(): string { return self.nodeName; }
+
+    func _vhost(name: string): VHost {
+        match self.realm.vhostNamed(name) {
+            Some(v) => { return v; }
+            None => { throw AmqpError("not_found", "no vhost '" + name + "'"); }
+        }
+    }
+
+    # On every node the same comes of it: nothing here may depend on anything but the definitions.
+    pub safe modifier func applyOp(kind: int, r: WireReader, index: int): void {
+        let realm = self.realm;
+        if (kind == OP_CHANGE) {
+            var puts: list[string] = [];
+            var drops: list[string] = [];
+            var values: dict[string, BufferView] = {};
+            let n = r.u32();
+            for (var i = 0; i < n; i = i + 1) {
+                let key = r.longstr();
+                if (r.u8() == 1) {
+                    values[key] = r.slice(r.u32());
+                    puts.push(key);
+                } else {
+                    drops.push(key);
+                }
+            }
+            realm.change(puts, values, drops);
+            return;
+        }
+        let vhost = r.longstr();
+        let name = r.longstr();
+        if (kind == OP_NODE_STARTED) {
+            for (v in realm.allVhosts()) {
+                v.deleteTransient(name);
+                v.settle();
+            }
+            return;
+        }
+        if (kind == OP_OWNER_GONE) {
+            match realm.vhostNamed(vhost) {
+                Some(v) => {
+                    v.deleteExclusive(name);
+                    v.settle();
+                }
+                None => {}
+            }
+            return;
+        }
+        let v = self._vhost(vhost);
+        if (kind == OP_EXCHANGE_ADD) {
+            if (not v.hasExchange(name)) {
+                let at = r.longstr();
+                let x = readExchange(vhost, r);
+                let made = v.addExchange(name, x.kind, x.durable, x.autoDelete, x.internal, x.args);
+            }
+        } else if (kind == OP_EXCHANGE_DELETE) {
+            match v.exchange(name) {
+                Some(x) => {
+                    if (r.u8() == 1 and x.bindingCount() > 0) { throw AmqpError("precondition_failed", x.rs() + " in use"); }
+                    v.deleteExchange(x);
+                }
+                None => {}
+            }
+        } else if (kind == OP_QUEUE_ADD) {
+            if (v.queue(name) == None) {
+                let q = readQueue(r);
+                q.setId(index * ID_ROOM);
+                v.addQueue(q);
+                self._checkOwner(q);
+            }
+        } else if (kind == OP_QUEUE_DELETE) {
+            match v.queue(name) {
+                Some(q) => { if (q.id == r.u64()) { v.deleteQueue(q); } }
+                None => {}
+            }
+        } else if (kind == OP_BIND) {
+            v.bind(readBinding(r), name);
+        } else {
+            v.unbind(readBinding(r), name);
+        }
+        v.settle();
+    }
+
+    # The connection that an exclusive queue is for may have ended before the queue was there.
+    safe modifier func _checkOwner(q: AmqQueue): void {
+        let mine = self.connectionPrefix();
+        if (not q.owner.startsWith(mine)) { return; }
+        for (c in self.connections.values()) { if (c.key == q.owner and c.isOpen()) { return; } }
+        let n = self.submit(ownerGoneOp(q.owner, q.vhost), NoWaiter());
+    }
+    ## What the names of this node's connections in the definitions begin with.
+    pub func connectionPrefix(): string { return self.nodeName + "/" + self.boot + "."; }
+
+    pub func metadataLeads(on: bool): void {}
+
+    # ---- other nodes
+
+    pub func sendRa(node: string, m: RaMessage): void {}
+    pub func isUp(node: string): bool { return node == self.nodeName; }
+    pub func isNodeUp(node: string): bool { return self.isUp(node); }
+    pub func forwardOp(node: string, data: BufferView): void {}
+
+    # ----
+
+    pub func nowMs(): int { return self.host.nowMs(); }
+    pub func wallMs(): int { return self.host.wallMs(); }
+    pub func wake(): void { self.host.wake(); }
+    pub func log(level: string, text: string): void { self.host.log(level, text); }
+
+    pub func logOf(): Store { return self.store; }
 
     ## The disk is far behind: clients should wait with what they have to say.
     pub func isBehind(): bool { return self.store.pendingBytes() > MOST_PENDING; }
 
-    pub func vhostNamed(name: string): VHost? { return self.vhosts.get(name); }
-    pub func vhostOrFail(name: string): VHost {
-        match self.vhosts.get(name) {
-            Some(v) => { return v; }
-            None => { throw AdminError("{no_such_vhost,<<\"" + name + "\">>}"); }
-        }
-    }
-    pub func vhostNames(): list[string] { return self.vhosts.keys(); }
-    pub func accessControl(): AccessControl { return self.access; }
+    pub func vhostNamed(name: string): VHost? { return self.realm.vhostNamed(name); }
+    pub func vhostOrFail(name: string): VHost { return self.realm.vhostOrFail(name); }
+    pub func vhostNames(): list[string] { return self.realm.vhostNames(); }
+    pub func accessControl(): AccessControl { return self.realm.accessControl(); }
     pub func brokerSettings(): Settings { return self.settings; }
     pub func clusterName(): string {
-        match self.globals.get("cluster_name") {
+        match self.realm.globalParameter("cluster_name") {
             Some(v) => { return v.text; }
             None => { return self.nodeName; }
         }
     }
     pub func connectionCount(): int { return self.connections.length(); }
-    pub func log(level: string, text: string): void { self.host.log(level, text); }
-
-    ## Random bytes to hash a password with.
-    pub func salt(): bytes { return self.host.randomBytes(4); }
-
-    # ---- virtual hosts and what is set for all of them
-
-    ## A new virtual host, with what the configuration says new ones get; an old one gets the metadata.
-    pub safe modifier func addVhost(name: string, metadata: VHostMetadata): VHost {
-        match self.vhosts.get(name) {
-            Some(v) => {
-                v.describe(metadata);
-                return v;
-            }
-            None => {}
-        }
-        if (self.settings.vhostMax >= 0 and self.vhosts.length() >= self.settings.vhostMax) {
-            throw AdminError("cannot create vhost '" + name + "': vhost limit of " + self.settings.vhostMax.to_string()
-                + " is reached");
-        }
-        let v = VHost(name, self.host, self.store);
-        self.vhosts[name] = v;
-        v.describe(metadata);
-        let limits = limitsFor(self.settings, name);
-        if (limits.length() > 0) { v.setParameter(LIMITS, "limits", FieldValue.table(limits)); }
-        for (g in self.settings.vhostPolicies.all) {
-            if (g.matches("vhost_pattern", name)) {
-                let value = operatorPolicyOf(g);
-                v.setParameter(OPERATOR_POLICY, g.name, FieldValue.table(value));
-            }
-        }
-        let a = self.access;
-        for (g in self.settings.vhostUsers.all) {
-            if (g.matches("vhost_pattern", name)) {
-                if (a.user(g.name) == None) {
-                    var tags: list[string] = [];
-                    for (t in g.text("tags", "").split(",")) { if (t.trim() != "") { tags.push(t.trim()); } }
-                    match g.setting("password") {
-                        Some(p) => {
-                            let u = a.addUser(g.name, p.value, self.settings.hashing, tags, self.host.randomBytes(4));
-                        }
-                        None => {
-                            let nothing: list[int] = [];
-                            let u = a.putUser(g.name, self.settings.hashing, nothing, tags);
-                        }
-                    }
-                }
-                let was = a.setPermission(g.name, name, g.text("configure", ".*"), g.text("write", ".*"), g.text("read", ".*"));
-            }
-        }
-        self.log("info", "added vhost '" + name + "'");
-        return v;
-    }
-
-    pub safe modifier func deleteVhost(name: string): void {
-        let v = self.vhostOrFail(name);
-        if (v.metadata.isProtected) {
-            throw AdminError("Refusing to delete virtual host '" + name + "' because it is protected from deletion");
-        }
-        let a = self.access;
-        a.clearVhost(name);
-        self.closeConnections("", name, "vhost '" + name + "' is deleted");
-        v.destroy();
-        let gone = self.vhosts.remove(name);
-    }
-
-    pub func globalParameter(name: string): FieldValue? { return self.globals.get(name); }
-    pub safe modifier func setGlobal(name: string, value: FieldValue): void {
-        self.globals[name] = value;
-        let names = [name];
-        let texts = [name, jsonOf(value)];
-        let w = WireWriter(64);
-        writeTexts(edits: w, texts);
-        let s = self.store;
-        s.put(definitionKey(GLOBAL_PARAMETER_KEY, names), w.view());
-    }
-
-    # ---- users: what changes for one also ends connections
-
-    pub safe modifier func setPermission(user: string, vhost: string, configure: string, write: string, read: string): void {
-        let v = self.vhostOrFail(vhost);
-        let a = self.access;
-        if (a.setPermission(user, vhost, configure, write, read)) { self._permissionsChanged(user, vhost); }
-    }
-    pub safe modifier func clearPermission(user: string, vhost: string): void {
-        let v = self.vhostOrFail(vhost);
-        let a = self.access;
-        a.clearPermission(user, vhost);
-        self._permissionsChanged(user, vhost);
-    }
-    pub safe modifier func setTopicPermission(user: string, vhost: string, exchange: string, write: string, read: string): void {
-        let v = self.vhostOrFail(vhost);
-        let a = self.access;
-        if (a.setTopicPermission(user, vhost, exchange, write, read)) { self._permissionsChanged(user, vhost); }
-    }
-    pub safe modifier func deleteUser(name: string): void {
-        let a = self.access;
-        a.deleteUser(name);
-        self.closeConnections(name, "", "user '" + name + "' is deleted");
-    }
-    safe modifier func _permissionsChanged(user: string, vhost: string): void {
-        self.closeConnections(user, vhost, "permissions of user '" + user + "' in vhost '" + vhost + "' were changed");
-    }
 
     # ---- connections
 
@@ -300,7 +421,7 @@ pub class Broker implements ConnectionHome {
         if (most >= 0 and self._count("", "") >= most) {
             throw AmqpError("not_allowed", "connection refused: node connection limit (" + most.to_string() + ") is reached");
         }
-        match self.vhosts.get(vhost) {
+        match self.realm.vhostNamed(vhost) {
             Some(v) => {
                 if (v.maxConnections >= 0 and self._count("", vhost) >= v.maxConnections) {
                     throw AmqpError("not_allowed", "access to vhost '" + vhost + "' refused for user '" + user.name
@@ -335,19 +456,18 @@ pub class Broker implements ConnectionHome {
 
     pub safe modifier func connect(name: string, loopback: bool, waker: Waker): Connection {
         self.lastId = self.lastId + 1;
-        let c = Connection(self.lastId, name, loopback, self, self.host, ConnOutput(waker, self.store));
+        let c = Connection(self.lastId, self.connectionPrefix() + self.lastId.to_string(), name, loopback, self, self.host,
+            ConnOutput(waker, self.store));
         self.connections[c.id] = c;
         return c;
     }
 
     pub safe modifier func disconnect(gone: Connection): void {
         let c = gone;
-        c.lost();
         let last = self.connections.remove(c.id);
+        c.lost();
     }
 
-    ## Messages expire and unused queues go.
-    pub safe modifier func tickQueues(): void { for (v in self.vhosts.values()) { v.tick(); } }
     ## Heartbeats and deadlines; the connections that are done with come back.
     pub safe modifier func tickConnections(): list[Connection] {
         var out: list[Connection] = [];

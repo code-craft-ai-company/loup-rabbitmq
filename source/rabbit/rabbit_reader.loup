@@ -22,7 +22,9 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, amqpErrorCode, 
     ConnectionOpenOk, ConnectionStart, ConnectionStartOk, ConnectionTune, ConnectionTuneOk, ConnectionUpdateSecretOk);
 from rabbit_common.rabbit_misc import (AmqpError, fieldIsTrue, lookupField, sortFields);
 from rabbit.rabbit_access_control import (AccessControl, LoginOutcome, User, checkVhostAccess);
-from rabbit.rabbit_channel import (Channel, CHANNEL_GONE);
+from rabbit.amqqueue import (AmqQueue);
+from rabbit.rabbit_channel import (Channel, ChannelHome, CHANNEL_GONE);
+from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
 from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_vhost import (BrokerHost, VHost);
 from rabbit.rabbit_writer import (ConnOutput);
@@ -64,6 +66,27 @@ pub interface ConnectionHome {
     func checkConnectionLimits(user: User, vhost: string): void;
     ## Throws when the user may have no further channel.
     func checkChannelLimits(user: User): void;
+    func submit(op: BufferView, waiter: OpWaiter): int;
+    func deleteQueue(q: AmqQueue): void;
+    func homeNode(): string;
+}
+
+# This much may wait for channels that are busy with something else before the client is held up.
+const MOST_HELD: int = 16777216;
+
+# What came for a channel that cannot take it yet.
+class HeldMethod {
+    pub let id: int;
+    pub let method: AmqpMethod;
+    pub let props: BufferView;
+    pub let body: BufferView;
+    pub func constructor(id: int, method: AmqpMethod, props: BufferView, body: BufferView) {
+        self.id = id;
+        self.method = method;
+        self.props = props;
+        self.body = body;
+    }
+    pub func size(): int { return 256 + self.props.length() + self.body.length(); }
 }
 
 # A channel and the content that is arriving on it.
@@ -80,7 +103,12 @@ class ChannelSlot {
     pub var propsLength: int;
     # On the list of channels with confirms to send.
     pub var listed: bool;
+    # The method that the channel is busy with, and what came after it.
+    pub var runningId: int;
+    pub var held: list[HeldMethod];
     pub func constructor(channel: Channel) {
+        self.runningId = 0;
+        self.held = [];
         self.channel = channel;
         self.expects = 0;
         self.methodId = 0;
@@ -89,6 +117,13 @@ class ChannelSlot {
         self.gathered = None;
         self.propsLength = 0;
         self.listed = false;
+    }
+    pub modifier func run(id: int): void { self.runningId = id; }
+    pub modifier func hold(m: HeldMethod): void { self.held.push(m); }
+    pub modifier func takeHeld(): list[HeldMethod] {
+        let all = self.held;
+        self.held = [];
+        return all;
     }
     pub modifier func expect(what: int): void { self.expects = what; }
     pub modifier func list(on: bool): void { self.listed = on; }
@@ -146,8 +181,10 @@ func capabilities(): FieldValue {
     return FieldValue.table(out);
 }
 
-pub class Connection {
+pub class Connection implements ChannelHome, OpWaiter {
     pub let id: int;
+    ## Its name in the definitions, which no other has.
+    pub let key: string;
     ## `127.0.0.1:50000 -> 127.0.0.1:5672`
     pub let name: string;
     let loopback: bool;
@@ -166,6 +203,10 @@ pub class Connection {
     var heartbeat: int;
     var slots: dict[int, ChannelSlot];
     var confirming: list[ChannelSlot];
+    var heldBytes: int;
+    # The client wants to go, but its exclusive queues are still there.
+    var closeOkWaits: bool;
+    var closeOkOwed: bool;
     ## The socket can be closed once `out` is sent.
     pub var done: bool;
     var receivedAt: int;
@@ -173,8 +214,12 @@ pub class Connection {
     # When the socket closes whatever the client does; -1 for no such time.
     var deadline: int;
 
-    pub func constructor(id: int, name: string, loopback: bool, home: ConnectionHome, host: BrokerHost, out: ConnOutput) {
+    pub func constructor(id: int, key: string, name: string, loopback: bool, home: ConnectionHome, host: BrokerHost, out: ConnOutput) {
         self.id = id;
+        self.key = key;
+        self.heldBytes = 0;
+        self.closeOkWaits = false;
+        self.closeOkOwed = false;
         self.name = name;
         self.loopback = loopback;
         self.home = home;
@@ -387,7 +432,7 @@ pub class Connection {
         let v: VHost = self.vhost!;
         let u: User = self.user!;
         self.home.checkChannelLimits(u);
-        let c = Channel(number, self.id, self.host, v, u, self.settings, self.out,
+        let c = Channel(number, self.id, self.key, self, self.host, v, u, self.settings, self.out,
             fieldIsTrue(self.capabilityTable, "consumer_cancel_notify"));
         let s = ChannelSlot(c);
         self.slots[number] = s;
@@ -409,7 +454,7 @@ pub class Connection {
                 } else {
                     let none = payload.slice(0, 0);
                     assembling = false;
-                    self._run(s, m, none, none);
+                    self._run(s, id, m, none, none);
                 }
             } else if (s.expects == 0) {
                 throw AmqpError("unexpected_frame", "expected method frame, got non method frame instead");
@@ -502,14 +547,21 @@ pub class Connection {
         let body = all.slice(s.propsLength, all.length());
         s.reset();
         match method {
-            Some(x) => { self._run(s, AmqpMethod.BasicPublish(x), props, body); }
-            None => { self._run(s, AmqpMethod.BasicGetEmpty(BasicGetEmpty("")), props, body); }
+            Some(x) => { self._run(s, s.methodId, AmqpMethod.BasicPublish(x), props, body); }
+            None => { self._run(s, s.methodId, AmqpMethod.BasicGetEmpty(BasicGetEmpty("")), props, body); }
         }
     }
 
-    safe modifier func _run(slot: ChannelSlot, m: AmqpMethod, props: BufferView, body: BufferView): void {
+    safe modifier func _run(slot: ChannelSlot, id: int, m: AmqpMethod, props: BufferView, body: BufferView): void {
         let s = slot;
         let c = s.channel;
+        if (c.isPaused()) {
+            let h = HeldMethod(id, m, props, body);
+            s.hold(h);
+            self.heldBytes = self.heldBytes + h.size();
+            return;
+        }
+        s.run(id);
         c.handle(m, props, body);
         if (c.state == CHANNEL_GONE) {
             let gone = self.slots.remove(c.number);
@@ -517,6 +569,42 @@ pub class Connection {
             s.list(true);
             self.confirming.push(s);
         }
+    }
+
+    ## So much waits for channels that the client should.
+    pub func isHeld(): bool { return self.heldBytes > MOST_HELD; }
+
+    pub safe modifier func submit(op: BufferView, waiter: OpWaiter): int {
+        let h = self.home;
+        return h.submit(op, waiter);
+    }
+    pub safe modifier func deleteQueue(q: AmqQueue): void {
+        let h = self.home;
+        h.deleteQueue(q);
+    }
+    pub func homeNode(): string { return self.home.homeNode(); }
+
+    ## What a channel waited for has come: it goes on, and then with what came for it meanwhile.
+    pub safe modifier func channelReady(number: int): void {
+        match self.slots.get(number) {
+            Some(s) => {
+                let c = s.channel;
+                try { c.goOn(); } catch (AmqpError as e) { self._channelFailed(number, e, s.runningId, false); }
+                let all = s.takeHeld();
+                for (h in all) {
+                    self.heldBytes = self.heldBytes - h.size();
+                    if (self.state == RUNNING) {
+                        try {
+                            self._run(s, h.id, h.method, h.props, h.body);
+                        } catch (AmqpError as e) {
+                            self._channelFailed(number, e, h.id, false);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        self._flush();
     }
 
     # An error in what the client did on a channel: the channel closes, or the connection when the error is grave.
@@ -530,6 +618,7 @@ pub class Connection {
                 let c = s.channel;
                 c.flushConfirms();
                 c.release();
+                for (h in s.takeHeld()) { self.heldBytes = self.heldBytes - h.size(); }
             }
             None => {}
         }
@@ -572,7 +661,10 @@ pub class Connection {
         self.slots = {};
         match self.vhost {
             Some(v) => {
-                v.deleteExclusive(self.id);
+                if (self._hasExclusive(v)) {
+                    let n = self.submit(ownerGoneOp(self.key, v.name), self);
+                    self.closeOkWaits = true;
+                }
                 v.settle();
             }
             None => {}
@@ -581,6 +673,19 @@ pub class Connection {
         var wait = CLOSING_TIMEOUT;
         if (self.heartbeat > 0 and self.heartbeat < wait) { wait = self.heartbeat; }
         self.deadline = self.host.nowMs() + wait * 1000;
+    }
+
+    # (there may be one that is only on its way: then the broker sees to it when it comes)
+    func _hasExclusive(v: VHost): bool { return v.hasExclusive(self.key); }
+
+    ## Its exclusive queues are gone.
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        self.closeOkWaits = false;
+        if (self.closeOkOwed) {
+            self.closeOkOwed = false;
+            let o = self.out;
+            o.method(0, ConnectionCloseOk());
+        }
     }
 
     ## The socket is gone.
@@ -690,7 +795,7 @@ pub class Connection {
             AmqpMethod.ConnectionClose(x) => {
                 if (self.state == RUNNING) {
                     self._shutDown();
-                    o.method(0, ConnectionCloseOk());
+                    if (self.closeOkWaits) { self.closeOkOwed = true; } else { o.method(0, ConnectionCloseOk()); }
                     return;
                 }
             }

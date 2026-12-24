@@ -1,0 +1,211 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from Ra 3.2.0, Copyright (c) 2017-2026 Broadcom. All Rights Reserved.
+
+# The Raft groups with a member on this node (Ra's src/ra_system.erl, src/ra_server_proc.erl and src/ra_directory.erl):
+# they share one store, one clock and the links to other nodes.
+#
+# What the members have to do is done in `run`, for all of them in one go: many commands go to the others in one message,
+# and nothing that a member leads to happens in the middle of something else.
+
+from ra.ra_msg import (APPEND, Member, PRE_VOTE, RaMessage, SNAPSHOT, VOTE);
+from ra.ra_server import (RaMachine, RaNet, RaServer);
+from rabbit.rabbit_store import (Store, StoreWaiter);
+
+pub interface RaLinks {
+    func sendRa(node: string, m: RaMessage): void;
+    func isUp(node: string): bool;
+}
+
+pub interface RaHost {
+    func nowMs(): int;
+    func wallMs(): int;
+    func log(level: string, text: string): void;
+    ## There is something for `run` to do.
+    func wake(): void;
+}
+
+# Said once the store is safe up to `lsn`.
+class Unsaid {
+    pub let node: string;
+    pub let message: RaMessage;
+    pub let lsn: int;
+    pub func constructor(node: string, message: RaMessage, lsn: int) {
+        self.node = node;
+        self.message = message;
+        self.lsn = lsn;
+    }
+}
+
+# A message for a group that is not here yet: its leader can be faster than the word of the group's making.
+class Early {
+    pub let from_: string;
+    pub let message: RaMessage;
+    pub func constructor(from_: string, message: RaMessage) {
+        self.from_ = from_;
+        self.message = message;
+    }
+}
+
+const MOST_EARLY: int = 256;
+
+pub class RaSystem implements RaNet, StoreWaiter {
+    pub let node: string;
+    pub let store: Store;
+    let links: RaLinks;
+    let host: RaHost;
+    var servers: dict[int, RaServer];
+    var wanting: list[RaServer];
+    # Leaders with entries that are not synced yet.
+    var unsynced: list[RaServer];
+    var unsaid: list[Unsaid];
+    var early: list[Early];
+    var isCalled: bool;
+    var seed: int;
+
+    pub func constructor(node: string, store: Store, links: RaLinks, host: RaHost, seed: int) {
+        self.node = node;
+        self.store = store;
+        self.links = links;
+        self.host = host;
+        self.servers = {};
+        self.wanting = [];
+        self.unsynced = [];
+        self.unsaid = [];
+        self.early = [];
+        self.isCalled = false;
+        self.seed = seed;
+    }
+
+    # ---- what the members need
+
+    pub safe modifier func send(node: string, m: RaMessage, lsn: int): void {
+        let s = self.store;
+        if (lsn <= s.synced) {
+            let l = self.links;
+            l.sendRa(node, m);
+            return;
+        }
+        self.unsaid.push(Unsaid(node, m, lsn));
+        self._waitForStore();
+    }
+    pub func isUp(node: string): bool { return self.links.isUp(node); }
+    pub safe modifier func wants(s: RaServer): void {
+        if (s.listed) { return; }
+        let x = s;
+        x.list_(true);
+        self.wanting.push(x);
+        let h = self.host;
+        h.wake();
+    }
+    pub func nowMs(): int { return self.host.nowMs(); }
+    pub func wallMs(): int { return self.host.wallMs(); }
+    pub modifier func random(below: int): int {
+        self.seed = (self.seed * 1103515245 + 12345) & 2147483647;
+        return (self.seed >> 8) % below;
+    }
+    pub func log(level: string, text: string): void { self.host.log(level, text); }
+
+    safe modifier func _waitForStore(): void {
+        if (self.isCalled) { return; }
+        self.isCalled = true;
+        let s = self.store;
+        s.callWhenSynced(self);
+    }
+    pub safe modifier func storeCalls(): void {
+        self.isCalled = false;
+        let h = self.host;
+        h.wake();
+    }
+
+    # ---- members
+
+    ## `members`: who begins the group; not looked at when the store has it from before.
+    pub safe modifier func start(group: int, members: list[Member], machine: RaMachine): RaServer {
+        let r = RaServer(group, self.node, members, self.store, self, machine);
+        self.servers[group] = r;
+        if (self.early.length() > 0) {
+            var left: list[Early] = [];
+            let all = self.early;
+            self.early = [];
+            for (e in all) { if (e.message.group == group) { r.handle(e.from_, e.message); } else { left.push(e); } }
+            self.early = left;
+            self.wants(r);
+        }
+        return r;
+    }
+    ## The group is no more.
+    pub safe modifier func destroy(group: int): void {
+        match self.servers.remove(group) {
+            Some(r) => { r.destroy(); }
+            None => {}
+        }
+    }
+    pub func server(group: int): RaServer? { return self.servers.get(group); }
+    pub func groupCount(): int { return self.servers.length(); }
+
+    # ---- what happens
+
+    pub safe modifier func handle(from_: string, m: RaMessage): void {
+        match self.servers.get(m.group) {
+            Some(r) => {
+                r.handle(from_, m);
+                self.wants(r);
+            }
+            None => {
+                if (m.kind != APPEND and m.kind != PRE_VOTE and m.kind != VOTE and m.kind != SNAPSHOT) { return; }
+                if (self.early.length() >= MOST_EARLY) {
+                    var left: list[Early] = [];
+                    for (var i = MOST_EARLY / 2; i < self.early.length(); i = i + 1) { left.push(self.early[i]); }
+                    self.early = left;
+                }
+                self.early.push(Early(from_, m));
+            }
+        }
+    }
+
+    ## Everything there is to do now.
+    pub safe modifier func run(): void {
+        let synced = self.store.synced;
+        if (self.unsaid.length() > 0) {
+            let all = self.unsaid;
+            self.unsaid = [];
+            let l = self.links;
+            for (u in all) {
+                if (u.lsn <= synced) { l.sendRa(u.node, u.message); } else { self.unsaid.push(u); }
+            }
+        }
+        let late = self.unsynced;
+        self.unsynced = [];
+        for (r in late) {
+            r.synced();
+            if (r.waitsForStore()) { self.unsynced.push(r); } else { self.wants(r); }
+        }
+        while (self.wanting.length() > 0) {
+            let some = self.wanting;
+            self.wanting = [];
+            for (r in some) {
+                r.list_(false);
+                r.flush();
+                if (r.waitsForStore()) {
+                    r.synced();
+                    if (r.waitsForStore()) { self._addUnsynced(r); }
+                }
+            }
+        }
+        if (self.unsynced.length() > 0 or self.unsaid.length() > 0) { self._waitForStore(); }
+    }
+    safe modifier func _addUnsynced(r: RaServer): void {
+        for (x in self.unsynced) { if (x.group == r.group) { return; } }
+        self.unsynced.push(r);
+    }
+
+    pub func hasWork(): bool { return self.wanting.length() > 0; }
+
+    ## Time passed.
+    pub safe modifier func tick(): void { for (r in self.servers.values()) { r.tick(); } }
+
+    pub safe modifier func nodeUp(node: string): void { for (r in self.servers.values()) { r.nodeUp(node); } }
+    pub safe modifier func nodeDown(node: string): void { for (r in self.servers.values()) { r.nodeDown(node); } }
+}

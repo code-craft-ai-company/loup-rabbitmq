@@ -1,0 +1,388 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_khepri.erl (partial)
+
+# The metadata store: virtual hosts, users, exchanges, queues, bindings and the rest of the definitions, the same on all
+# nodes of a cluster. In Khepri's place there is one Raft group of all nodes, whose log is of operations.
+#
+# What happens all the time (declaring, binding, deleting) is an operation of its own, which every node carries out for
+# itself. What an administrator does is tried out by one node, and what changes by it is one operation for all of it.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (TableEntry, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (AdminError, AmqpError);
+from ra.ra_server import (COMMAND, LEADER, RaMachine, RaServer);
+from rabbit.rabbit_exchange import (Binding);
+from rabbit.rabbit_db import (Definitions, sameValue);
+from rabbit.rabbit_store import (LogEntry);
+
+## The group of the metadata store. Queues, and their groups, have numbers from 2^20 on: `ID_ROOM` for each place in the
+## log, and what is there makes no more than that at once.
+pub const METADATA_GROUP: int = 1;
+pub const ID_ROOM: int = 1048576;
+
+pub const OP_CHANGE: int = 1;
+pub const OP_EXCHANGE_ADD: int = 2;
+pub const OP_EXCHANGE_DELETE: int = 3;
+pub const OP_QUEUE_ADD: int = 4;
+pub const OP_QUEUE_DELETE: int = 5;
+pub const OP_BIND: int = 6;
+pub const OP_UNBIND: int = 7;
+## A connection ended.
+pub const OP_OWNER_GONE: int = 8;
+## A node started anew.
+pub const OP_NODE_STARTED: int = 9;
+
+## Who asked for an operation hears when this node has carried it out. `name` is "" if nothing is wrong, and otherwise an
+## AMQP error, `admin` for one of an administrator, `conflict` for a change that was tried out on what has changed
+## since, or `timeout`.
+pub interface OpWaiter {
+    func opDone(number: int, name: string, explanation: string): void;
+}
+
+pub interface MetadataHost {
+    ## Carries out an operation; `index` is its place in the log.
+    func applyOp(kind: int, r: WireReader, index: int): void;
+    ## What there is, is to become this.
+    func replaceDefinitions(pairs: dict[string, BufferView]): void;
+    func opResult(waiter: OpWaiter, number: int, name: string, explanation: string): void;
+    func metadataLeads(on: bool): void;
+    func forwardOp(node: string, data: BufferView): void;
+    func isNodeUp(node: string): bool;
+    func nowMs(): int;
+}
+
+# ---- operations
+
+safe func opBegin(kind: int, vhost: string, name: string): WireWriter {
+    let w = WireWriter(128);
+    w.u8(kind);
+    w.longstr(vhost);
+    w.longstr(name);
+    return w;
+}
+
+## What a trial changed, "" or not; None if nothing. `version` is that of the definitions it began with.
+pub safe func changeOp(before: Definitions, after: Definitions, version: int): BufferView? {
+    var keys: list[string] = [];
+    for (k in after.touched.keys()) { if (not sameValue(before.value(k), after.value(k))) { keys.push(k); } }
+    if (keys.length() == 0) { return None; }
+    let w = WireWriter(1024);
+    w.u8(OP_CHANGE);
+    w.u64(version);
+    w.u32(keys.length());
+    for (k in keys) {
+        w.longstr(k);
+        match after.value(k) {
+            Some(v) => {
+                w.u8(1);
+                w.u32(v.length());
+                w.bytesOf(v);
+            }
+            None => { w.u8(0); }
+        }
+    }
+    return Some(w.view());
+}
+pub safe func exchangeAddOp(vhost: string, name: string, value: BufferView): BufferView {
+    let w = opBegin(OP_EXCHANGE_ADD, vhost, name);
+    w.bytesOf(value);
+    return w.view();
+}
+pub safe func exchangeDeleteOp(vhost: string, name: string, ifUnused: bool): BufferView {
+    let w = opBegin(OP_EXCHANGE_DELETE, vhost, name);
+    if (ifUnused) { w.u8(1); } else { w.u8(0); }
+    return w.view();
+}
+pub safe func queueAddOp(vhost: string, name: string, value: BufferView): BufferView {
+    let w = opBegin(OP_QUEUE_ADD, vhost, name);
+    w.bytesOf(value);
+    return w.view();
+}
+pub safe func queueDeleteOp(vhost: string, name: string, id: int): BufferView {
+    let w = opBegin(OP_QUEUE_DELETE, vhost, name);
+    w.u64(id);
+    return w.view();
+}
+pub safe func bindOp(add: bool, vhost: string, b: Binding, owner: string): BufferView {
+    var kind = OP_UNBIND;
+    if (add) { kind = OP_BIND; }
+    let w = opBegin(kind, vhost, owner);
+    w.longstr(b.source);
+    if (b.toQueue) { w.u8(1); } else { w.u8(0); }
+    w.longstr(b.destination);
+    w.longstr(b.key);
+    w.table(b.args);
+    return w.view();
+}
+pub safe func ownerGoneOp(owner: string, vhost: string): BufferView {
+    let w = opBegin(OP_OWNER_GONE, vhost, owner);
+    return w.view();
+}
+pub safe func nodeStartedOp(node: string): BufferView {
+    let w = opBegin(OP_NODE_STARTED, "", node);
+    return w.view();
+}
+
+# ---- the group's machine, and the way of an operation to it
+
+class PendingOp {
+    pub let number: int;
+    pub let data: BufferView;
+    pub let waiter: OpWaiter;
+    pub let deadline: int;
+    pub var sentTo: string;
+    pub var sentAt: int;
+    pub func constructor(number: int, data: BufferView, waiter: OpWaiter, deadline: int) {
+        self.number = number;
+        self.data = data;
+        self.waiter = waiter;
+        self.deadline = deadline;
+        self.sentTo = "";
+        self.sentAt = 0;
+    }
+    pub modifier func sent(to: string, at: int): void {
+        self.sentTo = to;
+        self.sentAt = at;
+    }
+}
+
+# The operations of a node that were carried out: one can come twice, when nobody knew whether it had arrived.
+class Seen {
+    pub let boot: string;
+    pub var numbers: dict[int, bool];
+    pub var highest: int;
+    pub func constructor(boot: string) {
+        self.boot = boot;
+        self.numbers = {};
+        self.highest = 0;
+    }
+    pub func has(n: int): bool { return self.numbers.contains(n) or n <= self.highest - SEEN_ROOM; }
+    pub modifier func add(n: int): void {
+        self.numbers[n] = true;
+        if (n > self.highest) { self.highest = n; }
+        if (self.numbers.length() < SEEN_ROOM * 2) { return; }
+        var left: dict[int, bool] = {};
+        for (x in self.numbers.keys()) { if (x > self.highest - SEEN_ROOM) { left[x] = true; } }
+        self.numbers = left;
+    }
+}
+
+const SEEN_ROOM: int = 1024;
+const RESEND_MS: int = 3000;
+pub const OPERATION_TIMEOUT_MS: int = 30000;
+
+pub class MetadataStore implements RaMachine {
+    let host: MetadataHost;
+    let node: string;
+    let boot: string;
+    pub let definitions: Definitions;
+    ## Where the last change is in the log.
+    pub var version: int;
+    var seen: dict[string, Seen];
+    var pending: list[PendingOp];
+    var lastNumber: int;
+    pub var server: RaServer?;
+
+    pub func constructor(host: MetadataHost, node: string, boot: string, definitions: Definitions) {
+        self.host = host;
+        self.node = node;
+        self.boot = boot;
+        self.definitions = definitions;
+        self.version = 0;
+        self.seen = {};
+        self.pending = [];
+        self.lastNumber = 0;
+        self.server = None;
+    }
+    pub modifier func setServer(s: RaServer): void { self.server = Some(s); }
+
+    # ---- asking for operations
+
+    ## The operation's number; the waiter hears of it.
+    pub safe modifier func submit(op: BufferView, waiter: OpWaiter): int {
+        self.lastNumber = self.lastNumber + 1;
+        let w = WireWriter(op.length() + 80);
+        w.shortstr(self.node);
+        w.shortstr(self.boot);
+        w.u64(self.lastNumber);
+        w.bytesOf(op);
+        let p = PendingOp(self.lastNumber, w.view(), waiter, self.host.nowMs() + OPERATION_TIMEOUT_MS);
+        self.pending.push(p);
+        self._send(p);
+        return self.lastNumber;
+    }
+
+    ## The member that leads as far as this node knows, "" if none.
+    pub func leader(): string {
+        match self.server {
+            Some(s) => { return s.leader; }
+            None => { return ""; }
+        }
+    }
+
+    ## Operations that no leader has got yet go to it, if there is one now.
+    pub safe modifier func sendPending(): void {
+        if (self.pending.length() == 0) { return; }
+        let leader = self.leader();
+        if (leader == "") { return; }
+        for (p in self.pending) { if (p.sentTo != leader) { self._send(p); } }
+    }
+
+    safe modifier func _send(what: PendingOp): void {
+        let p = what;
+        let to = self.leader();
+        if (to == "") { return; }
+        if (to == self.node) {
+            if (self.propose(p.data)) { p.sent(to, self.host.nowMs()); }
+        } else if (self.host.isNodeUp(to)) {
+            p.sent(to, self.host.nowMs());
+            let h = self.host;
+            h.forwardOp(to, p.data);
+        }
+    }
+
+    ## An operation, if this member leads; also from another node.
+    pub safe modifier func propose(data: BufferView): bool {
+        match self.server {
+            Some(s) => { return s.isReady and s.propose(data) >= 0; }
+            None => { return false; }
+        }
+    }
+
+    ## Time passed: what got lost is sent again, and what takes too long is given up.
+    pub safe modifier func tick(): void {
+        if (self.pending.length() == 0) { return; }
+        let now = self.host.nowMs();
+        let leader = self.leader();
+        var late: list[PendingOp] = [];
+        for (p in self.pending) {
+            if (now >= p.deadline) {
+                late.push(p);
+            } else if (p.sentTo != leader or now - p.sentAt >= RESEND_MS) {
+                self._send(p);
+            }
+        }
+        let h = self.host;
+        for (p in late) {
+            self._take(p.number);
+            h.opResult(p.waiter, p.number, "timeout", "");
+        }
+    }
+    modifier func _take(number: int): void {
+        var left: list[PendingOp] = [];
+        for (p in self.pending) { if (p.number != number) { left.push(p); } }
+        self.pending = left;
+    }
+
+    # ---- what the group agrees on
+
+    pub safe modifier func apply(e: LogEntry, leads: bool): void {
+        if (e.kind != COMMAND) { return; }
+        let r = WireReader(e.data);
+        let node = r.shortstr();
+        let boot = r.shortstr();
+        let number = r.u64();
+        var s = Seen(boot);
+        match self.seen.get(node) {
+            Some(x) => { if (x.boot == boot) { s = x; } else { self.seen[node] = s; } }
+            None => { self.seen[node] = s; }
+        }
+        if (s.has(number)) { return; }
+        s.add(number);
+        let kind = r.u8();
+        let h = self.host;
+        var name = "";
+        var explanation = "";
+        try {
+            if (kind == OP_CHANGE and r.u64() != self.version) {
+                name = "conflict";
+            } else {
+                h.applyOp(kind, r, e.index);
+                self.version = e.index;
+            }
+        } catch (AmqpError as x) {
+            name = x.name;
+            explanation = x.explanation;
+        } catch (AdminError as x) {
+            name = "admin";
+            explanation = x.message;
+        }
+        if (node != self.node or boot != self.boot) { return; }
+        for (p in self.pending) { if (p.number == number) { h.opResult(p.waiter, number, name, explanation); } }
+        self._take(number);
+    }
+
+    pub safe func snapshot(): BufferView {
+        let d = self.definitions;
+        let w = WireWriter(4096);
+        w.u64(self.version);
+        w.u32(self.seen.length());
+        for (n in self.seen.keys()) {
+            let s = self.seen[n];
+            w.shortstr(n);
+            w.shortstr(s.boot);
+            w.u64(s.highest);
+            w.u32(s.numbers.length());
+            for (x in s.numbers.keys()) { w.u64(x); }
+        }
+        w.u32(d.pairs.length());
+        for (k in d.pairs.keys()) {
+            let v = d.pairs[k];
+            w.longstr(k);
+            w.u32(v.length());
+            w.bytesOf(v);
+        }
+        return w.view();
+    }
+    pub func neededEntries(): list[LogEntry] {
+        let none: list[LogEntry] = [];
+        return none;
+    }
+    pub safe modifier func restore(state: BufferView, entries: dict[int, LogEntry]): void {
+        if (state.length() == 0) { return; }
+        let r = WireReader(state);
+        self.version = r.u64();
+        self.seen = {};
+        let nodes = r.u32();
+        for (var i = 0; i < nodes; i = i + 1) {
+            let node = r.shortstr();
+            let s = Seen(r.shortstr());
+            let highest = r.u64();
+            let n = r.u32();
+            for (var j = 0; j < n; j = j + 1) { s.add(r.u64()); }
+            self.seen[node] = s;
+        }
+        var pairs: dict[string, BufferView] = {};
+        let n = r.u32();
+        for (var i = 0; i < n; i = i + 1) {
+            let key = r.longstr();
+            pairs[key] = r.slice(r.u32());
+        }
+        let h = self.host;
+        h.replaceDefinitions(pairs);
+        # (what this node asked for and is in the snapshot is not heard of any more)
+        match self.seen.get(self.node) {
+            Some(s) => {
+                if (s.boot != self.boot) { return; }
+                var left: list[PendingOp] = [];
+                for (p in self.pending) {
+                    if (s.has(p.number)) { h.opResult(p.waiter, p.number, "", ""); } else { left.push(p); }
+                }
+                self.pending = left;
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func leads(): void {
+        let h = self.host;
+        h.metadataLeads(true);
+    }
+    pub safe modifier func follows(): void {
+        let h = self.host;
+        h.metadataLeads(false);
+    }
+}

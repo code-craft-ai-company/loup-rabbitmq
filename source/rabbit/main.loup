@@ -12,11 +12,13 @@ from net.addressing import (IpAddr, SocketAddr);
 from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
 from system.text import (parseInt);
 from system.time import (monotonicNs, realtimeNs);
+from ra.ra_server import (isRaKey);
 from rabbit_common.rabbit_misc import (AdminError, textLess);
-from rabbit.rabbit import (Broker);
+from rabbit.rabbit import (AdminWork, Broker);
 from rabbit.rabbit_cuttlefish import (Environment, Setting, parseSettings);
 from rabbit.rabbit_definitions import (importDefinitions);
 from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_realm import (Realm);
 from rabbit.rabbit_settings import (ListenAddress, Settings);
 from rabbit.rabbit_store import (Store);
 from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
@@ -34,7 +36,13 @@ const KEPT: int = 1048576;
 
 class Machine implements BrokerHost {
     let settings: Settings;
-    pub func constructor(settings: Settings) { self.settings = settings; }
+    # Wakes the task that calls `Broker.run`.
+    pub let work: Signal;
+    pub func constructor(settings: Settings) {
+        self.settings = settings;
+        self.work = Signal();
+    }
+    pub func wake(): void { self.work.call(); }
     pub func randomBytes(n: int): bytes {
         let b = runtime.entropy().bytes(n);
         return b;
@@ -159,7 +167,7 @@ async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broke
                 larger.append(room.filled());
                 room = larger;
             }
-            while (broker.isBehind()) { await sleep(Duration.milliseconds(5)); }
+            while (broker.isBehind() or c.isHeld()) { await sleep(Duration.milliseconds(5)); }
             let n = await s.read(room);
             if (n == 0) {
                 on = false;
@@ -172,6 +180,14 @@ async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broke
         }
     } catch (IoError as e) {}
     waker.close();
+}
+
+async func runAll(broker: Broker, machine: Machine): Task[void] {
+    let b = broker;
+    while (true) {
+        let more = await nextCall(machine.work);
+        safe { b.run(); }
+    }
 }
 
 async func tickAll(broker: Broker, sockets: Sockets): Task[void] {
@@ -290,11 +306,27 @@ safe func settingsFor(o: Options): Settings {
     return s;
 }
 
-safe func loadDefinitions(into: Broker, path: string): void {
-    let b = into;
-    for (f in filesAt(path, ".json")) {
-        importDefinitions(b, readText(f), f);
-        b.log("info", "imported definitions from " + f);
+# The definitions in the files that the configuration names.
+class Import implements AdminWork {
+    let path: string;
+    let machine: Machine;
+    pub var done: bool;
+    pub var why: string;
+    pub func constructor(path: string, machine: Machine) {
+        self.path = path;
+        self.machine = machine;
+        self.done = false;
+        self.why = "";
+    }
+    pub safe modifier func work(on: Realm): void {
+        for (f in filesAt(self.path, ".json")) {
+            importDefinitions(on, readText(f), f);
+            self.machine.log("info", "imported definitions from " + f);
+        }
+    }
+    pub modifier func finished(why: string): void {
+        self.done = true;
+        self.why = why;
     }
 }
 
@@ -312,6 +344,12 @@ async func acceptAll(l: Listener, broker: Broker, sockets: Sockets, port: int): 
             spawn serve(s, broker, sockets, port);
         }
     }
+}
+
+# Definitions used to be in the log one by one.
+func isFromBefore(s: Store): bool {
+    for (k in s.keys()) { if (not isRaKey(k)) { return true; } }
+    return false;
 }
 
 async func main(): Task[void] {
@@ -336,6 +374,9 @@ async func main(): Task[void] {
         let f = StoreFiles(o.data);
         let s = Store(SEGMENT_BYTES, LOG_FLOOR);
         let warning = await readFiles(f, s);
+        if (isFromBefore(s)) {
+            throw AdminError("it is from an early build of this broker, which kept definitions in another way");
+        }
         if (warning != "") { machine.log("warning", warning); }
         opened = Some(f);
         filled = Some(s);
@@ -347,22 +388,34 @@ async func main(): Task[void] {
     let files: StoreFiles = opened!;
     let store: Store = filled!;
     let broker: Broker = made!;
-    if (settings.definitions != "") {
-        try { safe { loadDefinitions(broker, settings.definitions); } } catch (Exception as e) {
-            println("[critical] cannot import the definitions: " + e.message);
-            exit(1);
-        }
-    }
     let sockets = Sockets();
     await group {
         spawn keepWriting(store, files, Signal());
+        spawn runAll(broker, machine);
+        spawn tickAll(broker, sockets);
         spawn serveAll(store, broker, sockets, settings, machine);
     }
 }
 
 async func serveAll(store: Store, broker: Broker, sockets: Sockets, settings: Settings, machine: Machine): Task[void] {
-    # nobody is let in before what the broker starts with is safe
-    while (store.synced < store.lsn) { await sleep(Duration.milliseconds(1)); }
+    # nobody is let in before the broker knows all there is
+    while (not broker.isReady) {
+        if (broker.failure != "") {
+            println("[critical] cannot start: " + broker.failure);
+            exit(1);
+        }
+        await sleep(Duration.milliseconds(1));
+    }
+    if (settings.definitions != "") {
+        let w = Import(settings.definitions, machine);
+        let b = broker;
+        safe { b.administer(w); }
+        while (not w.done) { await sleep(Duration.milliseconds(1)); }
+        if (w.why != "") {
+            println("[critical] cannot import the definitions: " + w.why);
+            exit(1);
+        }
+    }
     var listeners: list[Listener] = [];
     for (a in settings.listeners) {
         try {
@@ -375,7 +428,6 @@ async func serveAll(store: Store, broker: Broker, sockets: Sockets, settings: Se
         }
     }
     await group {
-        spawn tickAll(broker, sockets);
         for (var i = 0; i < listeners.length(); i = i + 1) {
             spawn acceptAll(listeners[i], broker, sockets, settings.listeners[i].port);
         }

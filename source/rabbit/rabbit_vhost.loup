@@ -19,8 +19,9 @@ from rabbit.mc import (Message, deadLettered, isDeathCycle);
 from rabbit.rabbit_amqqueue import (hasArg, textArg);
 from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY, Policy, PolicySet, effectiveSettings, policyFrom);
 from rabbit.rabbit_amqqueue_process import (ClassicQueue, QueueHost);
-from rabbit.rabbit_db import (PARAMETER_KEY, VHOST_KEY, bindingKey, bindingValue, definitionKey, exchangeKey, exchangeValue,
-    queueKey, queueValue, writeFlag);
+from rabbit.amqqueue import (AmqQueue, CLASSIC);
+from rabbit.rabbit_db import (Definitions, PARAMETER_KEY, VHOST_KEY, bindingKey, bindingValue, definitionKey, exchangeKey,
+    exchangeValue, queueKey, writeFlag);
 from rabbit.rabbit_store import (Place, Store, Stored, readTexts, writeTexts);
 from rabbit.rabbit_exchange import (Binding, Destinations, Exchange);
 
@@ -32,6 +33,8 @@ pub interface BrokerHost {
     ## Milliseconds since 1970.
     func wallMs(): int;
     func log(level: string, text: string): void;
+    ## The broker has something to do: `run` is to be called soon.
+    func wake(): void;
 }
 
 ## A consumer of `amq.rabbitmq.reply-to`.
@@ -59,14 +62,14 @@ class Names {
 
 ## Where a message goes.
 pub class Route {
-    pub var queues: list[ClassicQueue];
+    pub var queues: list[AmqQueue];
     pub var replies: list[ReplyClient];
     pub func constructor() {
         self.queues = [];
         self.replies = [];
     }
     pub func isEmpty(): bool { return self.queues.length() == 0 and self.replies.length() == 0; }
-    modifier func addQueue(q: ClassicQueue): void { self.queues.push(q); }
+    modifier func addQueue(q: AmqQueue): void { self.queues.push(q); }
     modifier func addReply(r: ReplyClient): void { self.replies.push(r); }
 }
 
@@ -144,13 +147,16 @@ pub class VHost implements QueueHost {
     pub let name: string;
     let host: BrokerHost;
     pub let store: Store;
+    let definitions: Definitions;
+    # This node; "" if the virtual host is only on trial, without anything in its queues.
+    let node: string;
     ## How far the log must be synced for the last message delivered to be safe.
     pub var deliveredAt: int;
     var exchanges: dict[string, Exchange];
-    var queues: dict[string, ClassicQueue];
+    var queues: dict[string, AmqQueue];
     var replies: dict[string, ReplyClient];
     # The names of the exclusive queues of each connection.
-    var exclusive: dict[int, Names];
+    var exclusive: dict[string, Names];
     # Queues with something to do as time passes, by id.
     var timed: dict[int, ClassicQueue];
     var dead: list[DeadLetter];
@@ -162,7 +168,9 @@ pub class VHost implements QueueHost {
     pub var maxConnections: int;
     pub var maxQueues: int;
 
-    pub func constructor(name: string, host: BrokerHost, store: Store) {
+    pub func constructor(name: string, host: BrokerHost, store: Store, definitions: Definitions, node: string) {
+        self.definitions = definitions;
+        self.node = node;
         self.name = name;
         self.host = host;
         self.store = store;
@@ -189,10 +197,6 @@ pub class VHost implements QueueHost {
 
     pub func nowMs(): int { return self.host.nowMs(); }
     pub func wallMs(): int { return self.host.wallMs(); }
-    pub safe func newQueueId(): int {
-        let s = self.store;
-        return s.newQueue();
-    }
     pub safe func settlePlace(p: Place): void {
         let s = self.store;
         s.settle(p);
@@ -203,7 +207,7 @@ pub class VHost implements QueueHost {
     }
     pub func hasExchange(name: string): bool { return self.exchanges.contains(name); }
     pub func exchange(name: string): Exchange? { return self.exchanges.get(name); }
-    pub func queue(name: string): ClassicQueue? { return self.queues.get(name); }
+    pub func queue(name: string): AmqQueue? { return self.queues.get(name); }
     pub func queueCount(): int { return self.queues.length(); }
     pub func exchangeCount(): int { return self.exchanges.length(); }
 
@@ -213,7 +217,7 @@ pub class VHost implements QueueHost {
             None => { throw AmqpError("not_found", "no " + rsExchange(self.name, name)); }
         }
     }
-    pub func queueOrFail(name: string): ClassicQueue {
+    pub func queueOrFail(name: string): AmqQueue {
         match self.queues.get(name) {
             Some(q) => { return q; }
             None => { throw AmqpError("not_found", "no " + rsQueue(self.name, name)); }
@@ -222,39 +226,40 @@ pub class VHost implements QueueHost {
 
     # ---- queues
 
-    pub safe modifier func addQueue(name: string, durable: bool, autoDelete: bool, owner: int,
-            args: list[TableEntry]): ClassicQueue {
+    ## A queue that was not there. It and all else here comes to be on every node alike.
+    pub safe modifier func addQueue(made: AmqQueue): void {
+        let q = made;
         if (self.maxQueues >= 0 and self.queues.length() >= self.maxQueues) {
-            throw AmqpError("precondition_failed", "cannot declare queue '" + name + "': queue limit in vhost '" + self.name
+            throw AmqpError("precondition_failed", "cannot declare queue '" + q.name + "': queue limit in vhost '" + self.name
                 + "' (" + self.maxQueues.to_string() + ") is reached");
         }
-        let q = self._newQueue(self.newQueueId(), name, durable, autoDelete, owner, args);
-        if (durable) {
-            let s = self.store;
-            let value = queueValue(q);
-            s.put(queueKey(self.name, name), value);
-        }
-        if (owner != 0) {
-            match self.exclusive.get(owner) {
-                Some(names) => { names.add(name); }
+        let d = self.definitions;
+        d.put(queueKey(self.name, q.name), q.value());
+        self.putQueue(q);
+    }
+
+    ## Its record and, if it is on this node, the queue itself.
+    pub safe modifier func putQueue(made: AmqQueue): void {
+        let q = made;
+        self.queues[q.name] = q;
+        q.setPolicy(effectiveSettings(self.policies.forQueue(q.name), self.operatorPolicies.forQueue(q.name)));
+        if (q.owner != "") {
+            match self.exclusive.get(q.owner) {
+                Some(names) => { names.add(q.name); }
                 None => {
                     let names = Names();
-                    names.add(name);
-                    self.exclusive[owner] = names;
+                    names.add(q.name);
+                    self.exclusive[q.owner] = names;
                 }
             }
         }
-        self.watch(q);
-        return q;
-    }
-
-    safe modifier func _newQueue(id: int, name: string, durable: bool, autoDelete: bool, owner: int,
-            args: list[TableEntry]): ClassicQueue {
-        let q = ClassicQueue(self, id, self.name, name, durable, autoDelete, owner, args);
-        self.queues[name] = q;
-        let settings = effectiveSettings(self.policies.forQueue(name), self.operatorPolicies.forQueue(name));
-        if (settings.length() > 0) { q.applyPolicy(settings); }
-        return q;
+        if (self.node == "" or not q.isOn(self.node)) { return; }
+        if (q.kind == CLASSIC) {
+            let c = ClassicQueue(self, q.id, self.name, q.name, q.durable, q.autoDelete, q.args);
+            q.setClassic(c);
+            if (q.policy.length() > 0) { c.applyPolicy(q.policy); }
+            self.watch(c);
+        }
     }
 
     ## Time matters to the queue: `tick` looks after it.
@@ -262,32 +267,52 @@ pub class VHost implements QueueHost {
         if (q.isTimed() and not q.closed) { self.timed[q.id] = q; }
     }
 
-    pub safe modifier func deleteQueue(gone: ClassicQueue): void {
-        let q = gone;
+    pub safe modifier func deleteQueue(q: AmqQueue): void {
         if (q.closed) { return; }
+        self._forgetDestination(true, q.name, q.sources.keys());
+        let d = self.definitions;
+        d.drop(queueKey(self.name, q.name));
+        self.takeQueue(q);
+    }
+
+    ## Its record goes, and what is on this node; not its bindings.
+    pub safe modifier func takeQueue(gone: AmqQueue): void {
+        let q = gone;
         let last = self.queues.remove(q.name);
-        let timed = self.timed.remove(q.id);
-        if (q.owner != 0) {
+        if (q.owner != "") {
+            var none = false;
             match self.exclusive.get(q.owner) {
-                Some(names) => { names.remove(q.name); }
+                Some(names) => {
+                    names.remove(q.name);
+                    none = names.all.length() == 0;
+                }
                 None => {}
             }
-        }
-        self._forgetDestination(true, q.name, q.sources.keys());
-        if (q.durable) {
-            let s = self.store;
-            s.drop(queueKey(self.name, q.name));
+            if (none) { let done = self.exclusive.remove(q.owner); }
         }
         q.close();
+        match q.classic {
+            Some(c) => {
+                let timed = self.timed.remove(c.id);
+                c.close();
+            }
+            None => {}
+        }
+    }
+
+    ## The queue is on other nodes than it was.
+    pub safe modifier func changeNodes(of: AmqQueue, nodes: list[string]): void {
+        let q = of;
+        q.setNodes(nodes);
     }
 
     ## A connection ended: its exclusive queues go with it.
-    pub safe modifier func deleteExclusive(owner: int): void {
-        match self.exclusive.remove(owner) {
+    pub safe modifier func deleteExclusive(owner: string): void {
+        match self.exclusive.get(owner) {
             Some(names) => {
                 for (n in names.all.keys()) {
                     match self.queues.get(n) {
-                        Some(q) => { if (q.owner == owner) { self.deleteQueue(q); } }
+                        Some(q) => { self.deleteQueue(q); }
                         None => {}
                     }
                 }
@@ -295,21 +320,29 @@ pub class VHost implements QueueHost {
             None => {}
         }
     }
+    pub func hasExclusive(owner: string): bool { return self.exclusive.contains(owner); }
+
+    ## A node started anew: the queues are gone that lived only as long as it did.
+    pub safe modifier func deleteTransient(node: string): void {
+        for (q in self.queues.values()) { if (not q.durable and q.isOn(node)) { self.deleteQueue(q); } }
+    }
 
     # ---- exchanges and bindings
 
     pub safe modifier func addExchange(name: string, kind: string, durable: bool, autoDelete: bool, internal: bool,
             args: list[TableEntry]): Exchange {
         let x = Exchange(self.name, name, kind, durable, autoDelete, internal, args, "");
-        self._setAlternate(x);
-        self.exchanges[name] = x;
-        if (durable) {
-            let s = self.store;
-            let value = exchangeValue(x);
-            s.put(exchangeKey(self.name, name), value);
-        }
+        let d = self.definitions;
+        d.put(exchangeKey(self.name, name), exchangeValue(x));
+        self.putExchange(x);
         return x;
     }
+    pub safe modifier func putExchange(x: Exchange): void {
+        self._setAlternate(x);
+        self.exchanges[x.name] = x;
+    }
+    ## It goes, but not what is bound to it or it to.
+    pub safe modifier func takeExchange(name: string): void { let gone = self.exchanges.remove(name); }
 
     pub safe modifier func deleteExchange(gone: Exchange): void {
         let x = gone;
@@ -319,10 +352,8 @@ pub class VHost implements QueueHost {
             self._dropSource(b);
         }
         self._forgetDestination(false, x.name, x.sources.keys());
-        if (x.durable) {
-            let s = self.store;
-            s.drop(exchangeKey(self.name, x.name));
-        }
+        let d = self.definitions;
+        d.drop(exchangeKey(self.name, x.name));
     }
 
     # The binding's destination has no binding from its source left.
@@ -368,7 +399,7 @@ pub class VHost implements QueueHost {
         if (b.toQueue) { let q = self.queueOrFail(b.destination); } else { let y = self.exchangeOrFail(b.destination); }
     }
 
-    func _checkOwner(b: Binding, connection: int): void {
+    func _checkOwner(b: Binding, connection: string): void {
         if (not b.toQueue) { return; }
         match self.queues.get(b.destination) {
             Some(q) => { q.checkExclusiveAccess(connection, false); }
@@ -376,21 +407,29 @@ pub class VHost implements QueueHost {
         }
     }
 
-    pub safe modifier func bind(b: Binding, connection: int): void {
+    ## Whether the binding may be made.
+    pub func checkBinding(b: Binding, connection: string): void {
         self._checkEnds(b);
         let x = self.exchangeOrFail(b.source);
         x.validate(b);
         self._checkOwner(b, connection);
-        if (x.has(b)) { return; }
-        self._link(b);
-        if (self._isDurable(b)) {
-            let s = self.store;
-            let value = bindingValue(self.name, b);
-            s.put(bindingKey(self.name, b), value);
+    }
+    pub func hasBinding(b: Binding): bool {
+        match self.exchanges.get(b.source) {
+            Some(x) => { return x.has(b); }
+            None => { return false; }
         }
     }
 
-    safe modifier func _link(b: Binding): void {
+    pub safe modifier func bind(b: Binding, connection: string): void {
+        self.checkBinding(b, connection);
+        if (self.hasBinding(b)) { return; }
+        self.link(b);
+        let d = self.definitions;
+        d.put(bindingKey(self.name, b), bindingValue(self.name, b));
+    }
+
+    pub safe modifier func link(b: Binding): void {
         let x = self.exchangeOrFail(b.source);
         x.bind(b);
         if (b.toQueue) {
@@ -402,20 +441,9 @@ pub class VHost implements QueueHost {
         }
     }
 
-    # A binding lasts when both its ends do.
-    func _isDurable(b: Binding): bool {
-        let x = self.exchangeOrFail(b.source);
-        if (not x.durable) { return false; }
-        if (b.toQueue) {
-            let q = self.queueOrFail(b.destination);
-            return q.durable;
-        }
-        let y = self.exchangeOrFail(b.destination);
-        return y.durable;
-    }
     safe func _dropBinding(b: Binding): void {
-        let s = self.store;
-        s.drop(bindingKey(self.name, b));
+        let d = self.definitions;
+        d.drop(bindingKey(self.name, b));
     }
 
     # ---- policies, limits and what else is known about the virtual host
@@ -431,11 +459,17 @@ pub class VHost implements QueueHost {
         x.setAlternate(textArg(settings, "alternate-exchange"));
     }
 
-    # Policies changed: everything takes what now is for it.
-    safe modifier func _applyPolicies(): void {
+    ## Policies changed: everything takes what now is for it.
+    pub safe modifier func applyPolicies(): void {
         for (q in self.queues.values()) {
-            q.applyPolicy(effectiveSettings(self.policies.forQueue(q.name), self.operatorPolicies.forQueue(q.name)));
-            self.watch(q);
+            q.setPolicy(effectiveSettings(self.policies.forQueue(q.name), self.operatorPolicies.forQueue(q.name)));
+            match q.classic {
+                Some(c) => {
+                    c.applyPolicy(q.policy);
+                    self.watch(c);
+                }
+                None => {}
+            }
         }
         for (x in self.exchanges.values()) { self._setAlternate(x); }
         self.settle();
@@ -450,21 +484,18 @@ pub class VHost implements QueueHost {
 
     ## A runtime parameter: a policy, an operator policy or the limits.
     pub safe modifier func setParameter(component: string, name: string, value: FieldValue): void {
-        self._takeParameter(component, name, value);
+        self.putParameter(component, name, value);
         let names = [self.name, component, name];
         let texts = [self.name, component, name, jsonOf(value)];
         let w = WireWriter(128);
         writeTexts(edits: w, texts);
-        let s = self.store;
-        s.put(definitionKey(PARAMETER_KEY, names), w.view());
-        if (component != LIMITS) { self._applyPolicies(); }
-    }
-    ## The same from the log, before there are queues.
-    pub safe modifier func restoreParameter(component: string, name: string, value: FieldValue): void {
-        self._takeParameter(component, name, value);
+        let d = self.definitions;
+        d.put(definitionKey(PARAMETER_KEY, names), w.view());
+        if (component != LIMITS) { self.applyPolicies(); }
     }
 
-    safe modifier func _takeParameter(component: string, name: string, value: FieldValue): void {
+    ## The same, not kept; `applyPolicies` is to come after.
+    pub safe modifier func putParameter(component: string, name: string, value: FieldValue): void {
         if (component == POLICY or component == OPERATOR_POLICY) {
             let p = policyFrom(name, value.items, component == OPERATOR_POLICY);
             var set = self.policies;
@@ -480,28 +511,32 @@ pub class VHost implements QueueHost {
     }
 
     pub safe modifier func clearParameter(component: string, name: string): void {
+        if (not self.takeParameter(component, name)) { throw AdminError("Parameter does not exist"); }
+        let names = [self.name, component, name];
+        let d = self.definitions;
+        d.drop(definitionKey(PARAMETER_KEY, names));
+        if (component != LIMITS) { self.applyPolicies(); }
+    }
+    ## False when it is not there.
+    pub safe modifier func takeParameter(component: string, name: string): bool {
         if (component == LIMITS) {
             self.maxConnections = -1;
             self.maxQueues = -1;
-        } else {
-            var set = self.policies;
-            if (component == OPERATOR_POLICY) { set = self.operatorPolicies; }
-            if (not set.remove(name)) { throw AdminError("Parameter does not exist"); }
+            return true;
         }
-        let names = [self.name, component, name];
-        let s = self.store;
-        s.drop(definitionKey(PARAMETER_KEY, names));
-        if (component != LIMITS) { self._applyPolicies(); }
+        var set = self.policies;
+        if (component == OPERATOR_POLICY) { set = self.operatorPolicies; }
+        return set.remove(name);
     }
 
     ## Description, tags and so on; they are kept.
     pub safe modifier func describe(metadata: VHostMetadata): void {
         self.metadata = metadata;
         let names = [self.name];
-        let s = self.store;
-        s.put(definitionKey(VHOST_KEY, names), metadata.value(self.name));
+        let d = self.definitions;
+        d.put(definitionKey(VHOST_KEY, names), metadata.value(self.name));
     }
-    pub safe modifier func restoreMetadata(metadata: VHostMetadata): void { self.metadata = metadata; }
+    pub safe modifier func putMetadata(metadata: VHostMetadata): void { self.metadata = metadata; }
 
     ## The virtual host is being deleted: all there is in it goes.
     pub safe modifier func destroy(): void {
@@ -511,58 +546,55 @@ pub class VHost implements QueueHost {
         for (c in [POLICY, OPERATOR_POLICY]) { for (n in self.policyNames(c)) { self.clearParameter(c, n); } }
         self.clearParameter(LIMITS, "limits");
         let names = [self.name];
-        let s = self.store;
-        s.drop(definitionKey(VHOST_KEY, names));
+        let d = self.definitions;
+        d.drop(definitionKey(VHOST_KEY, names));
+    }
+    ## All queues of this node go, as when the virtual host is deleted.
+    pub safe modifier func closeAll(): void {
+        for (q in self.queues.values()) { self.takeQueue(q); }
+        self.dead = [];
     }
 
-    # ---- from the log, when the broker starts
-
-    pub safe modifier func restoreExchange(name: string, kind: string, autoDelete: bool, internal: bool,
-            args: list[TableEntry]): void {
-        let x = Exchange(self.name, name, kind, true, autoDelete, internal, args, "");
-        self._setAlternate(x);
-        self.exchanges[name] = x;
-    }
-    pub safe modifier func restoreQueue(id: int, name: string, autoDelete: bool, args: list[TableEntry]): void {
-        let q = self._newQueue(id, name, true, autoDelete, 0, args);
-        let s = self.store;
-        s.sawQueue(id);
-    }
-    ## A binding without its ends (the broker stopped while one of them was being deleted) goes.
-    pub safe modifier func restoreBinding(b: Binding): void {
-        var there = self.exchanges.contains(b.source);
-        if (b.toQueue) {
-            there = there and self.queues.contains(b.destination);
-        } else {
-            there = there and self.exchanges.contains(b.destination);
-        }
-        if (there) { self._link(b); } else { self._dropBinding(b); }
-    }
-    ## The queues get their messages; their numbers.
+    ## The queues here get their messages from the log, when the broker starts; the queues' numbers.
     pub safe modifier func restoreMessages(): list[int] {
         var ids: list[int] = [];
         let s = self.store;
-        for (q in self.queues.values()) {
-            ids.push(q.id);
-            let places = s.messagesOf(q.id);
-            q.restore(places, s.highestSeq(q.id));
-            self.watch(q);
+        for (r in self.queues.values()) {
+            match r.classic {
+                Some(q) => {
+                    ids.push(q.id);
+                    let places = s.messagesOf(q.id);
+                    q.restore(places, s.highestSeq(q.id));
+                    self.watch(q);
+                }
+                None => {}
+            }
         }
         return ids;
     }
 
     ## Taking away a binding that is not there, or whose ends are not, is no error.
-    pub safe modifier func unbind(b: Binding, connection: int): void {
+    pub safe modifier func unbind(b: Binding, connection: string): void {
         match self.exchanges.get(b.source) {
             Some(x) => {
                 if (not x.has(b)) { return; }
                 self._checkOwner(b, connection);
-                x.unbind(b);
+                self.unlink(b);
                 self._dropBinding(b);
+                self._autoDelete(x);
+            }
+            None => {}
+        }
+    }
+
+    ## The binding goes, and nothing else.
+    pub safe modifier func unlink(b: Binding): void {
+        match self.exchanges.get(b.source) {
+            Some(x) => {
+                x.unbind(b);
                 var more = false;
                 for (o in x.allBindings()) { if (o.goesTo(b.toQueue, b.destination)) { more = true; } }
                 if (not more) { self._dropSource(b); }
-                self._autoDelete(x);
             }
             None => {}
         }
@@ -648,9 +680,14 @@ pub class VHost implements QueueHost {
         var stored: Stored? = None;
         let log = self.store;
         if (log.on and m.parsed.deliveryMode == 2) { stored = Some(Stored(m)); }
-        for (q in to.queues) {
-            if (not q.take(m, stored)) { taken = false; }
-            self.watch(q);
+        for (r in to.queues) {
+            match r.classic {
+                Some(q) => {
+                    if (not q.take(m, stored)) { taken = false; }
+                    self.watch(q);
+                }
+                None => {}
+            }
         }
         self.deliveredAt = 0;
         match stored {
@@ -700,15 +737,20 @@ pub class VHost implements QueueHost {
 
     pub modifier func deliveredNowhere(): void { self.deliveredAt = 0; }
 
-    ## Time passed: messages expire, unused queues go.
-    pub safe modifier func tick(): void {
+    ## Time passed: messages expire. The queues nobody used for long enough.
+    pub safe modifier func tick(): list[AmqQueue] {
+        var unused: list[AmqQueue] = [];
         for (q in self.timed.values()) {
             if (q.tick()) {
-                self.deleteQueue(q);
+                match self.queues.get(q.name) {
+                    Some(r) => { unused.push(r); }
+                    None => {}
+                }
             } else if (not q.isTimed()) {
                 let done = self.timed.remove(q.id);
             }
         }
         self.settle();
+        return unused;
     }
 }

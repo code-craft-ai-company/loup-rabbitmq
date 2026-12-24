@@ -12,9 +12,9 @@ from rabbit_common.rabbit_binary_generator import (WireWriter, writeContentFrame
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (MethodRecord, AmqpMethod, amqpMethodName, decodeAmqpMethod, BasicAck,
     BasicConsume, BasicGet, BasicPublish, ChannelClose, ChannelCloseOk, ChannelOpen, ConfirmSelect, ConnectionClose,
     ConnectionCloseOk, ConnectionOpen, ConnectionStartOk, ConnectionTuneOk, ExchangeDeclare, QueueBind, QueueDeclare);
-from rabbit.rabbit import (Broker);
-from rabbit.rabbit_db import (SEEDING_KEY, VHOST_KEY, definitionKey);
+from rabbit.rabbit import (AdminWork, Broker);
 from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_realm import (Realm);
 from rabbit.rabbit_settings import (Settings);
 from rabbit_common.rabbit_json import (parseJson);
 from rabbit_common.rabbit_misc import (AdminError);
@@ -33,6 +33,7 @@ class Clock implements BrokerHost {
     pub func nowMs(): int { return self.now; }
     pub func wallMs(): int { return 5000; }
     pub func log(level: string, text: string): void {}
+    pub func wake(): void {}
     pub modifier func pass(ms: int): void { self.now = self.now + ms; }
 }
 class Nobody implements Waker { pub func wake(): void {} }
@@ -48,15 +49,14 @@ safe func put(w0: WireWriter, channel: int, m: MethodRecord): void {
     w.bytesOf(b.view());
     w.u8(206);
 }
-safe func send(c0: Connection, channel: int, m: MethodRecord): void {
-    let c = c0;
+safe func send(c: Client, channel: int, m: MethodRecord): void {
     let w = WireWriter(100);
     put(w, channel, m);
     expectEq(c.feed(w.view()), w.length(), "all taken");
 }
 # What the broker said: `channel method` each, with the reply text of closes, and `header`/`body text` for contents.
-safe func heard(c: Connection): list[string] {
-    let o = c.out;
+safe func heard(of: Client): list[string] {
+    let o = of.c.out;
     let b = o.take(Buffer.allocate(64));
     let v = b.filled();
     var out: list[string] = [];
@@ -97,9 +97,27 @@ func hello(): BufferView {
     b.append(BufferView.of(bytesFromInts([65, 77, 81, 80, 0, 0, 9, 1])));
     return b.filled();
 }
-safe func opened(b0: Broker): Connection {
+# A connection, after whose every word the broker does what there is to do.
+class Client {
+    pub let b: Broker;
+    pub let c: Connection;
+    pub func constructor(b: Broker, c: Connection) { self.b = b; self.c = c; }
+    pub safe func feed(v: BufferView): int {
+        let c = self.c;
+        let n = c.feed(v);
+        let b = self.b;
+        b.run();
+        return n;
+    }
+    pub safe func tick(): void { let c = self.c; c.tick(); }
+    pub func done(): bool { return self.c.done; }
+}
+safe func connected(b0: Broker, loopback: bool): Client {
     let b = b0;
-    let c = b.connect("t", true, Nobody());
+    return Client(b, b.connect("t", loopback, Nobody()));
+}
+safe func opened(b: Broker): Client {
+    let c = connected(b, true);
     let caps: list[TableEntry] = [TableEntry("consumer_cancel_notify", FieldValue.bool(true)),
         TableEntry("authentication_failure_close", FieldValue.bool(true))];
     let props: list[TableEntry] = [TableEntry("capabilities", FieldValue.table(caps))];
@@ -164,7 +182,7 @@ safe func test_frames_out_of_order(): void {
     same(heard(c), ["0 connection.close UNEXPECTED_FRAME - expected content header for class 60, got non content header frame instead"],
         "answer");
     send(c, 0, ConnectionCloseOk());
-    expect(c.done, "the socket can close");
+    expect(c.done(), "the socket can close");
 }
 
 safe func test_heartbeats(): void {
@@ -177,27 +195,27 @@ safe func test_heartbeats(): void {
     same(heard(c), ["0 heartbeat"], "after half the time");
     clock.pass(14999);
     c.tick();
-    expect(not c.done, "not yet");
+    expect(not c.done(), "not yet");
     clock.pass(1);
     c.tick();
-    expect(c.done, "two intervals without a word");
+    expect(c.done(), "two intervals without a word");
 }
 
 safe func test_handshake_times_out(): void {
     let clock = Clock();
     let b = Broker(clock, "n", Store.off(), Settings());
-    let c = b.connect("t", true, Nobody());
+    let c = connected(b, true);
     clock.pass(9999);
     c.tick();
-    expect(not c.done, "not yet");
+    expect(not c.done(), "not yet");
     clock.pass(1);
     c.tick();
-    expect(c.done, "ten seconds");
+    expect(c.done(), "ten seconds");
 }
 
 safe func test_guest_only_from_here(): void {
     let b = Broker(Clock(), "n", Store.off(), Settings());
-    let c = b.connect("t", false, Nobody());
+    let c = connected(b, false);
     let used = c.feed(hello());
     send(c, 0, ConnectionStartOk([], "ANONYMOUS", bytesFromInts([]), "en_US"));
     same(heard(c), ["0 connection.start"], "no tune");
@@ -205,7 +223,7 @@ safe func test_guest_only_from_here(): void {
 
 safe func test_no_vhost(): void {
     let b = Broker(Clock(), "n", Store.off(), Settings());
-    let c = b.connect("t", true, Nobody());
+    let c = connected(b, true);
     let used = c.feed(hello());
     send(c, 0, ConnectionStartOk([], "ANONYMOUS", bytesFromInts([]), "en_US"));
     send(c, 0, ConnectionTuneOk(10, 8192, 0));
@@ -230,7 +248,7 @@ safe func test_topic_routing(): void {
         publish(w, "amq.topic", key, "m");
         let used = c.feed(w.view());
         got = got + key + "=";
-        let o = c.out;
+        let o = c.c.out;
         let b = o.take(Buffer.allocate(64));
         let v = b.filled();
         # the consumer tags, in the order of delivery
@@ -265,7 +283,8 @@ safe func test_disconnect_gives_back(): void {
     publish(w, "", "q", "one");
     let used = c.feed(w.view());
     send(c, 1, BasicGet(0, "q", false));
-    b.disconnect(c);
+    b.disconnect(c.c);
+    b.run();
     expectEq(b.connectionCount(), 0, "gone");
     let d = opened(b);
     send(d, 1, BasicGet(0, "q", false));
@@ -274,19 +293,57 @@ safe func test_disconnect_gives_back(): void {
 
 # ---- what an administrator does while clients are connected
 
+class Do implements AdminWork {
+    let what: string;
+    let xs: list[string];
+    pub var why: string;
+    pub func constructor(what: string, xs: list[string]) { self.what = what; self.xs = xs; self.why = "not finished"; }
+    pub safe modifier func work(on: Realm): void {
+        let r = on;
+        let xs = self.xs;
+        if (self.what == "permission") { r.setPermission(xs[0], xs[1], xs[2], ".*", ".*"); }
+        if (self.what == "no user") { r.deleteUser(xs[0]); }
+        if (self.what == "no vhost") { r.deleteVhost(xs[0]); }
+        if (self.what == "protected vhost") {
+            let m = VHostMetadata();
+            m.protect(true);
+            let v = r.addVhost(xs[0], m);
+        }
+        if (self.what == "policy") {
+            let v = r.vhostOrFail("/");
+            v.setParameter("policy", xs[0], parseJson(xs[1]));
+        }
+        if (self.what == "no policy") {
+            let v = r.vhostOrFail("/");
+            v.clearParameter("policy", xs[0]);
+        }
+    }
+    pub modifier func finished(why: string): void { self.why = why; }
+}
+# What is wrong with it, or "".
+safe func admin(b0: Broker, what: string, xs: list[string]): string {
+    let b = b0;
+    let w = Do(what, xs);
+    b.administer(w);
+    b.run();
+    return w.why;
+}
+
 safe func test_changes_end_connections(): void {
     let b = Broker(Clock(), "n", Store.off(), Settings());
     let c = opened(b);
-    b.setPermission("guest", "/", ".*", ".*", ".*");
+    expectEq(admin(b, "permission", ["guest", "/", ".*"]), "", "the same");
     same(heard(c), [], "nothing changed");
-    b.setPermission("guest", "/", "^q", ".*", ".*");
+    expectEq(admin(b, "permission", ["guest", "/", "^q"]), "", "others");
     same(heard(c), ["0 connection.close CONNECTION_FORCED - permissions of user 'guest' in vhost '/' were changed"], "changed");
-    b.disconnect(c);
+    b.disconnect(c.c);
+    b.run();
     let d = opened(b);
     send(d, 1, QueueDeclare(0, "x", false, true, false, false, false, []));
     same(heard(d), ["1 channel.close ACCESS_REFUSED - configure access to queue 'x' in vhost '/' refused for user 'guest'"],
         "the new permissions");
-    b.deleteUser("guest");
+    expectEq(admin(b, "no user", ["guest"]), "", "deleting");
+    expect(admin(b, "no user", ["guest"]).startsWith("{no_such_user"), "again");
     same(heard(d), ["0 connection.close CONNECTION_FORCED - user 'guest' is deleted"], "no user");
 }
 
@@ -295,13 +352,9 @@ safe func test_virtual_hosts(): void {
     let c = opened(b);
     send(c, 1, QueueDeclare(0, "q", false, true, false, false, false, []));
     same(heard(c), ["1 queue.declare_ok"], "a queue");
-    let m = VHostMetadata();
-    m.protect(true);
-    let other = b.addVhost("other", m);
-    var why = "";
-    try { b.deleteVhost("other"); } catch (AdminError as e) { why = e.message; }
-    expectEq(why, "Refusing to delete virtual host 'other' because it is protected from deletion", "protected");
-    b.deleteVhost("/");
+    expectEq(admin(b, "protected vhost", ["other"]), "", "another");
+    expectEq(admin(b, "no vhost", ["other"]), "Refusing to delete virtual host 'other' because it is protected from deletion", "protected");
+    expectEq(admin(b, "no vhost", ["/"]), "", "deleting");
     same(heard(c), ["0 connection.close CONNECTION_FORCED - vhost '/' is deleted"], "deleted");
     same(b.vhostNames(), ["other"], "one left");
 }
@@ -315,32 +368,91 @@ safe func test_policies_come_and_go(): void {
     let w = WireWriter(100);
     for (i in ["1", "2", "3", "4"]) { publish(w, "", "q", i); }
     let used = c.feed(w.view());
-    v.setParameter("policy", "p", parseJson("{\"pattern\":\"^q$\",\"definition\":{\"max-length\":2}}"));
-    expectEq(v.queueOrFail("q").messageCount(), 2, "shorter at once");
-    v.setParameter("policy", "a", parseJson("{\"pattern\":\".\",\"apply-to\":\"exchanges\",\"definition\":{\"alternate-exchange\":\"\"}}"));
-    v.clearParameter("policy", "p");
+    expectEq(admin(b, "policy", ["p", "{\"pattern\":\"^q$\",\"definition\":{\"max-length\":2}}"]), "", "a policy");
+    expectEq(v.queueOrFail("q").classic!.messageCount(), 2, "shorter at once");
+    expectEq(admin(b, "policy", ["a", "{\"pattern\":\".\",\"apply-to\":\"exchanges\",\"definition\":{\"alternate-exchange\":\"\"}}"]),
+        "", "one for exchanges");
+    expectEq(admin(b, "no policy", ["p"]), "", "no policy");
     let more = WireWriter(100);
     for (i in ["5", "6", "7"]) { publish(more, "", "q", i); }
     let taken = c.feed(more.view());
-    expectEq(v.queueOrFail("q").messageCount(), 5, "as long as it likes again");
+    expectEq(v.queueOrFail("q").classic!.messageCount(), 5, "as long as it likes again");
 }
 
-# The broker stopped after the first of what a new one is given.
-safe func test_seeding_is_finished(): void {
+# ---- a disk that takes only what it is told to
+
+class Disk {
+    pub let store: Store;
+    pub var segments: dict[int, Buffer];
+    pub func constructor(store: Store) { self.store = store; self.segments = {}; }
+    # Writes and syncs what there is, once.
+    pub safe modifier func sync(): void {
+        let s = self.store;
+        let p = s.take(Buffer.allocate(64));
+        if (not self.segments.contains(p.segment)) { self.segments[p.segment] = Buffer.allocate(1000000); }
+        let b = self.segments[p.segment];
+        b.append(p.data.filled());
+        let gone = s.wrote(p);
+    }
+    # A store that finds what was synced.
+    pub safe func again(): Store {
+        let s = Store(1000000, 1000000);
+        for (n in self.segments.keys()) { let good = s.replay(n, self.segments[n].filled()); }
+        s.start();
+        return s;
+    }
+}
+safe func settled(of: Disk, b0: Broker): void {
+    let d = of;
+    let b = b0;
+    while (d.store.hasWork()) {
+        d.sync();
+        b.run();
+    }
+}
+
+safe func test_answers_wait_for_the_disk(): void {
     let store = Store(1000000, 1000000);
     store.start();
-    let nothing = WireWriter(8);
-    nothing.u32(0);
-    store.put(SEEDING_KEY, nothing.view());
-    let names = ["/"];
-    store.put(definitionKey(VHOST_KEY, names), VHostMetadata().value("/"));
+    let disk = Disk(store);
     let b = Broker(Clock(), "n", store, Settings());
-    same(b.accessControl().userNames(), ["guest"], "the user is there");
-    expect(store.value(SEEDING_KEY) == None, "done");
-    let c = Broker(Clock(), "n", store, Settings());
-    same(c.vhostNames(), ["/"], "from the store");
-    let a = b.accessControl();
-    a.deleteUser("guest");
-    let d = Broker(Clock(), "n", store, Settings());
-    expectEq(d.accessControl().userNames().length(), 0, "a user that was deleted does not come back");
+    expect(not b.isReady, "nothing is safe yet");
+    settled(disk, b);
+    expect(b.isReady, "all is there");
+    let c = opened(b);
+    let w = WireWriter(100);
+    put(w, 1, QueueDeclare(0, "q", false, true, false, false, false, []));
+    publish(w, "", "q", "one");
+    put(w, 1, BasicGet(0, "q", true));
+    let used = c.feed(w.view());
+    same(heard(c), [], "it is only written");
+    settled(disk, b);
+    same(heard(c), ["1 queue.declare_ok", "1 basic.get_ok", "1 header", "1 body one"], "safe, and then the rest");
+    expectEq(admin(b, "no user", ["guest"]), "not finished", "that too waits");
+    let early = Broker(Clock(), "n", disk.again(), Settings());
+    settled(disk, b);
+    let late = Broker(Clock(), "n", disk.again(), Settings());
+    foundAgain(early, "guest");
+    foundAgain(late, "");
+}
+safe func foundAgain(b: Broker, users: string): void {
+    settled(Disk(b.logOf()), b);
+    let vhosts = b.vhostNames();
+    same(vhosts, ["/"], "from the store");
+    let access = b.accessControl();
+    expectEq(access.userNames().join(" "), users, "a deleted user does not come back");
+    expect(b.vhostOrFail("/").queue("q") != None, "the queue is there");
+}
+
+# An exclusive queue is gone when the connection's end is answered.
+safe func test_exclusive_queues_go_first(): void {
+    let b = Broker(Clock(), "n", Store.off(), Settings());
+    let c = opened(b);
+    let d = opened(b);
+    send(c, 1, QueueDeclare(0, "x", false, false, true, false, false, []));
+    send(d, 1, QueueDeclare(0, "x", true, false, false, false, false, []));
+    expect(heard(d)[0].startsWith("1 channel.close RESOURCE_LOCKED - "), "locked");
+    send(c, 0, ConnectionClose(200, "", 0, 0));
+    same(heard(c), ["1 queue.declare_ok", "0 connection.close_ok"], "closed");
+    expect(b.vhostOrFail("/").queue("x") == None, "gone");
 }

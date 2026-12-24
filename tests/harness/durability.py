@@ -64,7 +64,8 @@ def definitions(b):
     ch.exchange_declare("dy", "fanout", durable=True, internal=True)
     for q, yes in (("d", True), ("ex", False), ("gone", False)):
         assert there(b, lambda ch: ch.queue_declare(q, passive=True)) == yes, q
-    assert not there(b, lambda ch: ch.exchange_declare("tx", passive=True))
+    # (since RabbitMQ keeps definitions in Khepri, exchanges stay whatever they were declared as)
+    assert there(b, lambda ch: ch.exchange_declare("tx", passive=True))
     ch.basic_publish("dx", "a.b", b"1")
     ch.basic_publish("dx", "b.b", b"2")
     assert [x[2] for x in drain(ch, "d")] == ["1"]

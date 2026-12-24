@@ -1,0 +1,413 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_vhost_limit.erl
+# Ports: deps/rabbit/src/rabbit_db_vhost_defaults.erl
+# Ports: deps/rabbit/src/rabbit_runtime_parameters.erl (partial)
+
+# All that definitions define: virtual hosts with what is in them, users, permissions, parameters. Every node has the
+# same. A copy without any messages serves to try out what an administrator wants: what is wrong with it shows there, and
+# what changed there is then changed everywhere (rabbit_khepri.loup).
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (FieldValue, WireReader);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit.amqqueue import (AmqQueue, readQueue);
+from rabbit.rabbit_access_control import (AccessControl);
+from rabbit.rabbit_db import (BINDING_KEY, Definitions, EXCHANGE_KEY, GLOBAL_PARAMETER_KEY, PARAMETER_KEY, PERMISSION_KEY,
+    QUEUE_KEY, TOPIC_PERMISSION_KEY, USER_KEY, VHOST_KEY, definitionKey, readBinding, readExchange, sameValue);
+from rabbit.rabbit_khepri import (ID_ROOM);
+from rabbit.rabbit_policy import (OPERATOR_POLICY);
+from rabbit.rabbit_settings import (Settings, limitsFor, operatorPolicyOf);
+from rabbit.rabbit_store import (Store, readTexts, writeTexts);
+from rabbit.rabbit_vhost import (BrokerHost, LIMITS, VHost, VHostMetadata);
+
+## Connections to close: those of a user, to a virtual host, or both ("" for any).
+pub class Closing {
+    pub let user: string;
+    pub let vhost: string;
+    pub let why: string;
+    pub func constructor(user: string, vhost: string, why: string) {
+        self.user = user;
+        self.vhost = vhost;
+        self.why = why;
+    }
+}
+
+# What goes first comes first; new things come in the opposite order.
+const KINDS: list[string] = [BINDING_KEY, QUEUE_KEY, EXCHANGE_KEY, PARAMETER_KEY, TOPIC_PERMISSION_KEY, PERMISSION_KEY,
+    GLOBAL_PARAMETER_KEY, USER_KEY, VHOST_KEY];
+
+func kindOf(key: string): int {
+    let first = key.substring(0, 1);
+    for (var i = 0; i < KINDS.length(); i = i + 1) { if (KINDS[i] == first) { return i; } }
+    return 0;
+}
+
+class Keys {
+    pub var all: list[string];
+    pub func constructor() { self.all = []; }
+    pub modifier func add(k: string): void { self.all.push(k); }
+}
+# By kind, in the order of `KINDS`.
+safe func sorted(keys: list[string]): list[Keys] {
+    var out: list[Keys] = [];
+    for (k in KINDS) { out.push(Keys()); }
+    for (k in keys) {
+        let o = out[kindOf(k)];
+        o.add(k);
+    }
+    return out;
+}
+
+pub class Realm {
+    let host: BrokerHost;
+    ## Where new classic queues are.
+    pub let homeNode: string;
+    # The same node, "" on trial.
+    let node: string;
+    let store: Store;
+    pub let definitions: Definitions;
+    pub let settings: Settings;
+    let access: AccessControl;
+    var vhosts: dict[string, VHost];
+    # Runtime parameters that belong to no virtual host.
+    var globals: dict[string, FieldValue];
+    ## What changed for users means that connections have to end.
+    pub var closings: list[Closing];
+    var lastId: int;
+
+    pub func constructor(host: BrokerHost, homeNode: string, node: string, store: Store, settings: Settings) {
+        self.homeNode = homeNode;
+        self.host = host;
+        self.node = node;
+        self.store = store;
+        self.settings = settings;
+        let definitions = Definitions();
+        self.definitions = definitions;
+        self.access = AccessControl(definitions, settings.loopbackUsers);
+        self.vhosts = {};
+        self.globals = {};
+        self.closings = [];
+        self.lastId = 0;
+    }
+
+    ## A copy to try things out on. New queues there get numbers that no others have if the definitions are still at
+    ## `version` when the changes are made for real.
+    pub safe func trial(version: int): Realm {
+        let t = Realm(self.host, self.homeNode, "", Store.off(), self.settings);
+        let mine = self.definitions;
+        t.take(mine.pairs, version);
+        return t;
+    }
+    safe modifier func take(pairs: dict[string, BufferView], version: int): void {
+        self.become(pairs);
+        self.lastId = version * ID_ROOM;
+        let d = self.definitions;
+        d.watch();
+    }
+    ## A number for a new queue.
+    pub modifier func newId(): int {
+        self.lastId = self.lastId + 1;
+        return self.lastId;
+    }
+
+    pub func vhostNamed(name: string): VHost? { return self.vhosts.get(name); }
+    pub func vhostOrFail(name: string): VHost {
+        match self.vhosts.get(name) {
+            Some(v) => { return v; }
+            None => { throw AdminError("{no_such_vhost,<<\"" + name + "\">>}"); }
+        }
+    }
+    pub func vhostNames(): list[string] { return self.vhosts.keys(); }
+    pub func allVhosts(): list[VHost] { return self.vhosts.values(); }
+    pub func accessControl(): AccessControl { return self.access; }
+    pub func globalParameter(name: string): FieldValue? { return self.globals.get(name); }
+    ## Random bytes to hash a password with.
+    pub func salt(): bytes { return self.host.randomBytes(4); }
+    pub func randomBytes(n: int): bytes { return self.host.randomBytes(n); }
+    pub modifier func takeClosings(): list[Closing] {
+        let all = self.closings;
+        self.closings = [];
+        return all;
+    }
+
+    # ---- changes
+
+    ## The definitions become these.
+    pub safe modifier func become(pairs: dict[string, BufferView]): void {
+        let d = self.definitions;
+        var puts: list[string] = [];
+        var drops: list[string] = [];
+        for (k in pairs.keys()) { if (not sameValue(d.value(k), pairs.get(k))) { puts.push(k); } }
+        for (k in d.keys()) { if (not pairs.contains(k)) { drops.push(k); } }
+        self.change(puts, pairs, drops);
+    }
+
+    ## `values` has at least what is in `puts`.
+    pub safe modifier func change(puts: list[string], values: dict[string, BufferView], drops: list[string]): void {
+        let d = self.definitions;
+        let going = sorted(drops);
+        let coming = sorted(puts);
+        var touched: dict[string, bool] = {};
+        # (first those of what is deleted, as that is the reason to give)
+        for (k in going[8].all) {
+            let name = WireReader(d.value(k)!).longstr();
+            self.closings.push(Closing("", name, "vhost '" + name + "' is deleted"));
+        }
+        for (k in going[7].all) {
+            let name = WireReader(d.value(k)!).longstr();
+            self.closings.push(Closing(name, "", "user '" + name + "' is deleted"));
+        }
+        for (ks in going) {
+            for (k in ks.all) {
+                match d.value(k) {
+                    Some(v) => { self._takeAway(k, v, edits: touched); }
+                    None => {}
+                }
+                d.drop(k);
+            }
+        }
+        for (var i = coming.length() - 1; i >= 0; i = i - 1) {
+            for (k in coming[i].all) {
+                let v = values[k];
+                self._add(k, d.value(k), v, edits: touched);
+                d.put(k, v);
+            }
+        }
+        for (name in touched.keys()) {
+            match self.vhosts.get(name) {
+                Some(v) => { v.applyPolicies(); }
+                None => {}
+            }
+        }
+        for (v in self.vhosts.values()) { v.settle(); }
+    }
+
+    modifier func _permissionsChanged(user: string, vhost: string): void {
+        for (c in self.closings) {
+            if ((c.user == user or c.user == "") and (c.vhost == vhost or c.vhost == "")) { return; }
+        }
+        self.closings.push(Closing(user, vhost, "permissions of user '" + user + "' in vhost '" + vhost + "' were changed"));
+    }
+
+    safe modifier func _takeAway(key: string, value: BufferView, edits touched: dict[string, bool]): void {
+        let kind = key.substring(0, 1);
+        let r = WireReader(value);
+        let access = self.access;
+        if (kind == USER_KEY) {
+            access.takeUser(r.longstr());
+        } else if (kind == PERMISSION_KEY) {
+            let x = readTexts(r);
+            access.takePermission(x[0], x[1]);
+            self._permissionsChanged(x[0], x[1]);
+        } else if (kind == TOPIC_PERMISSION_KEY) {
+            let x = readTexts(r);
+            access.takeTopicPermission(x[0], x[1], x[2]);
+            self._permissionsChanged(x[0], x[1]);
+        } else if (kind == GLOBAL_PARAMETER_KEY) {
+            let x = readTexts(r);
+            let gone = self.globals.remove(x[0]);
+        } else if (kind == PARAMETER_KEY) {
+            let x = readTexts(r);
+            match self.vhosts.get(x[0]) {
+                Some(v) => {
+                    let was = v.takeParameter(x[1], x[2]);
+                    touched[x[0]] = true;
+                }
+                None => {}
+            }
+        } else {
+            let name = r.longstr();
+            match self.vhosts.get(name) {
+                Some(v) => {
+                    if (kind == VHOST_KEY) {
+                        v.closeAll();
+                        let gone = self.vhosts.remove(name);
+                    } else if (kind == EXCHANGE_KEY) {
+                        v.takeExchange(r.longstr());
+                    } else if (kind == QUEUE_KEY) {
+                        match v.queue(r.longstr()) {
+                            Some(q) => { v.takeQueue(q); }
+                            None => {}
+                        }
+                    } else {
+                        v.unlink(readBinding(r));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    safe modifier func _add(key: string, old: BufferView?, value: BufferView, edits touched: dict[string, bool]): void {
+        let kind = key.substring(0, 1);
+        let r = WireReader(value);
+        let access = self.access;
+        if (kind == USER_KEY) {
+            access.restoreUser(value);
+        } else if (kind == PERMISSION_KEY) {
+            access.restorePermission(value);
+            let x = readTexts(r);
+            if (old != None) { self._permissionsChanged(x[0], x[1]); }
+        } else if (kind == TOPIC_PERMISSION_KEY) {
+            access.restoreTopicPermission(value);
+            let x = readTexts(r);
+            self._permissionsChanged(x[0], x[1]);
+        } else if (kind == GLOBAL_PARAMETER_KEY) {
+            let x = readTexts(r);
+            self.globals[x[0]] = parseJson(x[1]);
+        } else if (kind == VHOST_KEY) {
+            let name = r.longstr();
+            match self.vhosts.get(name) {
+                Some(v) => { v.putMetadata(VHostMetadata.read(r)); }
+                None => {
+                    let v = self._newVhost(name);
+                    v.putMetadata(VHostMetadata.read(r));
+                }
+            }
+        } else if (kind == PARAMETER_KEY) {
+            let x = readTexts(r);
+            let v = self.vhostOrFail(x[0]);
+            v.putParameter(x[1], x[2], parseJson(x[3]));
+            touched[x[0]] = true;
+        } else if (kind == EXCHANGE_KEY) {
+            let v = self.vhostOrFail(r.longstr());
+            let x = readExchange(v.name, r);
+            # (another one of the same name, seen only when a node was away for a while)
+            match v.exchange(x.name) {
+                Some(was) => {
+                    for (b in was.allBindings()) { x.bind(b); }
+                    for (s in was.sources.keys()) { x.addSource(s); }
+                }
+                None => {}
+            }
+            v.putExchange(x);
+        } else if (kind == QUEUE_KEY) {
+            let q = readQueue(r);
+            let v = self.vhostOrFail(q.vhost);
+            match v.queue(q.name) {
+                Some(was) => {
+                    if (was.id == q.id) {
+                        v.changeNodes(was, q.nodes);
+                        return;
+                    }
+                    for (s in was.sources.keys()) { q.addSource(s); }
+                    v.takeQueue(was);
+                }
+                None => {}
+            }
+            v.putQueue(q);
+        } else {
+            let v = self.vhostOrFail(r.longstr());
+            v.link(readBinding(r));
+        }
+    }
+
+    safe modifier func _newVhost(name: string): VHost {
+        let v = VHost(name, self.host, self.store, self.definitions, self.node);
+        self.vhosts[name] = v;
+        return v;
+    }
+
+    # ---- what an administrator does (on trial)
+
+    ## A new virtual host, with what the configuration says new ones get; an old one gets the metadata.
+    pub safe modifier func addVhost(name: string, metadata: VHostMetadata): VHost {
+        match self.vhosts.get(name) {
+            Some(v) => {
+                v.describe(metadata);
+                return v;
+            }
+            None => {}
+        }
+        if (self.settings.vhostMax >= 0 and self.vhosts.length() >= self.settings.vhostMax) {
+            throw AdminError("cannot create vhost '" + name + "': vhost limit of " + self.settings.vhostMax.to_string()
+                + " is reached");
+        }
+        let v = self._newVhost(name);
+        v.describe(metadata);
+        let limits = limitsFor(self.settings, name);
+        if (limits.length() > 0) { v.setParameter(LIMITS, "limits", FieldValue.table(limits)); }
+        for (g in self.settings.vhostPolicies.all) {
+            if (g.matches("vhost_pattern", name)) {
+                let value = operatorPolicyOf(g);
+                v.setParameter(OPERATOR_POLICY, g.name, FieldValue.table(value));
+            }
+        }
+        let a = self.access;
+        for (g in self.settings.vhostUsers.all) {
+            if (g.matches("vhost_pattern", name)) {
+                if (a.user(g.name) == None) {
+                    var tags: list[string] = [];
+                    for (t in g.text("tags", "").split(",")) { if (t.trim() != "") { tags.push(t.trim()); } }
+                    match g.setting("password") {
+                        Some(p) => { let u = a.addUser(g.name, p.value, self.settings.hashing, tags, self.salt()); }
+                        None => {
+                            let nothing: list[int] = [];
+                            let u = a.putUser(g.name, self.settings.hashing, nothing, tags);
+                        }
+                    }
+                }
+                let was = a.setPermission(g.name, name, g.text("configure", ".*"), g.text("write", ".*"), g.text("read", ".*"));
+            }
+        }
+        self.host.log("info", "added vhost '" + name + "'");
+        return v;
+    }
+
+    pub safe modifier func deleteVhost(name: string): void {
+        let v = self.vhostOrFail(name);
+        if (v.metadata.isProtected) {
+            throw AdminError("Refusing to delete virtual host '" + name + "' because it is protected from deletion");
+        }
+        let a = self.access;
+        a.clearVhost(name);
+        v.destroy();
+        let gone = self.vhosts.remove(name);
+    }
+
+    pub safe modifier func setGlobal(name: string, value: FieldValue): void {
+        self.globals[name] = value;
+        let names = [name];
+        let texts = [name, jsonOf(value)];
+        let w = WireWriter(64);
+        writeTexts(edits: w, texts);
+        let d = self.definitions;
+        d.put(definitionKey(GLOBAL_PARAMETER_KEY, names), w.view());
+    }
+
+    pub safe modifier func setPermission(user: string, vhost: string, configure: string, write: string, read: string): void {
+        let v = self.vhostOrFail(vhost);
+        let a = self.access;
+        let changed = a.setPermission(user, vhost, configure, write, read);
+    }
+    pub safe modifier func clearPermission(user: string, vhost: string): void {
+        let v = self.vhostOrFail(vhost);
+        let a = self.access;
+        a.clearPermission(user, vhost);
+    }
+    pub safe modifier func setTopicPermission(user: string, vhost: string, exchange: string, write: string, read: string): void {
+        let v = self.vhostOrFail(vhost);
+        let a = self.access;
+        let changed = a.setTopicPermission(user, vhost, exchange, write, read);
+    }
+    pub safe modifier func deleteUser(name: string): void {
+        let a = self.access;
+        a.deleteUser(name);
+    }
+
+    ## What a new broker has: one virtual host and one user.
+    pub safe modifier func seed(): void {
+        let t = self.settings;
+        let m = VHostMetadata();
+        m.describe("Default virtual host");
+        let v = self.addVhost(t.defaultVhost, m);
+        let a = self.access;
+        let u = a.addUser(t.defaultUser, t.defaultPassword, t.hashing, t.defaultTags, self.salt());
+        let was = a.setPermission(u.name, t.defaultVhost, t.defaultConfigure, t.defaultWrite, t.defaultRead);
+    }
+}

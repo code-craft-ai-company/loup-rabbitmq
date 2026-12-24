@@ -23,8 +23,11 @@ from rabbit.mc import (Message, Properties, decodeProperties, newMessage, rebuil
 from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkResourceAccess, checkTopicAccess, checkAnyResourceAccess,
     checkUserId);
 from rabbit.rabbit_amqqueue import (augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments, numberArg);
+from rabbit.amqqueue import (AmqQueue, CLASSIC);
 from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, QueueClient, QueuedMessage);
+from rabbit.rabbit_db import (exchangeValue);
 from rabbit.rabbit_exchange import (Binding, Exchange, isExchangeType);
+from rabbit.rabbit_khepri import (OpWaiter, bindOp, exchangeAddOp, exchangeDeleteOp, queueAddOp, queueDeleteOp);
 from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, isReplyName);
 from rabbit.rabbit_writer import (ConnOutput);
@@ -216,15 +219,51 @@ func transientQueueWarning(): string {
         + "    \"deprecated_features.permit.transient_nonexcl_queues = true\"";
 }
 
-pub class Channel implements QueueClient, ReplyClient {
+## What a channel needs from its connection.
+pub interface ChannelHome {
+    ## Asks for a change of the definitions; its number, with which the waiter hears of it.
+    func submit(op: BufferView, waiter: OpWaiter): int;
+    ## The channel can go on: `goOn` is to be called.
+    func channelReady(number: int): void;
+    ## A queue goes for a reason of its own.
+    func deleteQueue(q: AmqQueue): void;
+    func homeNode(): string;
+}
+
+# (An interface's value straight in an optional field loses what it is, natively in Loup 1.36.1.)
+class Answer {
+    pub let method: MethodRecord;
+    pub func constructor(method: MethodRecord) { self.method = method; }
+}
+
+# What comes after the definitions were changed.
+const THEN_REPLY: int = 0;
+const THEN_DECLARE_QUEUE: int = 1;
+const THEN_DECLARE_EXCHANGE: int = 2;
+
+pub class Channel implements QueueClient, ReplyClient, OpWaiter {
     pub let number: int;
+    # The connection's number, and its name in the definitions.
     let connection: int;
+    let key: string;
+    let home: ChannelHome;
     let host: BrokerHost;
     let vhost: VHost;
     let user: User;
     let settings: Settings;
     let out: ConnOutput;
     let cancelNotify: bool;
+    # The number of the change this channel waits for, 0 for none: nothing else happens on it meanwhile.
+    var waitsFor: int;
+    var then: int;
+    var reply: Answer?;
+    var queueToDeclare: QueueDeclare?;
+    var exchangeToDeclare: ExchangeDeclare?;
+    # What went wrong.
+    var error: string;
+    var explanation: string;
+    # What to say if there is no answer.
+    var timeoutText: string;
     pub var state: int;
     var nextTag: int;
     let unacked: PendingAcks;
@@ -244,8 +283,18 @@ pub class Channel implements QueueClient, ReplyClient {
     var replyTag: string;
     var replyName: string;
 
-    pub func constructor(number: int, connection: int, host: BrokerHost, vhost: VHost, user: User, settings: Settings,
-            out: ConnOutput, cancelNotify: bool) {
+    pub func constructor(number: int, connection: int, key: string, home: ChannelHome, host: BrokerHost, vhost: VHost,
+            user: User, settings: Settings, out: ConnOutput, cancelNotify: bool) {
+        self.key = key;
+        self.home = home;
+        self.waitsFor = 0;
+        self.then = THEN_REPLY;
+        self.reply = None;
+        self.queueToDeclare = None;
+        self.exchangeToDeclare = None;
+        self.error = "";
+        self.explanation = "";
+        self.timeoutText = "";
         self.settings = settings;
         self.number = number;
         self.connection = connection;
@@ -322,14 +371,56 @@ pub class Channel implements QueueClient, ReplyClient {
     }
     safe func _reply(nowait: bool, m: MethodRecord): void { if (not nowait) { self._send(m); } }
 
-    # An answer that says a definition is changed (or was found as someone else has just changed it).
-    safe func _replyLasting(nowait: bool, m: MethodRecord): void {
-        if (nowait) { return; }
+    # ---- waiting for definitions to change
+
+    ## The connection keeps what comes for the channel until this is over.
+    pub func isPaused(): bool { return self.waitsFor != 0; }
+
+    safe modifier func _change(op: BufferView, timeoutText: string, then: int): void {
+        self.then = then;
+        self.timeoutText = timeoutText;
+        self.reply = None;
+        let h = self.home;
+        self.waitsFor = h.submit(op, self);
+    }
+    safe modifier func _changeThenReply(op: BufferView, timeoutText: string, nowait: bool, m: MethodRecord): void {
+        self._change(op, timeoutText, THEN_REPLY);
+        if (not nowait) { self.reply = Some(Answer(m)); }
+    }
+
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        if (number != self.waitsFor or self.state != CHANNEL_RUNNING) { return; }
+        self.error = name;
+        self.explanation = explanation;
+        let h = self.home;
+        h.channelReady(self.number);
+    }
+
+    ## The rest of what the channel was doing.
+    pub safe modifier func goOn(): void {
+        if (self.waitsFor == 0) { return; }
+        self.waitsFor = 0;
+        let reply = self.reply;
+        let queue = self.queueToDeclare;
+        let exchange = self.exchangeToDeclare;
+        self.reply = None;
+        self.queueToDeclare = None;
+        self.exchangeToDeclare = None;
+        if (self.error == "timeout") { throw AmqpError("internal_error", self.timeoutText); }
+        if (self.error != "") { throw AmqpError(self.error, self.explanation); }
+        if (self.then == THEN_DECLARE_QUEUE) {
+            let x: QueueDeclare = queue!;
+            self._declareNamed(x, x.queue);
+        } else if (self.then == THEN_DECLARE_EXCHANGE) {
+            self._declareExchange(exchange!);
+        } else {
+            match reply {
+                Some(a) => { self._send(a.method); }
+                None => {}
+            }
+        }
         let v = self.vhost;
-        let s = v.store;
-        let o = self.out;
-        o.hold(s.definedAt);
-        self._send(m);
+        v.settle();
     }
 
     ## Sends the confirms that gathered.
@@ -433,36 +524,33 @@ pub class Channel implements QueueClient, ReplyClient {
             AmqpMethod.BasicRecoverAsync(x) => { self._recover(x.requeue); }
             AmqpMethod.ExchangeDeclare(x) => {
                 self._declareExchange(x);
-                self._replyLasting(x.nowait, ExchangeDeclareOk());
             }
             AmqpMethod.ExchangeDelete(x) => {
                 self._deleteExchange(x);
-                self._replyLasting(x.nowait, ExchangeDeleteOk());
             }
             AmqpMethod.ExchangeBind(x) => {
-                self._binding(true, x.source, false, x.destination, x.routingKey, x.arguments);
-                self._replyLasting(x.nowait, ExchangeBindOk());
+                self._binding(true, x.source, false, x.destination, x.routingKey, x.arguments, x.nowait,
+                    ExchangeBindOk());
             }
             AmqpMethod.ExchangeUnbind(x) => {
-                self._binding(false, x.source, false, x.destination, x.routingKey, x.arguments);
-                self._replyLasting(x.nowait, ExchangeUnbindOk());
+                self._binding(false, x.source, false, x.destination, x.routingKey, x.arguments, x.nowait,
+                    ExchangeUnbindOk());
             }
             AmqpMethod.QueueDeclare(x) => { self._declareQueue(x); }
             AmqpMethod.QueueBind(x) => {
                 self._binding(true, x.exchange, true, self._queueName(x.queue), self._keyFor(x.queue, x.routingKey),
-                    x.arguments);
-                self._replyLasting(x.nowait, QueueBindOk());
+                    x.arguments, x.nowait, QueueBindOk());
             }
             AmqpMethod.QueueUnbind(x) => {
                 self._binding(false, x.exchange, true, self._queueName(x.queue), self._keyFor(x.queue, x.routingKey),
-                    x.arguments);
-                self._replyLasting(false, QueueUnbindOk());
+                    x.arguments, false, QueueUnbindOk());
             }
             AmqpMethod.QueuePurge(x) => {
                 let name = self._queueName(x.queue);
                 self._allow(READ, "queue", name);
-                let q = self.vhost.queueOrFail(name);
-                q.checkExclusiveAccess(self.connection, false);
+                let r = self.vhost.queueOrFail(name);
+                r.checkExclusiveAccess(self.key, false);
+                let q = here(r);
                 self._reply(x.nowait, QueuePurgeOk(q.purge()));
             }
             AmqpMethod.QueueDelete(x) => { self._deleteQueue(x); }
@@ -512,13 +600,14 @@ pub class Channel implements QueueClient, ReplyClient {
     pub safe modifier func release(): void {
         if (self.state == CHANNEL_CLOSING or self.state == CHANNEL_GONE) { return; }
         self.state = CHANNEL_CLOSING;
+        self.waitsFor = 0;
         self._dropReply();
         let subs = self.consumers.values();
         self.consumers = {};
         let v = self.vhost;
         for (s in subs) {
             let q = s.queue;
-            if (q.cancel(s.consumer)) { v.deleteQueue(q); }
+            if (q.cancel(s.consumer)) { self._deleteUnused(q); }
         }
         let u = self.unacked;
         var back = u.takeAll();
@@ -527,6 +616,17 @@ pub class Channel implements QueueClient, ReplyClient {
         self.txPublishes = [];
         self._perform(OP_REQUEUE, back);
         v.settle();
+    }
+
+    # An auto-delete queue lost its last consumer.
+    safe modifier func _deleteUnused(q: ClassicQueue): void {
+        match self.vhost.queue(q.name) {
+            Some(r) => {
+                let h = self.home;
+                if (r.id == q.id) { h.deleteQueue(r); }
+            }
+            None => {}
+        }
     }
 
     # ---- publishing
@@ -678,8 +778,9 @@ pub class Channel implements QueueClient, ReplyClient {
 
     safe modifier func _get(name: string, noAck: bool): void {
         self._allow(READ, "queue", name);
-        let q = self.vhost.queueOrFail(name);
-        q.checkExclusiveAccess(self.connection, false);
+        let r = self.vhost.queueOrFail(name);
+        r.checkExclusiveAccess(self.key, false);
+        let q = here(r);
         match q.fetch(not noAck) {
             Some(m) => {
                 let tag = self.nextTag;
@@ -713,8 +814,9 @@ pub class Channel implements QueueClient, ReplyClient {
         self._allow(READ, "queue", name);
         var tag = x.consumerTag;
         if (tag == "") { tag = guidName("amq.ctag", self.host.randomBytes(16)); }
-        let q = self.vhost.queueOrFail(name);
-        q.checkExclusiveAccess(self.connection, false);
+        let r = self.vhost.queueOrFail(name);
+        r.checkExclusiveAccess(self.key, false);
+        let q = here(r);
         checkConsumeArguments(q.rs(), x.arguments);
         var priority = 0;
         match lookupField(x.arguments, "x-priority") {
@@ -751,21 +853,27 @@ pub class Channel implements QueueClient, ReplyClient {
     }
 
     safe modifier func _cancel(tag: string, nowait: bool): void {
+        # an auto-delete queue that lost its last consumer is gone when the client hears that its consumer is
+        var gone: AmqQueue? = None;
         if (self.replyName != "" and tag == self.replyTag) {
             self._dropReply();
         } else {
             match self.consumers.remove(tag) {
                 Some(s) => {
                     let q = s.queue;
-                    if (q.cancel(s.consumer)) {
-                        let v = self.vhost;
-                        v.deleteQueue(q);
-                    } else {
-                        q.run();
-                    }
+                    if (q.cancel(s.consumer)) { gone = self.vhost.queue(q.name); } else { q.run(); }
                 }
                 None => {}
             }
+        }
+        match gone {
+            Some(r) => {
+                if (not r.closed) {
+                    self._changeThenReply(queueDeleteOp(r.vhost, r.name, r.id), QUEUE_DELETION_TIMED_OUT, nowait, BasicCancelOk(tag));
+                    return;
+                }
+            }
+            None => {}
         }
         self._reply(nowait, BasicCancelOk(tag));
     }
@@ -774,7 +882,7 @@ pub class Channel implements QueueClient, ReplyClient {
 
     safe modifier func _queueStands(name: string, nowait: bool, messages: int, consumers: int): void {
         self.lastQueue = name;
-        self._replyLasting(nowait, QueueDeclareOk(name, messages, consumers));
+        self._reply(nowait, QueueDeclareOk(name, messages, consumers));
     }
 
     safe modifier func _declareQueue(x: QueueDeclare): void {
@@ -787,26 +895,35 @@ pub class Channel implements QueueClient, ReplyClient {
         }
         if (x.passive) {
             checkAnyResourceAccess(self.user, "queue", v.name, name);
-            let q = v.queueOrFail(name);
-            q.checkExclusiveAccess(self.connection, false);
+            let r = v.queueOrFail(name);
+            r.checkExclusiveAccess(self.key, false);
+            let q = here(r);
             q.touch();
             self._queueStands(name, x.nowait, q.messageCount(), q.consumerCount());
             return;
         }
-        var owner = 0;
-        if (x.exclusive) { owner = self.connection; }
+        self._declareNamed(x, name);
+    }
+
+    # `name` is "" if the broker is to choose one. The second time, the queue is there.
+    safe modifier func _declareNamed(x: QueueDeclare, given0: string): void {
+        var name = given0;
+        let v = self.vhost;
+        var owner = "";
+        if (x.exclusive) { owner = self.key; }
         let durable = x.durable and not x.exclusive;
         let given = withoutField(x.arguments, "x-name-prefix");
         let args = augmentDeclareArgs(given, self._defaultQueueType(), durable and not x.autoDelete);
         if (name == "") {
             name = guidName(self._namePrefix(x.arguments), self.host.randomBytes(16));
-        } else {
+        } else if (v.queue(name) == None) {
             checkReservedName("queue", name);
         }
         self._allow(CONFIGURE, "queue", name);
         match v.queue(name) {
-            Some(q) => {
-                q.assertEquivalence(durable, x.autoDelete, owner, args);
+            Some(r) => {
+                r.assertEquivalence(durable, x.autoDelete, owner, args);
+                let q = here(r);
                 q.touch();
                 q.dropExpired();
                 self._queueStands(name, x.nowait, q.messageCount(), q.consumerCount());
@@ -833,8 +950,11 @@ pub class Channel implements QueueClient, ReplyClient {
             throw refused("cannot declare queue '" + name + "': queue limit in cluster (" + self.settings.queueMax.to_string()
                 + ") is reached");
         }
-        let made = v.addQueue(name, durable, x.autoDelete, owner, args);
-        self._queueStands(name, x.nowait, 0, 0);
+        let nodes = [self.home.homeNode()];
+        let q = AmqQueue(v.name, name, durable, x.autoDelete, owner, args, CLASSIC, 0, nodes);
+        self._change(queueAddOp(v.name, name, q.value()), "failed to perform operation on " + rs + " due to timeout",
+            THEN_DECLARE_QUEUE);
+        self.queueToDeclare = Some(QueueDeclare(0, name, false, x.durable, x.exclusive, x.autoDelete, x.nowait, x.arguments));
     }
 
     func _defaultQueueType(): string {
@@ -885,17 +1005,19 @@ pub class Channel implements QueueClient, ReplyClient {
         let v = self.vhost;
         var n = 0;
         match v.queue(name) {
-            Some(q) => {
-                q.checkExclusiveAccess(self.connection, false);
+            Some(r) => {
+                r.checkExclusiveAccess(self.key, false);
+                let q = here(r);
                 q.dropExpired();
                 if (x.ifEmpty and q.messageCount() > 0) { throw refused(q.rs() + " not empty"); }
                 if (x.ifUnused and q.consumerCount() > 0) { throw refused(q.rs() + " in use"); }
                 n = q.messageCount();
-                v.deleteQueue(q);
+                self._changeThenReply(queueDeleteOp(v.name, name, r.id), QUEUE_DELETION_TIMED_OUT, x.nowait, QueueDeleteOk(n));
+                return;
             }
             None => {}
         }
-        self._replyLasting(x.nowait, QueueDeleteOk(n));
+        self._reply(x.nowait, QueueDeleteOk(0));
     }
 
     # ---- exchanges and bindings
@@ -907,6 +1029,7 @@ pub class Channel implements QueueClient, ReplyClient {
             notDefaultExchange(name);
             checkAnyResourceAccess(self.user, "exchange", v.name, name);
             let there = v.exchangeOrFail(name);
+            self._reply(x.nowait, ExchangeDeclareOk());
             return;
         }
         if (not isExchangeType(x.kind)) { throw refused("unknown exchange type '" + x.kind + "'"); }
@@ -925,10 +1048,15 @@ pub class Channel implements QueueClient, ReplyClient {
                 throw refused("cannot declare " + rsExchange(v.name, name) + ": exchange limit of "
                     + self.settings.exchangeMax.to_string() + " is reached");
             }
-            let made = v.addExchange(name, x.kind, x.durable, x.autoDelete, x.internal, x.arguments);
+            let made = Exchange(v.name, name, x.kind, x.durable, x.autoDelete, x.internal, x.arguments, "");
+            self._change(exchangeAddOp(v.name, name, exchangeValue(made)), "failed to declare " + made.rs()
+                + " because the operation timed out", THEN_DECLARE_EXCHANGE);
+            self.exchangeToDeclare = Some(x);
+            return;
         }
         let e = v.exchangeOrFail(name);
         e.assertEquivalence(x.kind, x.durable, x.autoDelete, x.internal, x.arguments);
+        self._reply(x.nowait, ExchangeDeclareOk());
     }
 
     safe modifier func _deleteExchange(x: ExchangeDelete): void {
@@ -942,14 +1070,15 @@ pub class Channel implements QueueClient, ReplyClient {
         match v.exchange(name) {
             Some(e) => {
                 if (x.ifUnused and e.bindingCount() > 0) { throw refused(e.rs() + " in use"); }
-                v.deleteExchange(e);
+                self._changeThenReply(exchangeDeleteOp(v.name, name, x.ifUnused), "failed to delete " + e.rs()
+                    + " due to a timeout", x.nowait, ExchangeDeleteOk());
             }
-            None => {}
+            None => { self._reply(x.nowait, ExchangeDeleteOk()); }
         }
     }
 
     safe modifier func _binding(add: bool, source0: string, toQueue: bool, destination0: string, key: string,
-            args: list[TableEntry]): void {
+            args: list[TableEntry], nowait: bool, answer: MethodRecord): void {
         let source = stripCrLf(source0);
         let destination = stripCrLf(destination0);
         if (toQueue and isReplyName(destination)) {
@@ -965,7 +1094,26 @@ pub class Channel implements QueueClient, ReplyClient {
         let sorted = sortFields(args);
         let b = Binding(source, toQueue, destination, key, sorted);
         let v = self.vhost;
-        if (add) { v.bind(b, self.connection); } else { v.unbind(b, self.connection); }
+        var what = "remove";
+        if (add) {
+            what = "add";
+            v.checkBinding(b, self.key);
+        }
+        if (v.hasBinding(b) == add) {
+            self._reply(nowait, answer);
+            return;
+        }
+        self._changeThenReply(bindOp(add, v.name, b, self.key), "Could not " + what + " binding due to timeout", nowait, answer);
+    }
+}
+
+const QUEUE_DELETION_TIMED_OUT: string = "The operation to delete the queue from the metadata store timed out";
+
+# The queue itself.
+func here(r: AmqQueue): ClassicQueue {
+    match r.classic {
+        Some(q) => { return q; }
+        None => { throw AmqpError("not_found", "no process for " + r.rs()); }
     }
 }
 
