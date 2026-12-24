@@ -36,13 +36,17 @@ from rabbit.rabbit_fifo_client import (FifoClient, FifoPost, FifoUser);
 from rabbit.rabbit_fifo_dlx_worker import (DeadLetterHome, DeadLetterWorker);
 from rabbit.rabbit_fifo_msg import (ENDED, FOUND, FifoEvent, FifoParcel, NEW_LEADER, NOT_LEADER, TAKEN, enqueueCommand, nodeOf);
 from rabbit.rabbit_peer_discovery import (Discovery, DiscoveryHome);
-from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, MetadataStore, OP_BIND, OP_CHANGE, OP_EXCHANGE_ADD,
+from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, MetadataStore, OP_BIND, OP_CHANGE, OP_CONSUMER_GROUP, OP_EXCHANGE_ADD,
     OP_EXCHANGE_DELETE, OP_NODE_FORGOTTEN, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OP_QUEUE_PLACE, OP_STREAM_LEADER,
     OpWaiter, changeOp, streamLeaderOp, nodeStartedOp, ownerGoneOp, queueDeleteOp, queuePlaceOp);
 from rabbit.rabbit_quorum_queue import (QuorumHome, QuorumMember);
 from rabbit.rabbit_alarm import (Alarms, ResourceMonitor, sourcesOf);
+from rabbit.pid import (pidOfKey);
+from rabbit.protocol_connection import (ProtocolConnection, ProtocolEntry, ProtocolHome, StreamClient, StreamClientEntry, StreamEndpoint);
 from rabbit.rabbit_reader import (Connection, ConnectionHome);
-from rabbit.rabbit_realm import (Closing, Realm);
+from rabbit.rabbit_realm import (AdminWork, Closing, Realm);
+from rabbit.rabbit_stream_sac_coordinator import (SacCoordinator);
+from rabbit.sac_watch import (SacHome, SacWatch);
 from rabbit.rabbit_settings import (ListenAddress, Settings, tagsValue);
 from rabbit.rabbit_store import (Store, StoreWaiter, readMessage, writeMessage);
 from rabbit.rabbit_vhost import (BrokerHost, QueueLinks, Replier, ReplyClient, VHost, replyNode);
@@ -50,15 +54,6 @@ from rabbit.rabbit_writer import (ConnOutput, Waker);
 
 # This much may wait to be written to the disk before clients are held up.
 const MOST_PENDING: int = 33554432;
-
-## What an administrator wants done.
-pub interface AdminWork {
-    ## Does it to a copy; throws an `AdminError` or `AmqpError` if it cannot be done. May be called again when something
-    ## else changed meanwhile.
-    func work(on: Realm): void;
-    ## It is done, everywhere, or `why` it is not.
-    func finished(why: string): void;
-}
 
 # (natively, an interface's value right in an optional one loses its type in Loup 1.36.1)
 class AtDesk {
@@ -197,6 +192,7 @@ const SAYS_REPLY: int = 25;
 const SAYS_ALARMS: int = 26;
 const SAYS_GONE: int = 27;
 const SAYS_STREAM: int = 28;
+const SAYS_ENDPOINT: int = 29;
 
 # How often a leader looks whether nodes that are no members think they are.
 const STRANGERS_MS: int = 1000;
@@ -285,7 +281,7 @@ class ClientList {
 const CLIENT_TICK_MS: int = 100;
 
 pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWaiter, QueueLinks, QuorumHome, FifoPost, DeadLetterHome,
-        NodeHome, DiscoveryHome, VisitorHome, StoreWaiter, StreamHome, CoordinatorHome {
+        NodeHome, DiscoveryHome, VisitorHome, StoreWaiter, StreamHome, CoordinatorHome, ProtocolHome, SacHome {
     let host: BrokerHost;
     pub let nodeName: string;
     ## Which run of the node this is.
@@ -306,6 +302,14 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     var results: list[Result];
     let going: Going;
     var connections: dict[int, Connection];
+    # Those of plugins, and who of them has to do with streams, by name.
+    var others: dict[int, ProtocolEntry];
+    var streamClients: dict[string, StreamClientEntry];
+    # Where nodes take clients of the stream protocol.
+    var endpoints: dict[string, StreamEndpoint];
+    ## The groups of single active consumers of streams.
+    pub let groups: SacCoordinator;
+    let groupWatch: SacWatch;
     # Quorum queues: this node's members, by queue; the workers of those that lead; the clients on this node.
     var members: dict[int, QuorumMember];
     var workers: dict[int, DeadLetterWorker];
@@ -363,6 +367,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.results = [];
         self.going = Going();
         self.connections = {};
+        self.others = {};
+        self.streamClients = {};
+        self.endpoints = {};
+        let groups = SacCoordinator(realm.definitions);
+        self.groups = groups;
+        self.groupWatch = SacWatch(self, groups);
         self.members = {};
         self.workers = {};
         self.workersByName = {};
@@ -428,6 +438,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.classics = {};
         self.visitors = {};
         self.connections = {};
+        self.others = {};
+        self.streamClients = {};
+        let gw = self.groupWatch;
+        gw.letGo();
         self.held = [];
         self.early = [];
         self.letters = [];
@@ -605,6 +619,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 let w = x.waiter;
                 w.opDone(x.number, x.name, x.explanation);
             }
+            # (whoever joined a group hears first that it did)
+            if (self.groups.hasNews()) { self._tellGroups(); }
             on = self.results.length() > 0 or self.letters.length() > 0 or self.taken.length() > 0 or self.unsettled.length() > 0
                 or self.busy.length() > 0 or self.mail.length() > 0 or realm.closings.length() > 0 or ra.hasWork();
         }
@@ -717,6 +733,20 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             Some(cs) => { for (c in cs.all.values()) { self.letters.push(Letter(q.id, q.leader, FifoEvent(NEW_LEADER, c.name, 0))); } }
             None => {}
         }
+        for (c in self.streamClients.values()) {
+            if (c.queue == q.id) { self.letters.push(Letter(q.id, q.leader, FifoEvent(NEW_LEADER, c.name, 0))); }
+        }
+    }
+    safe modifier func _tellGroups(): void {
+        let g = self.groups;
+        for (n in g.takeNews()) {
+            for (o in self.others.values()) {
+                if (o.key == n.pid) {
+                    let c = o.connection;
+                    c.groupTells(n);
+                }
+            }
+        }
     }
     safe modifier func _runStreams(): void {
         let some = self.mail;
@@ -748,6 +778,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         for (m in self.streams.values()) { m.tick(); }
         let c = self.coordinator;
         c.tick(self.membersStart and self.meta.leader() == self.nodeName, self.streamQueues);
+        let w = self.groupWatch;
+        if (self.isReady) { w.tick(self.meta.leader() == self.nodeName); }
     }
     pub safe modifier func streamWakes(m: StreamMember): void {
         if (m.ended) { return; }
@@ -839,6 +871,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         match self.clientsOf.get(q.id) {
             Some(cs) => { for (c in cs.all.values()) { self.letters.push(Letter(q.id, self.nodeName, FifoEvent(ENDED, c.name, 0))); } }
             None => {}
+        }
+        for (c in self.streamClients.values()) {
+            if (c.queue == q.id) { self.letters.push(Letter(q.id, self.nodeName, FifoEvent(ENDED, c.name, 0))); }
         }
         self.wake();
     }
@@ -985,6 +1020,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
         if (last) { let none = self.clientsOf.remove(c.queue.id); }
     }
+    pub safe modifier func openStreamClient(queue: int, client: StreamClient): string {
+        let name = self._clientName();
+        self.streamClients[name] = StreamClientEntry(name, queue, client);
+        return name;
+    }
+    pub safe modifier func dropStreamClient(name: string): void { let gone = self.streamClients.remove(name); }
     pub func fifoLeader(q: AmqQueue): string {
         if (q.kind == STREAM) {
             if (q.epoch > 0 and self.isUp(q.leader) and self.bootOfNode(q.leader) == q.leaderBoot) { return q.leader; }
@@ -1092,6 +1133,13 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
         match self.workersByName.get(e.client) {
             Some(w) => { w.handle(e); }
+            None => {}
+        }
+        match self.streamClients.get(e.client) {
+            Some(x) => {
+                let c = x.client;
+                c.streamSays(x.name, l.from_, e);
+            }
             None => {}
         }
     }
@@ -1222,6 +1270,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub safe modifier func replaceDefinitions(by: Pairs): void {
         let r = self.realm;
         r.become(by.all);
+        let g = self.groups;
+        g.reload();
         self._learnNodes();
     }
 
@@ -1267,6 +1317,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 v.deleteTransient(name);
                 v.settle();
             }
+            return;
+        }
+        if (kind == OP_CONSUMER_GROUP) {
+            let g = self.groups;
+            let who = r.longstr();
+            g.apply(vhost, name, who, r);
             return;
         }
         if (kind == OP_NODE_FORGOTTEN) {
@@ -1511,6 +1567,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let mine = self.connectionPrefix();
         if (not q.owner.startsWith(mine)) { return; }
         for (c in self.connections.values()) { if (c.key == q.owner and c.isOpen()) { return; } }
+        if (self.hasConnection(q.owner)) { return; }
         let n = self.submit(ownerGoneOp(q.owner, q.vhost), NoWaiter());
     }
     ## What the names of this node's connections in the definitions begin with.
@@ -1568,6 +1625,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub safe modifier func linkUp(node: string): void {
         self._sayCluster(node);
         self._sayAlarms(node);
+        self._sayEndpoint(node);
         let ra = self.ra;
         ra.nodeUp(node);
         self._nodeChanged(node, true);
@@ -1595,6 +1653,13 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             c.nodeChanged(node, isUp);
             let u = c.user;
             if (c.isClassic and c.ended) { u.fifoHasNews(); }
+        }
+        if (not isUp) {
+            let gone = self.endpoints.remove(node);
+            for (x in self.streamClients.values()) {
+                let c = x.client;
+                c.streamNodeDown(x.name, node);
+            }
         }
         self.wake();
     }
@@ -1656,6 +1721,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 Some(d) => { d.hear(node, there); }
                 None => {}
             }
+        } else if (kind == SAYS_ENDPOINT) {
+            let host = r.shortstr();
+            self.endpoints[node] = StreamEndpoint(host, r.u32());
         } else if (kind == SAYS_ALARMS) {
             self._alarmsAre(node, r.u8());
         } else if (kind == SAYS_GONE) {
@@ -1686,6 +1754,31 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 None => {}
             }
         }
+    }
+
+    safe func _sayEndpoint(node: string): void {
+        match self.endpoints.get(self.nodeName) {
+            Some(e) => {
+                let l = self.links;
+                let w = l.frame(SAYS_ENDPOINT);
+                w.shortstr(e.host);
+                w.u32(e.port);
+                l.post(node);
+            }
+            None => {}
+        }
+    }
+    ## Where this node takes clients of the stream protocol from now on, port 0 for nowhere.
+    pub safe modifier func takesStreamClients(host: string, port: int): void {
+        self.endpoints[self.nodeName] = StreamEndpoint(host, port);
+        for (n in self.links.upNodes()) { self._sayEndpoint(n); }
+    }
+    pub func streamEndpoint(node: string): StreamEndpoint? {
+        match self.endpoints.get(node) {
+            Some(e) => { if (e.port > 0) { return Some(e); } }
+            None => {}
+        }
+        return None;
     }
 
     # ---- alarms
@@ -1731,6 +1824,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             c.alarmsChanged();
             let o = c.out;
             o.nudge();
+        }
+        for (x in self.others.values()) {
+            let c = x.connection;
+            c.alarmsChanged();
         }
     }
 
@@ -1968,7 +2065,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         for (m in self.streams.values()) { streams = streams + m.memory(); }
         return [classic, quorum, streams];
     }
-    pub func connectionCount(): int { return self.connections.length(); }
+    pub func connectionCount(): int { return self.connections.length() + self.others.length(); }
+    ## Those of plugins, who speak other protocols.
+    pub func otherConnections(): list[ProtocolEntry] { return self.others.values(); }
 
     # ---- connections
 
@@ -1982,6 +2081,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 o.nudge();
             }
         }
+        for (x in self.others.values()) {
+            if (pids.contains(pidOfKey(x.key, 0))) {
+                let c = x.connection;
+                c.terminate(why);
+            }
+        }
     }
     pub safe modifier func closeConnections(user: string, vhost: string, why: string): void {
         for (c in self.connections.values()) {
@@ -1991,11 +2096,16 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 o.nudge();
             }
         }
+        for (x in self.others.values()) {
+            let c = x.connection;
+            if (c.isOf(user, vhost)) { c.terminate(why); }
+        }
     }
 
     func _count(user: string, vhost: string): int {
         var n = 0;
         for (c in self.connections.values()) { if (c.isOf(user, vhost)) { n = n + 1; } }
+        for (x in self.others.values()) { if (x.connection.isOf(user, vhost)) { n = n + 1; } }
         return n;
     }
 
@@ -2043,6 +2153,39 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             ConnOutput(waker, self.store));
         self.connections[c.id] = c;
         return c;
+    }
+
+    ## A number for a connection of a plugin, whose name in the definitions is `connectionKey` of it.
+    pub modifier func nextConnection(): int {
+        self.lastId = self.lastId + 1;
+        return self.lastId;
+    }
+    pub func connectionKey(id: int): string { return self.connectionPrefix() + id.to_string(); }
+    pub safe modifier func admit(id: int, c: ProtocolConnection): void {
+        self.others[id] = ProtocolEntry(id, self.connectionKey(id), c);
+    }
+    pub safe modifier func dismiss(id: int): void {
+        match self.others.remove(id) {
+            Some(x) => {
+                let c = x.connection;
+                c.lost();
+            }
+            None => {}
+        }
+    }
+    pub func hasConnection(key: string): bool {
+        for (x in self.others.values()) { if (x.key == key) { return true; } }
+        return false;
+    }
+    ## Heartbeats and deadlines; those that are done with come back.
+    pub safe modifier func tickOthers(): list[int] {
+        var out: list[int] = [];
+        for (x in self.others.values()) {
+            let c = x.connection;
+            c.tick();
+            if (c.isDone()) { out.push(x.id); }
+        }
+        return out;
     }
 
     ## One of the broker's own (see rabbit_direct.loup).

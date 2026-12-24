@@ -1,0 +1,103 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_stream_sac_coordinator.erl (partial)
+
+# Looks whether the connections that groups of consumers name are still there. Upstream's coordinator monitors them; here
+# each node answers for its own, and the node that leads the metadata store for those of nodes that are away.
+
+from rabbit.rabbit_fifo_msg import (nodeOf);
+from rabbit.rabbit_khepri import (OpWaiter, consumerGroupOp);
+from rabbit.rabbit_stream_sac_coordinator import (SAC_CUT_OFF, SAC_DOWN, SAC_PRESUME_DOWN, SAC_PURGE_NODES, SAC_RECONNECTED,
+    SacCoordinator, presumedAt, sacCommand);
+from io.buffer import (BufferView);
+
+pub interface SacHome {
+    func nowMs(): int;
+    func wallMs(): int;
+    func homeNode(): string;
+    func connectionPrefix(): string;
+    func hasConnection(key: string): bool;
+    func isUp(node: string): bool;
+    func bootOfNode(node: string): string;
+    func isInCluster(node: string): bool;
+    func submit(op: BufferView, waiter: OpWaiter): int;
+}
+
+const SAC_LOOK_MS: int = 500;
+# What was asked for and did not happen is asked for again after this.
+const SAC_AGAIN_MS: int = 5000;
+
+class SacUnheard implements OpWaiter {
+    pub func constructor() {}
+    pub func opDone(number: int, name: string, explanation: string): void {}
+}
+
+pub class SacWatch {
+    let home: SacHome;
+    let groups: SacCoordinator;
+    var lookAt: int;
+    # When what was asked for may be asked for again.
+    var asked: dict[string, int];
+    # When connections that are cut off are taken for gone.
+    var presumed: dict[string, int];
+    pub func constructor(home: SacHome, groups: SacCoordinator) {
+        self.home = home;
+        self.groups = groups;
+        self.lookAt = 0;
+        self.asked = {};
+        self.presumed = {};
+    }
+    pub safe modifier func letGo(): void {
+        self.asked = {};
+        self.presumed = {};
+    }
+    ## `leads`: whether this node leads the metadata store.
+    pub safe modifier func tick(leads: bool): void {
+        let h = self.home;
+        let now = h.nowMs();
+        if (now < self.lookAt) { return; }
+        self.lookAt = now + SAC_LOOK_MS;
+        if (self.groups.isEmpty()) {
+            if (self.presumed.length() > 0) { self.presumed = {}; }
+            return;
+        }
+        for (k in self.asked.keys()) { if (self.asked[k] <= now) { let old = self.asked.remove(k); } }
+        let mine = h.connectionPrefix();
+        for (g in self.groups.groups()) {
+            for (c in g.consumers) {
+                let node = nodeOf(c.pid);
+                if (c.isConnected() and self.presumed.contains(c.pid)) { let old = self.presumed.remove(c.pid); }
+                if (c.pid.startsWith(mine)) {
+                    if (not h.hasConnection(c.pid)) {
+                        self._ask(SAC_DOWN, c.pid, now);
+                    } else if (not c.isConnected()) {
+                        self._ask(SAC_RECONNECTED, c.pid, now);
+                    }
+                } else if (leads) {
+                    if (not h.isInCluster(node)) {
+                        self._ask(SAC_PURGE_NODES, node, now);
+                    } else if (h.isUp(node)) {
+                        # another run of the node; as to the one that there is, the node itself knows
+                        let boot = h.bootOfNode(node);
+                        if (boot != "" and not c.pid.startsWith(node + "/" + boot + ".")) { self._ask(SAC_DOWN, c.pid, now); }
+                    } else if (c.isConnected()) {
+                        self._ask(SAC_CUT_OFF, c.pid, now);
+                    } else if (c.isCutOff()) {
+                        if (not self.presumed.contains(c.pid)) { self.presumed[c.pid] = presumedAt(c.since, h.wallMs(), now); }
+                        if (now >= self.presumed[c.pid]) { self._ask(SAC_PRESUME_DOWN, c.pid, now); }
+                    }
+                }
+            }
+        }
+    }
+    safe modifier func _ask(kind: int, whom: string, now: int): void {
+        let k = kind.to_string() + whom;
+        if (self.asked.contains(k)) { return; }
+        self.asked[k] = now + SAC_AGAIN_MS;
+        let h = self.home;
+        let names = [whom];
+        let n = h.submit(consumerGroupOp("", "", "", sacCommand(kind, names, h.wallMs())), SacUnheard());
+    }
+}

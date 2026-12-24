@@ -27,15 +27,15 @@ from rabbit_common.terms import (ListOf, MapOf);
 from osiris.osiris_bloom import (FilterMatcher, LEAST_FILTER_SIZE);
 from osiris.osiris_log import (EpochRange, FileWork, LogLimits, LogStart, StreamLog, chunkAt, segmentName);
 from osiris.osiris_reader import (FROM_OFFSET, READ_CHUNK, READ_END, READ_FILE, StreamReader);
-from osiris.osiris_tracking import (TRACK_SEQUENCE);
+from osiris.osiris_tracking import (TRACK_OFFSET, TRACK_SEQUENCE);
 from osiris.osiris_writer import (StreamWriter);
 from rabbit.amqqueue import (AmqQueue, IN, JOINING, LEAVING, QueuePlace);
 from rabbit.rabbit_amqqueue import (ageMs, hasArg, numberArg, textArg);
 from rabbit.rabbit_fifo_msg import (ASK_COUNTS, COUNTS, DONE, DOWN, FAILED, FifoEvent, NOT_LEADER, NOT_TAKEN, nodeOf);
 from rabbit.rabbit_khepri import (GONE);
 from rabbit.rabbit_store import (Store, StoreWaiter);
-from rabbit.rabbit_stream_msg import (STREAM_CHUNK, STREAM_COMMITTED, STREAM_ELECT, STREAM_FOLLOW, STREAM_FROM, STREAM_HAVE,
-    STREAM_READY, STREAM_STOP, STREAM_STOPPED, STREAM_TAKE, STREAM_WRITE, readRanges, streamFrame, writeRanges);
+from rabbit.rabbit_stream_msg import (ASKS_OFFSET, ASKS_SEQUENCE, ASKS_START, ASKS_STATS, STREAM_CHUNK, STREAM_COMMITTED, STREAM_ELECT, STREAM_FOLLOW, STREAM_FROM, STREAM_HAVE,
+    STREAM_PUBLISH, STREAM_QUERY, STREAM_READY, STREAM_STOP, STREAM_STOPPED, STREAM_TAKE, STREAM_TRACK, STREAM_WRITE, readRanges, streamFrame, writeRanges);
 
 # In the store: what a member promised and adopted.
 const EPOCH_KEY: string = "S";
@@ -47,6 +47,7 @@ pub func streamOfKey(key: string): int {
         Err(e) => { return 0; }
     }
 }
+func textOrNothing(v: BufferView): string { try { return v.toText(); } catch (ValueError as e) { return ""; } }
 func epochKey(stream: int): string { return EPOCH_KEY + stream.to_string(); }
 
 ## Removes all there is of the stream, `JOB_LIST` says what segments there are, `JOB_WRITE` does what the log wants done.
@@ -320,6 +321,38 @@ class StreamFeed implements StreamReadWaiter {
 }
 
 # A publisher's message on its way.
+# Looks for the chunk that a reader would start with, for a client that asked.
+class StartSearch implements StreamReadWaiter {
+    let member: StreamMember;
+    let client: string;
+    let number: int;
+    let reader: StreamReader;
+    pub func constructor(member: StreamMember, client: string, number: int, reader: StreamReader) {
+        self.member = member;
+        self.client = client;
+        self.number = number;
+        self.reader = reader;
+    }
+    pub safe modifier func look(): void {
+        let m = self.member;
+        let r = self.reader;
+        let what = r.next(m.log, m.committed);
+        if (what == READ_CHUNK) {
+            m.tellCount(self.client, self.number, "", r.chunk!.id);
+        } else if (what == READ_FILE) {
+            m.read(r.file(), r.position, r.amount, self);
+        } else {
+            m.tellCount(self.client, self.number, "", r.offset);
+        }
+    }
+    pub safe modifier func readDone(view: BufferView): void {
+        let r = self.reader;
+        if (self.member.ended) { return; }
+        # (the file went: whoever asked can ask again)
+        if (r.took(view)) { self.look(); } else { self.member.tellCount(self.client, self.number, "", -1); }
+    }
+}
+
 class Unanswered {
     pub let offset: int;
     pub let client: string;
@@ -905,6 +938,7 @@ pub class StreamMember implements StoreWaiter, StreamReadWaiter {
         let kind = r.u8();
         let client = r.shortstr();
         let number = r.u64();
+        if (kind == STREAM_QUERY and self._query(client, number, r)) { return; }
         if (self.role != STREAM_LEADS or self.resigns) {
             self.sayNotLeader(client);
             return;
@@ -914,6 +948,12 @@ pub class StreamMember implements StoreWaiter, StreamReadWaiter {
         } else if (kind == STREAM_WRITE) {
             let value = r.longstr();
             self._write(client, number, value, r.slice(r.left()));
+        } else if (kind == STREAM_PUBLISH) {
+            self._publish(client, number, r);
+        } else if (kind == STREAM_TRACK) {
+            let w: StreamWriter = self.writer!;
+            w.track(TRACK_OFFSET, r.longstr(), number);
+            self.touch();
         } else if (kind == DOWN) {
             let gone = self.expected.remove(client);
             let h = self.home;
@@ -966,6 +1006,83 @@ pub class StreamMember implements StoreWaiter, StreamReadWaiter {
         self.expected[client] = number + 1;
         self.unanswered.push(Unanswered(at, client, number));
         self.touch();
+    }
+    # What came in one frame of the stream protocol. Its messages' own numbers tell whether a named publisher sent them before.
+    safe modifier func _publish(client: string, number: int, r: WireReader): void {
+        let w: StreamWriter = self.writer!;
+        let now = self.home.wallMs();
+        let publisher = r.longstr();
+        let version = r.u8();
+        let count = r.u32();
+        var last = -1;
+        for (var i = 0; i < count; i = i + 1) {
+            let id = r.u64();
+            let isNew = w.duplicateOf(publisher, id) < 0;
+            var value = "";
+            if (version == 2) {
+                let size = r.u16();
+                if (size != 65535) { value = textOrNothing(r.slice(size)); }
+            }
+            if (r.view.byteAt(r.position()) as int >= 128) {
+                let compression = (r.u8() >> 4) & 7;
+                let records = r.u16();
+                let size = r.u32();
+                let data = r.slice(r.u32());
+                if (isNew) { last = w.writeBatch(data, compression, records, size, publisher, id, now) + records - 1; }
+            } else {
+                let data = r.slice(r.u32());
+                if (isNew) { last = w.write(data, value, publisher, id, now); }
+            }
+        }
+        if (last < 0) {
+            # all of it came before
+            if (w.end() <= self.committed) {
+                let h = self.home;
+                h.fifoTook(self.queue.id, client, number);
+                return;
+            }
+            last = w.end() - 1;
+        }
+        self.unanswered.push(Unanswered(last, client, number));
+        self.touch();
+    }
+    # False if only the leader knows, and this may not be it.
+    safe modifier func _query(client: string, number: int, r: WireReader): bool {
+        let what = r.u8();
+        let name = r.longstr();
+        let from_ = r.u8();
+        let value = r.u64();
+        if (what == ASKS_START) {
+            if (not self.isKnown()) {
+                self.tellCount(client, number, "", -1);
+                return true;
+            }
+            let none: list[string] = [];
+            let reader = StreamReader(FilterMatcher(none, true), false);
+            reader.start(self.log, from_, value, self.committed);
+            let s = StartSearch(self, client, number, reader);
+            s.look();
+            return true;
+        }
+        if (what == ASKS_STATS) {
+            var first = -1;
+            if (not self.log.isEmpty()) { first = self.log.firstOffset(); }
+            let numbers = [first.to_string(), self.log.lastChunk.to_string(), self.committedChunk().to_string(),
+                (self.committed - 1).to_string()];
+            self.tellCount(client, number, numbers.join(" "), 0);
+            return true;
+        }
+        if (self.role != STREAM_LEADS or self.resigns) { return false; }
+        if (what == ASKS_OFFSET) { self.tellCount(client, number, "", self.log.tracking.value(TRACK_OFFSET, name)); }
+        if (what == ASKS_SEQUENCE) { self.tellCount(client, number, "", self.log.tracking.value(TRACK_SEQUENCE, name)); }
+        return true;
+    }
+    ## Answers a question. (The number comes as one more than it is, since -1 is one, too.)
+    pub safe func tellCount(client: string, number: int, text: string, n: int): void {
+        let e = FifoEvent(COUNTS, client, number);
+        e.say(text, true, n + 1, 0);
+        let h = self.home;
+        h.fifoTells(self.queue.id, e);
     }
     ## The stream protocol's publishers and the offsets that consumers store go this way; none if this is no leader.
     pub func leadersWriter(): StreamWriter? {
