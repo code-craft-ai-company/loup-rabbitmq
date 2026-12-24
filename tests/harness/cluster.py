@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Clusters of several nodes on this machine, as pika sees them. Needs `pip install pika`; run tools/build.sh first."""
-import os, random, signal, socket, sys, threading, time, traceback
+import base64, json, os, random, signal, socket, sys, threading, time, traceback, urllib.parse, urllib.request
 import pika
 from pika.exceptions import AMQPError, ChannelClosedByBroker, NackError, UnroutableError
 from broker import Broker
@@ -96,11 +96,16 @@ class Node(Broker):
             for j in range(0 if cluster.apart else cluster.size):
                 f.write("cluster_formation.classic_config.nodes.%d = rabbit-%d@localhost:%d\n" % (j + 1, j, cluster.port_for(i, j)))
             f.write(cluster.conf + extra)
+            if cluster.management:
+                self.management_port = free_port()
+                f.write("management.tcp.port = %d\nmanagement.tcp.ip = 127.0.0.1\n" % self.management_port)
         self.options = ["--config", conf]
 
     def environment(self):
         e = dict(os.environ)
         e.update(RABBITMQ_NODENAME=self.name, RABBITMQ_DIST_PORT=str(self.node_port), RABBITMQ_ERLANG_COOKIE=self.cluster.cookie)
+        if self.cluster.management:
+            e["RABBITMQ_ENABLED_PLUGINS"] = "rabbitmq_management"
         return e
 
     def connect(self, **kw):
@@ -118,7 +123,8 @@ class Node(Broker):
 
 
 class Cluster:
-    def __init__(self, size=3, conf="", proxied=False, start=True, apart=False):
+    def __init__(self, size=3, conf="", proxied=False, start=True, apart=False, management=False):
+        self.management = management
         # apart: each node begins as a cluster of its own
         self.apart = apart
         self.size, self.conf, self.cookie = size, conf, "a secret for tests"
@@ -625,6 +631,59 @@ def behind_by_a_snapshot():
         cb.cancel()
         assert len(got) == left and got == [str(i) for i in range(30000 - left, 30000)], (len(got), left, got[:3], got[-3:])
         assert bodies(cb, "late") == ["l"]
+
+
+@test
+def management_of_a_cluster():
+    """Any node's API shows what is on the others, and does what it is asked to there."""
+    def api(n, method, path, body=None):
+        r = urllib.request.Request("http://127.0.0.1:%d/api%s" % (n.management_port, path), method=method,
+                                   data=None if body is None else json.dumps(body).encode(),
+                                   headers={"authorization": "Basic " + base64.b64encode(b"guest:guest").decode(),
+                                            "content-type": "application/json"})
+        with urllib.request.urlopen(r, timeout=10) as a:
+            text = a.read()
+            return json.loads(text) if text else None
+    c = Cluster(conf="collect_statistics_interval = 500\n", management=True)
+    try:
+        conns = [n.connect() for n in c.nodes]
+        for i, x in enumerate(conns):
+            h = x.channel()
+            h.queue_declare("c%d" % i, durable=True)
+            h.queue_declare("q%d" % i, durable=True, arguments={"x-queue-type": "quorum"})
+            for _ in range(i + 1):
+                h.basic_publish("", "c%d" % i, b"x" * 10)
+                h.basic_publish("", "q%d" % i, b"x" * 10)
+        names = [n.name for n in c.nodes]
+        for n in c.nodes:
+            until(lambda: api(n, "GET", "/overview")["queue_totals"].get("messages"), 12)
+            o = api(n, "GET", "/overview")
+            assert o["object_totals"] == {"connections": 3, "channels": 3, "queues": 6, "exchanges": 7, "consumers": 0}, o["object_totals"]
+            assert [(x["name"], x["running"]) for x in api(n, "GET", "/nodes")] == [(m, True) for m in names]
+            assert all(x["mem_used"] > 0 for x in api(n, "GET", "/nodes")), "facts of the other nodes too"
+            got = {q["name"]: (q["messages"], q.get("node") or q["leader"]) for q in api(n, "GET", "/queues")}
+            assert {k: v[0] for k, v in got.items()} == {"c0": 1, "c1": 2, "c2": 3, "q0": 1, "q1": 2, "q2": 3}, got
+            assert [got["c%d" % i][1] for i in range(3)] == names, got
+            assert sorted(x["node"] for x in api(n, "GET", "/connections")) == names
+        # a message, a purge and a connection of another node
+        m = api(c.nodes[0], "POST", "/queues/%2F/c2/get", {"count": 5, "ackmode": "ack_requeue_true", "encoding": "auto"})
+        assert [x["payload"] for x in m] == ["x" * 10] * 3, m
+        api(c.nodes[0], "DELETE", "/queues/%2F/c1/contents")
+        until(lambda: api(c.nodes[2], "GET", "/queues/%2F/c1")["messages"], 0)
+        there = [x["name"] for x in api(c.nodes[0], "GET", "/connections") if x["node"] == names[1]]
+        api(c.nodes[0], "DELETE", "/connections/" + urllib.parse.quote(there[0], safe=""))
+        try:
+            conns[1].process_data_events(5)
+            raise AssertionError("still open")
+        except AMQPError as e:
+            assert "management plugin" in str(e), e
+        until(lambda: api(c.nodes[0], "GET", "/overview")["object_totals"]["connections"], 2)
+        # one is gone
+        c.nodes[2].kill()
+        until(lambda: [x["running"] for x in api(c.nodes[0], "GET", "/nodes")], [True, True, False], 15)
+        assert "c2" in [q["name"] for q in api(c.nodes[0], "GET", "/queues")]
+    finally:
+        c.stop()
 
 
 @test

@@ -12,6 +12,12 @@ derived from. Files under `tests/upstream/` are upstream's own, unchanged, under
 
 Libraries that RabbitMQ builds on (Ra, Khepri, Horus, Osiris and others) have licences and copyright holders of their
 own. A module ported from one of them names its origin and licence in its header comment, and is listed here.
-None has been ported yet.
+
+- `source/ra/`: Ra 3.2.0 (https://github.com/rabbitmq/ra), Copyright (c) 2017-2026 Broadcom, under the Mozilla Public
+  License 2.0 (and, at your choice, the Apache License 2.0).
+
+The web pages of the management interface, `source/rabbitmq_management/www/`, are RabbitMQ's own, unchanged. With them come
+libraries of others, whose licences are in `source/rabbitmq_management/LICENSE*`: ExplorerCanvas (Apache 2.0), base64.js (BSD), EJS,
+Flot, Sammy and jQuery (MIT); and oidc-client-ts (https://github.com/authts/oidc-client-ts, Apache 2.0, `LICENSE-APACHE2`).
 
 This project is not affiliated with or endorsed by Broadcom. RabbitMQ is a trademark of Broadcom Inc.

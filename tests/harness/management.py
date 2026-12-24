@@ -7,7 +7,7 @@ Most of these are the cases of upstream's rabbit_mgmt_http_SUITE (deps/rabbitmq_
 Python: the paths, the bodies, the status codes and the values that are expected are upstream's.
 Every test has a broker of its own; they run side by side.
 """
-import base64, contextlib, http.client, json, os, re, socket, sys, time, urllib.parse
+import base64, contextlib, http.client, json, os, re, socket, sys, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import pika
@@ -1254,6 +1254,21 @@ def test_connections_kept_open(b):
             s.sendall(bad)
             assert s.recv(65536).startswith(b"HTTP/1.1 4"), bad[:40]
     assert b.get("/version") == "4.4.2"
+
+
+def test_login_and_default_queue_types(b):
+    with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/api/login" % b.management_port,
+                                                       data=b"username=guest&password=guest")) as r:
+        got = json.load(r)
+    assert got["user"] == {"name": "guest", "tags": ["administrator"], "is_internal_user": True}, got
+    assert got["token"] == {"type": "basic", "value": base64.b64encode(b"guest:guest").decode()}
+    kinds = {"dqt-1": "classic", "dqt-2": "classic", "dqt-3": "quorum", "dqt-4": "stream"}
+    for name, kind in kinds.items():
+        b.put("/vhosts/" + name, {} if name == "dqt-1" else {"default_queue_type": kind}, 201)
+    listed = {v["name"]: v["default_queue_type"] for v in b.get("/vhosts")}
+    for name, kind in kinds.items():
+        assert listed[name] == kind == b.get("/vhosts/" + name)["default_queue_type"], (name, listed)
+        b.delete("/vhosts/" + name)
 
 
 if __name__ == "__main__":

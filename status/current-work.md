@@ -1,7 +1,8 @@
 # Current work
 
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
-policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools are done but for what belongs to later parts.
+policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools and the
+management interface are done, but for what belongs to later parts.
 
 ## Works
 
@@ -29,7 +30,8 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
 - `rabbitmq.conf` (`--config` or `RABBITMQ_CONFIG_FILE`; a file or a directory of `.conf` files). All of upstream's keys are
   known. One that does nothing here yet is logged as a warning; TLS, other authentication backends and what else would
   leave a node less safe than it looks stop the start.
-- `rabbitmqctl` and `rabbitmq-diagnostics` (`build/`, links to the broker's own program): see below.
+- The management interface (`rabbitmq-plugins enable rabbitmq_management`): see below.
+- `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-queues`, `rabbitmq-upgrade` and `rabbitmq-plugins` (`build/`, links to the broker's own program): see below.
 - Memory and disk alarms: publishers of every node are held back while one is short, and told with `connection.blocked`.
 
 Checked with unit tests (`tools/test.sh`, `tools/test-native.sh`) and real clients (`tests/harness/`). `cluster.py` kills nodes
@@ -81,12 +83,27 @@ Upstream's texts, columns, formats (`--formatter json|csv|pretty_table|erlang|..
 missing, always with an error where something is asked for that is not there:
 
 - Commands about the Erlang machine (`eval`, `remote_shell`, `erlang_version`, `observer`, ...).
-- Streams, plugins, tracing, `report`, `environment` and following the log.
+- Streams, tracing, `report`, `environment` and following the log.
 - Definitions in Erlang's term format; passwords hashed with pbkdf2.
 - Titles are not bold, and the `erlang` formatter prints on one line.
-- `consumer_utilisation` and `consumer_capacity` are empty. The memory of queues is an estimate from the sizes of their messages.
+- The memory of queues is an estimate from the sizes of their messages.
 - `close_all_connections --per-connection-delay` with more than 0.
 - The tools do not look for a cookie that lies only in the node's data directory.
+
+## Plugins and the management interface
+
+All plugins are in the program; `enabled_plugins` (`RABBITMQ_ENABLED_PLUGINS_FILE`, by default `/etc/rabbitmq/enabled_plugins`) or
+`RABBITMQ_ENABLED_PLUGINS` says which of them run. There are `rabbitmq_management`, `rabbitmq_management_agent` and
+`rabbitmq_web_dispatch`; one that is not ported yet is refused, a name that upstream does not know is ignored with a warning, as there.
+
+The API listens on port 15672 with upstream's paths, status codes, columns, paging, sorting and rates (`tests/harness/management.py`
+has most cases of upstream's own suite), and serves upstream's web pages; `tests/harness/web_ui.py` walks through them in a browser.
+Different or missing, each refused if it is configured or asked for:
+
+- TLS, OAuth 2 logins, and `management.credential_encryption_secret`.
+- The pages for streams, shovels and federation, which come with their plugins; moving messages needs the shovel plugin.
+- `rabbitmqadmin` for download. The version of Erlang is shown as `none`, the threads of the program as its processes.
+- The memory of a quorum queue is not known and shows as `?`.
 
 ## Does not work yet
 
@@ -95,7 +112,7 @@ missing, always with an error where something is asked for that is not there:
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
-- Streams are refused; AMQP 1.0, MQTT, STOMP, and the management interface do not exist. Upstream's own test suites cannot run here yet: they need Erlang.
+- Streams are refused; AMQP 1.0, MQTT and STOMP do not exist. Upstream's own test suites cannot run here yet: they need Erlang.
 - Deleting a queue or an exchange looks through all bindings of the exchanges it is bound to.
 
 ## Loup 1.36.1 pitfalls met here (natively compiled code)
@@ -129,9 +146,10 @@ Also:
 - `DirHandle.osHandle()` is an `O_PATH` descriptor, which cannot be synced.
 - `system.json` has no tree of nodes yet; `rabbit_json.loup` reads JSON itself.
 - In the interpreter, `if (...) { text = text + ".0"; }` on a text that came from a float can fail with an IndexError; a new
-  name for the result works.
+  name for the result works. So can `if (...) { text = text + "\n"; }` in a long function: build a list and join it.
+- `directory(...)` does not work in the interpreter ("Function not implemented"), only natively.
 - The interpreter is slow at loops over bytes: such tests are in `tests/native`.
 
 ## Next
 
-Stage 4: streams, AMQP 1.0, the management interface, the command line tools, then the other plugins.
+Stage 4 goes on with streams, then AMQP 1.0, then the other plugins.

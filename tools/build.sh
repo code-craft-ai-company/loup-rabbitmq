@@ -7,6 +7,8 @@ mkdir -p build
 loup build . --runtime libos -o build/loup-rabbitmq "$@"
 # the web pages of the management interface
 rm -rf build/www && mkdir -p build/www && cp -r source/rabbitmq_management/www build/www/rabbitmq_management
+loup run tools/precompile_ejs_templates.lpscr build/www/rabbitmq_management/js/management-ejs.js \
+    source/rabbitmq_management/www/js/tmpl/*.ejs
 # the command line tools are the same program under other names
 for t in rabbitmqctl rabbitmq-diagnostics rabbitmq-queues rabbitmq-plugins rabbitmq-upgrade rabbitmq-streams; do
     ln -sf loup-rabbitmq "build/$t"
