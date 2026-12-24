@@ -1,0 +1,108 @@
+@mode(host.scripted)
+# The table parser and writer against bytes written out by hand from the AMQP 0-9-1 grammar, and the generated codec.
+from debug.assert import (expect, expectEq);
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader, WireError, FieldValue, TableEntry, TAG_LONG, TAG_VOID, TAG_DECIMAL);
+from rabbit_common.rabbit_binary_generator import (WireWriter, writeContentFrames);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (QueueDeclare, AmqpMethod, decodeAmqpMethod, amqpMethodName, amqpErrorCode, amqpErrorIsHard, BasicNack);
+
+func same(v: BufferView, want: list[int], what: string): void {
+    let b = v.toBytes();
+    var got: list[int] = [];
+    for (var i = 0; i < b.length(); i = i + 1) { got.push(b[i] as int); }
+    expectEq(got.to_string(), want.to_string(), what);
+}
+
+func test_every_field_type_round_trips(): void {
+    # a table of every type: keys a..q
+    let body = [1,97,83,0,0,0,2,104,105, 1,98,73,255,255,255,254, 1,99,68,2,0,0,1,0, 1,100,84,0,0,0,0,0,0,1,0,
+        1,101,70,0,0,0,4,1,120,116,1, 1,102,98,255, 1,103,100,64,9,33,251,84,68,45,24, 1,104,102,64,73,15,219,
+        1,105,108,255,255,255,255,255,255,255,255, 1,106,115,128,0, 1,107,116,0, 1,108,120,0,0,0,1,200,
+        1,109,66,200, 1,110,117,255,255, 1,111,105,255,255,255,255, 1,112,86, 1,113,65,0,0,0,3,66,1,86];
+    var all = [0,0,0,body.length()];
+    for (b in body) { all.push(b); }
+    let t = WireReader(BufferView.of(bytesFromInts(all))).table();
+    expectEq(t.length(), 17, "fields");
+    expectEq(t[0].value.text, "hi", "S");
+    expectEq(t[1].value.num, 0 - 2, "I is signed");
+    expectEq(t[2].value.scale, 2, "D scale");
+    expectEq(t[2].value.num, 256, "D");
+    expectEq(t[3].value.num, 256, "T");
+    expectEq(t[4].value.items[0].key, "x", "F");
+    expectEq(t[5].value.num, 0 - 1, "b is signed");
+    expectEq(t[8].value.num, 0 - 1, "l is signed");
+    expectEq(t[9].value.num, 0 - 32768, "s is signed");
+    expect(t[11].value.isRaw, "x that is not UTF-8 keeps its bytes");
+    expectEq(t[12].value.num, 200, "B is unsigned");
+    expectEq(t[13].value.num, 65535, "u is unsigned");
+    expectEq(t[14].value.num, 4294967295, "i is unsigned");
+    expectEq(t[15].value.tag, TAG_VOID, "V");
+    expectEq(t[16].value.items.length(), 2, "A");
+    let w = WireWriter(1);
+    safe { w.table(t); }
+    same(w.view(), all, "the same bytes again");
+}
+
+func fails(xs: list[int]): bool {
+    try {
+        let t = WireReader(BufferView.of(bytesFromInts(xs))).table();
+        return false;
+    } catch (WireError as e) { return true; }
+}
+
+func test_malformed_tables(): void {
+    expect(fails([0,0,0,9,1,97,83]), "shorter than its length");
+    expect(fails([0,0,0,3,1,97,33]), "unknown type");
+    expect(fails([0,0,0,8,1,97,83,0,0,0,9,120]), "a string past the end");
+    expect(fails([0,0]), "no length");
+}
+
+func test_deep_nesting_is_refused(): void {
+    var inner: list[int] = [];
+    for (var d = 0; d < 200; d = d + 1) {
+        let n = inner.length();
+        var outer = [1, 97, 70, 0, 0, n / 256, n % 256];
+        for (b in inner) { outer.push(b); }
+        inner = outer;
+    }
+    var all = [0, 0, inner.length() / 256, inner.length() % 256];
+    for (b in inner) { all.push(b); }
+    expect(fails(all), "200 levels");
+}
+
+func test_queue_declare_bits(): void {
+    let q = QueueDeclare(0, "q", false, true, false, true, false, [TableEntry("x-max-length", FieldValue.number(TAG_LONG, 5))]);
+    let w = WireWriter(16);
+    safe { q.encodeFields(edits: w); }
+    same(w.view(), [0,0, 1,113, 10, 0,0,0,22, 12,120,45,109,97,120,45,108,101,110,103,116,104,108,0,0,0,0,0,0,0,5], "queue.declare");
+    match decodeAmqpMethod(q.methodNumber(), WireReader(w.view())) {
+        AmqpMethod.QueueDeclare(d) => {
+            expectEq(d.queue, "q", "queue");
+            expect(d.durable and d.autoDelete and not d.passive and not d.exclusive and not d.nowait, "bits");
+            expectEq(d.arguments[0].value.num, 5, "argument");
+        }
+        _ => { expect(false, "decoded to another method"); }
+    }
+    expectEq(amqpMethodName(q.methodNumber()), "queue.declare", "name");
+    expectEq(amqpMethodName(BasicNack(1, true, false).methodNumber()), "basic.nack", "name");
+}
+
+func test_unknown_method(): void {
+    var threw = false;
+    try { let m = decodeAmqpMethod((50 << 16) | 99, WireReader(BufferView.of(b"")));
+    } catch (WireError as e) { threw = true; }
+    expect(threw, "queue class, method 99");
+}
+
+func test_errors(): void {
+    expectEq(amqpErrorCode("not_found"), 404, "code");
+    expect(not amqpErrorIsHard("precondition_failed"), "soft");
+    expect(amqpErrorIsHard("not_allowed"), "hard");
+}
+
+func test_content_is_cut_to_frame_max(): void {
+    let w = WireWriter(8);
+    safe { writeContentFrames(edits: w, 3, 60, BufferView.of(bytesFromInts([0, 0])), BufferView.of(b"abcde"), 12); }
+    same(w.view(), [2,0,3,0,0,0,14, 0,60,0,0, 0,0,0,0,0,0,0,5, 0,0, 206,
+        3,0,3,0,0,0,4,97,98,99,100,206, 3,0,3,0,0,0,1,101,206], "header, two bodies");
+}

@@ -1,0 +1,181 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_binary_generator.erl
+
+# Writing AMQP 0-9-1 wire data, and the close method that reports an error.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONGSTR, TAG_SIGNEDINT, TAG_DECIMAL,
+    TAG_TIMESTAMP, TAG_TABLE, TAG_BYTE, TAG_DOUBLE, TAG_FLOAT, TAG_LONG, TAG_SHORT, TAG_BOOL, TAG_BINARY,
+    TAG_UNSIGNEDBYTE, TAG_UNSIGNEDSHORT, TAG_UNSIGNEDINT, TAG_VOID, TAG_ARRAY);
+
+pub const FRAME_METHOD: int = 1;
+pub const FRAME_HEADER: int = 2;
+pub const FRAME_BODY: int = 3;
+pub const FRAME_HEARTBEAT: int = 8;
+pub const FRAME_END: int = 206;
+## A frame without its payload: seven bytes of header and the end marker.
+pub const EMPTY_FRAME_SIZE: int = 8;
+
+# Every byte value as a view of one byte: `io.buffer` appends views and text, not numbers.
+func byteViewTable(): list[BufferView] {
+    var ints: list[int] = [];
+    for (var i = 0; i < 256; i = i + 1) { ints.push(i); }
+    let all = BufferView.of(bytesFromInts(ints));
+    var out: list[BufferView] = [];
+    for (var i = 0; i < 256; i = i + 1) { out.push(all.slice(i, i + 1)); }
+    return out;
+}
+let BYTE_VIEWS: list[BufferView] = byteViewTable();
+
+## An output buffer that grows.
+pub class WireWriter {
+    var _buf: Buffer;
+
+    pub func constructor(capacity: int) { self._buf = Buffer.allocate(capacity); }
+
+    pub func length(): int { return self._buf.length(); }
+    pub func view(): BufferView { return self._buf.filled(); }
+
+    ## The buffer with everything written so far; the writer goes on with an empty one.
+    pub modifier func swap(capacity: int): Buffer {
+        let full = self._buf;
+        let fresh = Buffer.allocate(capacity);
+        self._buf = fresh;
+        return full;
+    }
+
+    modifier func _room(n: int): void {
+        let b = self._buf;
+        if (b._freeLength() < n) {
+            var cap = b.capacity() * 2;
+            while (cap < b.length() + n) { cap = cap * 2; }
+            let grown = Buffer.allocate(cap);
+            grown.append(b.filled());
+            self._buf = grown;
+        }
+    }
+
+    pub modifier func u8(n: int): void {
+        self._room(1);
+        let b = self._buf;
+        let v = BYTE_VIEWS[n & 255];
+        b.append(v);
+    }
+    pub modifier func u16(n: int): void {
+        self.u8(n >> 8);
+        self.u8(n);
+    }
+    pub modifier func u32(n: int): void {
+        self.u16(n >> 16);
+        self.u16(n);
+    }
+    pub modifier func u64(n: int): void {
+        self.u32(n >> 32);
+        self.u32(n);
+    }
+    pub modifier func text(s: string): void {
+        self._room(s.byteLength());
+        let b = self._buf;
+        b.appendText(s);
+    }
+    pub modifier func bytesOf(v: BufferView): void {
+        self._room(v.length());
+        let b = self._buf;
+        b.append(v);
+    }
+    ## A short string; one longer than 255 bytes is an error of the caller (upstream exits with
+    ## `method_field_shortstr_overflow`).
+    pub modifier func shortstr(s: string): void {
+        let n = s.byteLength();
+        if (n > 255) { throw ValueError("a short string holds at most 255 bytes, not " + n.to_string()); }
+        self.u8(n);
+        self.text(s);
+    }
+    pub modifier func longstr(s: string): void {
+        self.u32(s.byteLength());
+        self.text(s);
+    }
+    pub modifier func table(entries: list[TableEntry]): void {
+        let body = encodeFields(entries, true);
+        self.u32(body.length());
+        self.bytesOf(body);
+    }
+    pub modifier func fieldValue(v: FieldValue): void {
+        let tag = v.tag;
+        self.u8(tag);
+        if (tag == TAG_LONGSTR or tag == TAG_BINARY) {
+            if (v.isRaw) {
+                let raw = v.raw;
+                self.u32(raw.length());
+                let rv = BufferView.of(raw);
+                self.bytesOf(rv);
+            } else {
+                self.longstr(v.text);
+            }
+        } else if (tag == TAG_SIGNEDINT or tag == TAG_UNSIGNEDINT or tag == TAG_FLOAT) {
+            self.u32(v.num);
+        } else if (tag == TAG_BYTE or tag == TAG_UNSIGNEDBYTE or tag == TAG_BOOL) {
+            self.u8(v.num);
+        } else if (tag == TAG_SHORT or tag == TAG_UNSIGNEDSHORT) {
+            self.u16(v.num);
+        } else if (tag == TAG_LONG or tag == TAG_TIMESTAMP or tag == TAG_DOUBLE) {
+            self.u64(v.num);
+        } else if (tag == TAG_DECIMAL) {
+            self.u8(v.scale);
+            self.u32(v.num);
+        } else if (tag == TAG_TABLE or tag == TAG_ARRAY) {
+            let items = v.items;
+            let body = encodeFields(items, tag == TAG_TABLE);
+            self.u32(body.length());
+            self.bytesOf(body);
+        }
+    }
+}
+
+safe func encodeFields(entries: list[TableEntry], keyed: bool): BufferView {
+    let w = WireWriter(256);
+    for (e in entries) {
+        if (keyed) { w.shortstr(e.key); }
+        let v = e.value;
+        w.fieldValue(v);
+    }
+    return w.view();
+}
+
+pub safe func writeHeartbeatFrame(edits w: WireWriter): void {
+    w.u8(FRAME_HEARTBEAT);
+    w.u16(0);
+    w.u32(0);
+    w.u8(FRAME_END);
+}
+
+## The header and body frames of a content: the properties as they are, the body cut to `frameMax` (0: no limit).
+pub safe func writeContentFrames(edits w: WireWriter, channel: int, classId: int, props: BufferView, body: BufferView,
+        frameMax: int): void {
+    let size = body.length();
+    w.u8(FRAME_HEADER);
+    w.u16(channel);
+    w.u32(12 + props.length());
+    w.u16(classId);
+    w.u16(0);
+    w.u64(size);
+    w.bytesOf(props);
+    w.u8(FRAME_END);
+    var most = size;
+    if (frameMax > 0) { most = frameMax - EMPTY_FRAME_SIZE; }
+    var at = 0;
+    while (at < size) {
+        var n = size - at;
+        if (n > most) { n = most; }
+        w.u8(FRAME_BODY);
+        w.u16(channel);
+        w.u32(n);
+        let part = body.slice(at, at + n);
+        w.bytesOf(part);
+        w.u8(FRAME_END);
+        at = at + n;
+    }
+}

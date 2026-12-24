@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Build the broker into build/loup-rabbitmq (a static executable; no clang or libc needed).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+. tools/env.sh
+mkdir -p build
+exec loup build . --runtime libos -o build/loup-rabbitmq "$@"

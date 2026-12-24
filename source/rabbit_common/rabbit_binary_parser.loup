@@ -1,0 +1,229 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_binary_parser.erl
+
+# Reading AMQP 0-9-1 wire data: integers, strings and field tables, out of a view that copies nothing.
+
+from io.buffer import (Buffer, BufferView);
+
+## Wire data that does not follow the grammar. Upstream's parser crashes on it, which its reader reports as
+## INTERNAL_ERROR; the callers here do the same.
+pub class WireError : Exception {
+    pub func constructor(message: string) { super(message); }
+}
+
+# The field types by their tag on the wire.
+pub const TAG_LONGSTR: int = 83;         # S
+pub const TAG_SIGNEDINT: int = 73;       # I
+pub const TAG_DECIMAL: int = 68;         # D
+pub const TAG_TIMESTAMP: int = 84;       # T
+pub const TAG_TABLE: int = 70;           # F
+pub const TAG_BYTE: int = 98;            # b
+pub const TAG_DOUBLE: int = 100;         # d
+pub const TAG_FLOAT: int = 102;          # f
+pub const TAG_LONG: int = 108;           # l (L is read as the same type)
+pub const TAG_SHORT: int = 115;          # s
+pub const TAG_BOOL: int = 116;           # t
+pub const TAG_BINARY: int = 120;         # x
+pub const TAG_UNSIGNEDBYTE: int = 66;    # B
+pub const TAG_UNSIGNEDSHORT: int = 117;  # u
+pub const TAG_UNSIGNEDINT: int = 105;    # i
+pub const TAG_VOID: int = 86;            # V
+pub const TAG_ARRAY: int = 65;           # A
+
+## A field value. `num` holds every number, a bool as 0 or 1, and the raw bits of a float; `text` a longstr or binary
+## that is UTF-8, `raw` one that is not (then `isRaw`); `scale` a decimal's; `items` a table's or an array's.
+pub class FieldValue {
+    pub let tag: int;
+    pub let num: int;
+    pub let scale: int;
+    pub let text: string;
+    pub let isRaw: bool;
+    pub let raw: bytes;
+    pub let items: list[TableEntry];
+
+    pub func constructor(tag: int, num: int, scale: int, text: string, isRaw: bool, raw: bytes, items: list[TableEntry]) {
+        self.tag = tag;
+        self.num = num;
+        self.scale = scale;
+        self.text = text;
+        self.isRaw = isRaw;
+        self.raw = raw;
+        self.items = items;
+    }
+
+    pub static func number(tag: int, n: int): FieldValue {
+        let none: list[TableEntry] = [];
+        return FieldValue(tag, n, 0, "", false, b"", none);
+    }
+    pub static func longstr(s: string): FieldValue {
+        let none: list[TableEntry] = [];
+        return FieldValue(TAG_LONGSTR, 0, 0, s, false, b"", none);
+    }
+    pub static func bool(v: bool): FieldValue {
+        var n = 0;
+        if (v) { n = 1; }
+        return FieldValue.number(TAG_BOOL, n);
+    }
+    pub static func table(entries: list[TableEntry]): FieldValue {
+        return FieldValue(TAG_TABLE, 0, 0, "", false, b"", entries);
+    }
+    ## An array: entries with empty keys.
+    pub static func array(entries: list[TableEntry]): FieldValue {
+        return FieldValue(TAG_ARRAY, 0, 0, "", false, b"", entries);
+    }
+}
+
+pub class TableEntry {
+    pub let key: string;
+    pub let value: FieldValue;
+    pub func constructor(key: string, value: FieldValue) {
+        self.key = key;
+        self.value = value;
+    }
+}
+
+## Reads one value after another from a view; `WireError` when the view ends too soon.
+pub class WireReader {
+    pub let view: BufferView;
+    let _at: list[int];
+
+    pub func constructor(view: BufferView) {
+        self.view = view;
+        self._at = [0];
+    }
+
+    pub func position(): int { return self._at[0]; }
+    pub func left(): int { return self.view.length() - self._at[0]; }
+
+    # The position of `n` bytes, which are then behind the reader.
+    func _take(n: int): int {
+        let at = self._at[0];
+        if (n < 0 or at + n > self.view.length()) {
+            throw WireError("data ends after " + self.view.length().to_string() + " bytes, " + n.to_string()
+                + " wanted at " + at.to_string());
+        }
+        self._at[0] = at + n;
+        return at;
+    }
+
+    pub func u8(): int {
+        let at = self._take(1);
+        return self.view.byteAt(at);
+    }
+    pub func u16(): int {
+        let at = self._take(2);
+        return (self.view.byteAt(at) << 8) | self.view.byteAt(at + 1);
+    }
+    pub func u32(): int {
+        let hi = self.u16();
+        let lo = self.u16();
+        return (hi << 16) | lo;
+    }
+    ## Eight bytes as Loup's signed 64-bit integer (an unsigned value of 2^63 and more reads as negative).
+    pub func u64(): int {
+        let hi = self.u32();
+        let lo = self.u32();
+        var top = hi;
+        if (top >= 2147483648) { top = top - 4294967296; }
+        return top * 4294967296 + lo;
+    }
+    pub func skip(n: int): int { return self._take(n); }
+    pub func slice(n: int): BufferView {
+        let at = self._take(n);
+        return self.view.slice(at, at + n);
+    }
+    func _text(n: int): string {
+        let at = self._take(n);
+        try {
+            return self.view.sliceText(at, at + n);
+        } catch (ValueError as e) {
+            throw WireError("a string is not UTF-8");
+        }
+    }
+    pub func shortstr(): string {
+        let n = self.u8();
+        return self._text(n);
+    }
+    pub func longstr(): string {
+        let n = self.u32();
+        return self._text(n);
+    }
+    ## A longstr's bytes, whatever they are.
+    pub func longbin(): bytes {
+        let n = self.u32();
+        let v = self.slice(n);
+        return v.toBytes();
+    }
+    pub func table(): list[TableEntry] {
+        let n = self.u32();
+        let v = self.slice(n);
+        let r = WireReader(v);
+        return parseFields(r, true, 0);
+    }
+}
+
+# How deep tables and arrays may nest: a client's frame must not exhaust the stack.
+const MAX_NESTING: int = 128;
+
+func parseFields(r: WireReader, keyed: bool, depth: int): list[TableEntry] {
+    if (depth > MAX_NESTING) { throw WireError("tables are nested too deep"); }
+    var out: list[TableEntry] = [];
+    while (r.left() > 0) {
+        var key = "";
+        if (keyed) { key = r.shortstr(); }
+        let v = parseFieldValue(r, depth);
+        out.push(TableEntry(key, v));
+    }
+    return out;
+}
+
+func signedOf(n: int, bits: int): int {
+    if (n >= (1 << (bits - 1))) { return n - (1 << bits); }
+    return n;
+}
+
+func parseFieldValue(r: WireReader, depth: int): FieldValue {
+    let tag = r.u8();
+    let none: list[TableEntry] = [];
+    if (tag == TAG_LONGSTR or tag == TAG_BINARY) {
+        let n = r.u32();
+        let v = r.slice(n);
+        try {
+            let s = v.toText();
+            return FieldValue(tag, 0, 0, s, false, b"", none);
+        } catch (ValueError as e) {
+            let raw = v.toBytes();
+            return FieldValue(tag, 0, 0, "", true, raw, none);
+        }
+    }
+    if (tag == TAG_SIGNEDINT) { return FieldValue.number(tag, signedOf(r.u32(), 32)); }
+    if (tag == TAG_UNSIGNEDINT or tag == TAG_FLOAT) { return FieldValue.number(tag, r.u32()); }
+    if (tag == TAG_BYTE) { return FieldValue.number(tag, signedOf(r.u8(), 8)); }
+    if (tag == TAG_UNSIGNEDBYTE) { return FieldValue.number(tag, r.u8()); }
+    if (tag == TAG_SHORT) { return FieldValue.number(tag, signedOf(r.u16(), 16)); }
+    if (tag == TAG_UNSIGNEDSHORT) { return FieldValue.number(tag, r.u16()); }
+    if (tag == TAG_LONG or tag == 76) { return FieldValue.number(TAG_LONG, r.u64()); }
+    if (tag == TAG_TIMESTAMP or tag == TAG_DOUBLE) { return FieldValue.number(tag, r.u64()); }
+    if (tag == TAG_BOOL) {
+        var on = 0;
+        if (r.u8() != 0) { on = 1; }
+        return FieldValue.number(tag, on);
+    }
+    if (tag == TAG_DECIMAL) {
+        let scale = r.u8();
+        let n = r.u32();
+        return FieldValue(tag, n, scale, "", false, b"", none);
+    }
+    if (tag == TAG_VOID) { return FieldValue.number(tag, 0); }
+    if (tag == TAG_TABLE or tag == TAG_ARRAY) {
+        let n = r.u32();
+        let v = r.slice(n);
+        let inner = WireReader(v);
+        let items = parseFields(inner, tag == TAG_TABLE, depth + 1);
+        return FieldValue(tag, 0, 0, "", false, b"", items);
+    }
+    throw WireError("unknown field type " + tag.to_string());
+}
