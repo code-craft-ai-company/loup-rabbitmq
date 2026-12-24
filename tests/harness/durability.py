@@ -146,9 +146,18 @@ def transactions(b):
 
 @test
 def killed_at_any_time(b):
+    kill_again_and_again(b, {})
+
+
+@test
+def quorum_queue_killed_at_any_time(b):
+    kill_again_and_again(b, {"x-queue-type": "quorum", "x-delivery-limit": -1})
+
+
+def kill_again_and_again(b, arguments):
     """Publishers and a consumer at work, the broker killed again and again: nothing confirmed is lost."""
     ch = connect(b).channel()
-    ch.queue_declare("k", durable=True)
+    ch.queue_declare("k", durable=True, arguments=arguments)
     confirmed, got, lock = set(), set(), threading.Lock()
     serial = [0]
     over = threading.Event()
