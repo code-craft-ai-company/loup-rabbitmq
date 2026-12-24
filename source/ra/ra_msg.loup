@@ -1,0 +1,148 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from Ra 3.2.0, Copyright (c) 2017-2026 Broadcom. All Rights Reserved.
+
+# What the members of a Raft group say to each other (Ra's src/ra.hrl), and how it is written.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit.rabbit_store import (LogEntry);
+
+## Entries after the one at `index`, whose term is `logTerm`; none to say who leads and what is committed.
+pub const APPEND: int = 1;
+## `granted`: the log is the leader's up to `index`, and safe. Otherwise the log may be the same up to `index`.
+pub const APPEND_REPLY: int = 2;
+## Would you vote for me in the term `term`? My log ends at `index` with the term `logTerm`.
+pub const PRE_VOTE: int = 3;
+pub const PRE_VOTE_REPLY: int = 4;
+pub const VOTE: int = 5;
+pub const VOTE_REPLY: int = 6;
+## Part number `part` of a snapshot at `index`: entries it needs, and in the last one (`granted`) the state itself.
+pub const SNAPSHOT: int = 7;
+pub const SNAPSHOT_REPLY: int = 8;
+
+pub class Member {
+    pub let node: string;
+    ## A member that has yet to catch up has no vote.
+    pub let voter: bool;
+    pub func constructor(node: string, voter: bool) {
+        self.node = node;
+        self.voter = voter;
+    }
+}
+
+pub class RaMessage {
+    pub let kind: int;
+    pub let group: int;
+    pub let term: int;
+    pub var index: int;
+    pub var logTerm: int;
+    pub var commit: int;
+    pub var part: int;
+    pub var granted: bool;
+    pub var entries: list[LogEntry];
+    pub var members: list[Member];
+    pub var state: BufferView?;
+    pub func constructor(kind: int, group: int, term: int) {
+        self.kind = kind;
+        self.group = group;
+        self.term = term;
+        self.index = 0;
+        self.logTerm = 0;
+        self.commit = 0;
+        self.part = 0;
+        self.granted = false;
+        self.entries = [];
+        self.members = [];
+        self.state = None;
+    }
+    pub modifier func at(index: int, logTerm: int): void {
+        self.index = index;
+        self.logTerm = logTerm;
+    }
+    pub modifier func say(granted: bool): void { self.granted = granted; }
+    pub modifier func setCommit(n: int): void { self.commit = n; }
+    pub modifier func setPart(n: int): void { self.part = n; }
+    pub modifier func carry(entries: list[LogEntry]): void { self.entries = entries; }
+    pub modifier func setState(members: list[Member], state: BufferView): void {
+        self.members = members;
+        self.state = Some(state);
+    }
+
+    pub safe func write(edits w: WireWriter): void {
+        w.u8(self.kind);
+        w.u64(self.group);
+        w.u64(self.term);
+        w.u64(self.index);
+        w.u64(self.logTerm);
+        w.u64(self.commit);
+        w.u32(self.part);
+        if (self.granted) { w.u8(1); } else { w.u8(0); }
+        w.u32(self.entries.length());
+        for (e in self.entries) {
+            w.u64(e.index);
+            w.u64(e.term);
+            w.u8(e.kind);
+            w.u64(e.time);
+            w.u32(e.data.length());
+            w.bytesOf(e.data);
+        }
+        match self.state {
+            Some(s) => {
+                w.u8(1);
+                writeMembers(edits: w, self.members);
+                w.u32(s.length());
+                w.bytesOf(s);
+            }
+            None => { w.u8(0); }
+        }
+    }
+
+    ## `r` must be over memory that stays as it is: the entries refer to it.
+    pub static safe func read(r: WireReader): RaMessage {
+        let kind = r.u8();
+        let group = r.u64();
+        let m = RaMessage(kind, group, r.u64());
+        let index = r.u64();
+        m.at(index, r.u64());
+        m.setCommit(r.u64());
+        m.setPart(r.u32());
+        m.say(r.u8() == 1);
+        let n = r.u32();
+        var entries: list[LogEntry] = [];
+        for (var i = 0; i < n; i = i + 1) {
+            let at = r.u64();
+            let term = r.u64();
+            let what = r.u8();
+            let time = r.u64();
+            let size = r.u32();
+            entries.push(LogEntry(group, at, term, what, time, r.slice(size)));
+        }
+        m.carry(entries);
+        if (r.u8() == 1) {
+            let members = readMembers(r);
+            let size = r.u32();
+            m.setState(members, r.slice(size));
+        }
+        return m;
+    }
+}
+
+pub safe func writeMembers(edits w: WireWriter, members: list[Member]): void {
+    w.u16(members.length());
+    for (m in members) {
+        w.longstr(m.node);
+        if (m.voter) { w.u8(1); } else { w.u8(0); }
+    }
+}
+pub func readMembers(r: WireReader): list[Member] {
+    var out: list[Member] = [];
+    let n = r.u16();
+    for (var i = 0; i < n; i = i + 1) {
+        let node = r.longstr();
+        out.push(Member(node, r.u8() == 1));
+    }
+    return out;
+}

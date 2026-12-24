@@ -12,7 +12,7 @@
 #     length of the payload (4 bytes) | CRC-32C of the payload (4 bytes) | payload
 #
 # and its payload begins with what it is: a definition (a key and its value), a definition's end, a message with the
-# places it has in queues, or places that are settled.
+# places it has in queues, places that are settled, or an entry of a Raft log.
 #
 # Nothing may be promised to a client before the log is synced as far as the promise reaches: `lsn` counts the bytes
 # written, `synced` those that are safe.
@@ -31,6 +31,11 @@ const PUT: int = 1;
 const DROP: int = 2;
 const MESSAGE: int = 3;
 const SETTLED: int = 4;
+# Entries of Raft logs: one at the end of its log (what the log had from its index on is void); one that was at its place
+# before; and one that a snapshot needs, whatever the log itself has at its index.
+const ENTRY: int = 5;
+const ENTRY_AGAIN: int = 6;
+const ENTRY_KEPT: int = 7;
 
 const HEAD: int = 8;
 const MOST_SETTLED: int = 4096;
@@ -116,6 +121,66 @@ pub class Stored {
     }
 }
 
+## An entry of a Raft log.
+pub class LogEntry {
+    pub let group: int;
+    pub let index: int;
+    pub let term: int;
+    pub let kind: int;
+    ## When the leader took it, in milliseconds since 1970.
+    pub let time: int;
+    pub let data: BufferView;
+    ## The state machine refers to it, so it outlives the snapshots that cover it.
+    pub var needed: bool;
+    ## The store has it and must not lose it.
+    pub var live: bool;
+    pub var size: int;
+    ## A snapshot needs it, not the log.
+    pub var kept: bool;
+    ## How often the log had been given up for another node's snapshot when this was written.
+    pub var era: int;
+    pub func constructor(group: int, index: int, term: int, kind: int, time: int, data: BufferView) {
+        self.group = group;
+        self.index = index;
+        self.term = term;
+        self.kind = kind;
+        self.time = time;
+        self.data = data;
+        self.needed = false;
+        self.live = false;
+        self.size = 0;
+        self.kept = false;
+        self.era = 0;
+    }
+    pub modifier func setEra(n: int): void { self.era = n; }
+    pub modifier func need(on: bool): void { self.needed = on; }
+    pub modifier func wroteAs(size: int, kept: bool): void {
+        self.live = true;
+        self.size = size;
+        self.kept = kept;
+    }
+    pub modifier func end(): void { self.live = false; }
+}
+
+## What the store has of one Raft log, while it is read back.
+pub class FoundLog {
+    ## By index.
+    pub var entries: dict[int, LogEntry];
+    pub var kept: dict[int, LogEntry];
+    pub var last: int;
+    pub func constructor() {
+        self.entries = {};
+        self.kept = {};
+        self.last = 0;
+    }
+    modifier func keep(e: LogEntry): void { self.kept[e.index] = e; }
+    modifier func add(e: LogEntry): void {
+        self.entries[e.index] = e;
+        if (e.index > self.last) { self.last = e.index; }
+    }
+    modifier func cut(last: int): void { self.last = last; }
+}
+
 class Definition {
     pub let key: string;
     pub let value: BufferView;
@@ -135,11 +200,15 @@ class Segment {
     pub var bytes: int;
     pub var messages: list[Stored];
     pub var definitions: list[Definition];
+    pub var entries: list[LogEntry];
     var pruneAt: int;
+    var pruneEntriesAt: int;
     var pruneDefinitionsAt: int;
     pub func constructor(number: int) {
         self.pruneAt = 1024;
         self.pruneDefinitionsAt = 256;
+        self.pruneEntriesAt = 1024;
+        self.entries = [];
         self.number = number;
         self.bytes = 0;
         self.messages = [];
@@ -155,6 +224,16 @@ class Segment {
             self.pruneAt = 1024 + 2 * left.length();
         }
         self.messages.push(m);
+    }
+    # The same for entries of Raft logs.
+    pub safe modifier func addEntry(e: LogEntry): void {
+        if (self.entries.length() >= self.pruneEntriesAt) {
+            var left: list[LogEntry] = [];
+            for (x in self.entries) { if (x.live) { left.push(x); } }
+            self.entries = left;
+            self.pruneEntriesAt = 1024 + 2 * left.length();
+        }
+        self.entries.push(e);
     }
     # The same for definitions that were replaced or dropped.
     pub safe modifier func addDefinition(d: Definition): void {
@@ -212,10 +291,12 @@ pub class Store {
     var emptying: bool;
     var nextDefinition: int;
     var nextMessage: int;
+    var nextEntry: int;
     var emptyAt: int;
     # While the log is read back.
     var found: dict[int, Found];
     var lastSeqs: dict[int, int];
+    var logs: dict[int, FoundLog];
     var lastQueue: int;
 
     ## Segments end at `segmentSize`; below `floor` bytes no room is won back.
@@ -239,9 +320,11 @@ pub class Store {
         self.emptying = false;
         self.nextDefinition = 0;
         self.nextMessage = 0;
+        self.nextEntry = 0;
         self.emptyAt = -1;
         self.found = {};
         self.lastSeqs = {};
+        self.logs = {};
         self.lastQueue = 0;
     }
 
@@ -370,6 +453,38 @@ pub class Store {
         self.live = self.live + size;
     }
 
+    ## Writes a new entry at the end of its Raft log. What the log had from its index on must have been released.
+    pub safe modifier func addEntry(e: LogEntry): void { self._addEntry(e, ENTRY); }
+    ## Writes an entry that a snapshot from another node needs; the snapshot itself is a definition that comes after it.
+    pub safe modifier func keepEntry(e: LogEntry): void { self._addEntry(e, ENTRY_KEPT); }
+
+    safe modifier func _addEntry(what: LogEntry, kind: int): void {
+        if (not self.on) { return; }
+        let e = what;
+        let p = WireWriter(48 + e.data.length());
+        p.u8(kind);
+        p.u64(e.group);
+        p.u64(e.index);
+        p.u64(e.term);
+        p.u8(e.kind);
+        p.u64(e.time);
+        p.u32(e.era);
+        p.bytesOf(e.data);
+        let size = self._end(p);
+        e.wroteAs(size, kind == ENTRY_KEPT);
+        let t = self._tail();
+        t.addEntry(e);
+        self.live = self.live + size;
+    }
+
+    ## An entry is not needed any more: a snapshot or a newer entry of the log says so.
+    pub safe modifier func releaseEntry(what: LogEntry): void {
+        let e = what;
+        if (not e.live) { return; }
+        e.end();
+        self.live = self.live - e.size;
+    }
+
     ## The queue is done with the message.
     pub safe modifier func settle(place: Place): void { self._settle(place, true); }
     ## The queue goes, and that is all the log needs to know of its messages.
@@ -457,6 +572,7 @@ pub class Store {
             self.emptyAt = -1;
             self.nextDefinition = 0;
             self.nextMessage = 0;
+            self.nextEntry = 0;
         }
         let old = self.segments[0];
         var room = 1048576;
@@ -479,7 +595,18 @@ pub class Store {
             }
             room = room - 64;
         }
-        if (self.nextDefinition >= old.definitions.length() and self.nextMessage >= old.messages.length()) {
+        while (room > 0 and self.nextEntry < old.entries.length()) {
+            let e = old.entries[self.nextEntry];
+            self.nextEntry = self.nextEntry + 1;
+            if (e.live) {
+                self.live = self.live - e.size;
+                if (e.kept) { self._addEntry(e, ENTRY_KEPT); } else { self._addEntry(e, ENTRY_AGAIN); }
+                room = room - e.size;
+            }
+            room = room - 64;
+        }
+        if (self.nextDefinition >= old.definitions.length() and self.nextMessage >= old.messages.length()
+                and self.nextEntry >= old.entries.length()) {
             self.emptyAt = self.lsn;
         }
     }
@@ -556,6 +683,42 @@ pub class Store {
                     None => {}
                 }
             }
+        } else if (kind == ENTRY or kind == ENTRY_AGAIN or kind == ENTRY_KEPT) {
+            let group = r.u64();
+            let index = r.u64();
+            let term = r.u64();
+            let what = r.u8();
+            let time = r.u64();
+            let era = r.u32();
+            let e = LogEntry(group, index, term, what, time, ownCopy(r.slice(r.left())));
+            e.setEra(era);
+            let f = self._logOf(group);
+            if (kind == ENTRY) {
+                for (var i = index; i <= f.last; i = i + 1) {
+                    match f.entries.get(i) {
+                        Some(old) => { self.releaseEntry(old); }
+                        None => {}
+                    }
+                }
+                f.cut(index);
+            }
+            if (kind == ENTRY_KEPT) {
+                match f.kept.get(index) {
+                    Some(old) => { self.releaseEntry(old); }
+                    None => {}
+                }
+                f.keep(e);
+            } else {
+                match f.entries.get(index) {
+                    Some(old) => { self.releaseEntry(old); }
+                    None => {}
+                }
+                f.add(e);
+            }
+            e.wroteAs(size, kind == ENTRY_KEPT);
+            self.live = self.live + size;
+            let t = self._tail();
+            t.addEntry(e);
         } else {
             throw StoreError("the log has a record of the unknown kind " + kind.to_string());
         }
@@ -571,6 +734,32 @@ pub class Store {
         let f = Found();
         self.found[queue] = f;
         return f;
+    }
+
+    safe modifier func _logOf(group: int): FoundLog {
+        match self.logs.get(group) {
+            Some(f) => { return f; }
+            None => {}
+        }
+        let f = FoundLog();
+        self.logs[group] = f;
+        return f;
+    }
+
+    ## What was found of a Raft log; the caller releases what it does not need of it.
+    pub safe modifier func takeLog(group: int): FoundLog {
+        match self.logs.remove(group) {
+            Some(f) => { return f; }
+            None => { return FoundLog(); }
+        }
+    }
+    ## All Raft logs that there still are have been taken: the others belong to groups that are gone.
+    pub safe modifier func releaseLogs(): void {
+        for (f in self.logs.values()) {
+            for (e in f.entries.values()) { self.releaseEntry(e); }
+            for (e in f.kept.values()) { self.releaseEntry(e); }
+        }
+        self.logs = {};
     }
 
     safe modifier func _letGo(place: Place): void { self._settle(place, false); }

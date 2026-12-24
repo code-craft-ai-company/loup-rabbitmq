@@ -1,0 +1,525 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from Ra 3.2.0, Copyright (c) 2017-2026 Broadcom. All Rights Reserved.
+
+# Raft groups in a made-up world: nodes stop without having synced, links break, messages get lost and overtake each other,
+# members lag behind snapshots. Whatever happens, all members apply the same commands in the same order, and what a leader
+# said is done stays done.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit.rabbit_store import (LogEntry, Store);
+from ra.ra_msg import (Member, RaMessage, VOTE, VOTE_REPLY);
+from ra.ra_server import (LEADER, RaMachine, RaNet, RaServer);
+
+class Dice {
+    var x: int;
+    pub func constructor(seed: int) { self.x = seed * 7919 + 12345; }
+    pub modifier func roll(n: int): int {
+        self.x = (self.x * 1103515245 + 12345) & 0x7FFFFFFF;
+        return (self.x >> 8) % n;
+    }
+}
+
+# What was applied at each index, by whoever came first.
+class History {
+    pub var texts: dict[int, string];
+    pub var sums: dict[int, int];
+    pub var last: int;
+    pub var done: list[int];
+    pub var doneTexts: list[string];
+    pub func constructor() {
+        self.texts = {};
+        self.sums = {};
+        self.last = 0;
+        self.done = [];
+        self.doneTexts = [];
+    }
+    pub modifier func saw(index: int, text: string, sum: int): void {
+        match self.sums.get(index) {
+            Some(x) => {
+                expectEq(text, self.texts[index], "the same command at " + index.to_string());
+                expectEq(sum, x, "the same past at " + index.to_string());
+            }
+            None => {
+                self.sums[index] = sum;
+                self.texts[index] = text;
+                if (index > self.last) { self.last = index; }
+            }
+        }
+    }
+    pub modifier func promised(index: int, text: string): void {
+        self.done.push(index);
+        self.doneTexts.push(text);
+    }
+}
+
+# A queue of commands: "a…" is kept, "d…" lets go of the oldest one kept.
+class Machine implements RaMachine {
+    let history: History;
+    pub var sum: int;
+    pub var held: list[LogEntry];
+    pub var server: RaServer?;
+    pub func constructor(history: History) {
+        self.history = history;
+        self.sum = 0;
+        self.held = [];
+        self.server = None;
+    }
+    pub modifier func setServer(s: RaServer): void { self.server = Some(s); }
+    pub safe modifier func apply(e0: LogEntry, leads: bool): void {
+        let e = e0;
+        let text = e.data.toText();
+        self.sum = (self.sum * 31 + e.index * 7 + text.byteLength() + text.byteAt(text.byteLength() - 1)) % 1000000007;
+        let h = self.history;
+        h.saw(e.index, text, self.sum);
+        if (leads) { h.promised(e.index, text); }
+        if (text.startsWith("a")) {
+            e.need(true);
+            self.held.push(e);
+        } else if (self.held.length() > 0) {
+            let s: RaServer = self.server!;
+            s.release(self.held[0]);
+            var left: list[LogEntry] = [];
+            for (var i = 1; i < self.held.length(); i = i + 1) { left.push(self.held[i]); }
+            self.held = left;
+        }
+    }
+    pub safe func snapshot(): BufferView {
+        let w = WireWriter(64);
+        w.u64(self.sum);
+        for (e in self.held) { w.u64(e.index); }
+        return w.view();
+    }
+    pub func neededEntries(): list[LogEntry] {
+        var out: list[LogEntry] = [];
+        for (e in self.held) { out.push(e); }
+        return out;
+    }
+    pub safe modifier func restore(state: BufferView, entries: dict[int, LogEntry]): void {
+        self.sum = 0;
+        self.held = [];
+        if (state.length() == 0) { return; }
+        let r = WireReader(state);
+        self.sum = r.u64();
+        while (r.left() > 0) {
+            let i = r.u64();
+            let found = entries.get(i);
+            expect(found != None, "the entry a snapshot refers to is there: " + i.to_string());
+            let e: LogEntry = found!;
+            expectEq(e.data.toText(), self.history.texts[i], "and it is the right one");
+            e.need(true);
+            self.held.push(e);
+        }
+    }
+    pub func leads(): void {}
+    pub func follows(): void {}
+}
+
+class Letter {
+    pub let from_: int;
+    pub let to: int;
+    pub let data: BufferView;
+    pub func constructor(from_: int, to: int, data: BufferView) {
+        self.from_ = from_;
+        self.to = to;
+        self.data = data;
+    }
+}
+
+class Unsaid {
+    pub let to: string;
+    pub let m: RaMessage;
+    pub let lsn: int;
+    pub func constructor(to: string, m: RaMessage, lsn: int) {
+        self.to = to;
+        self.m = m;
+        self.lsn = lsn;
+    }
+}
+
+func numberOf(node: string): int { return node.byteAt(1) - 48; }
+
+class Node implements RaNet {
+    pub let world: World;
+    pub let number: int;
+    pub let name: string;
+    pub var up: bool;
+    pub var store: Store;
+    pub var machine: Machine;
+    pub var server: RaServer?;
+    pub var files: dict[int, Buffer];
+    pub var unsaid: list[Unsaid];
+    pub func constructor(world: World, number: int) {
+        self.world = world;
+        self.number = number;
+        self.name = "n" + number.to_string();
+        self.up = false;
+        self.store = Store(1, 1);
+        self.machine = Machine(world.history);
+        self.server = None;
+        self.files = {};
+        self.unsaid = [];
+    }
+    pub safe modifier func start(members: list[Member]): void {
+        let s = Store(700, 2000);
+        for (n in self.files.keys()) {
+            let b = self.files[n];
+            let good = s.replay(n, b.filled());
+            expectEq(good, b.length(), "whole segments");
+        }
+        s.start();
+        self.store = s;
+        self.machine = Machine(self.world.history);
+        self.unsaid = [];
+        self.up = true;
+        let r = RaServer(5, self.name, members, s, self, self.machine);
+        r.setTail(self.world.tail);
+        let m = self.machine;
+        m.setServer(r);
+        s.releaseLogs();
+        self.server = Some(r);
+    }
+    pub modifier func stop(): void {
+        self.up = false;
+        self.server = None;
+    }
+    pub safe modifier func send(node: string, m: RaMessage, lsn: int): void {
+        self.unsaid.push(Unsaid(node, m, lsn));
+        self.say();
+    }
+    pub safe modifier func say(): void {
+        let w = self.world;
+        var left: list[Unsaid] = [];
+        for (u in self.unsaid) {
+            if (u.lsn <= self.store.synced) {
+                let b = WireWriter(256);
+                u.m.write(edits: b);
+                w.post(self.number, numberOf(u.to), b.view());
+            } else {
+                left.push(u);
+            }
+        }
+        self.unsaid = left;
+    }
+    pub safe modifier func sync(): void {
+        let s = self.store;
+        if (not s.hasWork()) { return; }
+        let p = s.take(Buffer.allocate(64));
+        let old = self.files.get(p.segment);
+        let b = Buffer.allocate(p.data.length() + 100000);
+        match old {
+            Some(o) => { b.append(o.filled()); }
+            None => {}
+        }
+        b.append(p.data.filled());
+        self.files[p.segment] = b;
+        for (n in s.wrote(p)) { let gone = self.files.remove(n); }
+        self.say();
+        let r: RaServer = self.server!;
+        r.synced();
+        r.flush();
+    }
+    pub func isUp(node: string): bool { return self.world.linked(self.number, numberOf(node)); }
+    pub func wants(s: RaServer): void {}
+    pub func nowMs(): int { return self.world.now; }
+    pub func wallMs(): int { return self.world.now; }
+    pub safe func random(below: int): int {
+        let d = self.world.dice;
+        return d.roll(below);
+    }
+    pub func log(level: string, text: string): void {}
+}
+
+class World {
+    pub let dice: Dice;
+    pub let history: History;
+    pub var now: int;
+    pub var nodes: list[Node];
+    pub var letters: list[Letter];
+    pub var cut: dict[int, bool];
+    pub var loss: int;
+    pub var count: int;
+    pub let tail: int;
+    pub func constructor(seed: int, tail: int) {
+        self.dice = Dice(seed);
+        self.history = History();
+        self.now = 1000;
+        self.nodes = [];
+        self.letters = [];
+        self.cut = {};
+        self.loss = 0;
+        self.count = 0;
+        self.tail = tail;
+    }
+    pub modifier func add(n: Node): void { self.nodes.push(n); }
+    pub func linked(a: int, b: int): bool { return self.nodes[b].up and not self.cut.contains(a * 10 + b); }
+    pub safe modifier func post(from_: int, to: int, data: BufferView): void {
+        if (not self.linked(from_, to)) { return; }
+        let d = self.dice;
+        if (d.roll(100) < self.loss) { return; }
+        self.letters.push(Letter(from_, to, data));
+    }
+    # Any letter may come first.
+    pub safe modifier func bring(): void {
+        let d = self.dice;
+        let n = self.letters.length();
+        if (n == 0) { return; }
+        let i = d.roll(n);
+        let l = self.letters[i];
+        self.letters[i] = self.letters[n - 1];
+        let last = self.letters.pop();
+        let to = self.nodes[l.to];
+        if (not to.up) { return; }
+        let r: RaServer = to.server!;
+        r.handle("n" + l.from_.to_string(), RaMessage.read(WireReader(l.data)));
+        r.flush();
+    }
+    pub modifier func pass(ms: int): void { self.now = self.now + ms; }
+    pub modifier func setLoss(n: int): void { self.loss = n; }
+    pub safe modifier func setLink(a: int, b: int, on: bool): void {
+        for (x in [(a, b), (b, a)]) {
+            if (on) { let gone = self.cut.remove(x.0 * 10 + x.1); } else { self.cut[x.0 * 10 + x.1] = true; }
+            let n = self.nodes[x.0];
+            if (n.up and self.nodes[x.1].up) {
+                let r: RaServer = n.server!;
+                if (on) { r.nodeUp("n" + x.1.to_string()); } else { r.nodeDown("n" + x.1.to_string()); }
+            }
+        }
+    }
+    pub safe modifier func tellAll(number: int, on: bool): void {
+        let me = self.nodes[number];
+        for (n in self.nodes) {
+            if (n.up and n.number != number) {
+                let r: RaServer = n.server!;
+                if (on) { r.nodeUp(me.name); } else { r.nodeDown(me.name); }
+            }
+        }
+    }
+    pub modifier func counted(): void { self.count = self.count + 1; }
+    pub func leaders(): list[int] {
+        var out: list[int] = [];
+        for (n in self.nodes) {
+            if (n.up) {
+                let r: RaServer = n.server!;
+                if (r.role == LEADER) { out.push(n.number); }
+            }
+        }
+        return out;
+    }
+}
+
+safe func command(w0: World): void {
+    let w = w0;
+    let at = w.leaders();
+    if (at.length() == 0) { return; }
+    let d = w.dice;
+    let n = w.nodes[at[d.roll(at.length())]];
+    let r: RaServer = n.server!;
+    w.counted();
+    var text = "a" + w.count.to_string();
+    if (d.roll(100) < 48) { text = "d" + w.count.to_string(); }
+    let b = Buffer.allocate(32);
+    b.appendText(text);
+    let index = r.propose(b.filled());
+    if (d.roll(2) == 0) { r.flush(); }
+}
+
+safe func step(w0: World): void {
+    let w = w0;
+    let d = w.dice;
+    let x = d.roll(100);
+    if (x < 55) {
+        w.bring();
+    } else if (x < 75) {
+        let n = w.nodes[d.roll(w.nodes.length())];
+        if (n.up) { n.sync(); }
+    } else if (x < 88) {
+        command(w);
+    } else {
+        w.pass(d.roll(20));
+        for (n in w.nodes) {
+            if (n.up) {
+                let r: RaServer = n.server!;
+                r.tick();
+                r.flush();
+            }
+        }
+    }
+}
+
+safe func calmDown(w0: World, members: list[Member], voters: int): void {
+    let w = w0;
+    w.setLoss(0);
+    for (n in w.nodes) {
+        if (not n.up) {
+            n.start(members);
+            w.tellAll(n.number, true);
+        }
+    }
+    for (a in w.nodes) { for (b in w.nodes) { if (a.number < b.number) { w.setLink(a.number, b.number, true); } } }
+    let from_ = w.history.last;
+    # (time enough for a leader to speak up by itself)
+    for (var i = 0; i < 6000; i = i + 1) { step(w); }
+    expect(w.history.last > from_ + 20, "it goes on: " + from_.to_string() + " " + w.history.last.to_string());
+    var idle = 0;
+    while (idle < 3000) {
+        idle = idle + 1;
+        w.bring();
+        for (n in w.nodes) { n.sync(); }
+        if (idle % 10 == 0) {
+            w.pass(20);
+            for (n in w.nodes) {
+                let r: RaServer = n.server!;
+                r.tick();
+                r.flush();
+            }
+        }
+    }
+    expectEq(w.leaders().length(), 1, "one leader");
+    var least = w.history.last;
+    for (n in w.nodes) {
+        let r: RaServer = n.server!;
+        if (r.applied < least) { least = r.applied; }
+        expectEq(n.machine.sum, w.nodes[0].machine.sum, "the same state");
+        expectEq(n.machine.held.length(), w.nodes[0].machine.held.length(), "as much is held");
+        expectEq(r.members.length(), voters, "members");
+    }
+    expect(least >= w.history.last, "all is applied everywhere");
+}
+
+safe func promisesKept(w: World): void {
+    let h = w.history;
+    for (var i = 0; i < h.done.length(); i = i + 1) {
+        expectEq(h.texts[h.done[i]], h.doneTexts[i], "what a leader said is done");
+    }
+    expect(h.done.length() > 100, "much was done: " + h.done.length().to_string());
+}
+
+safe func trouble(seed: int, size: int, tail: int, steps: int, rate: int): void {
+    let w = World(seed, tail);
+    let d = w.dice;
+    var members: list[Member] = [];
+    for (var i = 0; i < size; i = i + 1) {
+        let n = Node(w, i);
+        w.add(n);
+        members.push(Member(n.name, true));
+    }
+    for (n in w.nodes) { n.start(members); }
+    w.setLoss(d.roll(6));
+    for (var i = 0; i < steps; i = i + 1) {
+        step(w);
+        let x = d.roll(rate);
+        if (x < 6) {
+            let n = w.nodes[d.roll(size)];
+            if (n.up and rate < 1000 and d.roll(2) == 0) {
+                # (so quickly that nobody notices)
+                n.start(members);
+            } else if (n.up) {
+                # what was not synced is gone
+                n.stop();
+                w.tellAll(n.number, false);
+            } else {
+                n.start(members);
+                w.tellAll(n.number, true);
+            }
+        } else if (x < 12) {
+            let a = d.roll(size);
+            let b = d.roll(size);
+            if (a != b) { w.setLink(a, b, w.cut.contains(a * 10 + b)); }
+        } else if (x < 25) {
+            let n = w.nodes[d.roll(size)];
+            if (n.up) {
+                let r: RaServer = n.server!;
+                r.takeSnapshot();
+            }
+        }
+    }
+    calmDown(w, members, size);
+    promisesKept(w);
+}
+
+safe func test_three_members(): void { for (var s = 1; s <= 12; s = s + 1) { trouble(s, 3, 5, 12000, 3000); } }
+safe func test_five_members(): void { for (var s = 100; s <= 106; s = s + 1) { trouble(s, 5, 0, 15000, 3000); } }
+# Members stop and start all the time, often while they vote.
+safe func test_restless_members(): void { for (var s = 400; s <= 440; s = s + 1) { trouble(s, 3, 2, 8000, 200); } }
+safe func test_one_member(): void { for (var s = 200; s <= 203; s = s + 1) { trouble(s, 1, 3, 6000, 3000); } }
+
+# A group of one grows to three, one member at a time, and shrinks again, with trouble all the while.
+safe func test_members_come_and_go(): void {
+    for (var s = 300; s <= 306; s = s + 1) {
+        let w = World(s, 2);
+        let d = w.dice;
+        for (var i = 0; i < 3; i = i + 1) { w.add(Node(w, i)); }
+        let first = [Member("n0", true)];
+        let none: list[Member] = [];
+        w.nodes[0].start(first);
+        w.nodes[1].start(none);
+        w.nodes[2].start(none);
+        w.setLoss(3);
+        var stage = 0;
+        for (var i = 0; i < 40000 and stage < 4; i = i + 1) {
+            step(w);
+            if (d.roll(400) == 0) {
+                let n = w.nodes[d.roll(3)];
+                let r: RaServer = n.server!;
+                r.takeSnapshot();
+            }
+            if (i % 50 == 0) {
+                let at = w.leaders();
+                if (at.length() == 1) {
+                    let r: RaServer = w.nodes[at[0]].server!;
+                    if (stage == 0 and r.addMember("n1")) { stage = 1; }
+                    if (stage == 1 and r.isMember("n1") and r.addMember("n2")) { stage = 2; }
+                    var voters = 0;
+                    for (m in r.members) { if (m.voter) { voters = voters + 1; } }
+                    if (stage == 2 and voters == 3 and i > 9000 and r.removeMember("n0")) { stage = 3; }
+                    if (stage == 3 and not r.isMember("n0") and r.addMember("n0")) { stage = 4; }
+                }
+            }
+        }
+        expectEq(stage, 4, "all changes were made");
+        for (var i = 0; i < 9000; i = i + 1) { step(w); }
+        calmDown(w, none, 3);
+        promisesKept(w);
+    }
+}
+
+func granted(w: World, to: int): string {
+    var out = "";
+    for (l in w.letters) {
+        if (l.to == to) {
+            let m = RaMessage.read(WireReader(l.data));
+            if (m.kind == VOTE_REPLY) { if (m.granted) { out = out + "y"; } else { out = out + "n"; } }
+        }
+    }
+    return out;
+}
+
+# A vote is not given twice in a term, whatever happened in between, and not said before it is safe.
+safe func test_a_vote_is_remembered(): void {
+    let w = World(1, 0);
+    var members: list[Member] = [];
+    for (var i = 0; i < 3; i = i + 1) {
+        w.add(Node(w, i));
+        members.push(Member("n" + i.to_string(), true));
+    }
+    for (n in w.nodes) { n.start(members); }
+    let n = w.nodes[0];
+    let r: RaServer = n.server!;
+    r.handle("n1", RaMessage(VOTE, 5, 3));
+    expectEq(granted(w, 1), "", "not before it is safe");
+    n.sync();
+    expectEq(granted(w, 1), "y", "a vote");
+    n.stop();
+    n.start(members);
+    let again: RaServer = n.server!;
+    again.handle("n2", RaMessage(VOTE, 5, 3));
+    again.handle("n1", RaMessage(VOTE, 5, 3));
+    n.sync();
+    expectEq(granted(w, 2), "n", "the vote was given to another");
+    expectEq(granted(w, 1), "yy", "which may ask again");
+}

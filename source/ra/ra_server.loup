@@ -1,0 +1,1089 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from Ra 3.2.0, Copyright (c) 2017-2026 Broadcom. All Rights Reserved.
+
+# One member of a Raft group (Ra's src/ra_server.erl and src/ra_log.erl): elections with a round of questions before the
+# vote, replication, snapshots, and members that come and go one at a time.
+#
+# It does no I/O itself. What must be safe before it may be said is given to `RaNet.send` with the place in the store's
+# log it depends on. Unlike Ra's, a leader says every few seconds that it is there, though failures are mostly noticed
+# by the links between nodes.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit.rabbit_store import (FoundLog, LogEntry, Store);
+from ra.ra_msg import (APPEND, APPEND_REPLY, Member, PRE_VOTE, PRE_VOTE_REPLY, RaMessage, SNAPSHOT, SNAPSHOT_REPLY, VOTE,
+    VOTE_REPLY, readMembers, writeMembers);
+
+pub const FOLLOWER: int = 0;
+pub const PRE_CANDIDATE: int = 1;
+pub const CANDIDATE: int = 2;
+pub const LEADER: int = 3;
+
+# Kinds of entries.
+pub const NOOP: int = 0;
+pub const COMMAND: int = 1;
+pub const MEMBERS: int = 2;
+
+pub const BEAT_MS: int = 5000;
+pub const SILENCE_MS: int = 16000;
+pub const ELECTION_MS: int = 150;
+
+const MOST_ENTRIES: int = 512;
+const MOST_BYTES: int = 1048576;
+# This many entries may be on their way to a member.
+const WINDOW: int = 8192;
+const PARTS: int = 4;
+# Entries a snapshot covers that are kept in memory for members that are only a little behind.
+pub const TAIL: int = 1024;
+const SNAPSHOT_ENTRIES: int = 8192;
+const SNAPSHOT_BYTES: int = 16777216;
+# While nothing much happens, a snapshot is taken when it saves this much.
+const IDLE_ENTRIES: int = 1024;
+const IDLE_BYTES: int = 1048576;
+
+const TERM_KEY: string = "R";
+const SNAPSHOT_KEY: string = "N";
+
+func termKey(group: int): string { return TERM_KEY + group.to_string(); }
+func snapshotKey(group: int): string { return SNAPSHOT_KEY + group.to_string(); }
+pub func isRaKey(key: string): bool { return key.startsWith(TERM_KEY) or key.startsWith(SNAPSHOT_KEY); }
+
+## What a group agrees on.
+pub interface RaMachine {
+    ## `leads`: this member leads and is up to date, so what follows for others is for it to say.
+    func apply(e: LogEntry, leads: bool): void;
+    func snapshot(): BufferView;
+    ## Entries that the state refers to, ascending.
+    func neededEntries(): list[LogEntry];
+    ## Takes a state in place of its own; `entries` has those it refers to.
+    func restore(state: BufferView, entries: dict[int, LogEntry]): void;
+    ## This member leads now, and the state is all there was before.
+    func leads(): void;
+    func follows(): void;
+}
+
+pub interface RaNet {
+    ## Sends once the store is safe up to `lsn`. A message may get lost, but then its link says so.
+    func send(node: string, m: RaMessage, lsn: int): void;
+    func isUp(node: string): bool;
+    ## The server has something to do when the event being handled is over (`flush`), or when the store is synced.
+    func wants(s: RaServer): void;
+    func nowMs(): int;
+    func wallMs(): int;
+    func random(below: int): int;
+    func log(level: string, text: string): void;
+}
+
+# The entries there are in memory, and what is known of those before them.
+class RaLog {
+    # `entries[skip]` has the index `base + 1`.
+    var entries: list[LogEntry];
+    var skip: int;
+    pub var base: int;
+    pub var baseTerm: int;
+    pub func constructor() {
+        self.entries = [];
+        self.skip = 0;
+        self.base = 0;
+        self.baseTerm = 0;
+    }
+    pub modifier func reset(base: int, baseTerm: int): void {
+        self.entries = [];
+        self.skip = 0;
+        self.base = base;
+        self.baseTerm = baseTerm;
+    }
+    pub func last(): int { return self.base + self.entries.length() - self.skip; }
+    pub func at(index: int): LogEntry { return self.entries[self.skip + index - self.base - 1]; }
+    ## -1 when it is not known.
+    pub func termAt(index: int): int {
+        if (index == self.base) { return self.baseTerm; }
+        if (index < self.base or index > self.last()) { return -1; }
+        return self.at(index).term;
+    }
+    pub func lastTerm(): int { return self.termAt(self.last()); }
+    pub modifier func push(e: LogEntry): void { self.entries.push(e); }
+    pub modifier func pop(): LogEntry { return self.entries.pop(); }
+    pub safe modifier func dropTo(index: int): void {
+        if (index <= self.base) { return; }
+        self.baseTerm = self.termAt(index);
+        self.skip = self.skip + index - self.base;
+        self.base = index;
+        if (self.skip * 2 > self.entries.length()) {
+            var left: list[LogEntry] = [];
+            for (var i = self.skip; i < self.entries.length(); i = i + 1) { left.push(self.entries[i]); }
+            self.entries = left;
+            self.skip = 0;
+        }
+    }
+}
+
+# A snapshot on its way to a member.
+class Transfer {
+    pub let index: int;
+    pub let term: int;
+    pub let members: list[Member];
+    pub let state: BufferView;
+    let entries: list[LogEntry];
+    var at: int;
+    pub var next: int;
+    pub var acked: int;
+    pub var ended: bool;
+    pub func constructor(index: int, term: int, members: list[Member], state: BufferView, entries: list[LogEntry]) {
+        self.index = index;
+        self.term = term;
+        self.members = members;
+        self.state = state;
+        self.entries = entries;
+        self.at = 0;
+        self.next = 0;
+        self.acked = 0;
+        self.ended = false;
+    }
+    pub func canSend(): bool { return not self.ended and self.next - self.acked < PARTS; }
+    pub modifier func ack(part: int): void { if (part >= self.acked) { self.acked = part + 1; } }
+    pub safe modifier func part(group: int, term: int): RaMessage {
+        let m = RaMessage(SNAPSHOT, group, term);
+        m.at(self.index, self.term);
+        m.setPart(self.next);
+        self.next = self.next + 1;
+        var some: list[LogEntry] = [];
+        var room = MOST_BYTES;
+        while (self.at < self.entries.length() and some.length() < MOST_ENTRIES and room > 0) {
+            let e = self.entries[self.at];
+            some.push(e);
+            room = room - e.data.length();
+            self.at = self.at + 1;
+        }
+        m.carry(some);
+        if (self.at == self.entries.length()) {
+            self.ended = true;
+            m.say(true);
+            m.setState(self.members, self.state);
+        }
+        return m;
+    }
+}
+
+# What a leader knows of another member.
+class Peer {
+    pub let node: string;
+    pub var voter: bool;
+    pub var next: int;
+    pub var match_: int;
+    pub var commit: int;
+    ## Something has yet to be said, though there are no entries to send.
+    pub var due: bool;
+    pub var transfer: Transfer?;
+    pub func constructor(node: string, voter: bool, next: int) {
+        self.node = node;
+        self.voter = voter;
+        self.next = next;
+        self.match_ = 0;
+        self.commit = 0;
+        self.due = true;
+        self.transfer = None;
+    }
+    pub modifier func setVoter(on: bool): void { self.voter = on; }
+    pub modifier func sent(next: int, commit: int): void {
+        self.next = next;
+        self.commit = commit;
+        self.due = false;
+    }
+    pub modifier func has(index: int): void {
+        if (index > self.match_) { self.match_ = index; }
+        if (self.next <= self.match_) { self.next = self.match_ + 1; }
+    }
+    pub modifier func goBack(next: int): void {
+        self.next = next;
+        if (self.next <= self.match_) { self.next = self.match_ + 1; }
+        self.due = true;
+    }
+    pub modifier func speak(): void { self.due = true; }
+    pub modifier func setTransfer(t: Transfer?): void { self.transfer = t; }
+}
+
+class Mark {
+    pub let index: int;
+    pub let lsn: int;
+    pub func constructor(index: int, lsn: int) {
+        self.index = index;
+        self.lsn = lsn;
+    }
+}
+
+pub class RaServer {
+    pub let group: int;
+    pub let node: string;
+    let store: Store;
+    let net: RaNet;
+    let machine: RaMachine;
+    pub var term: int;
+    var votedFor: string;
+    pub var role: int;
+    ## "" while none is known.
+    pub var leader: string;
+    pub var members: list[Member];
+    let log: RaLog;
+    pub var commit: int;
+    pub var applied: int;
+    # Where the last snapshot is, and what came since.
+    var snapshotAt: int;
+    var snapshotMembers: list[Member];
+    # What it refers to: the store must keep that until there is another, though the machine may be done with it.
+    var snapshotNeeds: list[LogEntry];
+    var seenAt: int;
+    var bytesSince: int;
+    # The last entry that changed the members, 0 if the snapshot has it.
+    var membersAt: int;
+    var peers: dict[string, Peer];
+    var votes: dict[string, bool];
+    var deadline: int;
+    var nextBeat: int;
+    # Leading: entries of its own that are not known to be safe, and up to where they are.
+    var marks: list[Mark];
+    var ownMatch: int;
+    ## Leading, and up to date with all that was committed before.
+    pub var isReady: bool;
+    var applying: bool;
+    ## Already on the list of those that want something (kept by the `RaNet`).
+    pub var listed: bool;
+    pub var gone: bool;
+    # Parts of a snapshot that is coming in.
+    var incoming: list[LogEntry];
+    var nextPart: int;
+    var incomingAt: int;
+    # Goes up when the log is given up for a snapshot that it does not match: what the store has from before is void.
+    var era: int;
+    ## Entries before a snapshot that stay in memory.
+    var tail: int;
+
+    ## `members`: who begins the group; none when the store has the server from before.
+    pub safe func constructor(group: int, node: string, members: list[Member], store: Store, net: RaNet, machine: RaMachine) {
+        self.group = group;
+        self.node = node;
+        self.store = store;
+        self.net = net;
+        self.machine = machine;
+        self.term = 0;
+        self.votedFor = "";
+        self.role = FOLLOWER;
+        self.leader = "";
+        self.members = members;
+        self.log = RaLog();
+        self.commit = 0;
+        self.applied = 0;
+        self.snapshotAt = 0;
+        self.snapshotMembers = members;
+        self.snapshotNeeds = [];
+        self.seenAt = 0;
+        self.bytesSince = 0;
+        self.membersAt = 0;
+        self.peers = {};
+        self.votes = {};
+        self.deadline = 0;
+        self.nextBeat = 0;
+        self.marks = [];
+        self.ownMatch = 0;
+        self.isReady = false;
+        self.applying = false;
+        self.listed = false;
+        self.gone = false;
+        self.incoming = [];
+        self.nextPart = 0;
+        self.incomingAt = 0;
+        self.era = 0;
+        self.tail = TAIL;
+        if (store.value(termKey(group)) == None) {
+            self._keepTerm();
+            let nothing = Buffer.allocate(1);
+            self._keepSnapshot(0, 0, nothing.filled());
+        } else {
+            self._recover();
+        }
+        self._wait(ELECTION_MS);
+    }
+
+    pub static func isKept(store: Store, group: int): bool { return store.value(termKey(group)) != None; }
+
+    # ---- what survives
+
+    safe modifier func _keepTerm(): void {
+        let w = WireWriter(32);
+        w.u64(self.term);
+        w.longstr(self.votedFor);
+        let s = self.store;
+        s.put(termKey(self.group), w.view());
+    }
+
+    safe modifier func _keepSnapshot(index: int, term: int, state: BufferView): void {
+        let w = WireWriter(64 + state.length());
+        w.u64(index);
+        w.u64(term);
+        w.u32(self.era);
+        writeMembers(edits: w, self.snapshotMembers);
+        w.bytesOf(state);
+        let s = self.store;
+        s.put(snapshotKey(self.group), w.view());
+        self.snapshotAt = index;
+        self.bytesSince = 0;
+    }
+
+    safe modifier func _recover(): void {
+        let s = self.store;
+        let t = WireReader(s.value(termKey(self.group))!);
+        self.term = t.u64();
+        self.votedFor = t.longstr();
+        let r = WireReader(s.value(snapshotKey(self.group))!);
+        let index = r.u64();
+        let term = r.u64();
+        self.era = r.u32();
+        let members = readMembers(r);
+        self.members = members;
+        self.snapshotMembers = members;
+        self.snapshotAt = index;
+        self.commit = index;
+        self.applied = index;
+        let log = self.log;
+        log.reset(index, term);
+        let found: FoundLog = s.takeLog(self.group);
+        var there: dict[int, LogEntry] = {};
+        for (e in found.entries.values()) {
+            if (e.live and e.era != self.era) { s.releaseEntry(e); }
+            if (e.live and e.index <= index) { there[e.index] = e; }
+        }
+        for (e in found.kept.values()) {
+            if (e.live and e.index <= index) {
+                match there.get(e.index) {
+                    Some(old) => { s.releaseEntry(old); }
+                    None => {}
+                }
+                there[e.index] = e;
+            } else {
+                # of a snapshot that never came to be
+                s.releaseEntry(e);
+            }
+        }
+        let machine = self.machine;
+        machine.restore(r.slice(r.left()), there);
+        for (e in there.values()) { if (not e.needed) { s.releaseEntry(e); } }
+        self.snapshotNeeds = machine.neededEntries();
+        var i = index + 1;
+        var on = true;
+        while (on) {
+            on = false;
+            match found.entries.get(i) {
+                Some(e) => {
+                    if (e.live) {
+                        log.push(e);
+                        self.bytesSince = self.bytesSince + e.data.length();
+                        on = true;
+                    }
+                }
+                None => {}
+            }
+            i = i + 1;
+        }
+        for (e in found.entries.values()) {
+            if (e.live and e.index > log.last()) {
+                throw RaError("the log of the Raft group " + self.group.to_string() + " ends at " + log.last().to_string()
+                    + " but has an entry at " + e.index.to_string());
+            }
+        }
+        self._findMembers();
+    }
+
+    ## The member is not part of the group any more, or the group is gone: nothing stays.
+    pub safe modifier func destroy(): void {
+        self.gone = true;
+        self.role = FOLLOWER;
+        self.isReady = false;
+        let s = self.store;
+        let machine = self.machine;
+        for (e in machine.neededEntries()) { s.releaseEntry(e); }
+        for (e in self.snapshotNeeds) { s.releaseEntry(e); }
+        self.snapshotNeeds = [];
+        let log = self.log;
+        for (var i = log.base + 1; i <= log.last(); i = i + 1) { s.releaseEntry(log.at(i)); }
+        log.reset(0, 0);
+        s.drop(snapshotKey(self.group));
+        s.drop(termKey(self.group));
+    }
+
+    # ---- members
+
+    # The last word on who the members are: an entry counts as soon as it is in the log.
+    safe modifier func _findMembers(): void {
+        let log = self.log;
+        var i = log.last();
+        while (i > self.snapshotAt) {
+            let e = log.at(i);
+            if (e.kind == MEMBERS) {
+                self.members = readMembers(WireReader(e.data));
+                self.membersAt = i;
+                return;
+            }
+            i = i - 1;
+        }
+        self.members = self.snapshotMembers;
+        self.membersAt = 0;
+    }
+
+    pub func isMember(node: string): bool {
+        for (m in self.members) { if (m.node == node) { return true; } }
+        return false;
+    }
+    func _isVoter(node: string): bool {
+        for (m in self.members) { if (m.node == node) { return m.voter; } }
+        return false;
+    }
+    # More than half of the voters are among `there`.
+    func _isMajority(there: dict[string, bool]): bool {
+        var all = 0;
+        var n = 0;
+        for (m in self.members) {
+            if (m.voter) {
+                all = all + 1;
+                if (there.contains(m.node)) { n = n + 1; }
+            }
+        }
+        return n * 2 > all;
+    }
+
+    safe modifier func _setPeers(): void {
+        let log = self.log;
+        var left: dict[string, Peer] = {};
+        for (m in self.members) {
+            if (m.node != self.node) {
+                match self.peers.get(m.node) {
+                    Some(p) => {
+                        p.setVoter(m.voter);
+                        left[m.node] = p;
+                    }
+                    None => { left[m.node] = Peer(m.node, m.voter, log.last() + 1); }
+                }
+            }
+        }
+        self.peers = left;
+    }
+
+    ## Leading: a new member, which votes once it has caught up. False while another change is under way.
+    pub safe modifier func addMember(node: string): bool {
+        if (self.isMember(node)) { return true; }
+        var next = self.members;
+        next.push(Member(node, false));
+        return self._changeMembers(next);
+    }
+    pub safe modifier func removeMember(node: string): bool {
+        if (not self.isMember(node)) { return true; }
+        var next: list[Member] = [];
+        for (m in self.members) { if (m.node != node) { next.push(m); } }
+        return self._changeMembers(next);
+    }
+    safe modifier func _changeMembers(next: list[Member]): bool {
+        if (self.role != LEADER or not self.isReady or self.membersAt > self.commit) { return false; }
+        let w = WireWriter(128);
+        writeMembers(edits: w, next);
+        let index = self._propose(MEMBERS, w.view());
+        return true;
+    }
+    # A member that has all, or nearly, gets its vote.
+    safe modifier func _promote(who: Peer): void {
+        let p = who;
+        if (p.voter or not self.isReady or self.membersAt > self.commit) { return; }
+        if (p.match_ < self.commit) { return; }
+        var next: list[Member] = [];
+        for (m in self.members) { next.push(Member(m.node, m.voter or m.node == p.node)); }
+        let done = self._changeMembers(next);
+    }
+
+    # ---- time, and who is there
+
+    modifier func _wait(ms: int): void { self.deadline = self.net.nowMs() + ms + self.net.random(ms); }
+
+    ## The group is new and this member is to lead it.
+    pub safe modifier func beginElection(): void { if (self.role != LEADER) { self._askForVotes(); } }
+
+    pub safe modifier func tick(): void {
+        let now = self.net.nowMs();
+        if (now >= self.seenAt + BEAT_MS) {
+            self.seenAt = now;
+            if (self.applied - self.snapshotAt >= IDLE_ENTRIES or self.bytesSince >= IDLE_BYTES) { self._maybeSnapshot(); }
+        }
+        if (self.role == LEADER) {
+            if (now >= self.nextBeat) {
+                self.nextBeat = now + BEAT_MS;
+                for (p in self.peers.values()) {
+                    # (a snapshot that got nowhere starts again)
+                    match p.transfer {
+                        Some(t) => { if (t.next > t.acked) { p.setTransfer(None); } }
+                        None => {}
+                    }
+                    p.speak();
+                }
+                let n = self.net;
+                n.wants(self);
+            }
+        } else if (now >= self.deadline and self._isVoter(self.node)) {
+            self.leader = "";
+            self._askForVotes();
+        }
+    }
+
+    pub safe modifier func nodeUp(node: string): void {
+        match self.peers.get(node) {
+            Some(p) => {
+                p.setTransfer(None);
+                p.goBack(p.match_ + 1);
+                let n = self.net;
+                if (self.role == LEADER) { n.wants(self); }
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func nodeDown(node: string): void {
+        match self.peers.get(node) {
+            Some(p) => { p.setTransfer(None); }
+            None => {}
+        }
+        if (self.role != LEADER and self.leader == node) {
+            self.leader = "";
+            self._wait(ELECTION_MS);
+        }
+    }
+
+    # ---- elections
+
+    safe modifier func _setTerm(term: int): void {
+        self.term = term;
+        self.votedFor = "";
+        self._keepTerm();
+        self._follow("");
+    }
+    safe modifier func _follow(leader: string): void {
+        let led = self.role == LEADER;
+        self.role = FOLLOWER;
+        self.leader = leader;
+        self.isReady = false;
+        if (led) {
+            self.peers = {};
+            self.marks = [];
+            let m = self.machine;
+            m.follows();
+        }
+        if (leader == "") { self._wait(ELECTION_MS); } else { self._wait(SILENCE_MS); }
+    }
+
+    safe modifier func _toMembers(m: RaMessage, lsn: int): void {
+        let n = self.net;
+        for (x in self.members) { if (x.node != self.node and x.voter) { n.send(x.node, m, lsn); } }
+    }
+
+    safe modifier func _askForVotes(): void {
+        self.role = PRE_CANDIDATE;
+        self.leader = "";
+        self.votes = {};
+        self.votes[self.node] = true;
+        self._wait(ELECTION_MS * 2);
+        if (self._isMajority(self.votes)) {
+            self._stand();
+            return;
+        }
+        let log = self.log;
+        let m = RaMessage(PRE_VOTE, self.group, self.term + 1);
+        m.at(log.last(), log.lastTerm());
+        self._toMembers(m, 0);
+    }
+
+    safe modifier func _stand(): void {
+        self.term = self.term + 1;
+        self.votedFor = self.node;
+        self._keepTerm();
+        self.role = CANDIDATE;
+        self.votes = {};
+        self.votes[self.node] = true;
+        self._wait(ELECTION_MS * 2);
+        if (self._isMajority(self.votes)) {
+            self._lead();
+            return;
+        }
+        let log = self.log;
+        let m = RaMessage(VOTE, self.group, self.term);
+        m.at(log.last(), log.lastTerm());
+        self._toMembers(m, self.store.lsn);
+    }
+
+    safe modifier func _lead(): void {
+        self.role = LEADER;
+        self.leader = self.node;
+        self.isReady = false;
+        self.peers = {};
+        self._setPeers();
+        self.marks = [];
+        self.ownMatch = 0;
+        self.nextBeat = self.net.nowMs() + BEAT_MS;
+        let nothing = Buffer.allocate(1);
+        let index = self._propose(NOOP, nothing.filled());
+    }
+
+    func _isUpToDate(m: RaMessage): bool {
+        let mine = self.log.lastTerm();
+        return m.logTerm > mine or (m.logTerm == mine and m.index >= self.log.last());
+    }
+
+    safe modifier func _onPreVote(from_: string, m: RaMessage): void {
+        let n = self.net;
+        if (self.role == LEADER) {
+            # it does not know that there is a leader
+            match self.peers.get(from_) {
+                Some(p) => {
+                    p.goBack(p.match_ + 1);
+                    n.wants(self);
+                }
+                None => {}
+            }
+            return;
+        }
+        let content = self.leader != "" and self.leader != from_ and n.isUp(self.leader);
+        let granted = self.isMember(from_) and m.term > self.term and not content and self._isUpToDate(m);
+        var term = self.term;
+        if (granted) { term = m.term; }
+        let a = RaMessage(PRE_VOTE_REPLY, self.group, term);
+        a.say(granted);
+        n.send(from_, a, 0);
+    }
+
+    safe modifier func _onVote(from_: string, m: RaMessage): void {
+        if (m.term > self.term) { self._setTerm(m.term); }
+        let granted = m.term == self.term and (self.votedFor == "" or self.votedFor == from_) and self._isUpToDate(m)
+            and self.role == FOLLOWER;
+        if (granted and self.votedFor == "") {
+            self.votedFor = from_;
+            self._keepTerm();
+            self._wait(ELECTION_MS * 2);
+        }
+        let a = RaMessage(VOTE_REPLY, self.group, self.term);
+        a.say(granted);
+        let n = self.net;
+        n.send(from_, a, self.store.lsn);
+    }
+
+    # ---- taking things from the net
+
+    pub safe modifier func handle(from_: string, m: RaMessage): void {
+        if (self.gone) { return; }
+        let kind = m.kind;
+        if (kind == PRE_VOTE) {
+            self._onPreVote(from_, m);
+        } else if (kind == PRE_VOTE_REPLY) {
+            if (m.granted) {
+                if (self.role == PRE_CANDIDATE and m.term == self.term + 1) {
+                    self.votes[from_] = true;
+                    if (self._isMajority(self.votes)) { self._stand(); }
+                }
+            } else if (m.term > self.term) {
+                self._setTerm(m.term);
+            }
+        } else if (kind == VOTE) {
+            self._onVote(from_, m);
+        } else if (kind == VOTE_REPLY) {
+            if (m.term > self.term) {
+                self._setTerm(m.term);
+            } else if (m.granted and m.term == self.term and self.role == CANDIDATE) {
+                self.votes[from_] = true;
+                if (self._isMajority(self.votes)) { self._lead(); }
+            }
+        } else if (kind == APPEND or kind == SNAPSHOT) {
+            if (m.term < self.term) {
+                let a = RaMessage(APPEND_REPLY, self.group, self.term);
+                a.at(self.log.last(), 0);
+                let n = self.net;
+                n.send(from_, a, 0);
+                return;
+            }
+            if (m.term > self.term) { self._setTerm(m.term); }
+            if (self.role != FOLLOWER or self.leader != from_) { self._follow(from_); } else { self._wait(SILENCE_MS); }
+            if (kind == APPEND) { self._onAppend(from_, m); } else { self._onSnapshot(from_, m); }
+        } else if (kind == APPEND_REPLY or kind == SNAPSHOT_REPLY) {
+            if (m.term > self.term) {
+                self._setTerm(m.term);
+            } else if (self.role == LEADER and m.term == self.term) {
+                match self.peers.get(from_) {
+                    Some(p) => { self._onReply(p, m); }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    # ---- following
+
+    safe modifier func _answer(to: string, ok: bool, index: int): void {
+        let a = RaMessage(APPEND_REPLY, self.group, self.term);
+        a.at(index, 0);
+        a.say(ok);
+        let n = self.net;
+        if (ok) { n.send(to, a, self.store.lsn); } else { n.send(to, a, 0); }
+    }
+
+    safe modifier func _onAppend(from_: string, m: RaMessage): void {
+        let log = self.log;
+        if (m.index > log.last()) {
+            self._answer(from_, false, log.last());
+            return;
+        }
+        if (m.index >= log.base and log.termAt(m.index) != m.logTerm) {
+            # back to before the term that is wrong here
+            let wrong = log.termAt(m.index);
+            var i = m.index - 1;
+            while (i > self.commit and log.termAt(i) == wrong) { i = i - 1; }
+            self._answer(from_, false, i);
+            return;
+        }
+        # (what is before `base` is committed, so it is the same)
+        let s = self.store;
+        for (e in m.entries) {
+            if (e.index > log.base) {
+                var there = false;
+                if (e.index <= log.last()) {
+                    there = log.termAt(e.index) == e.term;
+                    if (not there) { self._truncate(e.index); }
+                }
+                if (not there) {
+                    let mine = e;
+                    mine.setEra(self.era);
+                    log.push(mine);
+                    s.addEntry(mine);
+                    self.bytesSince = self.bytesSince + e.data.length();
+                    if (e.kind == MEMBERS) { self._findMembers(); }
+                }
+            }
+        }
+        let same = m.index + m.entries.length();
+        var commit = m.commit;
+        if (commit > same) { commit = same; }
+        if (commit > self.commit) { self.commit = commit; }
+        self._answer(from_, true, same);
+        self._apply();
+    }
+
+    # Entries from `index` on were never committed, and another leader has others.
+    safe modifier func _truncate(index: int): void {
+        if (index <= self.commit) {
+            throw RaError("the Raft group " + self.group.to_string() + " was told to take back the committed entry "
+                + index.to_string());
+        }
+        let log = self.log;
+        let s = self.store;
+        while (log.last() >= index) { s.releaseEntry(log.pop()); }
+        if (self.membersAt >= index) { self._findMembers(); }
+    }
+
+    safe modifier func _onSnapshot(from_: string, m: RaMessage): void {
+        if (m.index <= self.commit) {
+            self._answer(from_, true, self.commit);
+            return;
+        }
+        if (self.log.termAt(m.index) == m.logTerm) {
+            # the log has all of it, and perhaps more that the leader counts on
+            self.commit = m.index;
+            self._answer(from_, true, m.index);
+            self._apply();
+            return;
+        }
+        if (m.part == 0) {
+            self.incoming = [];
+            self.nextPart = 0;
+            self.incomingAt = m.index;
+        }
+        if (m.part != self.nextPart or m.index != self.incomingAt) { return; }
+        self.nextPart = m.part + 1;
+        for (e in m.entries) { self.incoming.push(e); }
+        if (not m.granted) {
+            let a = RaMessage(SNAPSHOT_REPLY, self.group, self.term);
+            a.at(m.index, 0);
+            a.setPart(m.part);
+            let n = self.net;
+            n.send(from_, a, 0);
+            return;
+        }
+        # all of it is here
+        let s = self.store;
+        let machine = self.machine;
+        let log = self.log;
+        let old = machine.neededEntries();
+        var there: dict[int, LogEntry] = {};
+        for (e in self.incoming) {
+            s.keepEntry(e);
+            there[e.index] = e;
+        }
+        self.incoming = [];
+        self.nextPart = 0;
+        self.snapshotMembers = m.members;
+        let state: BufferView = m.state!;
+        self.era = self.era + 1;
+        self._keepSnapshot(m.index, m.logTerm, state);
+        for (e in old) { s.releaseEntry(e); }
+        for (e in self.snapshotNeeds) { s.releaseEntry(e); }
+        for (var i = log.base + 1; i <= log.last(); i = i + 1) { s.releaseEntry(log.at(i)); }
+        log.reset(m.index, m.logTerm);
+        self.commit = m.index;
+        self.applied = m.index;
+        self._findMembers();
+        machine.restore(state, there);
+        for (e in there.values()) { if (not e.needed) { s.releaseEntry(e); } }
+        self.snapshotNeeds = machine.neededEntries();
+        self._answer(from_, true, m.index);
+    }
+
+    # ---- leading
+
+    ## Leading: takes a command. Its index, or -1 when this member does not lead.
+    pub safe modifier func propose(data: BufferView): int {
+        if (self.role != LEADER or self.gone) { return -1; }
+        return self._propose(COMMAND, data);
+    }
+
+    safe modifier func _propose(kind: int, data: BufferView): int {
+        let log = self.log;
+        let index = log.last() + 1;
+        let e = LogEntry(self.group, index, self.term, kind, self.net.wallMs(), data);
+        e.setEra(self.era);
+        log.push(e);
+        let s = self.store;
+        s.addEntry(e);
+        self.bytesSince = self.bytesSince + data.length();
+        if (kind == MEMBERS) {
+            self._findMembers();
+            self._setPeers();
+        }
+        self.marks.push(Mark(index, s.lsn));
+        let n = self.net;
+        # (a store that is off keeps nothing, so nothing has to be waited for)
+        if (not s.on and not self.applying) { self.synced(); }
+        n.wants(self);
+        return index;
+    }
+
+    ## The store is safe further than it was.
+    pub safe modifier func synced(): void {
+        if (self.role != LEADER) { return; }
+        let safe_ = self.store.synced;
+        var n = 0;
+        while (n < self.marks.length() and self.marks[n].lsn <= safe_) {
+            self.ownMatch = self.marks[n].index;
+            n = n + 1;
+        }
+        if (n == 0) { return; }
+        var left: list[Mark] = [];
+        for (var i = n; i < self.marks.length(); i = i + 1) { left.push(self.marks[i]); }
+        self.marks = left;
+        self._advance();
+    }
+
+    # What more than half of the voters have is committed, if this leader's own entries are among it.
+    safe modifier func _advance(): void {
+        var all: list[int] = [];
+        for (m in self.members) {
+            if (m.voter) {
+                var has = self.ownMatch;
+                if (m.node != self.node) {
+                    has = 0;
+                    match self.peers.get(m.node) {
+                        Some(p) => { has = p.match_; }
+                        None => {}
+                    }
+                }
+                # descending; there are few
+                all.push(has);
+                var i = all.length() - 1;
+                while (i > 0 and all[i - 1] < has) {
+                    all[i] = all[i - 1];
+                    i = i - 1;
+                }
+                all[i] = has;
+            }
+        }
+        if (all.length() == 0) { return; }
+        let index = all[all.length() / 2];
+        if (index <= self.commit or self.log.termAt(index) != self.term) { return; }
+        self.commit = index;
+        self._apply();
+        let n = self.net;
+        n.wants(self);
+    }
+
+    safe modifier func _onReply(who: Peer, m: RaMessage): void {
+        let p = who;
+        let log = self.log;
+        if (m.kind == SNAPSHOT_REPLY) {
+            match p.transfer {
+                Some(t) => { if (t.index == m.index) { t.ack(m.part); } }
+                None => {}
+            }
+        } else if (m.granted) {
+            p.has(m.index);
+            match p.transfer {
+                Some(t) => { if (m.index >= t.index) { p.setTransfer(None); } }
+                None => {}
+            }
+            self._advance();
+            if (self.role == LEADER) { self._promote(p); }
+        } else {
+            var next = m.index + 1;
+            if (next > p.next) { next = p.next; }
+            p.goBack(next);
+        }
+        let n = self.net;
+        n.wants(self);
+    }
+
+    ## Says what there is to say to the others.
+    pub safe modifier func flush(): void {
+        if (self.role != LEADER) { return; }
+        let n = self.net;
+        for (p in self.peers.values()) { if (n.isUp(p.node)) { self._sendTo(p); } }
+    }
+
+    safe modifier func _sendTo(who: Peer): void {
+        let p = who;
+        let n = self.net;
+        let log = self.log;
+        if (p.transfer == None and p.next <= log.base) { self._beginTransfer(p); }
+        match p.transfer {
+            Some(t) => {
+                while (t.canSend()) { n.send(p.node, t.part(self.group, self.term), 0); }
+                return;
+            }
+            None => {}
+        }
+        while (p.next <= log.last() and p.next - p.match_ <= WINDOW) {
+            var some: list[LogEntry] = [];
+            var room = MOST_BYTES;
+            var i = p.next;
+            while (i <= log.last() and some.length() < MOST_ENTRIES and room > 0) {
+                let e = log.at(i);
+                some.push(e);
+                room = room - e.data.length();
+                i = i + 1;
+            }
+            self._append(p, some);
+        }
+        if (p.due or p.commit < self.commit) {
+            let none: list[LogEntry] = [];
+            self._append(p, none);
+        }
+    }
+    safe modifier func _append(who: Peer, some: list[LogEntry]): void {
+        let p = who;
+        let log = self.log;
+        let m = RaMessage(APPEND, self.group, self.term);
+        m.at(p.next - 1, log.termAt(p.next - 1));
+        m.setCommit(self.commit);
+        m.carry(some);
+        let n = self.net;
+        n.send(p.node, m, 0);
+        p.sent(p.next + some.length(), self.commit);
+    }
+
+    # The state as it is now goes to a member that is too far behind.
+    safe modifier func _beginTransfer(who: Peer): void {
+        let p = who;
+        let machine = self.machine;
+        let log = self.log;
+        # (who the members are may have changed further than what is applied)
+        var members = self.snapshotMembers;
+        for (var i = self.snapshotAt + 1; i <= self.applied; i = i + 1) {
+            if (i > log.base) {
+                let e = log.at(i);
+                if (e.kind == MEMBERS) { members = readMembers(WireReader(e.data)); }
+            }
+        }
+        let t = Transfer(self.applied, log.termAt(self.applied), members, machine.snapshot(), machine.neededEntries());
+        p.setTransfer(Some(t));
+        p.goBack(self.applied + 1);
+        self.net.log("debug", "Raft group " + self.group.to_string() + ": sending " + p.node + " a snapshot at "
+            + self.applied.to_string());
+    }
+
+    # ---- applying
+
+    safe modifier func _apply(): void {
+        # (what a command leads to can be another one)
+        if (self.applying) { return; }
+        self.applying = true;
+        let log = self.log;
+        let machine = self.machine;
+        while (self.applied < self.commit and not self.gone) {
+            let e = log.at(self.applied + 1);
+            self.applied = e.index;
+            if (e.kind == COMMAND) {
+                machine.apply(e, self.isReady);
+            } else if (e.kind == NOOP) {
+                if (self.role == LEADER and e.term == self.term) {
+                    self.isReady = true;
+                    machine.leads();
+                }
+            } else if (self.role == LEADER and not self.isMember(self.node)) {
+                # it has led itself out
+                self._follow("");
+            }
+            if (not self.store.on and self.role == LEADER) {
+                self.applying = false;
+                self.synced();
+                self.applying = true;
+            }
+        }
+        self.applying = false;
+        if (self.gone) { return; }
+        let since = self.applied - self.snapshotAt;
+        if (since >= SNAPSHOT_ENTRIES or (self.bytesSince >= SNAPSHOT_BYTES and since >= 64)) { self._maybeSnapshot(); }
+    }
+
+    # A snapshot is as large as the state, so there must be enough that it saves.
+    safe modifier func _maybeSnapshot(): void {
+        let needed = self.machine.neededEntries();
+        if (self.applied - self.snapshotAt < needed.length() and self.bytesSince < SNAPSHOT_BYTES) { return; }
+        self.takeSnapshot();
+    }
+
+    ## Lets go of the log up to what is applied.
+    pub safe modifier func takeSnapshot(): void {
+        if (self.applied == self.snapshotAt) { return; }
+        let machine = self.machine;
+        let log = self.log;
+        let s = self.store;
+        for (var i = self.snapshotAt + 1; i <= self.applied; i = i + 1) {
+            let e = log.at(i);
+            if (e.kind == MEMBERS) { self.snapshotMembers = readMembers(WireReader(e.data)); }
+        }
+        if (self.membersAt <= self.applied) { self.membersAt = 0; }
+        let from_ = self.snapshotAt;
+        self._keepSnapshot(self.applied, log.termAt(self.applied), machine.snapshot());
+        for (var i = from_ + 1; i <= self.applied; i = i + 1) {
+            let e = log.at(i);
+            if (not e.needed) { s.releaseEntry(e); }
+        }
+        for (e in self.snapshotNeeds) { if (not e.needed) { s.releaseEntry(e); } }
+        self.snapshotNeeds = machine.neededEntries();
+        log.dropTo(self.applied - self.tail);
+    }
+
+    ## The machine is done with an entry it needed. (The store lets go of it with the next snapshot.)
+    pub safe modifier func release(what: LogEntry): void {
+        let e = what;
+        e.need(false);
+        if (e.index <= self.snapshotAt) { self.bytesSince = self.bytesSince + e.data.length(); }
+    }
+    pub modifier func setTail(n: int): void { self.tail = n; }
+    pub modifier func list_(on: bool): void { self.listed = on; }
+    pub func lastIndex(): int { return self.log.last(); }
+    pub func snapshotIndex(): int { return self.snapshotAt; }
+}
+
+pub class RaError : Exception {
+    pub func constructor(message: string) { super(message); }
+}
