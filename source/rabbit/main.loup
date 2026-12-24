@@ -3,387 +3,21 @@
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
 
-# The program: listens, and moves bytes between sockets and the broker.
+# The program: a node, which runs the broker as its application, or one of the command line tools if it is called as one.
 
-from core.time import (Duration, sleep);
-from io.buffer import (Buffer);
-from io.fs import (DirRights, directory, exists, isDir, readText);
+from io.fs import (createDir, exists);
 from net.addressing import (IpAddr, SocketAddr);
-from net.tcp import (Endpoint, ListenOptions, Listener, Stream, connectTo, listenAt);
+from net.tcp import (Endpoint, ListenOptions, Listener, listenAt);
 from system.text import (parseInt);
-from system.time import (monotonicNs, realtimeNs);
-from ra.ra_server import (isRaKey);
-from rabbit_common.rabbit_misc import (AdminError, textLess);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit.application import (Application, linkNodes, runApplication);
 from rabbit.cookie import (cookieOrNew);
-from rabbit.node_streams import (FIRST_ROOM, KEPT, TaskWaker, broke, linkWith);
-from rabbit.node_names import (KnownHosts, askedAddress);
-from rabbit.rabbit import (AdminWork, Broker, isPlaceKey);
-from rabbit.rabbit_cuttlefish import (Environment, Setting, parseSettings);
-from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, NodeLinks, NodePeer);
-from rabbit.rabbit_definitions import (importDefinitions);
-from rabbit.rabbit_reader import (Connection);
-from rabbit.rabbit_realm import (Realm);
-from rabbit.rabbit_settings import (ListenAddress, Settings, nodeNameProblem);
-from rabbit.rabbit_store import (Store);
-from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
-from rabbit.rabbit_vhost import (BrokerHost);
-from rabbit.socket_options import (addressText, localEnd, sendAtOnce);
-from rabbit.signal import (Signal, nextCall);
-from rabbit.rabbit_writer import (ConnOutput);
-from rabbit.control_desk import (ControlDesk);
-from rabbit.node_facts import (Machinery, lookAtMemory);
+from rabbit.node_facts import (Machinery);
+from rabbit.program_options import (Options, USAGE, filesAt, settingsFor);
+from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, NodeLinks);
+from rabbit.rabbit_settings import (Settings, nodeNameProblem);
+from rabbit.rabbit_store_files import (StoreFiles);
 from rabbit.tool import (TOOLS, calledAs, runTool);
-
-const QUEUE_TICK_MS: int = 20;
-const CONNECTION_TICK_MS: int = 500;
-# How long a connection that is done may take to send the rest.
-const LINGER_MS: int = 3000;
-
-class Machine implements BrokerHost {
-    let settings: Settings;
-    # Wakes the task that calls `Broker.run`.
-    pub let work: Signal;
-    pub func constructor(settings: Settings) {
-        self.settings = settings;
-        self.work = Signal();
-    }
-    pub func wake(): void { self.work.call(); }
-    pub func randomBytes(n: int): bytes {
-        let b = runtime.entropy().bytes(n);
-        return b;
-    }
-    pub func nowMs(): int { return monotonicNs() / 1000000; }
-    pub func wallMs(): int { return realtimeNs() / 1000000; }
-    pub func log(level: string, text: string): void {
-        if (self.settings.logs(level)) { println("[" + level + "] " + text); }
-    }
-}
-
-# The sockets by connection, so that one whose client reads nothing any more can be shut.
-class Sockets {
-    pub var streams: dict[int, Stream];
-    pub var doneFor: dict[int, int];
-    pub func constructor() {
-        self.streams = {};
-        self.doneFor = {};
-    }
-    pub modifier func add(id: int, s: Stream): void { self.streams[id] = s; }
-    pub modifier func drop(id: int): void {
-        let s = self.streams.remove(id);
-        let n = self.doneFor.remove(id);
-    }
-    # The connection is done: after a while its socket is shut though not everything was sent.
-    pub modifier func done(id: int): void {
-        var n = 1;
-        match self.doneFor.get(id) {
-            Some(k) => { n = k + 1; }
-            None => {}
-        }
-        self.doneFor[id] = n;
-        if (n * CONNECTION_TICK_MS < LINGER_MS) { return; }
-        match self.streams.get(id) {
-            Some(s) => {
-                try { s.shutdownWrite(); } catch (IoError as e) {}
-                try { s.shutdownRead(); } catch (IoError as e) {}
-            }
-            None => {}
-        }
-    }
-}
-
-# (A function of its own: a buffer that a `safe` block in an async function replaces leaks in Loup 1.36.1.)
-safe func takeFrom(of: ConnOutput, spare: Buffer): Buffer {
-    let o = of;
-    return o.take(spare);
-}
-
-# Sends what gathers for a client, and closes the socket when the connection is done.
-async func sendAll(s: Stream, of: Connection, signal: Signal): Task[void] {
-    let c = of;
-    var spare = Buffer.allocate(4096);
-    var on = true;
-    try {
-        while (on) {
-            on = await nextCall(signal);
-            let o = c.out;
-            while (o.ready() > 0) {
-                let full = takeFrom(o, spare);
-                # (bound first: a list literal of a new object given straight to a call leaks in Loup 1.36.1)
-                let whole = full.filled();
-                let parts = [whole];
-                await s.writeAll(parts);
-                if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
-                safe { c.drained(); }
-            }
-            if (c.done and o.length() == 0) { on = false; }
-        }
-    } catch (IoError as e) {}
-    # the reader sees the end of the stream and finishes
-    try { s.shutdownRead(); } catch (IoError as e) {}
-}
-
-async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int): Task[void] {
-    let signal = Signal();
-    let waker = TaskWaker(signal);
-    var peer = "?";
-    var loopback = false;
-    try {
-        match s.peerEndpoint() {
-            Endpoint.Tcp(a) => {
-                peer = addressText(a.ip, a.port);
-                loopback = a.ip.isLoopback() or a.ip.toString() == "::ffff:7f00:1";
-            }
-            _ => {}
-        }
-    } catch (IoError as e) {}
-    let b = broker;
-    var here = localEnd(s);
-    if (here == "") { here = "?:" + port.to_string(); }
-    var made: Connection? = None;
-    safe { made = Some(b.connect(peer + " -> " + here, loopback, waker)); }
-    let c: Connection = made!;
-    let open = sockets;
-    safe { open.add(c.id, s); }
-    await group {
-        spawn sendAll(s, c, signal);
-        spawn receiveAll(s, c, waker, broker);
-    }
-    safe {
-        open.drop(c.id);
-        b.disconnect(c);
-    }
-    try { s.close(); } catch (IoError as e) {}
-}
-
-async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broker): Task[void] {
-    let c = of;
-    var room = Buffer.allocate(FIRST_ROOM);
-    var on = true;
-    try {
-        while (on) {
-            if (room._freeLength() == 0 and not c.isBlocked()) {
-                # a frame that does not fit
-                let larger = Buffer.allocate(room.capacity() * 2);
-                larger.append(room.filled());
-                room = larger;
-            }
-            let again = c.isBlocked();
-            while (broker.isBehind() or c.isHeld() or c.isBlocked()) { await sleep(Duration.milliseconds(5)); }
-            # (after a break, first what had been read before it)
-            var n = 1;
-            if (not again) { n = await s.read(room); }
-            if (n == 0) {
-                on = false;
-            } else {
-                var used = 0;
-                safe { used = c.feed(room.filled()); }
-                room.discard(used);
-                if (c.done) { waker.wake(); }
-            }
-        }
-    } catch (IoError as e) {}
-    waker.close();
-}
-
-async func runAll(broker: Broker, machine: Machine): Task[void] {
-    let b = broker;
-    while (true) {
-        let more = await nextCall(machine.work);
-        try { safe { b.run(); } } catch (Exception as e) { broke(e); }
-    }
-}
-
-async func tickAll(broker: Broker, sockets: Sockets, facts: Machinery): Task[void] {
-    let b = broker;
-    let open = sockets;
-    var passed = CONNECTION_TICK_MS;
-    while (true) {
-        await sleep(Duration.milliseconds(QUEUE_TICK_MS));
-        try { safe { b.tickQueues(); } } catch (Exception as e) { broke(e); }
-        passed = passed + QUEUE_TICK_MS;
-        if (passed >= CONNECTION_TICK_MS) {
-            passed = 0;
-            try { await lookAtMemory(facts); } catch (IoError as e) {}
-            safe {
-                b.measured(facts.memoryTotal(), facts.memory(), facts.diskFree());
-                for (c in b.tickConnections()) {
-                    let o = c.out;
-                    o.nudge();
-                    open.done(c.id);
-                }
-            }
-        }
-    }
-}
-
-const SEGMENT_BYTES: int = 16777216;
-# With less than this, the log is not tidied.
-const LOG_FLOOR: int = 67108864;
-const USAGE: string = "usage: loup-rabbitmq [--config FILE] [--port N] [--data DIRECTORY]";
-
-class Options {
-    ## 0 for what the configuration says.
-    pub var port: int;
-    pub var data: string;
-    ## A file, or a directory of them; "" for none.
-    pub var config: string;
-    ## What is wrong with them; "" if nothing is.
-    pub var problem: string;
-    pub func constructor(given: list[string]) {
-        self.port = 0;
-        self.data = "rabbitmq-data";
-        self.config = "";
-        self.problem = "";
-        match env("RABBITMQ_CONFIG_FILE") {
-            Some(path) => {
-                self.config = path;
-                # (as upstream has it, the name can come without its ending)
-                if (path != "" and not exists(path) and exists(path + ".conf")) { self.config = path + ".conf"; }
-            }
-            None => {}
-        }
-        # (the first may be the program's own name)
-        var i = 0;
-        if (given.length() % 2 == 1) { i = 1; }
-        while (i + 1 < given.length()) {
-            let value = given[i + 1];
-            if (given[i] == "--port") {
-                match parseInt(value) {
-                    Ok(n) => {
-                        self.port = n;
-                        if (n < 1 or n > 65535) { self.problem = "not a port: " + value; }
-                    }
-                    Err(e) => { self.problem = "not a port: " + value; }
-                }
-            } else if (given[i] == "--data") {
-                self.data = value;
-            } else if (given[i] == "--config") {
-                self.config = value;
-            } else {
-                self.problem = "unknown option " + given[i];
-            }
-            i = i + 2;
-        }
-    }
-}
-
-class ProcessEnvironment implements Environment {
-    pub func constructor() {}
-    pub func lookup(name: string): string? { return env(name); }
-}
-
-# The file `path`, or those in the directory `path` that end with `ending`, by name.
-func filesAt(path: string, ending: string): list[string] {
-    if (not exists(path)) { throw AdminError(path + ": file does not exist or cannot be read by the node"); }
-    if (not isDir(path)) { return [path]; }
-    var out: list[string] = [];
-    let d = directory(path, DirRights.Read);
-    for (e in d.list(".")) {
-        if (e.name.endsWith(ending)) {
-            var at = out.length();
-            out.push(e.name);
-            while (at > 0 and textLess(e.name, out[at - 1])) {
-                out[at] = out[at - 1];
-                at = at - 1;
-            }
-            out[at] = e.name;
-        }
-    }
-    var paths: list[string] = [];
-    for (n in out) { paths.push(path + "/" + n); }
-    return paths;
-}
-
-safe func settingsFor(o: Options): Settings {
-    let s = Settings();
-    var all: list[Setting] = [];
-    if (o.config != "") {
-        for (f in filesAt(o.config, ".conf")) {
-            try {
-                for (x in parseSettings(readText(f), ProcessEnvironment())) { all.push(x); }
-            } catch (AdminError as e) {
-                throw AdminError(f + ": " + e.message);
-            }
-        }
-    }
-    s.apply(all);
-    if (o.port != 0) { s.listenOn(o.port); }
-    return s;
-}
-
-# The definitions in the files that the configuration names.
-class Import implements AdminWork {
-    let path: string;
-    let machine: Machine;
-    pub var done: bool;
-    pub var why: string;
-    pub func constructor(path: string, machine: Machine) {
-        self.path = path;
-        self.machine = machine;
-        self.done = false;
-        self.why = "";
-    }
-    pub safe modifier func work(on: Realm): void {
-        for (f in filesAt(self.path, ".json")) {
-            importDefinitions(on, readText(f), f);
-            self.machine.log("info", "imported definitions from " + f);
-        }
-    }
-    pub modifier func finished(why: string): void {
-        self.done = true;
-        self.why = why;
-    }
-}
-
-func addressOf(a: ListenAddress): SocketAddr {
-    if (a.host == "") { return SocketAddr(IpAddr.v4(0, 0, 0, 0), a.port); }
-    var host = a.host;
-    if (host.startsWith("[") and host.endsWith("]")) { host = host.substring(1, host.length() - 1); }
-    return SocketAddr(IpAddr.parse(host), a.port);
-}
-
-# ---- links to other nodes
-
-async func dial(peer: NodePeer, links: NodeLinks, hosts: KnownHosts): Task[void] {
-    let all = links;
-    let here = hosts;
-    var made: Stream? = None;
-    var why = "";
-    try {
-        var address = "";
-        safe { address = here.address(peer.host(), links.nowMs()); }
-        if (address == "") { address = await askedAddress(peer.host()); }
-        made = Some(await connectTo(Endpoint.Tcp(SocketAddr(IpAddr.parse(address), peer.port))));
-    } catch (Exception as e) { why = e.message; }
-    match made {
-        Some(s) => { await linkWith(s, links, peer.name); }
-        None => { safe { all.dialFailed(peer.name, why); } }
-    }
-}
-safe func peersToDial(links: NodeLinks): list[NodePeer] {
-    let all = links;
-    return all.toDial();
-}
-async func dialAll(broker: Broker): Task[void] {
-    let links = broker.links;
-    let hosts = KnownHosts(links.nowMs());
-    await group {
-        while (true) {
-            for (p in peersToDial(links)) { spawn dial(p, links, hosts); }
-            await sleep(Duration.milliseconds(50));
-        }
-    }
-}
-async func acceptNodes(l: Listener, links: NodeLinks): Task[void] {
-    await group {
-        while (true) {
-            let s = await l.accept();
-            spawn linkWith(s, links, "");
-        }
-    }
-}
-
-# ---- the program
 
 func nodePortFrom(text: string): int {
     match parseInt(text) {
@@ -391,22 +25,6 @@ func nodePortFrom(text: string): int {
         Err(e) => {}
     }
     throw AdminError("RABBITMQ_DIST_PORT: there is no port " + text);
-}
-
-async func acceptAll(l: Listener, broker: Broker, sockets: Sockets, port: int): Task[void] {
-    await group {
-        while (true) {
-            let s = await l.accept();
-            sendAtOnce(s);
-            spawn serve(s, broker, sockets, port);
-        }
-    }
-}
-
-# Definitions used to be in the log one by one.
-func isFromBefore(s: Store): bool {
-    for (k in s.keys()) { if (not isRaKey(k) and not isPlaceKey(k)) { return true; } }
-    return false;
 }
 
 async func main(): Task[void] {
@@ -446,38 +64,18 @@ async func main(): Task[void] {
         println("[critical] cannot start: " + e.message);
         exit(1);
     }
-    let machine = Machine(settings);
-    for (w in settings.warnings) { machine.log("warning", w); }
     var opened: StoreFiles? = None;
-    var filled: Store? = None;
-    var made: Broker? = None;
-    try {
-        let f = StoreFiles(o.data);
-        let s = Store(SEGMENT_BYTES, LOG_FLOOR);
-        let warning = await readFiles(f, s);
-        if (isFromBefore(s)) {
-            throw AdminError("it is from an early build of this broker, which kept definitions in another way");
-        }
-        if (warning != "") { machine.log("warning", warning); }
-        opened = Some(f);
-        filled = Some(s);
-        made = Some(Broker(machine, node, s, settings));
-    } catch (Exception as e) {
+    try { opened = Some(StoreFiles(o.data)); } catch (Exception as e) {
         println("[critical] cannot start with the data directory " + o.data + ": " + e.message);
         exit(1);
     }
-    let files: StoreFiles = opened!;
-    let store: Store = filled!;
-    let broker: Broker = made!;
-    var files_: list[string] = [];
-    if (o.config != "") { files_ = filesAt(o.config, ".conf"); }
-    let facts = Machinery(o.data, files_);
-    safe { broker.setDesk(ControlDesk(broker, facts)); }
-    let sockets = Sockets();
-    if (broker.failure != "") {
-        println("[critical] cannot start: " + broker.failure);
-        exit(1);
-    }
+    var files: list[string] = [];
+    if (o.config != "") { files = filesAt(o.config, ".conf"); }
+    let facts = Machinery(o.data, files);
+    let app = Application(o, node, settings, facts, opened!);
+    var made: NodeLinks? = None;
+    safe { made = Some(app.rest()); }
+    let links: NodeLinks = made!;
     var nodePort: Listener? = None;
     if (settings.cookie != "") {
         try {
@@ -487,60 +85,13 @@ async func main(): Task[void] {
             exit(1);
         }
         safe { facts.listens("0.0.0.0", settings.nodePort, "clustering"); }
-        machine.log("info", "node " + node + " listens for other nodes on port " + settings.nodePort.to_string());
+        app.log("info", "node " + node + " listens for other nodes on port " + settings.nodePort.to_string());
     }
     await group {
         match nodePort {
-            Some(l) => {
-                spawn acceptNodes(l, broker.links);
-                spawn dialAll(broker);
-            }
+            Some(l) => { spawn linkNodes(l, links); }
             None => {}
         }
-        spawn keepWriting(store, files, Signal());
-        spawn runAll(broker, machine);
-        spawn tickAll(broker, sockets, facts);
-        spawn serveAll(store, broker, sockets, settings, machine, facts);
-    }
-}
-
-async func serveAll(store: Store, broker: Broker, sockets: Sockets, settings: Settings, machine: Machine,
-        facts: Machinery): Task[void] {
-    # nobody is let in before the broker knows all there is
-    while (not broker.isReady) {
-        if (broker.failure != "") {
-            println("[critical] cannot start: " + broker.failure);
-            exit(1);
-        }
-        await sleep(Duration.milliseconds(1));
-    }
-    if (settings.definitions != "") {
-        let w = Import(settings.definitions, machine);
-        let b = broker;
-        safe { b.administer(w); }
-        while (not w.done) { await sleep(Duration.milliseconds(1)); }
-        if (w.why != "") {
-            println("[critical] cannot import the definitions: " + w.why);
-            exit(1);
-        }
-    }
-    var listeners: list[Listener] = [];
-    for (a in settings.listeners) {
-        try {
-            let at = addressOf(a);
-            listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
-            var where_ = at.ip.toString();
-            if (where_.indexOf(":") >= 0) { where_ = "[" + where_ + "]"; }
-            safe { facts.listens(where_, a.port, "amqp"); }
-            machine.log("info", "started TCP listener on " + at.toString());
-        } catch (Exception as e) {
-            println("[critical] cannot listen on " + a.host + ":" + a.port.to_string() + ": " + e.message);
-            exit(1);
-        }
-    }
-    await group {
-        for (var i = 0; i < listeners.length(); i = i + 1) {
-            spawn acceptAll(listeners[i], broker, sockets, settings.listeners[i].port);
-        }
+        spawn runApplication(app);
     }
 }

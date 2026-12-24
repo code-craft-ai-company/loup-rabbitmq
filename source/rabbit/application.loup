@@ -1,0 +1,734 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit.erl (partial)
+# Ports: deps/rabbitmq_prelaunch/src/rabbit_boot_state.erl (partial)
+# Ports: deps/rabbit/src/rabbit_db.erl (partial)
+
+# The broker as an application that the program runs: it starts and stops while the program goes on, which tools can always
+# connect to. `rabbitmqctl` starts and stops it, wipes its data and makes it join a cluster.
+
+from core.time import (Duration, sleep);
+from net.addressing import (IpAddr, SocketAddr);
+from net.tcp import (Endpoint, Listener, Stream, connectTo);
+from system.time import (monotonicNs, realtimeNs);
+from ra.ra_server import (isRaKey);
+from rabbit_common.rabbit_binary_parser import (FieldValue, WireReader);
+from rabbit_common.rabbit_misc import (AdminError, SERVER_VERSION);
+from rabbit_common.terms import (atomOf, fieldNamed, sayError, sayOk, sayResult, sayValue, sayWrong, textOf);
+from rabbit.client_streams import (CONNECTION_TICK_MS, Door, Sockets, letClientsIn);
+from rabbit.control_desk import (ControlDesk, arguments);
+from rabbit.desk import (ASKS, Asker, Desk);
+from rabbit.node_facts import (Machinery, lookAtMemory);
+from rabbit.node_names import (KnownHosts, askedAddress);
+from rabbit.node_streams import (broke, linkWith);
+from rabbit.program_options import (Import, Options, settingsFor);
+from rabbit.rabbit import (Broker, Guest, isPlaceKey);
+from rabbit.rabbit_ctl import (Request);
+from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, GUEST, NodeHome, NodeLink, NodeLinks, NodePeer);
+from rabbit.rabbit_settings import (ListenAddress, Settings, joinTarget);
+from rabbit.rabbit_store import (Store);
+from rabbit.rabbit_store_files import (StoreFiles, keepWriting, readFiles);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.signal import (Signal, nextCall);
+from rabbit.tool import (Line, NodePlace, askFor, connect);
+
+const QUEUE_TICK_MS: int = 20;
+const LOOK_MS: int = 20;
+const SEGMENT_BYTES: int = 16777216;
+# With less than this, the log is not tidied.
+const LOG_FLOOR: int = 67108864;
+# How long clients may take to say goodbye when the broker stops, other nodes to answer, and a cluster to take this one in.
+const GOODBYE_MS: int = 5000;
+const ANSWER_MS: int = 30000;
+const JOIN_MS: int = 60000;
+
+const ORDERS: list[string] = ["start_app", "stop_app", "reset", "force_reset", "join_cluster", "force_boot", "stop", "shutdown"];
+
+pub class Machine implements BrokerHost {
+    let settings: Settings;
+    # Wakes the task that calls `Broker.run`.
+    pub let work: Signal;
+    pub func constructor(settings: Settings) {
+        self.settings = settings;
+        self.work = Signal();
+    }
+    pub func wake(): void { self.work.call(); }
+    pub func randomBytes(n: int): bytes {
+        let b = runtime.entropy().bytes(n);
+        return b;
+    }
+    pub func nowMs(): int { return monotonicNs() / 1000000; }
+    pub func wallMs(): int { return realtimeNs() / 1000000; }
+    pub func log(level: string, text: string): void {
+        if (self.settings.logs(level)) { println("[" + level + "] " + text); }
+    }
+}
+
+
+# What `rabbitmqctl` wants done with the application.
+class Order {
+    pub let command: string;
+    pub let request: Request;
+    let by: Asker;
+    pub func constructor(command: string, request: Request, by: Asker) {
+        self.command = command;
+        self.request = request;
+        self.by = by;
+    }
+    ## "" if all went well.
+    pub safe func over(why: string): void { if (why == "") { self.say(sayOk()); } else { self.say(sayError(textOf(why))); } }
+    pub safe func say(v: FieldValue): void {
+        let b = self.by;
+        b.answer(v);
+    }
+}
+
+# Who answers tools: orders are for the application, other questions for the broker, if it runs.
+class FrontDesk implements Desk {
+    let app: Application;
+    let inner: Desk;
+    pub func constructor(app: Application, inner: Desk) {
+        self.app = app;
+        self.inner = inner;
+    }
+    pub safe modifier func ask(command: string, request: FieldValue, by: Asker): void {
+        let to = by;
+        if (command == "pid") {
+            to.answer(sayValue(fieldNamed(self.app.facts.facts(), "pid")!));
+        } else if (command == "app_state") {
+            to.answer(sayResult(textOf(self.app.state)));
+        } else if (ORDERS.contains(command)) {
+            let a = self.app;
+            a.want(Order(command, Request(request), by));
+        } else {
+            let d = self.inner;
+            d.ask(command, request, by);
+        }
+    }
+    pub safe modifier func peerAnswers(node: string, number: int, v: FieldValue): void {
+        let d = self.inner;
+        d.peerAnswers(node, number, v);
+    }
+    pub safe modifier func tick(): void {
+        let d = self.inner;
+        d.tick();
+    }
+}
+class NobodysDesk implements Desk {
+    let app: Application;
+    pub func constructor(app: Application) { self.app = app; }
+    pub safe modifier func ask(command: string, request: FieldValue, by: Asker): void {
+        let to = by;
+        let facts = self.app.facts;
+        if (command == "ping") {
+            to.answer(sayOk());
+        } else if (command == "server_version") {
+            to.answer(sayValue(textOf(SERVER_VERSION)));
+        } else if (command == "listeners") {
+            to.answer(sayValue(facts.listeners()));
+        } else if (command == "os_env") {
+            to.answer(sayValue(fieldNamed(facts.facts(), "env")!));
+        } else {
+            to.answer(sayWrong("unexpected_boot_state", self.app.state));
+        }
+    }
+    pub func peerAnswers(node: string, number: int, v: FieldValue): void {}
+    pub func tick(): void {}
+}
+# Whom the links tell while no broker runs.
+class Nobody implements NodeHome {
+    let app: Application;
+    let desk: FrontDesk;
+    pub func constructor(app: Application, desk: FrontDesk) {
+        self.app = app;
+        self.desk = desk;
+    }
+    pub func nowMs(): int { return monotonicNs() / 1000000; }
+    pub func log(level: string, text: string): void { self.app.log(level, text); }
+    pub func randomText(): string {
+        var out = "";
+        let b = runtime.entropy().bytes(12);
+        for (var i = 0; i < 12; i = i + 1) { out = out + (b[i] as int).to_string() + "."; }
+        return out;
+    }
+    pub func linkUp(node: string): void {}
+    pub func linkDown(node: string): void {}
+    pub func linkSays(node: string, kind: int, r: WireReader): void {}
+    pub func linkDrained(node: string): void {}
+    pub safe modifier func guestSays(link: NodeLink, kind: int, r: WireReader): void {
+        if (kind != ASKS) { return; }
+        let number = r.u32();
+        let command = r.shortstr();
+        let d = self.desk;
+        d.ask(command, r.fieldValue(), Guest(self.app.links!, link, number));
+    }
+}
+
+pub class Application {
+    pub let options: Options;
+    pub let node: string;
+    pub let nodePort: int;
+    pub let cookie: string;
+    pub let facts: Machinery;
+    pub let files: StoreFiles;
+    ## "booting", "running", "stopping" or "stopped".
+    pub var state: string;
+    pub var links: NodeLinks?;
+    var settings: Settings;
+    var orders: list[Order];
+    ## Who waits for the application to have started, and for it to have stopped.
+    pub var starter: Order?;
+    pub var stopper: Order?;
+    ## The cluster to join, by one of its nodes, when the application starts next.
+    pub var target: ListenAddress?;
+    ## Whether it goes on once it has joined.
+    pub var staysOn: bool;
+    ## The other nodes of the cluster, as the broker knew them that ran last.
+    pub var others: list[ListenAddress];
+    # Whether it ran before.
+    pub var hasRun: bool;
+    pub func constructor(options: Options, node: string, settings: Settings, facts: Machinery, files: StoreFiles) {
+        self.options = options;
+        self.node = node;
+        self.nodePort = settings.nodePort;
+        self.cookie = settings.cookie;
+        self.settings = settings;
+        self.facts = facts;
+        self.files = files;
+        self.state = "booting";
+        self.links = None;
+        self.orders = [];
+        self.starter = None;
+        self.stopper = None;
+        self.target = None;
+        self.staysOn = true;
+        self.others = [];
+        self.hasRun = false;
+    }
+    pub func log(level: string, text: string): void { if (self.settings.logs(level)) { println("[" + level + "] " + text); } }
+    ## The links, which answer tools though there is no broker yet.
+    pub safe modifier func rest(): NodeLinks {
+        let home = Nobody(self, FrontDesk(self, NobodysDesk(self)));
+        match self.links {
+            Some(l) => {
+                l.change(home, "", true);
+                return l;
+            }
+            None => {}
+        }
+        let l = NodeLinks(self.node, "", self.cookie, home);
+        l.change(home, "", true);
+        self.links = Some(l);
+        return l;
+    }
+    pub modifier func setState(s: string): void { self.state = s; }
+    ## The configuration as it is now; it is read each time that the application starts, but for the first.
+    pub safe modifier func configured(): Settings {
+        if (self.hasRun) {
+            self.settings = settingsFor(self.options);
+            let s = self.settings;
+            s.link(self.nodePort, self.cookie);
+        }
+        self.hasRun = true;
+        for (w in self.settings.warnings) { self.log("warning", w); }
+        return self.settings;
+    }
+
+    # ---- orders
+
+    pub modifier func want(o: Order): void { self.orders.push(o); }
+    pub func hasOrder(): bool { return self.orders.length() > 0; }
+    pub modifier func nextOrder(): Order {
+        let first = self.orders[0];
+        var rest: list[Order] = [];
+        for ((i, o) in self.orders.enumerate()) { if (i > 0) { rest.push(o); } }
+        self.orders = rest;
+        return first;
+    }
+    ## It is to start, for that order.
+    pub modifier func startFor(o: Order): void { self.starter = Some(o); }
+    pub modifier func joinFor(o: Order, target: ListenAddress, staysOn: bool): void {
+        self.starter = Some(o);
+        self.target = Some(target);
+        self.staysOn = staysOn;
+    }
+    pub modifier func stopFor(o: Order): void { self.stopper = Some(o); }
+    pub modifier func started(): void { self.starter = None; }
+    pub modifier func stopped(): void { self.stopper = None; }
+    pub modifier func joined(): void {
+        self.target = None;
+        self.staysOn = true;
+    }
+    pub modifier func knew(others: list[ListenAddress]): void { self.others = others; }
+}
+
+# One run of the application.
+class Life implements Door {
+    let broker: Broker;
+    ## Clients may come, as far as the broker lets them.
+    pub var isServing: bool;
+    ## It did what it was started for.
+    pub var isDone: bool;
+    ## What went wrong.
+    pub var why: string;
+    var over: bool;
+    pub func constructor(broker: Broker) {
+        self.broker = broker;
+        self.isServing = false;
+        self.isDone = false;
+        self.why = "";
+        self.over = false;
+    }
+    pub func isOpen(): bool { return self.isServing and self.broker.takesClients(); }
+    pub func isOver(): bool { return self.over; }
+    pub modifier func serves(on: bool): void { self.isServing = on; }
+    pub modifier func finish(): void { self.isDone = true; }
+    pub modifier func fail(why: string): void { if (self.why == "") { self.why = why; } }
+    pub modifier func end(): void { self.over = true; }
+}
+
+async func runAll(broker: Broker, machine: Machine): Task[void] {
+    let b = broker;
+    var on = true;
+    while (on) {
+        on = await nextCall(machine.work);
+        try { safe { b.run(); } } catch (Exception as e) { broke(e); }
+    }
+}
+
+async func tickAll(broker: Broker, sockets: Sockets, facts: Machinery, life: Life): Task[void] {
+    let b = broker;
+    let open = sockets;
+    var passed = CONNECTION_TICK_MS;
+    while (not life.isOver()) {
+        await sleep(Duration.milliseconds(QUEUE_TICK_MS));
+        try { safe { b.tickQueues(); } } catch (Exception as e) { broke(e); }
+        passed = passed + QUEUE_TICK_MS;
+        if (passed >= CONNECTION_TICK_MS) {
+            passed = 0;
+            try { await lookAtMemory(facts); } catch (IoError as e) {}
+            safe {
+                b.measured(facts.memoryTotal(), facts.memory(), facts.diskFree());
+                for (c in b.tickConnections()) {
+                    let o = c.out;
+                    o.nudge();
+                    open.done(c.id);
+                }
+            }
+        }
+    }
+}
+
+# When the broker is ready, clients may come.
+async func startUp(of: Application, broker: Broker, life: Life, settings: Settings, machine: Machine, sockets: Sockets): Task[void] {
+    let app = of;
+    let l = life;
+    while (not broker.isReady and not l.isOver() and l.why == "") { await sleep(Duration.milliseconds(1)); }
+    if (not broker.isReady or l.isOver()) { return; }
+    if (settings.definitions != "" and app.target == None) {
+        let w = Import(settings.definitions, machine);
+        let b = broker;
+        safe { b.administer(w); }
+        while (not w.done and not l.isOver()) { await sleep(Duration.milliseconds(1)); }
+        if (w.why != "") {
+            safe { l.fail("cannot import the definitions: " + w.why); }
+            return;
+        }
+    }
+    safe {
+        if (app.staysOn) {
+            app.setState("running");
+            l.serves(true);
+        } else {
+            l.finish();
+        }
+        match app.starter {
+            Some(o) => { o.over(""); }
+            None => {}
+        }
+        app.started();
+    }
+    if (l.isDone) { return; }
+    let why = await letClientsIn(l, broker, sockets, settings, machine, app.facts);
+    if (why != "") { safe { l.fail(why); } }
+}
+
+# Until something ends the run; then ends it in good order.
+async func watch(of: Application, broker: Broker, life: Life, machine: Machine, sockets: Sockets, written: Signal): Task[void] {
+    let app = of;
+    let l = life;
+    let b = broker;
+    let since = machine.nowMs();
+    var on = true;
+    while (on) {
+        await sleep(Duration.milliseconds(LOOK_MS));
+        if (b.failure != "") { safe { l.fail(b.failure); } }
+        if (app.target != None and not b.isReady and machine.nowMs() - since > JOIN_MS) {
+            safe { l.fail("the cluster did not take this node in within " + (JOIN_MS / 1000).to_string() + " seconds"); }
+        }
+        if (l.why != "" or l.isDone) { on = false; }
+        while (on and app.hasOrder()) {
+            var next: Order? = None;
+            safe {
+                next = Some(app.nextOrder());
+                app.knew(b.otherNodes());
+            }
+            let o: Order = next!;
+            var goes = true;
+            if (o.command == "join_cluster") { goes = await mayJoin(app, o); }
+            safe {
+                if (not goes) {
+                    # (it was told why)
+                } else if (o.command == "start_app") {
+                    if (app.state == "running") { o.over(""); } else { app.startFor(o); }
+                } else if (o.command == "reset" or o.command == "force_reset") {
+                    o.say(sayWrong("unexpected_boot_state", app.state));
+                } else if (o.command == "force_boot") {
+                    # (as upstream, whose metadata store cannot be forced either)
+                    o.over("");
+                } else {
+                    app.stopFor(o);
+                    on = false;
+                }
+            }
+        }
+    }
+    safe {
+        app.setState("stopping");
+        app.knew(b.otherNodes());
+        l.serves(false);
+        b.closeConnections("", "", "broker forced connection closure with reason 'shutdown'");
+    }
+    let from_ = machine.nowMs();
+    while (b.connectionCount() > 0 and machine.nowMs() - from_ < GOODBYE_MS) { await sleep(Duration.milliseconds(5)); }
+    sockets.shutAll();
+    while (b.connectionCount() > 0 and machine.nowMs() - from_ < GOODBYE_MS * 2) { await sleep(Duration.milliseconds(5)); }
+    safe {
+        let links = app.rest();
+        l.end();
+    }
+    machine.work.close();
+    written.close();
+}
+
+# Definitions used to be in the log one by one.
+func isFromBefore(s: Store): bool {
+    for (k in s.keys()) { if (not isRaKey(k) and not isPlaceKey(k)) { return true; } }
+    return false;
+}
+
+
+# Runs the application until something ends that; what went wrong, "" if nothing did.
+async func runOnce(of: Application): Task[string] {
+    let app = of;
+    var made: Broker? = None;
+    var filled: Store? = None;
+    var told: Settings? = None;
+    var working: Machine? = None;
+    try {
+        safe { told = Some(app.configured()); }
+        match app.target {
+            Some(t) => {
+                # (another name than the store's below: two of one name in an async function, and the first is never freed)
+                let changed = told!;
+                safe { changed.joinOnly(t); }
+            }
+            None => {}
+        }
+        let m = Machine(told!);
+        working = Some(m);
+        let s = Store(SEGMENT_BYTES, LOG_FLOOR);
+        let warning = await readFiles(app.files, s);
+        if (isFromBefore(s)) {
+            throw AdminError("it is from an early build of this broker, which kept definitions in another way");
+        }
+        if (warning != "") { m.log("warning", warning); }
+        filled = Some(s);
+        safe { made = Some(Broker(m, app.node, s, told!, app.links)); }
+    } catch (Exception as e) {
+        safe { let links = app.rest(); }
+        return "cannot start with the data directory " + app.options.data + ": " + e.message;
+    }
+    let broker: Broker = made!;
+    let machine: Machine = working!;
+    let settings: Settings = told!;
+    let sockets = Sockets();
+    let life = Life(broker);
+    let written = Signal();
+    safe { broker.setDesk(FrontDesk(app, ControlDesk(broker, app.facts))); }
+    await group {
+        spawn keepWriting(filled!, app.files, written);
+        spawn runAll(broker, machine);
+        spawn tickAll(broker, sockets, app.facts, life);
+        spawn startUp(app, broker, life, settings, machine, sockets);
+        spawn watch(app, broker, life, machine, sockets, written);
+    }
+    let f = app.files;
+    let b = broker;
+    safe {
+        f.release();
+        b.letGo();
+    }
+    return life.why;
+}
+
+# ---- what is done while the application is stopped
+
+class Answered {
+    pub var value: FieldValue?;
+    pub func constructor() { self.value = None; }
+    pub modifier func hear(v: FieldValue): void { self.value = Some(v); }
+}
+async func listen(to: Line, of: NodeLinks, node: string, command: string, request: FieldValue, heard: Answered): Task[void] {
+    let links = of;
+    let line = to;
+    let h = heard;
+    let from_ = line.nowMs();
+    var isAsked = false;
+    while (h.value == None and line.why == "" and line.nowMs() - from_ < ANSWER_MS) {
+        await sleep(Duration.milliseconds(5));
+        safe {
+            links.tick();
+            if (line.isUp and not isAsked) {
+                isAsked = true;
+                askFor(links, line, node, command, request);
+            }
+            if (line.answers.length() > 0) { h.hear(line.answers[0]); }
+        }
+    }
+    safe { links.change(line, "", true); }
+}
+# What the node answers, none if it does not.
+async func askOther(at: ListenAddress, cookie: string, command: string, request: FieldValue): Task[FieldValue?] {
+    let line = Line();
+    let heard = Answered();
+    var port = at.port;
+    if (port == 0) { port = DEFAULT_NODE_PORT; }
+    var made: NodeLinks? = None;
+    let place = NodePlace(at.host + ":" + port.to_string());
+    safe {
+        let l = NodeLinks(GUEST + line.nowMs().to_string() + "@localhost", line.randomText(), cookie, line);
+        l.know(place.node, place.port);
+        made = Some(l);
+    }
+    await group {
+        spawn connect(place, made!, line);
+        spawn listen(line, made!, place.node, command, request, heard);
+    }
+    return heard.value;
+}
+
+# The cluster is to forget this node; why it did not, "" if it did.
+async func leave(app: Application): Task[string] {
+    if (app.others.length() == 0) { return ""; }
+    let words = [app.node];
+    var why = "";
+    for (n in app.others) {
+        safe { app.log("info", "asking node " + n.host + " to remove this node from the cluster"); }
+        match await askOther(n, app.cookie, "leave", arguments(words)) {
+            Some(v) => {
+                match fieldNamed(v, "error") {
+                    Some(e) => { why = "node " + n.host + " could not remove this node from the cluster: " + e.text; }
+                    None => { return ""; }
+                }
+            }
+            None => {}
+        }
+    }
+    if (why == "") { why = "no other node of the cluster answers, one of which must remove this node from it"; }
+    return why;
+}
+async func wiped(of: Application): Task[string] {
+    let app = of;
+    let why = await leave(app);
+    if (why != "") { return why; }
+    let f = app.files;
+    let none: list[ListenAddress] = [];
+    try {
+        safe {
+            f.wipe();
+            app.knew(none);
+        }
+    } catch (Exception as e) { return "cannot delete the data: " + e.message; }
+    safe { app.log("info", "this node was reset"); }
+    return "";
+}
+# Whether this node can join the cluster of the order's node; if not, that is the answer.
+async func mayJoin(of: Application, o: Order): Task[bool] {
+    let app = of;
+    var named: ListenAddress? = None;
+    try { safe { named = Some(joinTarget(o.request.arg(0))); } } catch (Exception as e) {
+        safe { o.over(e.message); }
+        return false;
+    }
+    let target: ListenAddress = named!;
+    if (target.host == app.node) {
+        safe { o.say(sayError(atomOf("cannot_cluster_node_with_itself"))); }
+        return false;
+    }
+    let none: list[string] = [];
+    match await askOther(target, app.cookie, "cluster_members", arguments(none)) {
+        Some(v) => {
+            match fieldNamed(v, "value") {
+                Some(all) => {
+                    for (e in all.items) {
+                        if (e.value.text == app.node) {
+                            safe { o.say(sayValue(atomOf("already_member"))); }
+                            return false;
+                        }
+                    }
+                }
+                None => {
+                    safe { o.over("RabbitMQ on node " + target.host + " must be running for others to join its cluster"); }
+                    return false;
+                }
+            }
+        }
+        None => {
+            safe { o.over("cannot connect to node " + target.host); }
+            return false;
+        }
+    }
+    return true;
+}
+# The application is to start, blank, and to join.
+async func prepareJoin(of: Application, o: Order, staysOn: bool): Task[bool] {
+    let app = of;
+    let why = await wiped(app);
+    if (why != "") {
+        safe { o.over(why); }
+        return false;
+    }
+    safe { app.joinFor(o, joinTarget(o.request.arg(0)), staysOn); }
+    return true;
+}
+
+async func leaveProgram(o: Order): Task[void] {
+    safe { o.over(""); }
+    # (the answer is to arrive)
+    await sleep(Duration.milliseconds(200));
+    exit(0);
+}
+
+## Starts and stops the application as it is told, for as long as the program runs.
+pub async func runApplication(of: Application): Task[void] {
+    let app = of;
+    var isFirst = true;
+    while (true) {
+        safe { app.setState("booting"); }
+        let why = await runOnce(app);
+        if (why != "") {
+            if (isFirst or app.starter == None) {
+                println("[critical] cannot start: " + why);
+                exit(1);
+            }
+            safe {
+                app.log("error", "cannot start: " + why);
+                app.starter!.over(why);
+                app.started();
+            }
+        }
+        isFirst = false;
+        safe {
+            app.setState("stopped");
+            app.joined();
+            app.log("info", "RabbitMQ is stopped");
+        }
+        var isStarting = false;
+        match app.stopper {
+            Some(o) => {
+                if (o.command == "stop_app") {
+                    safe { o.over(""); }
+                } else if (o.command == "join_cluster") {
+                    isStarting = true;
+                    let joins = await prepareJoin(app, o, true);
+                } else {
+                    await leaveProgram(o);
+                }
+            }
+            None => {}
+        }
+        safe { app.stopped(); }
+        while (not isStarting) {
+            while (not app.hasOrder()) { await sleep(Duration.milliseconds(LOOK_MS)); }
+            var next: Order? = None;
+            safe { next = Some(app.nextOrder()); }
+            let o: Order = next!;
+            if (o.command == "start_app") {
+                safe { app.startFor(o); }
+                isStarting = true;
+            } else if (o.command == "stop_app" or o.command == "force_boot") {
+                safe { o.over(""); }
+            } else if (o.command == "force_reset") {
+                safe { o.over("Forced reset is unsupported with Khepri"); }
+            } else if (o.command == "reset") {
+                let whyNot = await wiped(app);
+                safe { o.over(whyNot); }
+            } else if (o.command == "join_cluster") {
+                if (await mayJoin(app, o)) { isStarting = await prepareJoin(app, o, false); }
+            } else {
+                await leaveProgram(o);
+            }
+        }
+    }
+}
+
+# ---- links to other nodes
+
+async func dial(peer: NodePeer, links: NodeLinks, hosts: KnownHosts): Task[void] {
+    let all = links;
+    let here = hosts;
+    var made: Stream? = None;
+    var why = "";
+    try {
+        var address = "";
+        safe { address = here.address(peer.host(), links.nowMs()); }
+        if (address == "") { address = await askedAddress(peer.host()); }
+        made = Some(await connectTo(Endpoint.Tcp(SocketAddr(IpAddr.parse(address), peer.port))));
+    } catch (Exception as e) { why = e.message; }
+    match made {
+        Some(s) => { await linkWith(s, links, peer.name); }
+        None => { safe { all.dialFailed(peer.name, why); } }
+    }
+}
+safe func peersToDial(links: NodeLinks): list[NodePeer] {
+    let all = links;
+    return all.toDial();
+}
+async func dialAll(links: NodeLinks): Task[void] {
+    let hosts = KnownHosts(links.nowMs());
+    await group {
+        while (true) {
+            for (p in peersToDial(links)) { spawn dial(p, links, hosts); }
+            await sleep(Duration.milliseconds(50));
+        }
+    }
+}
+async func acceptNodes(l: Listener, links: NodeLinks): Task[void] {
+    await group {
+        while (true) {
+            let s = await l.accept();
+            spawn linkWith(s, links, "");
+        }
+    }
+}
+
+
+## Lets other nodes and tools in, and connects to other nodes.
+pub async func linkNodes(l: Listener, links: NodeLinks): Task[void] {
+    await group {
+        spawn acceptNodes(l, links);
+        spawn dialAll(links);
+        spawn tickWhileStopped(links);
+    }
+}
+# (the broker does that when it runs)
+async func tickWhileStopped(of: NodeLinks): Task[void] {
+    let links = of;
+    while (true) {
+        await sleep(Duration.milliseconds(100));
+        if (links.isStopped) { safe { links.tick(); } }
+    }
+}

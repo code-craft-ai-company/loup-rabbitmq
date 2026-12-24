@@ -31,6 +31,7 @@ from rabbit.rabbit_khepri import (OpWaiter, queueDeleteOp);
 from rabbit.rabbit_policy import (patternOf);
 from rabbit.queue_members import (HandOver, Job, MemberJob, countJob, criticalRows, growJob, localPeek, localReplicas,
     matchingQueues, missingRow, promotableRows, raftRow, shrinkJob, statusNamed);
+from rabbit.rabbit_maintenance import (Drain, Forget, Revive);
 from rabbit.rabbit_vhost import (VHost);
 
 const GATHER_MS: int = 10000;
@@ -50,7 +51,7 @@ func gathered(command: string): string {
     return "";
 }
 
-safe func arguments(args: list[string]): FieldValue {
+pub safe func arguments(args: list[string]): FieldValue {
     let l = ListOf();
     for (a in args) { l.text(a); }
     let m = MapOf();
@@ -171,6 +172,10 @@ pub class ControlDesk implements Desk {
         if (command == "local_status") { return Some(sayValue(self._localStatus())); }
         if (command == "os_env") { return Some(sayValue(self._fact("env"))); }
         if (command == "server_version") { return Some(sayValue(textOf(SERVER_VERSION))); }
+        if (command == "force_standalone_khepri_boot") {
+            b.standAlone();
+            return Some(sayOk());
+        }
         if (not b.isReady) { return Some(sayWrong("unexpected_boot_state", "booting")); }
         if (CHANGES.contains(command)) {
             b.administer(Change(command, r, by, b));
@@ -247,6 +252,30 @@ pub class ControlDesk implements Desk {
                 Ok(n) => { self.begin(countJob(b, r, n, self._up(), by)); }
                 Err(e) => { throw AdminError("bad argument"); }
             }
+            return Some(Said(None));
+        }
+        if (command == "cluster_members") {
+            let l = ListOf();
+            for (n in b.clusterMembers()) { l.atom(n); }
+            return Some(Said(Some(sayValue(l.value()))));
+        }
+        if (command == "drain" or command == "revive") {
+            if (command == "drain") { self.begin(Drain(b, by)); } else { self.begin(Revive(b, by)); }
+            return Some(Said(None));
+        }
+        if (command == "forget_cluster_node" or command == "leave") {
+            let node = r.arg(0);
+            if (r.on("offline")) { return Some(Said(Some(sayError(atomOf("not_supported"))))); }
+            if (node == b.nodeName) { throw AdminError("a node cannot remove itself: ask another node of the cluster"); }
+            if (not b.clusterMembers().contains(node) and not b.realm.knowsNode(node)) {
+                if (command == "leave") { return Some(Said(Some(sayOk()))); }
+                return Some(Said(Some(sayWrong("not_a_cluster_node", "The node selected is not in the cluster."))));
+            }
+            if (b.isUp(node)) {
+                throw AdminError("RabbitMQ on node " + node + " must be stopped with 'rabbitmqctl -n " + node
+                    + " stop_app' before it can be removed");
+            }
+            self.begin(Forget(b, node, by));
             return Some(Said(None));
         }
         if (command == "check_if_new_quorum_queue_replicas_have_finished_initial_sync") {
@@ -494,7 +523,7 @@ pub class ControlDesk implements Desk {
         m.add("listeners", self.facts.listeners());
         m.text("version", SERVER_VERSION);
         m.add("cpu_cores", self._fact("cpu_cores"));
-        m.text("maintenance", "not under maintenance");
+        if (self.broker.isDrained()) { m.text("maintenance", "marked for maintenance"); } else { m.text("maintenance", "not under maintenance"); }
         return m.value();
     }
     safe func _status(): FieldValue {
@@ -526,7 +555,7 @@ pub class ControlDesk implements Desk {
         m.text("rabbitmq_version", SERVER_VERSION);
         m.add("alarms", b.alarmRows(b.nodeName));
         m.add("listeners", self.facts.listeners());
-        m.flag("is_under_maintenance", false);
+        m.flag("is_under_maintenance", b.isDrained());
         if (b.isReady) {
             var queues = 0;
             let all = b.realm.allVhosts();

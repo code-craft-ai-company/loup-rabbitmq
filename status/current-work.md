@@ -1,7 +1,7 @@
 # Current work
 
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
-policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools are done in part.
+policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools are done but for what belongs to later parts.
 
 ## Works
 
@@ -59,8 +59,12 @@ cookie the node port stays closed.
 - Links between nodes prove the cookie (HMAC-SHA256) but are **not encrypted**: use them in a network you trust.
 - Host names are looked up in `/etc/hosts`, then with the name servers of `/etc/resolv.conf`, over TCP; IPv4 only from there.
 - A node that is cut off without a word counts as down after 6 seconds. A leader that is killed is replaced in about 0.3.
-- A node that lost its data cannot come back under its name: it first has to be removed from the cluster, and the command
-  for that is not ported yet. Nor are those that add members to a quorum queue and remove them.
+- `rabbitmqctl join_cluster rabbit@host2` makes a node join by hand; a node at another port than 25672 is named
+  `rabbit@host2:25673`. What the node had before is deleted, as with upstream.
+- `rabbitmqctl forget_cluster_node` takes a node out that is stopped or lost. One that lost its data can join again only after
+  that; one that still has its data refuses to start until `reset`.
+- `rabbitmqctl force_standalone_khepri_boot`, on a node that is left when most others are lost, makes it go on alone. Quorum
+  queues that lost their majority stay without one.
 - Limits of connections for users and virtual hosts count on each node by itself.
 - An operation on definitions fails after 30 seconds without a majority, as upstream's does.
 
@@ -71,13 +75,13 @@ They find the node as upstream's do: `-n rabbit@host`, `RABBITMQ_NODENAME`, and 
 `-n rabbit@host:port` or `RABBITMQ_DIST_PORT`.
 
 Users, permissions, virtual hosts, policies, parameters, limits, definitions, the `list_` commands, deleting and purging
-queues, closing connections, `status`, `cluster_status`, feature flags, limits of memory and disk, and the health checks work.
+queues, closing connections, members of quorum queues (`rabbitmq-queues`), starting, stopping and waiting for nodes, joining and
+leaving clusters, maintenance mode (`rabbitmq-upgrade drain`, `revive`), `status`, `cluster_status`, feature flags, limits of memory and disk, and the health checks work.
 Upstream's texts, columns, formats (`--formatter json|csv|pretty_table|erlang|...`) and exit codes are kept. Different or
 missing, always with an error where something is asked for that is not there:
 
 - Commands about the Erlang machine (`eval`, `remote_shell`, `erlang_version`, `observer`, ...).
-- Joining and leaving clusters, members of quorum queues, maintenance mode, streams, plugins, tracing, `report`,
-  `environment` and following the log.
+- Streams, plugins, tracing, `report`, `environment` and following the log.
 - Definitions in Erlang's term format; passwords hashed with pbkdf2.
 - Titles are not bold, and the `erlang` formatter prints on one line.
 - `consumer_utilisation` and `consumer_capacity` are empty. The memory of queues is an estimate from the sizes of their messages.
@@ -87,7 +91,7 @@ missing, always with an error where something is asked for that is not there:
 ## Does not work yet
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
-- No TLS, consumer timeouts of classic queues, `advanced.config`, encrypted values or clean shutdown (a stop is like a crash).
+- No TLS, consumer timeouts of classic queues, `advanced.config` or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
@@ -108,6 +112,9 @@ Each of these leaks memory; the code works around them.
 - An object assigned to an outer variable inside a `safe` block of an async function; use a function of its own.
 - The result of a function, given straight to another call, if another module has a function of the same name, even one that
   nobody imports there. `tools/check_names.py` keeps names apart.
+- Two classes of one name in different modules, public or not: objects of one are freed as if they were of the other, so that
+  what they refer to stays. `tools/check_names.py` keeps these apart, too.
+- Two variables of one name in an async function, even in blocks that have nothing to do with each other.
 - A field of what a function returned (`for (e in c.info().items)`); bind the object first.
 - `env(name)` (about 130 bytes for a dozen names).
 - Each receive from a `sync.channel` (about 40 bytes); `source/rabbit/signal.loup` uses a semaphore.

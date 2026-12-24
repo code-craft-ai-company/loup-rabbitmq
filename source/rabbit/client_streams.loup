@@ -1,0 +1,219 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# The connections of clients: moves bytes between sockets and the broker.
+
+from core.time import (Duration, sleep);
+from io.buffer import (Buffer);
+from net.addressing import (IpAddr, SocketAddr);
+from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
+from rabbit.node_facts import (Machinery);
+from rabbit.node_streams import (FIRST_ROOM, KEPT, TaskWaker);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_settings import (ListenAddress, Settings);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.rabbit_writer import (ConnOutput);
+from rabbit.signal import (Signal, nextCall);
+from rabbit.socket_options import (addressText, localEnd, sendAtOnce);
+
+pub const CONNECTION_TICK_MS: int = 500;
+# How long a connection that is done may take to send the rest.
+const LINGER_MS: int = 3000;
+const LOOK_MS: int = 20;
+
+func shut(s: Stream): void {
+    try { s.shutdownWrite(); } catch (IoError as e) {}
+    try { s.shutdownRead(); } catch (IoError as e) {}
+}
+
+# The sockets by connection, so that one whose client reads nothing any more can be shut.
+pub class Sockets {
+    pub var streams: dict[int, Stream];
+    pub var doneFor: dict[int, int];
+    pub func constructor() {
+        self.streams = {};
+        self.doneFor = {};
+    }
+    pub modifier func add(id: int, s: Stream): void { self.streams[id] = s; }
+    pub modifier func drop(id: int): void {
+        let s = self.streams.remove(id);
+        let n = self.doneFor.remove(id);
+    }
+    # The connection is done: after a while its socket is shut though not everything was sent.
+    pub modifier func done(id: int): void {
+        var n = 1;
+        match self.doneFor.get(id) {
+            Some(k) => { n = k + 1; }
+            None => {}
+        }
+        self.doneFor[id] = n;
+        if (n * CONNECTION_TICK_MS < LINGER_MS) { return; }
+        match self.streams.get(id) {
+            Some(s) => {
+                shut(s);
+            }
+            None => {}
+        }
+    }
+    pub func shutAll(): void { for (s in self.streams.values()) { shut(s); } }
+}
+
+# (A function of its own: a buffer that a `safe` block in an async function replaces leaks in Loup 1.36.1.)
+safe func takeFrom(of: ConnOutput, spare: Buffer): Buffer {
+    let o = of;
+    return o.take(spare);
+}
+
+# Sends what gathers for a client, and closes the socket when the connection is done.
+async func sendAll(s: Stream, of: Connection, signal: Signal): Task[void] {
+    let c = of;
+    var spare = Buffer.allocate(4096);
+    var on = true;
+    try {
+        while (on) {
+            on = await nextCall(signal);
+            let o = c.out;
+            while (o.ready() > 0) {
+                let full = takeFrom(o, spare);
+                # (bound first: a list literal of a new object given straight to a call leaks in Loup 1.36.1)
+                let whole = full.filled();
+                let parts = [whole];
+                await s.writeAll(parts);
+                if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
+                safe { c.drained(); }
+            }
+            if (c.done and o.length() == 0) { on = false; }
+        }
+    } catch (IoError as e) {}
+    # the reader sees the end of the stream and finishes
+    try { s.shutdownRead(); } catch (IoError as e) {}
+}
+
+async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int): Task[void] {
+    let signal = Signal();
+    let waker = TaskWaker(signal);
+    var peer = "?";
+    var loopback = false;
+    try {
+        match s.peerEndpoint() {
+            Endpoint.Tcp(a) => {
+                peer = addressText(a.ip, a.port);
+                loopback = a.ip.isLoopback() or a.ip.toString() == "::ffff:7f00:1";
+            }
+            _ => {}
+        }
+    } catch (IoError as e) {}
+    let b = broker;
+    var here = localEnd(s);
+    if (here == "") { here = "?:" + port.to_string(); }
+    var made: Connection? = None;
+    safe { made = Some(b.connect(peer + " -> " + here, loopback, waker)); }
+    let c: Connection = made!;
+    let open = sockets;
+    safe { open.add(c.id, s); }
+    await group {
+        spawn sendAll(s, c, signal);
+        spawn receiveAll(s, c, waker, broker);
+    }
+    safe {
+        open.drop(c.id);
+        b.disconnect(c);
+    }
+    try { s.close(); } catch (IoError as e) {}
+}
+
+async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broker): Task[void] {
+    let c = of;
+    var room = Buffer.allocate(FIRST_ROOM);
+    var on = true;
+    try {
+        while (on) {
+            if (room._freeLength() == 0 and not c.isBlocked()) {
+                # a frame that does not fit
+                let larger = Buffer.allocate(room.capacity() * 2);
+                larger.append(room.filled());
+                room = larger;
+            }
+            let again = c.isBlocked();
+            while (broker.isBehind() or c.isHeld() or c.isBlocked()) { await sleep(Duration.milliseconds(5)); }
+            # (after a break, first what had been read before it)
+            var n = 1;
+            if (not again) { n = await s.read(room); }
+            if (n == 0) {
+                on = false;
+            } else {
+                var used = 0;
+                safe { used = c.feed(room.filled()); }
+                room.discard(used);
+                if (c.done) { waker.wake(); }
+            }
+        }
+    } catch (IoError as e) {}
+    waker.close();
+}
+
+func addressOf(a: ListenAddress): SocketAddr {
+    if (a.host == "") { return SocketAddr(IpAddr.v4(0, 0, 0, 0), a.port); }
+    var host = a.host;
+    if (host.startsWith("[") and host.endsWith("]")) { host = host.substring(1, host.length() - 1); }
+    return SocketAddr(IpAddr.parse(host), a.port);
+}
+
+## Whether clients may connect.
+pub interface Door {
+    func isOpen(): bool;
+    ## The program ends, or the application.
+    func isOver(): bool;
+}
+
+async func acceptAll(l: Listener, broker: Broker, sockets: Sockets, port: int): Task[void] {
+    await group {
+        try {
+            while (true) {
+                let s = await l.accept();
+                sendAtOnce(s);
+                spawn serve(s, broker, sockets, port);
+            }
+        } catch (IoError as e) {}
+    }
+}
+async func closeWhenTold(listeners: list[Listener], door: Door, of: Machinery, host: BrokerHost): Task[void] {
+    let facts = of;
+    while (door.isOpen() and not door.isOver()) { await sleep(Duration.milliseconds(LOOK_MS)); }
+    for (l in listeners) { l.close(); }
+    safe { facts.listensNoMore("amqp"); }
+    host.log("info", "closed the TCP listeners for clients");
+}
+## Listens whenever clients may come; what is wrong if that cannot be, "" when it is over.
+pub async func letClientsIn(door: Door, broker: Broker, sockets: Sockets, settings: Settings, host: BrokerHost,
+        of: Machinery): Task[string] {
+    let facts = of;
+    while (not door.isOver()) {
+        if (door.isOpen()) {
+            var listeners: list[Listener] = [];
+            for (a in settings.listeners) {
+                try {
+                    let at = addressOf(a);
+                    listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
+                    var where_ = at.ip.toString();
+                    if (where_.indexOf(":") >= 0) { where_ = "[" + where_ + "]"; }
+                    safe { facts.listens(where_, a.port, "amqp"); }
+                    host.log("info", "started TCP listener on " + at.toString());
+                } catch (Exception as e) {
+                    for (l in listeners) { l.close(); }
+                    safe { facts.listensNoMore("amqp"); }
+                    return "cannot listen on " + a.host + ":" + a.port.to_string() + ": " + e.message;
+                }
+            }
+            await group {
+                for ((i, l) in listeners.enumerate()) { spawn acceptAll(l, broker, sockets, settings.listeners[i].port); }
+                spawn closeWhenTold(listeners, door, facts, host);
+            }
+        }
+        await sleep(Duration.milliseconds(LOOK_MS));
+    }
+    return "";
+}

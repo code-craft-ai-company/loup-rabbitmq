@@ -188,6 +188,237 @@ def looking_into_queues():
         run(b, "await_online_quorum_plus_one", script="rabbitmq-upgrade", timeout=60)
 
 
+def state(node):
+    return json.loads(run(node, "status", "--formatter", "json")) if node.alive() else None
+
+
+def running(node):
+    return sorted(json.loads(run(node, "cluster_status", "--formatter", "json"))["running_nodes"])
+
+
+def disk_nodes(node):
+    return sorted(json.loads(run(node, "cluster_status", "--formatter", "json"))["disk_nodes"])
+
+
+def at(node):
+    return "%s:%d" % (node.name, node.node_port)
+
+
+def connects(node):
+    try:
+        node.connect().close()
+        return True
+    except (pika.exceptions.AMQPError, OSError):
+        return False
+
+
+@test
+def application_stops_and_starts():
+    with Cluster(1, apart=True) as c:
+        a, = c.nodes
+        ch = confirmed(a)
+        ch.queue_declare("q", durable=True)
+        ch.queue_declare("qq", durable=True, arguments=Q)
+        for q in ("q", "qq"):
+            put(ch, q, *[str(i) for i in range(100)])
+        pid = a.process.pid
+        for k in range(3):
+            conn = a.connect()
+            has(run(a, "stop_app"), "Stopping rabbit application on node " + a.name)
+            try:
+                conn.process_data_events(1)
+                raise AssertionError("still connected")
+            except pika.exceptions.ConnectionClosedByBroker as e:
+                assert e.reply_code == 320 and "shutdown" in e.reply_text, e
+            assert not connects(a)
+            run(a, "stop_app")
+            has(run(a, "ping", script="rabbitmq-diagnostics"), "Ping succeeded")
+            has(run(a, "list_queues", code=64), "requires the 'rabbit' app to be running on the target node")
+            run(a, "check_running", script="rabbitmq-diagnostics", code=69)
+            has(run(a, "start_app"), "Starting node " + a.name)
+            run(a, "start_app")
+            ch = confirmed(a)
+            for q in ("q", "qq"):
+                assert count(ch, q) == 100
+        assert a.process.pid == pid and a.alive()
+        has(run(a, "reset", code=64), "requires the 'rabbit' app to be stopped on the target node")
+        run(a, "stop_app")
+        has(run(a, "force_reset", code=69), "Forced reset is unsupported with Khepri")
+        has(run(a, "reset"), "Resetting node " + a.name)
+        run(a, "start_app")
+        assert rows(a, "list_queues", "name", script="rabbitmqctl") == []
+        run(a, "await_startup")
+        has(run(a, "await_online_nodes", "2", "-t", "1", code=70), "Not enough nodes joined")
+        # what the configuration says is read again
+        with open(a.options[1], "a") as f:
+            f.write("channel_max = nonsense\n")
+        run(a, "stop_app")
+        has(run(a, "start_app", code=69), "channel_max")
+        assert a.alive()
+        with open(a.options[1], "w") as f:
+            f.write("channel_max = 7\n")
+        run(a, "start_app")
+        assert a.connect()._impl.params.channel_max == 7
+
+
+@test
+def nodes_are_stopped_and_waited_for():
+    with Cluster(1, apart=True) as c:
+        a, = c.nodes
+        pid = a.process.pid
+        threading.Thread(target=a.process.wait).start()
+        out = run(a, "shutdown")
+        assert out.splitlines() == ["Shutting down RabbitMQ node %s running at PID %d" % (a.name, pid),
+                                    "Waiting for PID %d to terminate" % pid,
+                                    "RabbitMQ node %s running at PID %d successfully shut down" % (a.name, pid)], out
+        assert a.process.wait(5) == 0
+        run(a, "stop", code=69)
+        has(run(a, "stop", "--idempotent"), "Node %s is no longer running" % a.name)
+        path = os.path.join(a.home, "pid")
+        waiter = []
+        t = threading.Thread(target=lambda: waiter.append(a.tool("wait", path, "--timeout", "20", timeout=40)))
+        t.start()
+        time.sleep(0.5)
+        a.launch()
+        with open(path, "w") as f:
+            f.write("%d\n" % a.process.pid)
+        t.join()
+        code, out, err = waiter[0]
+        assert code == 0, waiter
+        has(out, "Waiting for pid file '%s' to appear" % path, "pid is %d" % a.process.pid,
+            "Applications 'rabbit_and_plugins' are running on node '%s'" % a.name)
+        run(a, "wait", "--pid", str(a.process.pid))
+        has(run(a, "wait", "--pid", "999999", code=70), "Error: process is not running.")
+        has(run(a, "wait", code=64), "No pid or pidfile specified")
+        a.wait()
+        reaper = threading.Thread(target=a.process.wait)
+        reaper.start()
+        has(run(a, "stop", path), "process %d (take from pid file %s) is no longer running" % (a.process.pid, path))
+
+
+@test
+def nodes_join_and_leave():
+    with Cluster(3, apart=True) as c:
+        a, b, d = c.nodes
+        ch = confirmed(a)
+        ch.queue_declare("q", durable=True, arguments=Q)
+        put(ch, "q", "one", "two")
+        confirmed(b).queue_declare("mine", durable=True)
+        has(run(a, "join_cluster", at(a), code=70), "cannot cluster node with itself")
+        has(run(b, "join_cluster", "rabbit-9@localhost:1", code=69), "rabbit-9@localhost")
+        # a running node stops, joins and goes on
+        has(run(b, "join_cluster", at(a), timeout=60), "Clustering node %s with %s" % (b.name, at(a)))
+        assert running(a) == running(b) == [a.name, b.name]
+        assert [r["name"] for r in rows(b, "list_queues", "name", script="rabbitmqctl")] == ["q"]
+        has(run(b, "join_cluster", at(a)), "already a member of this cluster")
+        # a stopped one stays stopped
+        run(d, "stop_app")
+        run(d, "join_cluster", at(b), timeout=60)
+        assert not connects(d) and disk_nodes(a) == [a.name, b.name, d.name]
+        until(lambda: running(a), [a.name, b.name])
+        run(d, "start_app")
+        until(lambda: running(a), [a.name, b.name, d.name])
+        run(a, "await_online_nodes", "3")
+        got = rows(a, "grow", b.name, "all") + rows(a, "grow", d.name, "all")
+        assert [r["result"] for r in got] == ["ok", "ok"], got
+        until(lambda: sorted(k for _, k in members(a, "q").values()), ["voter"] * 3)
+        # one is taken out while its application is stopped
+        has(run(a, "forget_cluster_node", b.name, code=69), "must be stopped with 'rabbitmqctl -n %s stop_app'" % b.name)
+        has(run(a, "forget_cluster_node", "rabbit-9@localhost", code=69), "The node selected is not in the cluster")
+        confirmed(b).queue_declare("on-b", durable=True)
+        run(b, "stop_app")
+        has(run(a, "forget_cluster_node", b.name), "Removing node %s from the cluster" % b.name)
+        assert disk_nodes(a) == disk_nodes(d) == [a.name, d.name]
+        assert sorted(members(a, "q")) == [a.name, d.name]
+        assert [r["name"] for r in rows(a, "list_queues", "name", script="rabbitmqctl")] == ["q"]
+        # it does not know, and has to be reset
+        has(run(b, "start_app", code=69, timeout=60), "disagrees")
+        run(b, "reset")
+        run(b, "start_app")
+        assert running(b) == [b.name]
+        run(b, "join_cluster", at(d), timeout=60)
+        assert running(b) == [a.name, b.name, d.name]
+        # one leaves by itself
+        run(d, "stop_app")
+        run(d, "reset")
+        assert disk_nodes(a) == [a.name, b.name] and sorted(members(a, "q")) == [a.name]
+        run(d, "start_app")
+        assert running(d) == [d.name]
+        assert bodies(ch, "q") == ["one", "two"]
+
+
+@test
+def killed_node_is_forgotten():
+    with Cluster() as c:
+        a, b, d = c.nodes
+        ch = confirmed(a)
+        ch.queue_declare("q", durable=True, arguments=dict(Q, **{"x-queue-leader-locator": "client-local"}))
+        confirmed(b).queue_declare("q2", durable=True, arguments=dict(Q, **{"x-queue-leader-locator": "client-local"}))
+        put(ch, "q", *[str(i) for i in range(50)])
+        a.kill()
+        until(lambda: running(b), [b.name, d.name])
+        run(b, "forget_cluster_node", a.name)
+        assert disk_nodes(d) == [b.name, d.name]
+        until(lambda: sorted(members(b, "q")), [b.name, d.name])
+        put(confirmed(b), "q", "more")
+        # with its old data it does not come back
+        a.launch()
+        assert a.process.wait(20) == 1
+        # but blank it does
+        import shutil
+        shutil.rmtree(a.data)
+        a.launch()
+        a.wait()
+        until(lambda: running(b), [a.name, b.name, d.name])
+        assert rows(b, "grow", a.name, "all", )[0]["result"] == "ok"
+        until(lambda: sorted(k for _, k in members(a, "q").values()), ["voter"] * 3)
+        assert bodies(a.connect().channel(), "q") == [str(i) for i in range(50)] + ["more"]
+        # most are lost: the one that is left goes on alone
+        a.kill()
+        b.kill()
+        run(d, "force_standalone_khepri_boot")
+        # (queues that have no majority any more stay as they are, and that is said)
+        for n in (a, b):
+            has(run(d, "forget_cluster_node", n.name, code=69, timeout=30), "failed to shrink some entities on node " + n.name)
+        assert disk_nodes(d) == [d.name]
+
+
+@test
+def maintenance():
+    with Cluster() as c:
+        a, b, d = c.nodes
+        ch = confirmed(a)
+        for i in range(6):
+            ch.queue_declare("q%d" % i, durable=True, arguments=dict(Q, **{"x-queue-leader-locator": "client-local"}))
+            put(ch, "q%d" % i, "m")
+        other = d.connect()
+        has(run(a, "drain", script="rabbitmq-upgrade"), "Will put node %s into maintenance mode" % a.name)
+        try:
+            ch.connection.process_data_events(1)
+            raise AssertionError("still connected")
+        except pika.exceptions.ConnectionClosedByBroker as e:
+            assert "Node was put into maintenance mode" in e.reply_text, e
+        assert not connects(a) and other.is_open
+        assert all(leader(b, "q%d" % i) in ([b.name], [d.name]) for i in range(6))
+        assert state(a)["is_under_maintenance"] is True
+        has(run(b, "cluster_status"), "Node: %s, status: marked for maintenance" % a.name)
+        ch = confirmed(b)
+        put(ch, "q0", "x")
+        for i in range(9):
+            ch.queue_declare("c%d" % i, durable=True, arguments={"x-queue-master-locator": "min-masters"})
+        there = [r["name"] for r in rows(a, "list_queues", "name", "--local", script="rabbitmqctl")]
+        assert not any(n.startswith("c") for n in there), there
+        has(run(a, "revive", script="rabbitmq-upgrade"), "Will put node %s back into regular operating mode" % a.name)
+        until(lambda: connects(a))
+        assert state(a)["is_under_maintenance"] is False
+        assert bodies(a.connect().channel(), "q0") == ["m", "x"]
+        # a node that starts anew serves again
+        run(a, "drain", script="rabbitmq-upgrade")
+        run(a, "stop_app")
+        run(a, "start_app")
+        until(lambda: connects(a))
+
+
 if __name__ == "__main__":
     known = {t.__name__: t for t in TESTS}
     names = [a for a in sys.argv[1:] if a in known]

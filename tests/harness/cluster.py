@@ -93,7 +93,7 @@ class Node(Broker):
         self.log = open(os.path.join(LOGS, "node%d.log" % i) if LOGS else os.devnull, "a")
         conf = os.path.join(self.home, "rabbitmq.conf")
         with open(conf, "w") as f:
-            for j in range(cluster.size):
+            for j in range(0 if cluster.apart else cluster.size):
                 f.write("cluster_formation.classic_config.nodes.%d = rabbit-%d@localhost:%d\n" % (j + 1, j, cluster.port_for(i, j)))
             f.write(cluster.conf + extra)
         self.options = ["--config", conf]
@@ -118,7 +118,9 @@ class Node(Broker):
 
 
 class Cluster:
-    def __init__(self, size=3, conf="", proxied=False, start=True):
+    def __init__(self, size=3, conf="", proxied=False, start=True, apart=False):
+        # apart: each node begins as a cluster of its own
+        self.apart = apart
         self.size, self.conf, self.cookie = size, conf, "a secret for tests"
         self.ports = [free_port() for _ in range(size)]
         # the port that node i uses for node j

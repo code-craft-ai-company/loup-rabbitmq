@@ -1,0 +1,146 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_maintenance.erl (partial)
+# Ports: deps/rabbit/src/rabbit_db_maintenance.erl
+# Ports: deps/rabbit/src/rabbit_db_cluster.erl (partial)
+
+# A node is put into maintenance and out of it, or leaves the cluster for good.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (atomOf, sayError, sayOk, textOf);
+from rabbit.desk import (Asker);
+from rabbit.queue_members import (Job);
+from rabbit.rabbit import (AdminWork, Broker);
+from rabbit.rabbit_khepri import (OpWaiter, nodeForgottenOp);
+from rabbit.rabbit_realm import (Realm);
+
+# How long others may take to lead in this node's place, and to let go of one.
+const HAND_ON_MS: int = 30000;
+const FORGET_MS: int = 15000;
+const AGAIN_MS: int = 1000;
+
+class DrainMark implements AdminWork {
+    let node: string;
+    let on: bool;
+    pub var isDone: bool;
+    pub var why: string;
+    pub func constructor(node: string, on: bool) {
+        self.node = node;
+        self.on = on;
+        self.isDone = false;
+        self.why = "";
+    }
+    pub safe modifier func work(on: Realm): void {
+        let r = on;
+        r.drain(self.node, self.on);
+    }
+    pub modifier func finished(why: string): void {
+        self.isDone = true;
+        self.why = why;
+    }
+}
+
+## The node lets others lead; that it takes no clients any more follows from its mark.
+pub class Drain implements Job {
+    let broker: Broker;
+    let by: Asker;
+    let mark: DrainMark;
+    let until: int;
+    var isMarked: bool;
+    pub safe func constructor(broker: Broker, by: Asker) {
+        self.broker = broker;
+        self.by = by;
+        self.mark = DrainMark(broker.nodeName, true);
+        self.until = broker.nowMs() + HAND_ON_MS;
+        self.isMarked = false;
+        broker.log("warning", "This node is being put into maintenance (drain) mode");
+        let b = broker;
+        b.administer(self.mark);
+    }
+    pub safe modifier func look(): bool {
+        if (not self.mark.isDone) { return false; }
+        let by = self.by;
+        if (self.mark.why != "") {
+            by.answer(sayError(textOf(self.mark.why)));
+            return true;
+        }
+        let b = self.broker;
+        if (not self.isMarked) {
+            self.isMarked = true;
+            b.closeConnections("", "", "Node was put into maintenance mode");
+            b.setQuiet(true);
+        }
+        if (b.handOn() > 0 and b.nowMs() < self.until) { return false; }
+        b.log("info", "Node is ready to be shut down for maintenance or upgrade");
+        by.answer(sayOk());
+        return true;
+    }
+}
+pub class Revive implements Job {
+    let broker: Broker;
+    let by: Asker;
+    let mark: DrainMark;
+    pub safe func constructor(broker: Broker, by: Asker) {
+        self.broker = broker;
+        self.by = by;
+        self.mark = DrainMark(broker.nodeName, false);
+        broker.log("info", "This node is being revived from maintenance (drain) mode");
+        let b = broker;
+        b.administer(self.mark);
+    }
+    pub safe modifier func look(): bool {
+        if (not self.mark.isDone) { return false; }
+        let by = self.by;
+        if (self.mark.why != "") {
+            by.answer(sayError(textOf(self.mark.why)));
+            return true;
+        }
+        let b = self.broker;
+        b.setQuiet(false);
+        b.log("info", "Marked this node as back from maintenance and ready to serve clients");
+        by.answer(sayOk());
+        return true;
+    }
+}
+
+## A node leaves the cluster: the definitions forget it and its queues, and the metadata store's group and those of quorum
+## queues go on without it.
+pub class Forget implements Job, OpWaiter {
+    let broker: Broker;
+    let by: Asker;
+    let node: string;
+    let until: int;
+    var askAt: int;
+    pub func constructor(broker: Broker, node: string, by: Asker) {
+        self.broker = broker;
+        self.by = by;
+        self.node = node;
+        self.until = broker.nowMs() + FORGET_MS;
+        self.askAt = 0;
+    }
+    pub modifier func opDone(number: int, name: string, explanation: string): void {}
+    pub safe modifier func look(): bool {
+        let b = self.broker;
+        let now = b.nowMs();
+        let isMember = b.clusterMembers().contains(self.node) or b.realm.knowsNode(self.node);
+        let left = b.queuesOn(self.node);
+        let by = self.by;
+        if (not isMember and left == 0) {
+            by.answer(sayOk());
+            return true;
+        }
+        if (now >= self.until) {
+            if (isMember) { by.answer(sayError(atomOf("timeout"))); } else {
+                by.answer(sayError(textOf("RabbitMQ failed to shrink some entities on node " + self.node + " : Quorum queues")));
+            }
+            return true;
+        }
+        if (isMember and now >= self.askAt) {
+            self.askAt = now + AGAIN_MS;
+            let n = b.submit(nodeForgottenOp(self.node), self);
+        }
+        return false;
+    }
+}

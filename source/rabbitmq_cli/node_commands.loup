@@ -1,0 +1,270 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/os_pid.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/await_online_nodes_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/await_startup_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/forget_cluster_node_command.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/join_cluster_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/shutdown_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/stop_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/wait_command.ex
+
+# Commands that stop a node, wait for it, or change which cluster it is in.
+
+from system.text import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (MapOf, fieldNamed, isText, textAt);
+from rabbitmq_cli.command_spec import (Given);
+from rabbitmq_cli.outcome import (EXIT_SOFTWARE, EXIT_USAGE, Got, Outcome, Step, defaultOutcome, errorIn, errorOutcome, isQuiet,
+    timedOut);
+
+const LOOK_MS: int = 1000;
+# How often the state of a node that starts is asked for.
+const STATE_MS: int = 250;
+
+pub func nodeProblem(command: string, args: list[string], o: Given): string {
+    if (command == "wait") {
+        if (args.length() == 1 and o.has("pid")) { return "Cannot specify both pid and pidfile"; }
+        if (args.length() == 0 and not o.has("pid")) { return "No pid or pidfile specified"; }
+    }
+    if (command == "await_online_nodes" and leading(args[0]) < 1) { return "Bad argument: Argument must be a positive integer"; }
+    return "";
+}
+## The number that the text begins with, after blanks; -1 if there is none.
+func leading(text: string): int {
+    let s = text.trim();
+    var n = 0;
+    while (n < s.byteLength() and s.byteAt(n) >= 48 and s.byteAt(n) <= 57) { n = n + 1; }
+    match parseInt(s.substring(0, n)) {
+        Ok(x) => { return x; }
+        Err(e) => { return -1; }
+    }
+}
+
+# Where a command that takes several steps is.
+class Stand {
+    pub let phase: string;
+    ## Milliseconds that it waited.
+    pub let gone: int;
+    pub let pid: int;
+    pub func constructor(phase: string, gone: int, pid: int) {
+        self.phase = phase;
+        self.gone = gone;
+        self.pid = pid;
+    }
+    pub static func of(note: string): Stand {
+        let words = note.split(" ");
+        return Stand(words[0], leading(words[1]), leading(words[2]));
+    }
+    pub func at(phase: string): Stand { return Stand(phase, self.gone, self.pid); }
+    pub func later(ms: int): Stand { return Stand(self.phase, self.gone + ms, self.pid); }
+    pub func text(): string { return self.phase + " " + self.gone.to_string() + " " + self.pid.to_string(); }
+}
+safe func noted(s: Step, at: Stand): Step {
+    let x = s;
+    x.remember(at.text());
+    return x;
+}
+safe func telling(s: Step, text: string, o: Given): Step {
+    let x = s;
+    if (not o.on("quiet")) { x.say(text); }
+    return x;
+}
+safe func asks(command: string): Step {
+    let none = MapOf();
+    return Step.ask(command, none.value());
+}
+func hostOfNode(o: Given): string {
+    let node = o.text("node");
+    return node.substring(node.indexOf("@") + 1, node.length());
+}
+func process(pid: int): Step { return Step.exists("/proc/" + pid.to_string()); }
+func failure(text: string): Step { return Step.end(Outcome.bare(EXIT_SOFTWARE, text)); }
+
+## The first step, none if one question is all there is to it.
+pub safe func nodeBegin(command: string, args: list[string], o: Given): Step? {
+    if (command == "rename_cluster_node" or command == "update_cluster_nodes") { return Some(Step.end(Outcome.ok())); }
+    if (command == "await_online_nodes") {
+        if (leading(args[0]) == 1) { return Some(Step.end(Outcome.ok())); }
+        return Some(noted(asks("cluster_status"), Stand("count", 0, 0)));
+    }
+    if (command == "await_startup") { return Some(noted(asks("app_state"), Stand("state", 0, 0))); }
+    if (command == "stop" and args.length() == 1) { return Some(noted(Step.read(args[0]), Stand("file", 0, 0))); }
+    if (command == "shutdown" and o.text("wait") != "false") {
+        if (hostOfNode(o).split(":")[0] != "localhost") { return Some(noted(Step.read("/etc/hostname"), Stand("host", 0, 0))); }
+        return Some(noted(asks("pid"), Stand("pid", 0, 0)));
+    }
+    if (command == "wait") {
+        if (o.has("pid")) { return Some(waitForNode(o, Stand("alive", 0, o.number("pid", 0)))); }
+        return Some(telling(noted(Step.read(args[0]), Stand("file", 0, 0)), "Waiting for pid file '" + args[0] + "' to appear", o));
+    }
+    return None;
+}
+
+## What comes after the step `was`; none if the command had only one question.
+pub safe func nodeCarryOn(command: string, args: list[string], o: Given, was: Step, got: Got): Step? {
+    if (was.note == "") { return None; }
+    let at = Stand.of(was.note);
+    if (command == "await_online_nodes") { return Some(countNodes(args, o, was, at, got)); }
+    if (command == "await_startup") {
+        if (was.kind == "sleep") { return Some(noted(asks("app_state"), at)); }
+        if (textAt(got.value, "result") == "running") { return Some(Step.end(Outcome.ok())); }
+        if (at.gone >= o.number("timeout", 300000)) { return Some(Step.end(timedOut(command, o))); }
+        return Some(noted(Step.sleep(STATE_MS), at.later(STATE_MS)));
+    }
+    if (command == "stop") { return Some(stopNext(args[0], o, was, at, got)); }
+    if (command == "shutdown") { return Some(shutdownNext(o, was, at, got)); }
+    if (command == "wait") { return Some(waitNext(args, o, was, at, got)); }
+    return None;
+}
+
+safe func countNodes(args: list[string], o: Given, was: Step, at: Stand, got: Got): Step {
+    if (was.kind == "sleep") { return noted(asks("cluster_status"), at); }
+    if (errorIn(got.value) != None) { return Step.end(defaultOutcome("await_online_nodes", got.value, o)); }
+    match fieldNamed(got.value, "value") {
+        Some(v) => {
+            match fieldNamed(v, "running_nodes") {
+                Some(running) => { if (running.items.length() >= leading(args[0])) { return Step.end(Outcome.ok()); } }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    if (at.gone >= o.number("timeout", 300000)) {
+        return Step.end(Outcome.error(EXIT_SOFTWARE, "Error: timed out while waiting. Not enough nodes joined " + o.text("node")
+            + "'s cluster."));
+    }
+    return noted(Step.sleep(LOOK_MS), at.later(LOOK_MS));
+}
+
+# Reads which process it is, stops the node whatever the file says, and waits for the process to end.
+safe func stopNext(path: string, o: Given, was: Step, at: Stand, got: Got): Step {
+    if (at.phase == "file") {
+        if (was.kind == "sleep") { return noted(Step.read(path), at); }
+        if (got.kind == "failed" and got.text == "enoent") { return noted(Step.sleep(LOOK_MS), at); }
+        # (what was wrong with the file is told when the node has stopped)
+        if (got.kind == "failed" or leading(got.text) < 0) { return noted(asks("stop"), at.at("wrong")); }
+        return noted(asks("stop"), Stand("stopping", 0, leading(got.text)));
+    }
+    if (at.phase == "wrong") {
+        if (was.kind == "ask") { return noted(Step.read(path), at); }
+        if (got.kind == "failed") { return Step.end(Outcome.failed("could not read pid from file " + path + ". Error: " + got.text)); }
+        return Step.end(Outcome.failed("could not read pid from file " + path + ". File contents: " + got.text));
+    }
+    if (was.kind == "exists") {
+        if (got.kind == "failed") {
+            return Step.end(Outcome.text("process " + at.pid.to_string() + " (take from pid file " + path + ") is no longer running"));
+        }
+        return noted(Step.sleep(LOOK_MS), at);
+    }
+    return noted(process(at.pid), at);
+}
+
+safe func shutdownNext(o: Given, was: Step, at: Stand, got: Got): Step {
+    let node = o.text("node");
+    if (at.phase == "host") {
+        let host = hostOfNode(o).split(":")[0];
+        let here = got.text.trim();
+        if (got.kind == "text" and (here == host or here.split(".")[0] == host)) { return noted(asks("pid"), at.at("pid")); }
+        return Step.end(Outcome.error(EXIT_USAGE, "\nThis command can only --wait for shutdown of local nodes but node " + node
+            + " seems to be remote (local hostname: " + here + ", remote: " + host + ").\nPass --no-wait to shut node " + node
+            + " down without waiting.\n"));
+    }
+    if (at.phase == "pid") {
+        let v = fieldNamed(got.value, "value");
+        if (v == None) { return Step.end(defaultOutcome("shutdown", got.value, o)); }
+        let pid = v!.num;
+        return telling(noted(asks("shutdown"), Stand("stopping", 0, pid)), "Shutting down RabbitMQ node " + node + " running at PID "
+            + pid.to_string(), o);
+    }
+    if (was.kind == "ask") {
+        if (got.kind == "answer" and errorIn(got.value) != None) { return Step.end(defaultOutcome("shutdown", got.value, o)); }
+        return telling(noted(process(at.pid), at), "Waiting for PID " + at.pid.to_string() + " to terminate", o);
+    }
+    if (was.kind == "exists") {
+        if (got.kind == "failed") {
+            return Step.end(Outcome.text("RabbitMQ node " + node + " running at PID " + at.pid.to_string() + " successfully shut down"));
+        }
+        return noted(Step.sleep(LOOK_MS), at);
+    }
+    return noted(process(at.pid), at);
+}
+
+safe func waitForNode(o: Given, at: Stand): Step {
+    return telling(noted(process(at.pid), at.at("alive")), "Waiting for erlang distribution on node '" + o.text("node")
+        + "' while OS process '" + at.pid.to_string() + "' is running", o);
+}
+safe func waitNext(args: list[string], o: Given, was: Step, at: Stand, got: Got): Step {
+    let limit = o.number("timeout", 10000);
+    let isLate = at.gone >= limit;
+    let late = failure("Error:\n{:timeout, " + limit.to_string() + "}");
+    if (at.phase == "file" and was.kind != "read") {
+        # the process that the file names is to be there, and the node to let others connect
+        if (was.kind == "sleep") { return noted(Step.read(args[0]), at); }
+        if (got.kind != "failed" and was.kind == "exists") { return noted(Step.connect(hostOfNode(o), got.value, 0), at); }
+        if (got.kind != "failed") {
+            return told(waitForNode(o, Stand("alive", 0, at.pid)), "pid is " + at.pid.to_string(), o);
+        }
+        if (isLate) { return late; }
+        return noted(Step.sleep(LOOK_MS), at.later(LOOK_MS));
+    }
+    if (at.phase == "file") {
+        if ((got.kind == "failed" and got.text == "enoent") or (got.kind != "failed" and got.text == "")) {
+            if (isLate) { return late; }
+            return noted(Step.sleep(LOOK_MS), at.later(LOOK_MS));
+        }
+        if (got.kind == "failed") { return failure("Error: could not read pid. Detail: " + got.text); }
+        let pid = leading(got.text);
+        if (pid < 0) { return failure("Error: garbage in pid file."); }
+        return noted(process(pid), Stand("file", at.gone, pid));
+    }
+    if (at.phase == "alive") {
+        if (was.kind == "sleep") { return noted(process(at.pid), at); }
+        if (was.kind == "exists") {
+            if (got.kind == "failed") { return failure("Error: process is not running."); }
+            return noted(Step.connect(hostOfNode(o), got.value, 0), at);
+        }
+        if (got.kind == "failed") {
+            if (isLate) { return late; }
+            return noted(Step.sleep(LOOK_MS), at.later(LOOK_MS));
+        }
+        return telling(noted(asks("app_state"), at.at("state")), "Waiting for applications 'rabbit_and_plugins' to start on node '"
+            + o.text("node") + "'", o);
+    }
+    if (was.kind == "sleep") { return noted(asks("app_state"), at); }
+    if (textAt(got.value, "result") != "running") { return noted(Step.sleep(STATE_MS), at); }
+    if (isQuiet(o)) { return Step.end(Outcome.ok()); }
+    return Step.end(Outcome.text("Applications 'rabbit_and_plugins' are running on node '" + o.text("node") + "'"));
+}
+# A line before what the step says already.
+safe func told(s: Step, text: string, o: Given): Step {
+    let x = s;
+    if (not o.on("quiet")) { x.say(text + "\n" + x.said); }
+    return x;
+}
+
+## The connection to the node is gone: what a command that stops it does then; none if that is an error.
+pub safe func nodeEnded(command: string, args: list[string], o: Given, was: Step): Step? {
+    if (command != "stop" and command != "shutdown") { return None; }
+    if (was.kind == "ask" and was.note != "" and Stand.of(was.note).phase != "pid") {
+        return nodeCarryOn(command, args, o, was, Got.said("done", ""));
+    }
+    if (o.on("idempotent")) { return Some(Step.end(Outcome.text("Node " + o.text("node") + " is no longer running"))); }
+    return None;
+}
+
+## The words that these commands have for an error, if they have any.
+pub func nodeError(command: string, e: FieldValue, o: Given): Outcome? {
+    if (command == "join_cluster" and isText(e) and e.text == "cannot_cluster_node_with_itself") {
+        return Some(Outcome.error(EXIT_SOFTWARE, "Error: cannot cluster node with itself: " + o.text("node")));
+    }
+    return None;
+}
+pub func nodeOutcome(command: string, answer: FieldValue): Outcome? {
+    if (command == "join_cluster" and textAt(answer, "value") == "already_member") {
+        return Some(Outcome.text("The node is already a member of this cluster"));
+    }
+    return None;
+}
