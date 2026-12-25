@@ -13,7 +13,7 @@
 from io.buffer import (BufferView);
 from system.text import (parseInt);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
-from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, guidName, lookupField);
 from ra.ra_msg import (Member, PROMOTABLE, RaMessage, VOTER);
 from ra.ra_server import (RaServer, isRaKey);
@@ -37,9 +37,10 @@ from rabbit.rabbit_fifo_dlx_worker import (DeadLetterHome, DeadLetterWorker);
 from rabbit.rabbit_fifo_msg import (ENDED, FOUND, FifoEvent, FifoParcel, NEW_LEADER, NOT_LEADER, TAKEN, enqueueCommand, nodeOf);
 from rabbit.rabbit_peer_discovery import (Discovery, DiscoveryHome);
 from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, MetadataStore, OP_BIND, OP_CHANGE, OP_CONSUMER_GROUP, OP_CONTAINER, OP_EXCHANGE_ADD,
-    OP_EXCHANGE_DELETE, OP_NODE_FORGOTTEN, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OP_QUEUE_PLACE, OP_STREAM_LEADER,
-    OpWaiter, changeOp, streamLeaderOp, nodeStartedOp, ownerGoneOp, queueDeleteOp, queuePlaceOp);
+    OP_EXCHANGE_DELETE, OP_HISTORY, OP_NODE_FORGOTTEN, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OP_QUEUE_PLACE, OP_STREAM_LEADER,
+    OpWaiter, changeOp, historyOp, streamLeaderOp, nodeStartedOp, ownerGoneOp, queueDeleteOp, queuePlaceOp);
 from rabbit.rabbit_quorum_queue import (QuorumHome, QuorumMember);
+from rabbitmq_recent_history_exchange.rabbit_exchange_type_recent_history import (historyEntry);
 from rabbit.rabbit_alarm import (Alarms, ResourceMonitor, sourcesOf);
 from rabbit.pid import (pidOfKey);
 from rabbit.protocol_connection import (ProtocolConnection, ProtocolEntry, ProtocolHome, StreamClient, StreamClientEntry, StreamEndpoint);
@@ -349,6 +350,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     var leaving: dict[string, bool];
     var strangersAt: int;
     var isQuiet: bool;
+    # An operation is being carried out: others have to wait.
+    var isApplying: bool;
+    var later: list[BufferView];
+    var keepsHistories: bool;
     ## Everything is there: clients may come.
     pub var isReady: bool;
     ## Why the broker cannot be; "" if nothing is wrong.
@@ -410,6 +415,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.leaving = {};
         self.strangersAt = 0;
         self.isQuiet = false;
+        self.isApplying = false;
+        self.later = [];
+        self.keepsHistories = false;
         self.isReady = false;
         self.failure = "";
         self.meta = MetadataStore(self, nodeName, boot, realm.definitions);
@@ -611,6 +619,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         while (on) {
             ra.run();
             meta.sendPending();
+            if (self.later.length() > 0) {
+                for (op in self.later) { let n = self.submit(op, NoWaiter()); }
+                self.later.clear();
+            }
             self._doEarly();
             self._runStreams();
             self._handOut();
@@ -649,6 +661,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     ## Time passed: messages expire, unused queues go, and what other nodes do not answer is asked again.
     pub safe modifier func tickQueues(): void {
+        let had = self.keepsHistories;
+        self.keepsHistories = self.host.hasPlugin("rabbitmq_recent_history_exchange");
+        if (had and not self.keepsHistories) { self.dropHistories(); }
         match self.desk {
             Some(d) => {
                 let k = d.desk;
@@ -1279,6 +1294,19 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let meta = self.meta;
         return meta.submit(op, waiter);
     }
+    pub safe modifier func keepHistory(vhost: string, exchange: string, most: int, m: Message): void {
+        let op = historyOp(vhost, exchange, most, historyEntry(m));
+        if (self.isApplying) {
+            self.later.push(op);
+            self.wake();
+            return;
+        }
+        let n = self.submit(op, NoWaiter());
+    }
+    ## The plugin that keeps messages of exchanges is off.
+    pub safe modifier func dropHistories(): void {
+        let n = self.submit(historyOp("", "", 0, emptyView()), NoWaiter());
+    }
     ## A queue goes for a reason of its own.
     pub safe modifier func deleteQueue(q: AmqQueue): void {
         let g = self.going;
@@ -1335,6 +1363,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     # On every node the same comes of it: nothing here may depend on anything but the definitions.
     pub safe modifier func applyOp(kind: int, r: WireReader, index: int): void {
+        self.isApplying = true;
+        try { self._apply(kind, r, index); } finally { self.isApplying = false; }
+    }
+    safe modifier func _apply(kind: int, r: WireReader, index: int): void {
         let realm = self.realm;
         if (kind == OP_CHANGE) {
             var puts: list[string] = [];
@@ -1379,6 +1411,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         if (kind == OP_CONTAINER) {
             let s = self.containers;
             s.apply(vhost, name, r);
+            return;
+        }
+        if (kind == OP_HISTORY and name == "") {
+            realm.forgetHistories();
             return;
         }
         if (kind == OP_NODE_FORGOTTEN) {
@@ -1451,7 +1487,13 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 None => {}
             }
         } else if (kind == OP_BIND) {
-            v.bind(readBinding(r), name);
+            let b = readBinding(r);
+            let isNew = not v.hasBinding(b);
+            v.bind(b, name);
+            if (isNew and name.startsWith(self.connectionPrefix())) { v.replay(b); }
+        } else if (kind == OP_HISTORY) {
+            let most = r.u64();
+            v.addToHistory(name, most, r.slice(r.left()));
         } else {
             v.unbind(readBinding(r), name);
         }

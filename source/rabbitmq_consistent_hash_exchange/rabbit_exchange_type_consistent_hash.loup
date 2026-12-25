@@ -1,0 +1,357 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_consistent_hash_exchange/src/rabbit_exchange_type_consistent_hash.erl
+# Ports: deps/rabbitmq_consistent_hash_exchange/src/rabbit_db_ch_exchange.erl
+
+# Exchanges of type `x-consistent-hash`: each message goes to one of the bound destinations, chosen by a hash of its routing key,
+# of a header or of a property. A binding's key says how many buckets of the ring its destination gets.
+#
+# The hash is Erlang's `erlang:phash2/1`, and the bucket is found with the generator `exs1024` of Erlang's `rand`, as upstream's
+# jump consistent hash does it, so that the same message is meant to go to the same bucket as there.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_BOOL, TAG_LONGSTR, TAG_TIMESTAMP, TAG_VOID, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (AmqpError, codesOf, formatFieldTerm, isIntField, lookupField);
+from rabbit.mc import (Message, propertyList, timestampOf);
+
+pub const CONSISTENT_HASH: string = "x-consistent-hash";
+const MAX_BINDING_WEIGHT: int = 10000;
+
+# ---- arithmetic on 64 bits without a sign, in integers that have one
+
+const LOW32: int = 4294967295;
+
+# To the right, with zeros coming in.
+func shiftedRight(x: int, n: int): int { return (x >> n) & ((1 << (64 - n)) - 1); }
+func added64(a: int, b: int): int {
+    let low = (a & LOW32) + (b & LOW32);
+    let high = (shiftedRight(a, 32) + shiftedRight(b, 32) + (low >> 32)) & LOW32;
+    return (high << 32) | (low & LOW32);
+}
+func times64(a: int, b: int): int {
+    let al = a & LOW32;
+    let ah = shiftedRight(a, 32);
+    let b0 = b & 65535;
+    let b1 = shiftedRight(b, 16) & 65535;
+    let b2 = shiftedRight(b, 32) & 65535;
+    let b3 = shiftedRight(b, 48);
+    let low = added64(al * b0, (al * b1) << 16);
+    let middle = (al * b2) & LOW32;
+    let top = (al * b3) & 65535;
+    let high = (middle + (top << 16) + (ah * b0 & LOW32) + ((ah * b1 & 65535) << 16)) & LOW32;
+    return added64(low, high << 32);
+}
+
+# ---- rand's exs1024
+
+const MASK21: int = 2097151;
+
+class Exs1024 {
+    var left: list[int];
+    pub func constructor(seed: int) {
+        let a = (((seed & MASK21) + 1) * 2097131) & MASK21;
+        let b = (((seed & MASK21) + 1) * 2097133) & MASK21;
+        let c = (((seed & MASK21) + 1) * 2097143) & MASK21;
+        var r = (a << 43) | (b << 22) | (c << 1) | 1;
+        var made: list[int] = [];
+        for (var i = 0; i < 16; i = i + 1) {
+            r = r ^ shiftedRight(r, 12);
+            r = r ^ ((r & 549755813887) << 25);
+            r = r ^ shiftedRight(r, 27);
+            made.push(times64(r, 2685821657736338717));
+        }
+        # (the one made last is the first)
+        var all: list[int] = [];
+        for (var i = 15; i >= 0; i = i - 1) { all.push(made[i]); }
+        self.left = all;
+    }
+    # What is left is taken from the front: `at` counts what was.
+    pub var at: int = 0;
+    ## From 0 up to 1.
+    pub safe modifier func next(): float {
+        # The state is a ring of 16 numbers; the one after the current one is the next.
+        let s0 = self.left[self.at];
+        let following = (self.at + 1) & 15;
+        let s1 = self.left[following];
+        var x = s1 ^ ((s1 & 8589934591) << 31);
+        x = x ^ shiftedRight(x, 11);
+        x = x ^ s0 ^ shiftedRight(s0, 30);
+        self.left[following] = x;
+        self.at = following;
+        let v = times64(x, 1181783497276652981);
+        return (floatIs(shiftedRight(v, 32)) * 4294967296.0 + floatIs(v & LOW32)) / 18446744073709551616.0;
+    }
+}
+func floatIs(n: int): float { return n as float; }
+
+## Which of `buckets` buckets it is for this hash.
+pub safe func jumpConsistentHash(key: int, buckets: int): int {
+    if (buckets == 1) { return 0; }
+    let dice = Exs1024(key);
+    var b = -1;
+    var j = 0;
+    while (j < buckets) {
+        b = j;
+        let r = dice.next();
+        let far = floatIs(b + 1) / r;
+        if (far >= floatIs(buckets)) { return b; }
+        j = far as int;
+    }
+    return b;
+}
+
+# ---- erlang:phash2/1
+
+const HCONST: int = 2654435769;
+const HCONST_13: int = 148975205;
+
+class Mixer {
+    pub var a: int;
+    pub var b: int;
+    pub var c: int;
+    pub func constructor(a: int, b: int, c: int) {
+        self.a = a;
+        self.b = b;
+        self.c = c;
+    }
+    pub modifier func add(a: int, b: int, c: int): void {
+        self.a = (self.a + a) & LOW32;
+        self.b = (self.b + b) & LOW32;
+        self.c = (self.c + c) & LOW32;
+    }
+    pub modifier func mix(): void {
+        var a = self.a;
+        var b = self.b;
+        var c = self.c;
+        a = ((a - b - c) & LOW32) ^ (c >> 13);
+        b = ((b - c - a) & LOW32) ^ ((a << 8) & LOW32);
+        c = ((c - a - b) & LOW32) ^ (b >> 13);
+        a = ((a - b - c) & LOW32) ^ (c >> 12);
+        b = ((b - c - a) & LOW32) ^ ((a << 16) & LOW32);
+        c = ((c - a - b) & LOW32) ^ (b >> 5);
+        a = ((a - b - c) & LOW32) ^ (c >> 3);
+        b = ((b - c - a) & LOW32) ^ ((a << 10) & LOW32);
+        c = ((c - a - b) & LOW32) ^ (b >> 15);
+        self.a = a;
+        self.b = b;
+        self.c = c;
+    }
+}
+const HASH_RANGE: int = 134217727;
+
+## Of a binary.
+pub safe func phash2(text: string): int {
+    let n: int = text.byteLength();
+    if (n == 0) { return HCONST_13 & HASH_RANGE; }
+    let m = Mixer(HCONST, HCONST, HCONST_13);
+    var at = 0;
+    while (n - at >= 12) {
+        m.add(word(text, at, 4), word(text, at + 4, 4), word(text, at + 8, 4));
+        m.mix();
+        at = at + 12;
+    }
+    let left = n - at;
+    # (the lowest byte of the third word is for the length)
+    m.add(word(text, at, left), word(text, at + 4, left - 4), n + (word(text, at + 8, left - 8) << 8));
+    m.mix();
+    return m.c & HASH_RANGE;
+}
+# Up to four bytes from `at`, the first one lowest.
+func word(text: string, at: int, most: int): int {
+    var out = 0;
+    for (var i = 0; i < 4 and i < most; i = i + 1) { out = out | (text.byteAt(at + i) << (8 * i)); }
+    return out;
+}
+## Of an atom.
+pub func phash2Atom(name: string): int {
+    var h = 0;
+    for (c in codesOf(name)) {
+        h = ((h << 4) + c) & LOW32;
+        let g = h & 4026531840;
+        if (g != 0) { h = (h ^ (g >> 24)) ^ g; }
+    }
+    return h & HASH_RANGE;
+}
+
+# ---- the ring
+
+class RingPart {
+    pub let toQueue: bool;
+    pub let name: string;
+    pub let weight: int;
+    pub func constructor(toQueue: bool, name: string, weight: int) {
+        self.toQueue = toQueue;
+        self.name = name;
+        self.weight = weight;
+    }
+    pub func isFor(toQueue: bool, name: string): bool { return self.toQueue == toQueue and self.name == name; }
+}
+
+## The buckets of an exchange: each destination has as many as its binding says, in the order in which they came to be bound.
+pub class HashRing {
+    var parts: list[RingPart];
+    pub var size: int;
+    pub func constructor() {
+        self.parts = [];
+        self.size = 0;
+    }
+    ## False if it is there: the first binding of a destination counts, others do nothing.
+    pub modifier func add(toQueue: bool, name: string, weight: int): bool {
+        for (p in self.parts) { if (p.isFor(toQueue, name)) { return false; } }
+        self.parts.push(RingPart(toQueue, name, weight));
+        self.size = self.size + weight;
+        return true;
+    }
+    ## Any of its bindings is gone, or it is.
+    pub modifier func remove(toQueue: bool, name: string): bool {
+        var left: list[RingPart] = [];
+        for (p in self.parts) { if (p.isFor(toQueue, name)) { self.size = self.size - p.weight; } else { left.push(p); } }
+        if (left.length() == self.parts.length()) { return false; }
+        self.parts = left;
+        return true;
+    }
+    ## Whose bucket it is, as an index for `isFor`.
+    pub func ownerOf(bucket: int): int {
+        var from_ = 0;
+        for ((i, p) in self.parts.enumerate()) {
+            from_ = from_ + p.weight;
+            if (bucket < from_) { return i; }
+        }
+        return -1;
+    }
+    pub func isFor(owner: int, toQueue: bool, name: string): bool { return self.parts[owner].isFor(toQueue, name); }
+    pub func names(): list[string] {
+        var out: list[string] = [];
+        for (p in self.parts) { for (var i = 0; i < p.weight; i = i + 1) { out.push(p.name); } }
+        return out;
+    }
+    pub safe func write(edits w: WireWriter): void {
+        w.u32(self.parts.length());
+        for (p in self.parts) {
+            if (p.toQueue) { w.u8(1); } else { w.u8(0); }
+            w.longstr(p.name);
+            w.u32(p.weight);
+        }
+    }
+    pub safe modifier func read(r: WireReader): void {
+        self.parts = [];
+        self.size = 0;
+        let n = r.u32();
+        for (var i = 0; i < n; i = i + 1) {
+            let toQueue = r.u8() == 1;
+            let name = r.longstr();
+            let done = self.add(toQueue, name, r.u32());
+        }
+    }
+}
+
+# ---- arguments
+
+const HASHED: list[string] = ["correlation_id", "message_id", "timestamp"];
+
+func hashArgument(args: list[TableEntry], name: string): string? {
+    match lookupField(args, name) {
+        Some(v) => {
+            if (v.tag != TAG_LONGSTR) { throw AmqpError("internal_error", name + " must be a longstr"); }
+            return Some(v.text);
+        }
+        None => { return None; }
+    }
+}
+pub func checkHashArguments(args: list[TableEntry]): void {
+    let header = hashArgument(args, "hash-header");
+    match hashArgument(args, "hash-property") {
+        Some(p) => {
+            if (header != None) { throw AmqpError("precondition_failed", "hash-header and hash-property are mutually exclusive"); }
+            if (not HASHED.contains(p)) { throw AmqpError("precondition_failed", "Unsupported property: " + p); }
+        }
+        None => {}
+    }
+}
+
+## The number that `text` is for Erlang's `list_to_integer`; none if it is no number. (Large ones are only large.)
+func wholeWeight(text: string): int? {
+    let codes = codesOf(text);
+    var i = 0;
+    var negative = false;
+    if (codes.length() > 0 and (codes[0] == 45 or codes[0] == 43)) {
+        negative = codes[0] == 45;
+        i = 1;
+    }
+    if (i == codes.length()) { return None; }
+    var n = 0;
+    while (i < codes.length()) {
+        if (codes[i] < 48 or codes[i] > 57) { return None; }
+        if (n < 100000000) { n = n * 10 + codes[i] - 48; }
+        i = i + 1;
+    }
+    if (negative) { return Some(-n); }
+    return Some(n);
+}
+## How many buckets a binding with this key is for.
+pub func weightOf(key: string): int {
+    match wholeWeight(key) {
+        Some(n) => {
+            if (n < 1) { throw AmqpError("precondition_failed", "The binding key must be greater than 0"); }
+            if (n > MAX_BINDING_WEIGHT) {
+                throw AmqpError("precondition_failed", "The binding key must not exceed " + MAX_BINDING_WEIGHT.to_string());
+            }
+            return n;
+        }
+        None => {
+            throw AmqpError("precondition_failed", "The binding key must be an integer: " + formatFieldTerm(FieldValue.longstr(key)));
+        }
+    }
+}
+
+# ---- a message's bucket
+
+func undefinedHash(): int { return phash2Atom("undefined"); }
+
+safe func hashOf(v: FieldValue): int {
+    if (v.tag == TAG_TIMESTAMP) { return v.num * 1000; }
+    if (isIntField(v.tag)) { return v.num; }
+    if (v.tag == TAG_BOOL) {
+        if (v.num != 0) { return phash2Atom("true"); }
+        return phash2Atom("false");
+    }
+    if (v.tag == TAG_VOID) { return undefinedHash(); }
+    if (v.tag == TAG_LONGSTR and not v.isRaw) { return phash2(v.text); }
+    # (the hashes of what else can be there are not Erlang's)
+    return phash2(formatFieldTerm(v));
+}
+
+safe func hashedPart(args: list[TableEntry], m: Message): int {
+    match lookupField(args, "hash-header") {
+        Some(h) => {
+            let headers = m.parsed.headers;
+            match lookupField(headers, h.text) {
+                Some(v) => { return hashOf(v); }
+                None => { return undefinedHash(); }
+            }
+        }
+        None => {}
+    }
+    match lookupField(args, "hash-property") {
+        Some(p) => {
+            if (p.text == "timestamp") {
+                let t = timestampOf(m.props);
+                if (t < 0) { return undefinedHash(); }
+                return phash2(t.to_string());
+            }
+            let all = propertyList(m.props);
+            match lookupField(all, p.text) {
+                Some(v) => { return phash2(v.text); }
+                None => { return undefinedHash(); }
+            }
+        }
+        None => { return phash2(m.routingKey()); }
+    }
+}
+## The bucket of a message among so many.
+pub safe func bucketOf(args: list[TableEntry], m: Message, buckets: int): int {
+    return jumpConsistentHash(hashedPart(args, m), buckets);
+}

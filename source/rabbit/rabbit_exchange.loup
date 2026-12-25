@@ -9,6 +9,8 @@
 # Ports: deps/rabbit/src/rabbit_exchange_type_fanout.erl
 # Ports: deps/rabbit/src/rabbit_exchange_type_topic.erl
 # Ports: deps/rabbit/src/rabbit_exchange_type_headers.erl
+# Ports: deps/rabbit/src/rabbit_exchange_type_local_random.erl
+# Ports: deps/rabbitmq_random_exchange/src/rabbit_exchange_type_random.erl
 
 # Exchanges and their bindings: which destinations a message goes to. `rabbit_vhost` follows the ones that are
 # exchanges themselves.
@@ -17,6 +19,10 @@ from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG
 from rabbit_common.rabbit_misc import (AmqpError, lookupField, sameTable, rsExchange, fieldTypeName, formatFieldTerm,
     assertBoolEquivalence, assertTextEquivalence, assertArgsEquivalence);
 from rabbit.mc import (Message);
+from rabbitmq_consistent_hash_exchange.rabbit_exchange_type_consistent_hash import (CONSISTENT_HASH, HashRing, bucketOf,
+    checkHashArguments, weightOf);
+from rabbitmq_jms_topic_exchange.sjx_evaluator import (JMS_TOPIC, JmsSelector);
+from rabbitmq_recent_history_exchange.rabbit_exchange_type_recent_history import (RECENT_HISTORY, checkHistoryArguments);
 
 const MAX_HASH_WILDCARDS: int = 2;
 
@@ -180,8 +186,20 @@ func matchHeaders(args: list[TableEntry], headers: list[TableEntry]): bool {
     return not any;
 }
 
-pub func isExchangeType(name: string): bool {
-    return name == "direct" or name == "fanout" or name == "topic" or name == "headers";
+pub const LOCAL_RANDOM: string = "x-local-random";
+pub const RANDOM: string = "x-random";
+
+func isExchangeType(name: string): bool {
+    return name == "direct" or name == "fanout" or name == "topic" or name == "headers" or name == LOCAL_RANDOM;
+}
+## The plugin that brings this type of exchanges; "" if the broker has it anyway, and nothing if there is no such type.
+pub func exchangePlugin(kind: string): string? {
+    if (isExchangeType(kind)) { return Some(""); }
+    if (kind == CONSISTENT_HASH) { return Some("rabbitmq_consistent_hash_exchange"); }
+    if (kind == RANDOM) { return Some("rabbitmq_random_exchange"); }
+    if (kind == RECENT_HISTORY) { return Some("rabbitmq_recent_history_exchange"); }
+    if (kind == JMS_TOPIC) { return Some("rabbitmq_jms_topic_exchange"); }
+    return None;
 }
 
 pub class Exchange {
@@ -192,6 +210,8 @@ pub class Exchange {
     pub let autoDelete: bool;
     pub let internal: bool;
     pub let args: list[TableEntry];
+    ## What must be enabled for messages to be routed here, "" for nothing.
+    pub let plugin: string;
     ## The alternate exchange's name, "" for none.
     pub var alternate: string;
     var bindings: dict[string, Binding];
@@ -204,6 +224,10 @@ pub class Exchange {
     pub var seen: int;
     var byKey: dict[string, Destinations];
     var topics: TopicNode;
+    ## Of a consistent hash.
+    pub let ring: HashRing;
+    # Those of JMS clients, by the ids of the bindings.
+    var selectors: dict[string, JmsSelector];
 
     pub func constructor(vhost: string, name: string, kind: string, durable: bool, autoDelete: bool, internal: bool,
             args: list[TableEntry], alternate: string) {
@@ -222,7 +246,24 @@ pub class Exchange {
         self.seen = 0;
         self.byKey = {};
         self.topics = TopicNode();
+        self.ring = HashRing();
+        self.selectors = {};
+        match exchangePlugin(kind) {
+            Some(p) => { self.plugin = p; }
+            None => { self.plugin = kind; }
+        }
     }
+
+    ## Before it is made: its arguments must suit its type.
+    pub func check(): void {
+        if (self.kind == CONSISTENT_HASH) { checkHashArguments(self.args); }
+        if (self.kind == RECENT_HISTORY) { checkHistoryArguments(self.args); }
+    }
+    ## Only one of the bindings that fit is for a message, whichever.
+    pub func picksOne(): bool { return self.kind == RANDOM or self.kind == LOCAL_RANDOM; }
+    pub func isLocal(): bool { return self.kind == LOCAL_RANDOM; }
+    pub func hasRing(): bool { return self.kind == CONSISTENT_HASH; }
+    pub func hasHistory(): bool { return self.kind == RECENT_HISTORY; }
 
     pub func rs(): string { return rsExchange(self.vhost, self.name); }
     pub modifier func setSeen(run: int): void { self.seen = run; }
@@ -252,6 +293,16 @@ pub class Exchange {
                     + " '#' wildcards, at most " + MAX_HASH_WILDCARDS.to_string() + " are allowed");
             }
         }
+        if (self.kind == CONSISTENT_HASH) { let w = weightOf(b.key); }
+        if (self.kind == LOCAL_RANDOM and b.key != "") {
+            throw AmqpError("precondition_failed", "Non empty binding '" + b.key + "' key not permitted");
+        }
+        if (self.kind == JMS_TOPIC) {
+            if (JmsSelector.from_(b.args) == None) {
+                throw AmqpError("precondition_failed", "cannot parse selector 'error' binding destination '" + b.destination
+                    + "' to exchange '" + self.name + "'");
+            }
+        }
         if (self.kind != "headers") { return; }
         match lookupField(b.args, "x-match") {
             Some(v) => {
@@ -279,6 +330,11 @@ pub class Exchange {
             if (not self.byKey.contains(b.key)) { self.byKey[b.key] = Destinations(); }
             let same = self.byKey[b.key];
             same.add(b);
+        } else if (self.kind == JMS_TOPIC) {
+            match JmsSelector.from_(b.args) {
+                Some(s) => { self.selectors[b.id] = s; }
+                None => {}
+            }
         }
     }
 
@@ -297,12 +353,14 @@ pub class Exchange {
                 }
                 None => {}
             }
+        } else if (self.kind == JMS_TOPIC) {
+            let last = self.selectors.remove(b.id);
         }
     }
 
     ## Adds the bindings `m` matches to `out`.
     pub safe modifier func route(m: Message, edits out: Destinations): void {
-        if (self.kind == "fanout") {
+        if (self.kind == "fanout" or self.kind == RECENT_HISTORY or self.picksOne()) {
             for (b in self.allBindings()) { out.add(b); }
         } else if (self.kind == "direct") {
             for (k in m.routingKeys) {
@@ -317,7 +375,25 @@ pub class Exchange {
                 let words = splitTopic(k);
                 matchTopic(t, words, 0, edits: out);
             }
-        } else {
+        } else if (self.kind == CONSISTENT_HASH) {
+            let ring = self.ring;
+            if (ring.size == 0) { return; }
+            let owner = ring.ownerOf(bucketOf(self.args, m, ring.size));
+            for (b in self.allBindings()) {
+                if (ring.isFor(owner, b.toQueue, b.destination)) {
+                    out.add(b);
+                    return;
+                }
+            }
+        } else if (self.kind == JMS_TOPIC) {
+            let headers = m.parsed.headers;
+            for (b in self.allBindings()) {
+                match self.selectors.get(b.id) {
+                    Some(s) => { if (s.fits(headers)) { out.add(b); } }
+                    None => {}
+                }
+            }
+        } else if (self.kind == "headers") {
             let headers = m.parsed.headers;
             for (b in self.allBindings()) { if (matchHeaders(b.args, headers)) { out.add(b); } }
         }

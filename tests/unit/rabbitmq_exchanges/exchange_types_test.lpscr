@@ -1,0 +1,128 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# The selectors of JMS clients, with the cases of upstream's sjx_parser_SUITE and sjx_evaluation_SUITE, and the ring of a
+# consistent hash.
+
+from debug.assert import (expect, expectEq);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_BOOL, TAG_SIGNEDINT, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_json import (parseJson);
+from rabbitmq_consistent_hash_exchange.rabbit_exchange_type_consistent_hash import (HashRing, jumpConsistentHash, phash2, weightOf);
+from rabbitmq_jms_topic_exchange.sjx_parser import (SJX_ATOM, SJX_BINARY, SJX_FLOAT, SJX_INT, SJX_LIST, SelectorError, SjxTerm, parseSelector);
+from rabbitmq_jms_topic_exchange.sjx_evaluator import (evaluateSelector);
+
+func shown(t: SjxTerm): string {
+    if (t.kind == SJX_ATOM) { return t.text; }
+    if (t.kind == SJX_BINARY) { return "<" + t.text + ">"; }
+    if (t.kind == SJX_INT) { return t.num.to_string(); }
+    if (t.kind == SJX_FLOAT) { return t.real.to_string(); }
+    var parts: list[string] = [];
+    for (x in t.items) { parts.push(shown(x)); }
+    if (t.kind == SJX_LIST) { return "[" + parts.join(",") + "]"; }
+    return "{" + parts.join(",") + "}";
+}
+safe func parsed(text: string): string {
+    try { return shown(parseSelector(text)); } catch (SelectorError as e) { return "error " + e.message; }
+}
+
+safe func test_terms(): void {
+    let cases = [["true.", "true"], ["no_escape", "no_escape"], ["'<>'.", "<>"], ["42.", "42"], ["-5.", "-5"], ["+100.", "100"],
+        ["3.14.", "3.14"], ["<<>>.", "<>"], ["<<\"a b\">>.", "<a b>"], ["<<\"he\\nllo\">>.", "<he\nllo>"],
+        ["<<\"q\\\"r\">>.", "<q\"r>"], ["\"ab\".", "[97,98]"], ["{}.", "{}"], ["{1, 2, 3}.", "{1,2,3}"],
+        ["[<<\"a\">>, <<\"b\">>].", "[<a>,<b>]"], ["  { ident , << \"x\" >> }  .  ", "{ident,<x>}"],
+        ["{'>', {ident, <<\"x\">>}, -3.5}.", "{>,{ident,<x>},-3.5}"]];
+    for (c in cases) { expectEq(parsed(c[0]), c[1], c[0]); }
+}
+safe func test_what_is_no_term(): void {
+    for (t in ["1.0e.", "1.0e+.", "9.9e999.", "True.", "_foo.", "$a.", "true..", "", "{", "}", "{1, ", "<<", "<<\"unterminated",
+            "'unterminated", "\"unterminated", "1 2"]) {
+        expect(parsed(t).startsWith("error "), t);
+    }
+    expectEq(parsed("{xq7fkd9_3jrvm, 42}."), "error {unknown_atom,\"xq7fkd9_3jrvm\"}", "unknown");
+    expectEq(parsed("erlang."), "error {disallowed_atom,\"erlang\"}", "disallowed");
+    expectEq(parsed("{".repeat(17) + "1" + "}".repeat(17)), "error max_depth_exceeded", "deep");
+    expect(not parsed("{".repeat(16) + "1" + "}".repeat(16)).startsWith("error"), "just not too deep");
+    expect(not parsed("9".repeat(100) + ".").startsWith("error"), "a long number");
+    expectEq(parsed("9".repeat(101) + "."), "error number_too_long", "too long a number");
+}
+
+safe func said(selector: string): string {
+    let headers = [TableEntry("JMSType", FieldValue.longstr("car")), TableEntry("colour", FieldValue.longstr("blue")),
+        TableEntry("altcol", FieldValue.longstr("'blue")), TableEntry("likevar", FieldValue.longstr("bl_ue")),
+        TableEntry("weight", FieldValue.number(TAG_SIGNEDINT, 2501)), TableEntry("WeIgHt", FieldValue.number(TAG_SIGNEDINT, 2)),
+        TableEntry("afloat", parseJson("0.03")), TableEntry("abool", FieldValue.number(TAG_BOOL, 0)),
+        TableEntry("big", parseJson("1.7e308"))];
+    return shown(evaluateSelector(parseSelector(selector), headers));
+}
+const TRUE: list[string] = ["{'=', {ident, <<\"JMSType\">>}, <<\"car\">>}", "{'not', {ident, <<\"abool\">>}}",
+    "{'=', {ident, <<\"weight\">>}, 2501}", "{'=', {ident, <<\"WeIgHt\">>}, 2}", "{'=', {ident, <<\"afloat\">>}, 3.0e-2}",
+    "{'>', {ident, <<\"weight\">>}, 2500}", "{'<=', {ident, <<\"weight\">>}, 2501}", "{'=', 2501.0, {ident, <<\"weight\">>}}",
+    "{'between', {ident, <<\"weight\">>}, {range, 0, 2501}}", "{'between', 17, {range, 17, 17}}",
+    "{'not_between', 16, {range, 17, 18}}", "{'like', {ident, <<\"colour\">>}, <<\"bl%\">>, no_escape}",
+    "{'like', {ident, <<\"likevar\">>}, <<\"b_!_ue\">>, <<\"!\">>}", "{'like', {ident, <<\"colour\">>}, <<\"bl_e\">>, no_escape}",
+    "{'not_like', {ident, <<\"colour\">>}, <<\"l%\">>, no_escape}", "{'like', {ident, <<\"altcol\">>}, <<\"'bl%\">>, no_escape}",
+    "{'like', {ident, <<\"colour\">>}, regex, <<\"b.*e\">>}", "{'in', {ident, <<\"colour\">>}, [<<\"blue\">>, <<\"green\">>]}",
+    "{'not_in', {ident, <<\"colour\">>}, [<<\"grue\">>, <<\"bleen\">>]}", "{is_null, {ident, <<\"missing\">>}}",
+    "{'or', {'and', {'like', {ident, <<\"colour\">>}, <<\"bl%\">>, no_escape}, {'>', {ident, <<\"weight\">>}, 2500}}, false}",
+    "{'=', {'+', 1, {'*', 2, 3}}, 7}", "{'=', {'/', 1, 2}, 0.5}"];
+safe func test_selectors_that_fit(): void { for (s in TRUE) { expectEq(said(s), "true", s); } }
+safe func test_selectors_that_do_not(): void {
+    let cases = [["{ident, <<\"abool\">>}", "false"], ["{'<=', {ident, <<\"weight\">>}, 2500}", "false"],
+        ["{'not_like', {ident, <<\"colour\">>}, <<\"bl%\">>, no_escape}", "false"],
+        ["{'<=', {ident, <<\"missing\">>}, 2500}", "undefined"], ["{'in', {ident, <<\"missing\">>}, [<<\"blue\">>]}", "undefined"],
+        ["{'+', <<\"a\">>, <<\"b\">>}", "error"], ["{'-', <<\"a\">>}", "error"], ["{'>', {'+', {ident, <<\"colour\">>}, 1}, 100}", "error"],
+        ["{'*', {ident, <<\"big\">>}, 10.0}", "error"], ["{'like', {ident, <<\"weight\">>}, <<\"x\">>, no_escape}", "error"],
+        ["{'not_like', {ident, <<\"weight\">>}, <<\"x\">>, no_escape}", "undefined"], ["{'/', 1, 0}", "plus_infinity"],
+        ["{'between', {range, 1, 2}, 5, 10}", "error"], ["{'like', {ident, <<\"colour\">>}, {<<\"bl%\">>, no_escape}}", "error"]];
+    for (c in cases) { expectEq(said(c[0]), c[1], c[0]); }
+}
+
+safe func test_the_ring(): void {
+    let r = HashRing();
+    expect(r.add(true, "a", 2), "new");
+    expect(not r.add(true, "a", 3), "the first binding counts");
+    expect(r.add(false, "a", 1), "an exchange of the same name");
+    expect(r.add(true, "b", 4), "another");
+    expectEq(r.size, 7, "buckets");
+    expectEq(r.names().join(""), "aaabbbb", "whose");
+    let w = WireWriter(64);
+    r.write(edits: w);
+    let copy = HashRing();
+    copy.read(WireReader(w.view()));
+    expectEq(copy.names().join(""), "aaabbbb", "kept");
+    expect(r.remove(true, "a"), "gone");
+    expectEq(r.names().join(""), "abbbb", "closer together");
+    expectEq(r.ownerOf(5), -1, "no such bucket");
+}
+# A message stays where it is when buckets are added, or goes to a new one.
+safe func test_jumps(): void {
+    var counts = [0, 0, 0, 0, 0];
+    var moved = 0;
+    for (var i = 0; i < 1500; i = i + 1) {
+        let h = phash2("key " + i.to_string());
+        expect(h >= 0 and h < 134217728, "27 bits");
+        let four = jumpConsistentHash(h, 4);
+        let five = jumpConsistentHash(h, 5);
+        expect(five == four or five == 4, "stays or goes to the new one");
+        if (five != four) { moved = moved + 1; }
+        counts[five] = counts[five] + 1;
+    }
+    for (n in counts) { expect(n > 220 and n < 380, "evenly: " + n.to_string()); }
+    expectEq(counts[4], moved, "all there came from others");
+    expectEq(jumpConsistentHash(12345, 1), 0, "only one");
+}
+safe func test_weights(): void {
+    expectEq(weightOf("10"), 10, "ten");
+    expectEq(weightOf("+7"), 7, "with a sign");
+    let cases = [["0", "The binding key must be greater than 0"], ["-3", "The binding key must be greater than 0"],
+        ["10001", "The binding key must not exceed 10000"], ["x1", "The binding key must be an integer: <<\"x1\">>"],
+        ["", "The binding key must be an integer: <<\"\">>"]];
+    for (c in cases) {
+        var why = "";
+        try { let n = weightOf(c[0]); } catch (Exception as e) { why = e.message; }
+        expect(why.contains(c[1]), c[0] + ": " + why);
+    }
+}

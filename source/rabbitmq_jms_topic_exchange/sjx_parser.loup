@@ -1,0 +1,268 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_jms_topic_exchange/src/sjx_parser.erl
+
+# Selectors of JMS clients, which bring them as the text of an Erlang term, already parsed from SQL: `{'=', {ident,<<"a">>}, 1}.`
+
+from system.text import (parseFloat, parseInt);
+from rabbit_common.rabbit_misc import (codesOf, textOfCodes);
+
+pub const SJX_ATOM: int = 1;
+pub const SJX_BINARY: int = 4;
+pub const SJX_INT: int = 0;
+pub const SJX_FLOAT: int = -1;
+pub const SJX_TUPLE: int = 2;
+pub const SJX_LIST: int = 3;
+
+pub const MAX_NESTING_DEPTH: int = 16;
+const MAX_DIGITS: int = 100;
+const ALLOWED_ATOMS: list[string] = ["ident", "not", "and", "or", "is_null", "not_null", "like", "not_like", "between", "not_between",
+    "range", "=", "<>", ">", "<", ">=", "<=", "in", "not_in", "+", "-", "*", "/", "true", "false", "no_escape", "regex"];
+# Atoms that Erlang has for sure, for the error's name.
+const KNOWN_ATOMS: list[string] = ["erlang", "apply", "spawn", "self", "node", "halt", "exit", "throw", "error", "ok", "undefined",
+    "fun", "case", "when", "end", "if", "of", "receive", "after", "begin", "catch", "try", "xor", "div", "rem", "band", "bor", "os",
+    "cmd", "file", "io", "lists", "null", "nil", "none", "open_port", "load", "start"];
+
+## A term: its kind is one of the constants above.
+pub class SjxTerm {
+    pub let kind: int;
+    ## Of an atom or a binary.
+    pub let text: string;
+    pub let num: int;
+    pub let real: float;
+    pub let items: list[SjxTerm];
+    pub func constructor(kind: int, text: string, num: int, real: float, items: list[SjxTerm]) {
+        self.kind = kind;
+        self.text = text;
+        self.num = num;
+        self.real = real;
+        self.items = items;
+    }
+    pub func isAtom(name: string): bool { return self.kind == SJX_ATOM and self.text == name; }
+    pub func isNumber(): bool { return self.kind == SJX_INT or self.kind == SJX_FLOAT; }
+    pub func asFloat(): float {
+        if (self.kind == SJX_FLOAT) { return self.real; }
+        return self.num as float;
+    }
+}
+func noTerms(): list[SjxTerm] {
+    let none: list[SjxTerm] = [];
+    return none;
+}
+pub func sjxAtom(name: string): SjxTerm { return SjxTerm(SJX_ATOM, name, 0, 0.0, noTerms()); }
+pub func sjxBinary(text: string): SjxTerm { return SjxTerm(SJX_BINARY, text, 0, 0.0, noTerms()); }
+pub func sjxInt(n: int): SjxTerm { return SjxTerm(SJX_INT, "", n, 0.0, noTerms()); }
+pub func sjxFloat(x: float): SjxTerm { return SjxTerm(SJX_FLOAT, "", 0, x, noTerms()); }
+
+## The text is no selector; the message is the reason as upstream writes it.
+pub class SelectorError : Exception {
+    pub func constructor(reason: string) { super(reason); }
+}
+
+class SjxParser {
+    let codes: list[int];
+    var at: int;
+    pub func constructor(text: string) {
+        self.codes = codesOf(text);
+        self.at = 0;
+    }
+    # The next character, -1 at the end.
+    func peek(ahead: int = 0): int {
+        let i = self.at + ahead;
+        if (i < self.codes.length()) { return self.codes[i]; }
+        return -1;
+    }
+    modifier func skipSpace(): void {
+        while (self.peek() == 32 or self.peek() == 9 or self.peek() == 10 or self.peek() == 13) { self.at = self.at + 1; }
+    }
+    modifier func go(n: int): void { self.at = self.at + n; }
+    func isDigit(c: int): bool { return c >= 48 and c <= 57; }
+
+    pub modifier func whole(): SjxTerm {
+        self.skipSpace();
+        let t = self.term(0);
+        self.skipSpace();
+        if (self.peek() == 46) {
+            self.go(1);
+            self.skipSpace();
+        }
+        if (self.peek() != -1) { throw SelectorError("trailing_characters"); }
+        return t;
+    }
+    modifier func term(depth: int): SjxTerm {
+        if (depth > MAX_NESTING_DEPTH) { throw SelectorError("max_depth_exceeded"); }
+        let c = self.peek();
+        if (c == -1) { throw SelectorError("unexpected_end"); }
+        if (c == 123) {
+            self.go(1);
+            self.skipSpace();
+            return SjxTerm(SJX_TUPLE, "", 0, 0.0, self.several(125, "expected_comma_or_closing_brace", depth, true));
+        }
+        if (c == 91) {
+            self.go(1);
+            self.skipSpace();
+            return SjxTerm(SJX_LIST, "", 0, 0.0, self.several(93, "expected_comma_or_closing_bracket", depth, false));
+        }
+        if (c == 60 and self.peek(1) == 60) {
+            self.go(2);
+            self.skipSpace();
+            return self.binary();
+        }
+        if (c == 34) {
+            self.go(1);
+            var chars: list[SjxTerm] = [];
+            for (x in self.chars()) { chars.push(sjxInt(x)); }
+            return SjxTerm(SJX_LIST, "", 0, 0.0, chars);
+        }
+        if (c == 39) {
+            self.go(1);
+            return self.quoted();
+        }
+        if (c == 45 or c == 43) {
+            self.go(1);
+            self.skipSpace();
+            if (not self.isDigit(self.peek())) { throw SelectorError("unexpected_character"); }
+            let n = self.number();
+            if (c == 43) { return n; }
+            if (n.kind == SJX_INT) { return sjxInt(-n.num); }
+            return sjxFloat(-n.real);
+        }
+        if (self.isDigit(c)) { return self.number(); }
+        if (c >= 97 and c <= 122) { return self.bare(); }
+        throw SelectorError("unexpected_character");
+    }
+    # The terms up to `close`. A tuple may have a comma behind its last one.
+    modifier func several(close: int, wrong: string, depth: int, spare: bool): list[SjxTerm] {
+        var out: list[SjxTerm] = [];
+        if (self.peek() == close) {
+            self.go(1);
+            return out;
+        }
+        while (true) {
+            out.push(self.term(depth + 1));
+            self.skipSpace();
+            let c = self.peek();
+            if (c != 44 and c != close) { throw SelectorError(wrong); }
+            self.go(1);
+            if (c == close) { return out; }
+            self.skipSpace();
+            if (spare and self.peek() == close) {
+                self.go(1);
+                return out;
+            }
+        }
+        return out;
+    }
+    modifier func binary(): SjxTerm {
+        if (self.peek() == 62 and self.peek(1) == 62) {
+            self.go(2);
+            return sjxBinary("");
+        }
+        if (self.peek() != 34) { throw SelectorError("invalid_binary"); }
+        self.go(1);
+        let text = textOfCodes(self.chars());
+        self.skipSpace();
+        if (self.peek() != 62 or self.peek(1) != 62) { throw SelectorError("expected_closing_binary"); }
+        self.go(2);
+        return sjxBinary(text);
+    }
+    modifier func chars(): list[int] {
+        var out: list[int] = [];
+        while (true) {
+            let c = self.peek();
+            if (c == -1) { throw SelectorError("unterminated_string"); }
+            self.go(1);
+            if (c == 34) { return out; }
+            if (c == 92 and self.peek() != -1) {
+                let x = self.peek();
+                self.go(1);
+                if (x == 110) { out.push(10); } else if (x == 116) { out.push(9); } else if (x == 114) { out.push(13); } else { out.push(x); }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    modifier func quoted(): SjxTerm {
+        var out: list[int] = [];
+        while (true) {
+            let c = self.peek();
+            if (c == -1) { throw SelectorError("unterminated_quoted_atom"); }
+            self.go(1);
+            if (c == 39) { break; }
+            if (c == 92 and self.peek() != -1) {
+                out.push(self.peek());
+                self.go(1);
+            } else {
+                out.push(c);
+            }
+        }
+        return checkedAtom(textOfCodes(out));
+    }
+    modifier func bare(): SjxTerm {
+        var out: list[int] = [];
+        while (true) {
+            let c = self.peek();
+            if (not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or self.isDigit(c) or c == 95 or c == 64)) { break; }
+            out.push(c);
+            self.go(1);
+        }
+        return checkedAtom(textOfCodes(out));
+    }
+    modifier func digits(): string {
+        var out: list[int] = [];
+        while (self.isDigit(self.peek())) {
+            if (out.length() >= MAX_DIGITS) { throw SelectorError("number_too_long"); }
+            out.push(self.peek());
+            self.go(1);
+        }
+        return textOfCodes(out);
+    }
+    modifier func number(): SjxTerm {
+        let whole = self.digits();
+        if (self.peek() != 46 or not self.isDigit(self.peek(1))) {
+            if (whole.length() <= 18) {
+                match parseInt(whole) {
+                    Ok(n) => { return sjxInt(n); }
+                    Err(e) => { throw SelectorError("invalid_term"); }
+                }
+            }
+            # (whole numbers of any size are Erlang's only)
+            return self.floatFrom(whole + ".0");
+        }
+        self.go(1);
+        var parts = [whole, ".", self.digits()];
+        if (self.peek() == 101 or self.peek() == 69) {
+            self.go(1);
+            parts.push("e");
+            if (self.peek() == 45) { parts.push("-"); }
+            if (self.peek() == 45 or self.peek() == 43) { self.go(1); }
+            let power = self.digits();
+            if (power == "") { throw SelectorError("invalid_term"); }
+            parts.push(power);
+        }
+        return self.floatFrom(parts.join(""));
+    }
+    func floatFrom(text: string): SjxTerm {
+        match parseFloat(text) {
+            Ok(x) => {
+                if (isInfinite(x)) { throw SelectorError("invalid_term"); }
+                return sjxFloat(x);
+            }
+            Err(e) => { throw SelectorError("invalid_term"); }
+        }
+    }
+}
+pub func isInfinite(x: float): bool { return x > 1.7976931348623157e308 or x < -1.7976931348623157e308 or x != x; }
+func checkedAtom(name: string): SjxTerm {
+    if (ALLOWED_ATOMS.contains(name)) { return sjxAtom(name); }
+    if (KNOWN_ATOMS.contains(name)) { throw SelectorError("{disallowed_atom,\"" + name + "\"}"); }
+    throw SelectorError("{unknown_atom,\"" + name + "\"}");
+}
+
+pub safe func parseSelector(text: string): SjxTerm {
+    let p = SjxParser(text);
+    return p.whole();
+}

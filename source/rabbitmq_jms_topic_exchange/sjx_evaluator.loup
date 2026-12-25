@@ -1,0 +1,286 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_jms_topic_exchange/src/sjx_evaluator.erl
+# Ports: deps/rabbitmq_jms_topic_exchange/src/rabbit_jms_topic_exchange.erl
+
+# Whether a message's headers fit the selector of a JMS client (sjx_parser.loup), in the logic with three values that SQL has, and
+# with `error` for what makes no sense. Exchanges of type `x-jms-topic` ask it of each binding.
+
+from system.regex import (Regex);
+from rabbit_common.rabbit_binary_parser import (TableEntry, TAG_BOOL, TAG_DOUBLE, TAG_FLOAT, TAG_LONGSTR);
+from rabbit_common.rabbit_json import (floatFromBits);
+from rabbit_common.rabbit_misc import (AmqpError, codesOf, isIntField, lookupField);
+from rabbitmq_jms_topic_exchange.sjx_parser import (SJX_ATOM, SJX_BINARY, SJX_FLOAT, SJX_INT, SJX_LIST, SJX_TUPLE, SelectorError, SjxTerm,
+    isInfinite, parseSelector, sjxAtom, sjxBinary, sjxFloat, sjxInt);
+
+pub const JMS_TOPIC: string = "x-jms-topic";
+const SELECTOR: string = "rjms_erlang_selector";
+
+func truth(on: bool): SjxTerm {
+    if (on) { return sjxAtom("true"); }
+    return sjxAtom("false");
+}
+func sjxUnknown(): SjxTerm { return sjxAtom("undefined"); }
+func nonsense(): SjxTerm { return sjxAtom("error"); }
+func isUnknown(t: SjxTerm): bool { return t.isAtom("undefined"); }
+func isNonsense(t: SjxTerm): bool { return t.isAtom("error"); }
+
+func headerTerm(headers: list[TableEntry], name: string): SjxTerm {
+    match lookupField(headers, name) {
+        Some(v) => {
+            if (v.tag == TAG_LONGSTR) { return sjxBinary(v.text); }
+            if (v.tag == TAG_BOOL) { return truth(v.num != 0); }
+            if (v.tag == TAG_DOUBLE) { return sjxFloat(floatFromBits(v.num, 11, 52)); }
+            if (v.tag == TAG_FLOAT) { return sjxFloat(floatFromBits(v.num, 8, 23)); }
+            if (isIntField(v.tag)) { return sjxInt(v.num); }
+            return sjxUnknown();
+        }
+        None => { return sjxUnknown(); }
+    }
+}
+# Only an identifier has a value of its own here.
+func plainTerm(t: SjxTerm, headers: list[TableEntry]): SjxTerm {
+    if (isIdent(t)) { return headerTerm(headers, t.items[1].text); }
+    return t;
+}
+func isIdent(t: SjxTerm): bool { return t.kind == SJX_TUPLE and t.items.length() == 2 and t.items[0].isAtom("ident"); }
+
+# As Erlang orders terms: -1, 0 or 1. Numbers of both kinds are compared by value.
+func compared(a: SjxTerm, b: SjxTerm): int {
+    if (a.isNumber() and b.isNumber()) {
+        if (a.kind == SJX_INT and b.kind == SJX_INT) { return sign(a.num, b.num); }
+        let x = a.asFloat();
+        let y = b.asFloat();
+        if (x < y) { return -1; }
+        if (x > y) { return 1; }
+        return 0;
+    }
+    let ka = rank(a);
+    let kb = rank(b);
+    if (ka != kb) { return sign(ka, kb); }
+    if (a.kind == SJX_ATOM or a.kind == SJX_BINARY) {
+        let xs = codesOf(a.text);
+        let ys = codesOf(b.text);
+        for (var i = 0; i < xs.length() and i < ys.length(); i = i + 1) { if (xs[i] != ys[i]) { return sign(xs[i], ys[i]); } }
+        return sign(xs.length(), ys.length());
+    }
+    if (a.kind == SJX_TUPLE and a.items.length() != b.items.length()) { return sign(a.items.length(), b.items.length()); }
+    for (var i = 0; i < a.items.length() and i < b.items.length(); i = i + 1) {
+        let c = compared(a.items[i], b.items[i]);
+        if (c != 0) { return c; }
+    }
+    return sign(a.items.length(), b.items.length());
+}
+func rank(t: SjxTerm): int {
+    if (t.kind == SJX_FLOAT) { return SJX_INT; }
+    return t.kind;
+}
+func sign(a: int, b: int): int {
+    if (a < b) { return -1; }
+    if (a > b) { return 1; }
+    return 0;
+}
+
+func inverse(t: SjxTerm): SjxTerm {
+    if (t.isAtom("true")) { return truth(false); }
+    if (t.isAtom("false")) { return truth(true); }
+    return sjxUnknown();
+}
+func both(a: SjxTerm, b: SjxTerm): SjxTerm {
+    if (a.isAtom("true") and b.isAtom("true")) { return truth(true); }
+    if (a.isAtom("false") or b.isAtom("false")) { return truth(false); }
+    return sjxUnknown();
+}
+func either(a: SjxTerm, b: SjxTerm): SjxTerm {
+    if (a.isAtom("false") and b.isAtom("false")) { return truth(false); }
+    if (a.isAtom("true") or b.isAtom("true")) { return truth(true); }
+    return sjxUnknown();
+}
+func made(x: float): SjxTerm {
+    if (isInfinite(x)) { return nonsense(); }
+    return sjxFloat(x);
+}
+
+const SAFE_INT: int = 2147483648;
+
+func sjxCalculated(op: string, a: SjxTerm, b: SjxTerm): SjxTerm {
+    if (not a.isNumber() or not b.isNumber()) { return nonsense(); }
+    if (op == "/") {
+        let x = a.asFloat();
+        let y = b.asFloat();
+        if (y != 0.0) { return made(x / y); }
+        if (x > 0.0) { return sjxAtom("plus_infinity"); }
+        if (x < 0.0) { return sjxAtom("minus_infinity"); }
+        return sjxAtom("nan");
+    }
+    if (a.kind == SJX_INT and b.kind == SJX_INT and isSmall(a.num) and isSmall(b.num)) {
+        if (op == "+") { return sjxInt(a.num + b.num); }
+        if (op == "-") { return sjxInt(a.num - b.num); }
+        return sjxInt(a.num * b.num);
+    }
+    # (whole numbers of any size are Erlang's only)
+    if (op == "+") { return made(a.asFloat() + b.asFloat()); }
+    if (op == "-") { return made(a.asFloat() - b.asFloat()); }
+    return made(a.asFloat() * b.asFloat());
+}
+func isSmall(n: int): bool { return n < SAFE_INT and n > -SAFE_INT; }
+
+func operation(op: string, a: SjxTerm, b: SjxTerm): SjxTerm {
+    if (isUnknown(a) or isUnknown(b)) { return sjxUnknown(); }
+    if (isNonsense(a) or isNonsense(b)) { return nonsense(); }
+    if (op == "in" or op == "not_in") {
+        var found = false;
+        for (x in b.items) { if (x.kind == a.kind and compared(a, x) == 0) { found = true; } }
+        return truth(found == (op == "in"));
+    }
+    if (op == "+" or op == "-" or op == "*" or op == "/") { return sjxCalculated(op, a, b); }
+    let c = compared(a, b);
+    if (op == "=") { return truth(c == 0); }
+    if (op == "<>") { return truth(c != 0); }
+    if (op == ">") { return truth(c > 0); }
+    if (op == "<") { return truth(c < 0); }
+    if (op == ">=") { return truth(c >= 0); }
+    if (op == "<=") { return truth(c <= 0); }
+    return nonsense();
+}
+func between(e: SjxTerm, low: SjxTerm, high: SjxTerm): SjxTerm {
+    if (isUnknown(e) or isUnknown(low) or isUnknown(high)) { return sjxUnknown(); }
+    if (isNonsense(e) or isNonsense(low) or isNonsense(high)) { return nonsense(); }
+    return truth(compared(low, e) <= 0 and compared(e, high) <= 0);
+}
+
+# `_` is any character and `%` any number of them, but no end of a line, as in the regular expressions that upstream makes of it.
+func likeFits(text: list[int], at: int, pattern: list[int], from_: int, escape: int): bool {
+    var i = at;
+    var p = from_;
+    while (p < pattern.length()) {
+        let c = pattern[p];
+        if (c == escape and p + 1 < pattern.length()) {
+            if (i >= text.length() or text[i] != pattern[p + 1]) { return false; }
+            i = i + 1;
+            p = p + 2;
+        } else if (c == 37) {
+            while (true) {
+                if (likeFits(text, i, pattern, p + 1, escape)) { return true; }
+                if (i >= text.length() or text[i] == 10) { return false; }
+                i = i + 1;
+            }
+        } else {
+            if (i >= text.length() or (c == 95 and text[i] == 10) or (c != 95 and text[i] != c)) { return false; }
+            i = i + 1;
+            p = p + 1;
+        }
+    }
+    return i == text.length();
+}
+func escapeOf(e: SjxTerm): int {
+    if (e.isAtom("no_escape")) { return -1; }
+    let codes = codesOf(e.text);
+    if (e.kind != SJX_BINARY or codes.length() != 1) { return -2; }
+    return codes[0];
+}
+func like(value: SjxTerm, pattern: SjxTerm, escape: SjxTerm): SjxTerm {
+    if (isUnknown(value)) { return sjxUnknown(); }
+    if (value.kind != SJX_BINARY) { return nonsense(); }
+    if (pattern.isAtom("regex")) {
+        match Regex.compile(escape.text) {
+            Ok(r) => {
+                match r.findFirst(value.text) {
+                    Some(m) => { return truth(m.start == 0 and m.value == value.text); }
+                    None => { return truth(false); }
+                }
+            }
+            Err(e) => { return nonsense(); }
+        }
+    }
+    return truth(likeFits(codesOf(value.text), 0, codesOf(pattern.text), 0, escapeOf(escape)));
+}
+
+func evaluated(t: SjxTerm, hs: list[TableEntry]): SjxTerm {
+    if (t.kind != SJX_TUPLE) { return t; }
+    let x = t.items;
+    let n = x.length();
+    if (n < 2 or n > 4) { return t; }
+    var op = "";
+    if (x[0].kind == SJX_ATOM) { op = x[0].text; }
+    if (n == 2) {
+        if (op == "not") { return inverse(evaluated(x[1], hs)); }
+        if (op == "ident") { return headerTerm(hs, x[1].text); }
+        if (op == "is_null") { return truth(isUnknown(plainTerm(x[1], hs))); }
+        if (op == "not_null") { return truth(not isUnknown(plainTerm(x[1], hs))); }
+        let v = evaluated(x[1], hs);
+        if (isUnknown(v)) { return sjxUnknown(); }
+        if (not v.isNumber() or (op != "-" and op != "+")) { return nonsense(); }
+        if (op == "+") { return v; }
+        if (v.kind == SJX_INT) { return sjxInt(-v.num); }
+        return sjxFloat(-v.real);
+    }
+    if (n == 4) {
+        if (op == "like") { return like(plainTerm(x[1], hs), x[2], x[3]); }
+        if (op == "not_like") { return inverse(like(plainTerm(x[1], hs), x[2], x[3])); }
+        if (op == "between") { return between(evaluated(x[1], hs), evaluated(x[2], hs), evaluated(x[3], hs)); }
+        if (op == "not_between") { return inverse(between(evaluated(x[1], hs), evaluated(x[2], hs), evaluated(x[3], hs))); }
+        return t;
+    }
+    if (op == "and") { return both(evaluated(x[1], hs), evaluated(x[2], hs)); }
+    if (op == "or") { return either(evaluated(x[1], hs), evaluated(x[2], hs)); }
+    let last = x[2];
+    if (last.kind == SJX_TUPLE and last.items.length() == 3 and last.items[0].isAtom("range")) {
+        let spread = [x[0], x[1], last.items[1], last.items[2]];
+        let whole = SjxTerm(SJX_TUPLE, "", 0, 0.0, spread);
+        return evaluated(whole, hs);
+    }
+    return operation(op, evaluated(x[1], hs), evaluated(last, hs));
+}
+
+## What the selector says of these headers: an atom `true`, `false`, `undefined` or `error`, or another value.
+pub func evaluateSelector(t: SjxTerm, headers: list[TableEntry]): SjxTerm { return evaluated(t, headers); }
+
+func checkPatterns(t: SjxTerm): void {
+    let x = t.items;
+    if (t.kind == SJX_TUPLE and x.length() == 4 and (x[0].isAtom("like") or x[0].isAtom("not_like"))) {
+        if (x[2].isAtom("regex")) {
+            match Regex.compile(x[3].text) {
+                Ok(r) => {}
+                Err(e) => { throw SelectorError("{invalid_regex," + e + "}"); }
+            }
+        } else if (x[2].kind != SJX_BINARY) {
+            throw SelectorError("{invalid_like_pattern,not_a_binary_pattern}");
+        } else if (escapeOf(x[3]) == -2) {
+            throw SelectorError("{invalid_like_pattern,invalid_escape}");
+        }
+        checkPatterns(x[1]);
+        return;
+    }
+    if (t.kind == SJX_TUPLE or t.kind == SJX_LIST) { for (y in x) { checkPatterns(y); } }
+}
+
+## The selector of a binding, checked.
+pub class JmsSelector {
+    let term: SjxTerm;
+    pub func constructor(term: SjxTerm) { self.term = term; }
+    ## Of a binding with these arguments. None if it has no selector: then nothing fits it, and upstream does not let it be made.
+    pub static safe func from_(args: list[TableEntry]): JmsSelector? {
+        match lookupField(args, SELECTOR) {
+            Some(v) => {
+                if (v.tag != TAG_LONGSTR) { return None; }
+                var made: SjxTerm? = None;
+                try { made = Some(parseSelector(v.text)); } catch (SelectorError as e) {
+                    throw AmqpError("precondition_failed", "invalid JMS selector: " + e.message);
+                }
+                let t = made!;
+                try { checkPatterns(t); } catch (SelectorError as e) {
+                    throw AmqpError("precondition_failed", "invalid JMS selector pattern: " + e.message);
+                }
+                return Some(JmsSelector(t));
+            }
+            None => { return None; }
+        }
+    }
+    pub func fits(headers: list[TableEntry]): bool {
+        let v = evaluated(self.term, headers);
+        return v.isAtom("true");
+    }
+}

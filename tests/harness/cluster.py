@@ -107,7 +107,7 @@ class Node(Broker):
     def environment(self):
         e = dict(os.environ)
         e.update(RABBITMQ_NODENAME=self.name, RABBITMQ_DIST_PORT=str(self.node_port), RABBITMQ_ERLANG_COOKIE=self.cluster.cookie)
-        plugins = ["rabbitmq_management"] * self.cluster.management + ["rabbitmq_stream"] * self.cluster.streams
+        plugins = ["rabbitmq_management"] * self.cluster.management + ["rabbitmq_stream"] * self.cluster.streams + self.cluster.plugins
         if plugins:
             e["RABBITMQ_ENABLED_PLUGINS"] = ",".join(plugins)
         return e
@@ -127,7 +127,8 @@ class Node(Broker):
 
 
 class Cluster:
-    def __init__(self, size=3, conf="", proxied=False, start=True, apart=False, management=False, streams=False):
+    def __init__(self, size=3, conf="", proxied=False, start=True, apart=False, management=False, streams=False, plugins=()):
+        self.plugins = list(plugins)
         self.management, self.streams = management, streams
         # apart: each node begins as a cluster of its own
         self.apart = apart

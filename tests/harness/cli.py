@@ -305,7 +305,7 @@ def test_plugins():
         assert open(file).read() == "[rabbitmq_management].\n"
         until(http)
         out = tool("list")
-        has(out, "[E*] rabbitmq_management        4.4.2\n", "[e*] rabbitmq_web_dispatch      4.4.2\n", " | Status: * = running on " + LOCAL)
+        has(out, "[E*] rabbitmq_management               4.4.2\n", "[e*] rabbitmq_web_dispatch             4.4.2\n", " | Status: * = running on " + LOCAL)
         has(tool("enable", "rabbitmq_web_dispatch"), "Plugin configuration unchanged.")
         assert tool("is_enabled", "rabbitmq_web_dispatch").endswith("Plugin rabbitmq_web_dispatch is enabled on node %s\n" % LOCAL)
         has(tool("is_enabled", "x", "--offline", code=69), "Plugin x is not enabled. Enabled plugins and dependencies: " + ", ".join(all_))

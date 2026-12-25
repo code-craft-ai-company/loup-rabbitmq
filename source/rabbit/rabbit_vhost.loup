@@ -21,11 +21,13 @@ from rabbit.mc_convert import (deadLettered);
 from rabbit.rabbit_amqqueue import (QueueSettings, hasArg, textArg);
 from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY, Policy, PolicySet, effectiveSettings, policyFrom);
 from rabbit.rabbit_amqqueue_process import (ClassicQueue, QueueHost);
-from rabbit.amqqueue import (AmqQueue, PlacedQueues, CLASSIC, NodeNames, QueuePlace, STREAM);
+from rabbit.amqqueue import (AmqQueue, PlacedQueues, CLASSIC, NodeNames, QUORUM, QueuePlace, STREAM);
 from rabbit.rabbit_db import (Definitions, PARAMETER_KEY, VHOST_KEY, bindingKey, bindingValue, definitionKey, exchangeKey,
-    exchangeValue, queueKey, writeFlag);
+    exchangeValue, historyKey, queueKey, ringKey, writeFlag);
 from rabbit.rabbit_store import (Place, Store, Stored, readTexts, writeTexts);
-from rabbit.rabbit_exchange import (Binding, Destinations, Exchange);
+from rabbit.rabbit_exchange import (Binding, Destinations, Exchange, exchangePlugin);
+from rabbitmq_consistent_hash_exchange.rabbit_exchange_type_consistent_hash import (weightOf);
+from rabbitmq_recent_history_exchange.rabbit_exchange_type_recent_history import (historyLength, historyMessages, historyWith, isForHistory);
 
 ## What the broker gets from the machine it runs on.
 pub interface BrokerHost {
@@ -37,6 +39,8 @@ pub interface BrokerHost {
     func log(level: string, text: string): void;
     ## The broker has something to do: `run` is to be called soon.
     func wake(): void;
+    ## Whether the plugin is enabled on this node.
+    func hasPlugin(name: string): bool;
 }
 
 ## What becomes of quorum queues, which are on several nodes at once.
@@ -56,6 +60,8 @@ pub interface QueueLinks {
     func placeQueue(kind: int, size: int, locator: string, besides: PlacedQueues): NodeNames;
     ## Who gets the answers that go to `name`, if that is a connection on another node.
     func replyClientFor(vhost: string, name: string): Replier?;
+    ## The message came to an exchange that keeps its last `most` ones.
+    func keepHistory(vhost: string, exchange: string, most: int, m: Message): void;
 }
 ## For a virtual host on trial.
 pub class NoLinks implements QueueLinks {
@@ -67,6 +73,7 @@ pub class NoLinks implements QueueLinks {
     pub func passOn(q: AmqQueue, m: Message): void {}
     pub func placeQueue(kind: int, size: int, locator: string, besides: PlacedQueues): NodeNames { return NodeNames([]); }
     pub func replyClientFor(vhost: string, name: string): Replier? { return None; }
+    pub func keepHistory(vhost: string, exchange: string, most: int, m: Message): void {}
 }
 
 ## A consumer of `amq.rabbitmq.reply-to`.
@@ -231,6 +238,8 @@ pub class VHost implements QueueHost {
     var timed: dict[int, ClassicQueue];
     var dead: list[DeadLetter];
     var runs: int;
+    # For exchanges that choose by chance.
+    var dice: int;
     pub var metadata: VHostMetadata;
     let policies: PolicySet;
     let operatorPolicies: PolicySet;
@@ -255,6 +264,7 @@ pub class VHost implements QueueHost {
         self.timed = {};
         self.dead = [];
         self.runs = 0;
+        self.dice = 0;
         self.metadata = VHostMetadata();
         self.policies = PolicySet();
         self.operatorPolicies = PolicySet();
@@ -287,6 +297,13 @@ pub class VHost implements QueueHost {
     pub safe func forgetPlace(p: Place): void {
         let s = self.store;
         s.forget(p);
+    }
+    ## Whether exchanges can be of this type on this node.
+    pub func hasExchangeType(kind: string): bool {
+        match exchangePlugin(kind) {
+            Some(p) => { return p == "" or self.host.hasPlugin(p); }
+            None => { return false; }
+        }
     }
     pub func hasExchange(name: string): bool { return self.exchanges.contains(name); }
     pub func exchange(name: string): Exchange? { return self.exchanges.get(name); }
@@ -484,6 +501,86 @@ pub class VHost implements QueueHost {
         self._forgetDestination(false, x.name, x.sources.keys());
         let d = self.definitions;
         d.drop(exchangeKey(self.name, x.name));
+        if (x.hasRing()) { d.drop(ringKey(self.name, x.name)); }
+        if (x.hasHistory()) { d.drop(historyKey(self.name, x.name)); }
+    }
+
+    # ---- what the types of exchanges keep that plugins add
+
+    safe func _ringChanged(x: Exchange): void {
+        let w = WireWriter(128);
+        w.longstr(self.name);
+        w.longstr(x.name);
+        x.ring.write(edits: w);
+        let d = self.definitions;
+        d.put(ringKey(self.name, x.name), w.view());
+    }
+    ## The ring as it is kept.
+    pub safe func putRing(exchange: string, r: WireReader): void {
+        match self.exchanges.get(exchange) {
+            Some(x) => {
+                let ring = x.ring;
+                ring.read(r);
+            }
+            None => {}
+        }
+    }
+    ## A message is the last one that came to the exchange, which keeps `most` of them.
+    pub safe func addToHistory(exchange: string, most: int, entry: BufferView): void {
+        match self.exchanges.get(exchange) {
+            Some(x) => {
+                if (not x.hasHistory()) { return; }
+                let d = self.definitions;
+                let key = historyKey(self.name, exchange);
+                d.put(key, historyWith(d.value(key), entry, most));
+            }
+            None => {}
+        }
+    }
+    ## The binding is new, made by a client of this node: it gets the last messages that came to its source.
+    pub safe modifier func replay(b: Binding): void {
+        let kept = historyMessages(self.definitions.value(historyKey(self.name, b.source)));
+        for (m in kept) {
+            var to = Route();
+            if (b.toQueue) { to.addQueue(self.queueOrFail(b.destination)); } else { to = self.route(self.exchangeOrFail(b.destination), m); }
+            let ok = self.deliver(m, to);
+            self._passOn(m, to);
+        }
+    }
+    safe func _passOn(m: Message, to: Route): void {
+        let l = self.links;
+        for (o in to.queues) { if (o.isApart()) { l.passOn(o, m); } }
+    }
+    # From 0 up to, but not, `n`.
+    modifier func _random(n: int): int {
+        if (self.dice == 0) {
+            let some = self.host.randomBytes(4);
+            self.dice = ((some[0] as int) << 24 | (some[1] as int) << 16 | (some[2] as int) << 8 | (some[3] as int)) | 1;
+        }
+        var x = self.dice;
+        x = (x ^ (x << 13)) & 4294967295;
+        x = x ^ (x >> 17);
+        x = (x ^ (x << 5)) & 4294967295;
+        self.dice = x;
+        return x % n;
+    }
+    # One of the bindings; with `isLocal`, of those that lead to classic queues of this node.
+    safe modifier func _onlyOne(all: list[Binding], isLocal: bool): Destinations {
+        let out = Destinations();
+        var fit: list[Binding] = [];
+        for (b in all) {
+            var isHere = true;
+            if (isLocal) {
+                isHere = false;
+                match self.queues.get(b.destination) {
+                    Some(q) => { isHere = b.toQueue and not q.isApart(); }
+                    None => {}
+                }
+            }
+            if (isHere) { fit.push(b); }
+        }
+        if (fit.length() > 0) { out.add(fit[self._random(fit.length())]); }
+        return out;
     }
 
     # The binding's destination has no binding from its source left.
@@ -512,6 +609,7 @@ pub class VHost implements QueueHost {
                             self._dropBinding(b);
                         }
                     }
+                    self._leaveRing(x, toQueue, name);
                     self._autoDelete(x);
                 }
                 None => {}
@@ -542,7 +640,23 @@ pub class VHost implements QueueHost {
         self._checkEnds(b);
         let x = self.exchangeOrFail(b.source);
         x.validate(b);
+        if (x.isLocal()) { self._checkLocal(b); }
         self._checkOwner(b, connection);
+    }
+    # Only classic queues are at one node.
+    func _checkLocal(b: Binding): void {
+        if (not b.toQueue) { throw AmqpError("precondition_failed", "Destination not found"); }
+        let q = self.queueOrFail(b.destination);
+        if (q.kind == CLASSIC) { return; }
+        var kind = "rabbit_stream_queue";
+        if (q.kind == QUORUM) { kind = "rabbit_quorum_queue"; }
+        throw AmqpError("precondition_failed", "Queue type " + kind + " not valid for this exchange type");
+    }
+    safe modifier func _leaveRing(of: Exchange, toQueue: bool, name: string): void {
+        let x = of;
+        if (not x.hasRing()) { return; }
+        let ring = x.ring;
+        if (ring.remove(toQueue, name)) { self._ringChanged(x); }
     }
     pub func hasBinding(b: Binding): bool {
         match self.exchanges.get(b.source) {
@@ -557,6 +671,11 @@ pub class VHost implements QueueHost {
         self.link(b);
         let d = self.definitions;
         d.put(bindingKey(self.name, b), bindingValue(self.name, b));
+        let x = self.exchangeOrFail(b.source);
+        if (x.hasRing()) {
+            let ring = x.ring;
+            if (ring.add(b.toQueue, b.destination, weightOf(b.key))) { self._ringChanged(x); }
+        }
     }
 
     pub safe modifier func link(b: Binding): void {
@@ -737,6 +856,7 @@ pub class VHost implements QueueHost {
                 self._checkOwner(b, connection);
                 self.unlink(b);
                 self._dropBinding(b);
+                self._leaveRing(x, b.toQueue, b.destination);
                 self._autoDelete(x);
             }
             None => {}
@@ -786,8 +906,20 @@ pub class VHost implements QueueHost {
             if (x.name == "") {
                 for (k in m.routingKeys) { self._toQueue(k, run, out); }
             } else {
-                let found = Destinations();
+                if (x.plugin != "" and not self.host.hasPlugin(x.plugin)) {
+                    throw AmqpError("precondition_failed", "Cannot route message through " + x.rs() + ": exchange type " + x.kind
+                        + " not found");
+                }
+                var found = Destinations();
                 x.route(m, edits: found);
+                if (x.picksOne()) {
+                    let fit = found.found;
+                    found = self._onlyOne(fit, x.isLocal());
+                }
+                if (x.hasHistory() and isForHistory(m)) {
+                    let l = self.links;
+                    l.keepHistory(self.name, x.name, historyLength(x.args), m);
+                }
                 for (b in found.found) {
                     if (b.toQueue) {
                         self._toQueue(b.destination, run, out);
@@ -885,7 +1017,8 @@ pub class VHost implements QueueHost {
 
     ## Where a dead letter goes: not to where it has been, if none refused it in between.
     pub safe modifier func routeDead(x: Exchange, m: Message): Route {
-        let all = self.route(x, m);
+        var all = Route();
+        try { all = self.route(x, m); } catch (AmqpError as e) { self.host.log("warning", e.explanation); }
         let to = Route();
         for (o in all.queues) {
             if (isDeathCycle(m, o.name)) {
