@@ -12,6 +12,8 @@
 
 from io.buffer import (BufferView);
 from system.text import (parseInt);
+from rabbit_common.rabbit_event import (EventLog, INTERNAL_USER);
+from rabbitmq_event_exchange.rabbit_exchange_type_event import (EVENT_EXCHANGE, EVENT_PLUGIN, eventKey, eventMessage);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, guidName, lookupField);
@@ -28,7 +30,7 @@ from rabbit.rabbit_amqqueue import (QueueSettings, deliveryTime, textArg);
 from rabbit.rabbit_channel import (nodeDown);
 from rabbit.rabbit_classic_visitor import (ClassicVisitor, VisitorHome, visitorPuts);
 from rabbit.rabbit_access_control import (AccessControl, User);
-from rabbit_common.terms import (numberAt, sayError, textOf);
+from rabbit_common.terms import (MapOf, numberAt, sayError, textOf);
 from rabbit.desk import (ANSWERS, ASKS, Asker, Desk);
 from rabbit.rabbit_dist import (NodeHome, NodeLink, NodeLinks);
 from rabbit.rabbit_db import (Pairs, readBinding, readExchange);
@@ -53,7 +55,7 @@ from rabbit.rabbit_cuttlefish import (ListenAddress);
 from rabbit.rabbit_settings import (Settings, tagsValue);
 from rabbit.rabbit_fifo_notes import (letterOf);
 from rabbit.rabbit_store import (Store, StoreWaiter, readMessage, writeMessage);
-from rabbit.rabbit_vhost import (BrokerHost, QueueLinks, Replier, ReplyClient, VHost, replyNode);
+from rabbit.rabbit_vhost import (BrokerHost, QueueLinks, Replier, ReplyClient, VHost, VHostMetadata, replyNode);
 from rabbit.rabbit_writer import (ConnOutput, Waker);
 
 # This much may wait to be written to the disk before clients are held up.
@@ -104,10 +106,14 @@ class PeerAsker implements Asker {
 class AdminTask implements OpWaiter {
     let broker: Broker;
     let work: AdminWork;
-    pub func constructor(broker: Broker, work: AdminWork) {
+    # What is to be told when it is done.
+    let events: EventLog;
+    pub func constructor(broker: Broker, work: AdminWork, events: EventLog) {
         self.broker = broker;
         self.work = work;
+        self.events = events;
     }
+    pub func actor(): string { return INTERNAL_USER; }
     pub safe modifier func opDone(number: int, name: string, explanation: string): void {
         let b = self.broker;
         let w = self.work;
@@ -118,8 +124,39 @@ class AdminTask implements OpWaiter {
         } else if (name != "") {
             w.finished(name + ": " + explanation);
         } else {
+            b.tell(self.events);
             w.finished("");
         }
+    }
+}
+
+# The exchange that events go to comes and goes with its plugin.
+class EventExchange implements AdminWork {
+    let broker: Broker;
+    let on: bool;
+    pub func constructor(broker: Broker, on: bool) {
+        self.broker = broker;
+        self.on = on;
+    }
+    pub safe func work(on: Realm): void {
+        let r = on;
+        let name = self.broker.eventVhost();
+        if (r.vhostNamed(name) == None) {
+            if (not self.on) { return; }
+            let made = r.addVhost(name, VHostMetadata());
+        }
+        let v = r.vhostOrFail(name);
+        match v.exchange(EVENT_EXCHANGE) {
+            Some(x) => { if (not self.on) { v.deleteExchange(x); } }
+            None => {
+                let none: list[TableEntry] = [];
+                if (self.on) { let made = v.addExchange(EVENT_EXCHANGE, "topic", true, false, true, none); }
+            }
+        }
+    }
+    pub safe modifier func finished(why: string): void {
+        let b = self.broker;
+        b.eventExchangeDone(self.on, why);
     }
 }
 
@@ -172,6 +209,7 @@ class GoingQueue implements OpWaiter {
         self.going = going;
         self.id = id;
     }
+    pub func actor(): string { return INTERNAL_USER; }
     pub safe modifier func opDone(number: int, name: string, explanation: string): void {
         let g = self.going;
         g.remove(self.id);
@@ -179,6 +217,7 @@ class GoingQueue implements OpWaiter {
 }
 class NoWaiter implements OpWaiter {
     pub func constructor() {}
+    pub func actor(): string { return INTERNAL_USER; }
     pub func opDone(number: int, name: string, explanation: string): void {}
 }
 
@@ -359,6 +398,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     ## Why the broker cannot be; "" if nothing is wrong.
     pub var failure: string;
 
+    # The exchange that events go to is there, or is being made or taken away.
+    var hasEventExchange: bool;
+    var isChangingEvents: bool;
     pub safe func constructor(host: BrokerHost, nodeName: string, store: Store, settings: Settings,
             links: NodeLinks? = None) {
         self.host = host;
@@ -375,6 +417,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.metrics = CoreMetrics(settings.collectsMetrics(), settings.tracksLogins);
         let realm = Realm(host, nodeName, nodeName, store, settings, self);
         self.realm = realm;
+        let metrics = self.metrics;
+        metrics.tellIn(realm.definitions.events);
+        self.isChangingEvents = false;
+        self.hasEventExchange = false;
         self.results = [];
         self.going = Going();
         self.connections = {};
@@ -584,6 +630,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         s.put(PLACE_KEY + name, w.view());
     }
 
+    pub func actor(): string { return INTERNAL_USER; }
     pub safe modifier func opDone(number: int, name: string, explanation: string): void {
         if (name != "") {
             self.log("warning", "still waiting for the metadata store");
@@ -633,6 +680,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 }
                 None => {}
             }
+            if (self.metrics.events.all.length() > 0) { self._publishEvents(); }
             for (c in realm.takeClosings()) { self.closeConnections(c.user, c.vhost, c.why); }
             let some = self.results;
             self.results = [];
@@ -655,13 +703,14 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             if (self.groups.hasNews()) { self._tellGroups(); }
             if (self.containers.hasDisplaced()) { self._tellDisplaced(); }
             on = self.results.length() > 0 or self.called.length() > 0 or self.letters.length() > 0 or self.taken.length() > 0 or self.unsettled.length() > 0
-                or self.busy.length() > 0 or self.mail.length() > 0 or realm.closings.length() > 0 or ra.hasWork();
+                or self.metrics.events.all.length() > 0 or self.busy.length() > 0 or self.mail.length() > 0 or realm.closings.length() > 0 or ra.hasWork();
         }
     }
 
     ## Time passed: messages expire, unused queues go, and what other nodes do not answer is asked again.
     pub safe modifier func tickQueues(): void {
         let had = self.keepsHistories;
+        if (self.isReady) { let there = self.lookAtEvents(); }
         self.keepsHistories = self.host.hasPlugin("rabbitmq_recent_history_exchange");
         if (had and not self.keepsHistories) { self.dropHistories(); }
         match self.desk {
@@ -1315,6 +1364,55 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let n = self.submit(queueDeleteOp(q.vhost, q.name, q.id), GoingQueue(g, q.id));
     }
 
+    # ---- events
+
+    pub func eventVhost(): string {
+        let name = self.settings.eventExchange.vhost;
+        if (name == "") { return self.settings.defaultVhost; }
+        return name;
+    }
+    ## What happened is to be told.
+    pub safe modifier func tell(what: EventLog): void {
+        let e = self.metrics.events;
+        if (e.isOn) { for (h in what.all) { e.add(h); } }
+    }
+    ## True as soon as all is there that the plugin needs.
+    pub safe modifier func lookAtEvents(): bool {
+        let on = self.host.hasPlugin(EVENT_PLUGIN);
+        let e = self.metrics.events;
+        if (e.isOn != on) { e.turn(on); }
+        if (self.isChangingEvents) { return false; }
+        if (on and not self.hasEventExchange) {
+            self.isChangingEvents = true;
+            self.administer(EventExchange(self, true));
+        } else if (not on and self.hasEventExchange) {
+            self.isChangingEvents = true;
+            self.administer(EventExchange(self, false));
+        }
+        return on == self.hasEventExchange;
+    }
+    pub safe modifier func eventExchangeDone(on: bool, why: string): void {
+        self.isChangingEvents = false;
+        if (why == "") { self.hasEventExchange = on; } else { self.log("warning", "The event exchange cannot be changed: " + why); }
+    }
+    safe modifier func _publishEvents(): void {
+        let e = self.metrics.events;
+        let all = e.take();
+        match self.realm.vhostNamed(self.eventVhost()) {
+            Some(v) => {
+                if (not v.isHeard(EVENT_EXCHANGE)) { return; }
+                let t = self.settings.eventExchange;
+                for (h in all) {
+                    try { v.publishEvent(eventMessage(h, t.is10, t.withValues, self.host.wallMs())); } catch (Exception as x) {
+                        self.log("warning", "Event exchange failed to publish a " + eventKey(h.kind) + " event: " + x.message);
+                    }
+                }
+                v.settle();
+            }
+            None => {}
+        }
+    }
+
     pub safe modifier func administer(what: AdminWork): void {
         let w = what;
         let meta = self.meta;
@@ -1329,8 +1427,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             return;
         }
         match changeOp(self.realm.definitions, trial.definitions, meta.version) {
-            Some(op) => { let n = self.submit(op, AdminTask(self, w)); }
-            None => { w.finished(""); }
+            Some(op) => { let n = self.submit(op, AdminTask(self, w, trial.definitions.events)); }
+            None => {
+                self.tell(trial.definitions.events);
+                w.finished("");
+            }
         }
     }
 
@@ -1366,6 +1467,19 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.isApplying = true;
         try { self._apply(kind, r, index); } finally { self.isApplying = false; }
     }
+    safe modifier func _nodeTold(kind: string, node: string): void {
+        let m = MapOf();
+        m.atom("node", node);
+        let e = self.metrics.events;
+        e.happened(kind, m);
+    }
+    safe modifier func _alarmTold(kind: string, source: string, node: string): void {
+        let m = MapOf();
+        m.atom("source", source);
+        m.atom("node", node);
+        let e = self.metrics.events;
+        e.happened(kind, m);
+    }
     safe modifier func _apply(kind: int, r: WireReader, index: int): void {
         let realm = self.realm;
         if (kind == OP_CHANGE) {
@@ -1389,6 +1503,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let name = r.longstr();
         if (kind == OP_NODE_STARTED) {
             let port = r.u32();
+            if (name != self.nodeName and not realm.knowsNode(name)) { self._nodeTold("node_added", name); }
             realm.addNode(name, port, r.shortstr());
             let l = self.links;
             l.setCluster(realm.clusterId());
@@ -1420,6 +1535,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         if (kind == OP_NODE_FORGOTTEN) {
             let s = self.containers;
             s.nodeGone(name);
+            if (name != self.nodeName) { self._nodeTold("node_deleted", name); }
             self._forget(name);
             return;
         }
@@ -1916,8 +2032,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         for (s in sourcesOf(bits & (7 - was))) {
             self.host.log("warning", s + " resource limit alarm set on node " + node + ". Publishers will be blocked until this "
                 + "alarm clears");
+            if (node == self.nodeName) { self._alarmTold("alarm_set", s, node); }
         }
-        for (s in sourcesOf(was & (7 - bits))) { self.host.log("warning", s + " resource limit alarm cleared on node " + node); }
+        for (s in sourcesOf(was & (7 - bits))) {
+            self.host.log("warning", s + " resource limit alarm cleared on node " + node);
+            if (node == self.nodeName) { self._alarmTold("alarm_cleared", s, node); }
+        }
         for (s in sourcesOf(everywhere & (7 - a.anywhere()))) {
             self.host.log("warning", s + " resource limit alarm cleared across the cluster");
         }

@@ -15,7 +15,9 @@ from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit_common.rabbit_json import (jsonOf, parseJson);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64, base64Decode, codesOf, formatFieldTerm, lookupField, rsExchange, rsQueue,
     sortedTexts, textOfCodes);
+from rabbit_common.terms import (MapOf, textList);
 from io.buffer import (BufferView);
+from rabbit.pid import (pidOfKey);
 from rabbit.mc import (Message, isDeathCycle);
 from rabbit.mc_convert import (deadLettered);
 from rabbit.rabbit_amqqueue import (QueueSettings, hasArg, textArg);
@@ -217,6 +219,39 @@ pub class VHostMetadata {
     }
 }
 
+pub func queueModule(kind: int): string {
+    if (kind == QUORUM) { return "rabbit_quorum_queue"; }
+    if (kind == STREAM) { return "rabbit_stream_queue"; }
+    return "rabbit_classic_queue";
+}
+safe func queueAbout(q: AmqQueue): MapOf {
+    let m = MapOf();
+    m.text("name", q.name);
+    m.text("vhost", q.vhost);
+    m.atom("type", queueModule(q.kind));
+    m.flag("durable", q.durable);
+    m.flag("auto_delete", q.autoDelete);
+    if (q.kind != STREAM) { m.flag("exclusive", q.owner != ""); }
+    m.add("arguments", FieldValue.table(q.args));
+    if (q.kind == CLASSIC) {
+        m.atom("owner_pid", pidOfKey(q.owner, 0));
+        m.atom("leader", q.nodes[0]);
+        m.add("members", textList(q.nodes));
+    }
+    return m;
+}
+safe func bindingAbout(vhost: string, b: Binding): MapOf {
+    let m = MapOf();
+    m.text("source_name", b.source);
+    m.atom("source_kind", "exchange");
+    m.text("destination_name", b.destination);
+    if (b.toQueue) { m.atom("destination_kind", "queue"); } else { m.atom("destination_kind", "exchange"); }
+    m.text("routing_key", b.key);
+    m.add("arguments", FieldValue.table(b.args));
+    m.text("vhost", vhost);
+    return m;
+}
+
 pub class VHost implements QueueHost {
     pub let name: string;
     let host: BrokerHost;
@@ -337,6 +372,8 @@ pub class VHost implements QueueHost {
         }
         let d = self.definitions;
         d.put(queueKey(self.name, q.name), q.value());
+        let e = d.events;
+        if (e.hears()) { e.done("queue_created", queueAbout(q)); }
         self.putQueue(q);
     }
 
@@ -388,6 +425,14 @@ pub class VHost implements QueueHost {
         self._forgetDestination(true, q.name, q.sources.keys());
         let d = self.definitions;
         d.drop(queueKey(self.name, q.name));
+        let e = d.events;
+        if (e.hears()) {
+            let m = MapOf();
+            m.text("name", q.name);
+            m.text("vhost", self.name);
+            m.atom("type", queueModule(q.kind));
+            e.done("queue_deleted", m);
+        }
         self.takeQueue(q);
     }
 
@@ -482,6 +527,19 @@ pub class VHost implements QueueHost {
         let d = self.definitions;
         d.put(exchangeKey(self.name, name), exchangeValue(x));
         self.putExchange(x);
+        let e = d.events;
+        if (e.hears()) {
+            let m = MapOf();
+            m.text("name", name);
+            m.text("vhost", self.name);
+            m.atom("type", kind);
+            m.flag("durable", durable);
+            m.flag("auto_delete", autoDelete);
+            m.flag("internal", internal);
+            m.add("arguments", FieldValue.table(args));
+            m.atom("policy", self.exchangePolicyOf(x));
+            e.done("exchange_created", m);
+        }
         return x;
     }
     pub safe modifier func putExchange(x: Exchange): void {
@@ -501,8 +559,33 @@ pub class VHost implements QueueHost {
         self._forgetDestination(false, x.name, x.sources.keys());
         let d = self.definitions;
         d.drop(exchangeKey(self.name, x.name));
+        let e = d.events;
+        if (e.hears()) {
+            let m = MapOf();
+            m.text("name", x.name);
+            m.text("vhost", self.name);
+            e.done("exchange_deleted", m);
+        }
         if (x.hasRing()) { d.drop(ringKey(self.name, x.name)); }
         if (x.hasHistory()) { d.drop(historyKey(self.name, x.name)); }
+    }
+
+    pub func isHeard(exchange: string): bool {
+        match self.exchanges.get(exchange) {
+            Some(x) => { return x.bindingCount() > 0; }
+            None => { return false; }
+        }
+    }
+    ## Something happened: a message says so, if anybody listens.
+    pub safe modifier func publishEvent(m: Message): void {
+        match self.exchanges.get(m.exchange) {
+            Some(x) => {
+                let to = self.route(x, m);
+                let ok = self.deliver(m, to);
+                self._passOn(m, to);
+            }
+            None => {}
+        }
     }
 
     # ---- what the types of exchanges keep that plugins add
@@ -648,9 +731,7 @@ pub class VHost implements QueueHost {
         if (not b.toQueue) { throw AmqpError("precondition_failed", "Destination not found"); }
         let q = self.queueOrFail(b.destination);
         if (q.kind == CLASSIC) { return; }
-        var kind = "rabbit_stream_queue";
-        if (q.kind == QUORUM) { kind = "rabbit_quorum_queue"; }
-        throw AmqpError("precondition_failed", "Queue type " + kind + " not valid for this exchange type");
+        throw AmqpError("precondition_failed", "Queue type " + queueModule(q.kind) + " not valid for this exchange type");
     }
     safe modifier func _leaveRing(of: Exchange, toQueue: bool, name: string): void {
         let x = of;
@@ -671,6 +752,8 @@ pub class VHost implements QueueHost {
         self.link(b);
         let d = self.definitions;
         d.put(bindingKey(self.name, b), bindingValue(self.name, b));
+        let e = d.events;
+        if (e.hears()) { e.done("binding_created", bindingAbout(self.name, b)); }
         let x = self.exchangeOrFail(b.source);
         if (x.hasRing()) {
             let ring = x.ring;
@@ -693,6 +776,8 @@ pub class VHost implements QueueHost {
     safe func _dropBinding(b: Binding): void {
         let d = self.definitions;
         d.drop(bindingKey(self.name, b));
+        let e = d.events;
+        if (e.hears()) { e.done("binding_deleted", bindingAbout(self.name, b)); }
     }
 
     # ---- policies, limits and what else is known about the virtual host
@@ -709,12 +794,31 @@ pub class VHost implements QueueHost {
     }
 
     ## Policies changed: everything takes what now is for it.
-    pub safe modifier func applyPolicies(): void {
+    pub safe modifier func applyPolicies(): void { self._applyPolicies(None); }
+    # `about`: the policy that somebody set, or an empty map if one was taken away.
+    safe modifier func _policyTold(q: AmqQueue, about: FieldValue): void {
+        let m = MapOf();
+        m.text("name", q.name);
+        m.text("vhost", self.name);
+        m.atom("type", queueModule(q.kind));
+        for (e in about.items) { m.add(e.key, e.value); }
+        var kind = "queue_policy_updated";
+        if (about.items.length() == 0) { kind = "queue_policy_cleared"; }
+        let l = self.definitions.events;
+        l.done(kind, m);
+    }
+    safe modifier func _applyPolicies(about: FieldValue?): void {
         for (q in self.queues.values()) {
+            var was = "";
+            if (about != None) { was = jsonOf(FieldValue.table(q.policy)); }
             q.setPolicy(self._policyFor(q));
             if (q.kind != CLASSIC) {
                 let l = self.links;
                 l.queueSettings(q);
+            }
+            match about {
+                Some(t) => { if (jsonOf(FieldValue.table(q.policy)) != was) { self._policyTold(q, t); } }
+                None => {}
             }
             match q.classic {
                 Some(c) => {
@@ -766,7 +870,26 @@ pub class VHost implements QueueHost {
         writeTexts(edits: w, texts);
         let d = self.definitions;
         d.put(definitionKey(PARAMETER_KEY, names), w.view());
-        if (component != LIMITS) { self.applyPolicies(); }
+        let e = d.events;
+        if (not e.hears()) {
+            if (component != LIMITS) { self.applyPolicies(); }
+            return;
+        }
+        if (component != POLICY) {
+            let p = self._parameterAbout(component, name);
+            p.add("value", value);
+            e.done("parameter_set", p);
+        }
+        let m = MapOf();
+        m.text("name", name);
+        m.text("vhost", self.name);
+        for (x in value.items) { m.add(x.key, x.value); }
+        if (component == LIMITS) {
+            e.done("vhost_limits_set", m);
+            return;
+        }
+        self._applyPolicies(Some(value));
+        e.done("policy_set", m);
     }
 
     ## The same, not kept; `applyPolicies` is to come after.
@@ -790,7 +913,29 @@ pub class VHost implements QueueHost {
         let names = [self.name, component, name];
         let d = self.definitions;
         d.drop(definitionKey(PARAMETER_KEY, names));
-        if (component != LIMITS) { self.applyPolicies(); }
+        let e = d.events;
+        if (not e.hears()) {
+            if (component != LIMITS) { self.applyPolicies(); }
+            return;
+        }
+        if (component != POLICY) { e.done("parameter_cleared", self._parameterAbout(component, name)); }
+        let m = MapOf();
+        m.text("name", name);
+        m.text("vhost", self.name);
+        if (component == LIMITS) {
+            e.done("vhost_limits_cleared", m);
+            return;
+        }
+        let nothing: list[TableEntry] = [];
+        self._applyPolicies(Some(FieldValue.table(nothing)));
+        if (component == POLICY) { e.done("policy_cleared", m); } else { e.done("operator_policy_cleared", m); }
+    }
+    safe func _parameterAbout(component: string, name: string): MapOf {
+        let m = MapOf();
+        m.text("vhost", self.name);
+        m.text("component", component);
+        m.text("name", name);
+        return m;
     }
     ## False when it is not there.
     pub safe modifier func takeParameter(component: string, name: string): bool {
@@ -819,7 +964,7 @@ pub class VHost implements QueueHost {
         self.dead = [];
         for (x in self.exchanges.values()) { self.deleteExchange(x); }
         for (c in [POLICY, OPERATOR_POLICY]) { for (n in self.policyNames(c)) { self.clearParameter(c, n); } }
-        self.clearParameter(LIMITS, "limits");
+        if (self.parameter(LIMITS, "limits") != None) { self.clearParameter(LIMITS, "limits"); }
         let names = [self.name];
         let d = self.definitions;
         d.drop(definitionKey(VHOST_KEY, names));

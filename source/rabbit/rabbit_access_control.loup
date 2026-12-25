@@ -8,7 +8,8 @@
 # Users, their permissions, and the checks on them.
 
 from system.regex import (Regex);
-from rabbit_common.rabbit_misc import (AdminError, AmqpError);
+from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64);
+from rabbit_common.terms import (MapOf, textList);
 from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_parser import (WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
@@ -215,6 +216,18 @@ pub class LoginOutcome {
 
 func noSuchUser(name: string): AdminError { return AdminError("{no_such_user,<<\"" + name + "\">>}"); }
 
+safe func nameAbout(name: string): MapOf {
+    let m = MapOf();
+    m.text("name", name);
+    return m;
+}
+safe func permissionAbout(user: string, vhost: string): MapOf {
+    let m = MapOf();
+    m.text("user", user);
+    m.text("vhost", vhost);
+    return m;
+}
+
 pub class AccessControl {
     let store: Definitions;
     var users: dict[string, User];
@@ -309,6 +322,16 @@ pub class AccessControl {
     pub safe modifier func putUser(name: string, algorithm: string, hash: list[int], tags: list[string]): User {
         match self.users.get(name) {
             Some(u) => {
+                let e = self.store.events;
+                if (e.hears()) {
+                    let isSame = base64(bytesFromInts(u.hash)) == base64(bytesFromInts(hash));
+                    if (not isSame) {
+                        var kind = "user_password_changed";
+                        if (hash.length() == 0) { kind = "user_password_cleared"; }
+                        e.done(kind, nameAbout(name));
+                    }
+                    if (isSame or u.tags.join(",") != tags.join(",")) { self._tagsTold(name, tags); }
+                }
                 u.become(tags, algorithm, hash);
                 self._putUser(u);
                 return u;
@@ -318,7 +341,18 @@ pub class AccessControl {
         let u = User(name, tags, algorithm, hash);
         self.users[name] = u;
         self._putUser(u);
+        let e = self.store.events;
+        if (e.hears()) {
+            e.done("user_created", nameAbout(name));
+            if (tags.length() > 0) { self._tagsTold(name, tags); }
+        }
         return u;
+    }
+    safe func _tagsTold(name: string, tags: list[string]): void {
+        let m = nameAbout(name);
+        m.add("tags", textList(tags));
+        let e = self.store.events;
+        e.done("user_tags_set", m);
     }
 
     ## `salt` is four random bytes.
@@ -332,12 +366,26 @@ pub class AccessControl {
         let u = self._userOrFail(name);
         u.limit(connections, channels);
         self._putUser(u);
+        let e = self.store.events;
+        if (e.hears()) {
+            let m = nameAbout("limits");
+            m.text("username", name);
+            if (connections >= 0) { m.number("max-connections", connections); }
+            if (channels >= 0) { m.number("max-channels", channels); }
+            var kind = "user_limits_set";
+            if (connections < 0 and channels < 0) { kind = "user_limits_cleared"; }
+            e.done(kind, m);
+        }
     }
 
     pub safe modifier func deleteUser(name: string): void {
         let u = self._userOrFail(name);
+        let e = self.store.events;
+        e.hush();
         for (v in u.permissions.keys()) { self.clearPermission(name, v); }
         for (v in u.topics.keys()) { self.clearTopicPermissions(name, v); }
+        e.unhush();
+        if (e.hears()) { e.done("user_deleted", nameAbout(name)); }
         let gone = self.users.remove(name);
         let names = [name];
         self._drop(definitionKey(USER_KEY, names));
@@ -359,6 +407,14 @@ pub class AccessControl {
         let names = [name, vhost];
         let value = [name, vhost, configure, write, read];
         self._put(definitionKey(PERMISSION_KEY, names), textsValue(value));
+        let e = self.store.events;
+        if (e.hears()) {
+            let m = permissionAbout(name, vhost);
+            m.text("configure", configure);
+            m.text("write", write);
+            m.text("read", read);
+            e.done("permission_created", m);
+        }
         return changed;
     }
     pub safe modifier func clearPermission(name: string, vhost: string): void {
@@ -366,6 +422,7 @@ pub class AccessControl {
         u.dropPermission(vhost);
         let names = [name, vhost];
         self._drop(definitionKey(PERMISSION_KEY, names));
+        self._clearedTold("permission_deleted", name, vhost);
     }
 
     ## True when the user had other permissions for the exchange before, or none.
@@ -386,6 +443,14 @@ pub class AccessControl {
         let names = [name, vhost, exchange];
         let value = [name, vhost, exchange, write, read];
         self._put(definitionKey(TOPIC_PERMISSION_KEY, names), textsValue(value));
+        let e = self.store.events;
+        if (e.hears()) {
+            let m = permissionAbout(name, vhost);
+            m.text("exchange", exchange);
+            m.text("write", write);
+            m.text("read", read);
+            e.done("topic_permission_created", m);
+        }
         return changed;
     }
     ## Those for one exchange.
@@ -394,6 +459,11 @@ pub class AccessControl {
         u.dropTopic(vhost, exchange);
         let names = [name, vhost, exchange];
         self._drop(definitionKey(TOPIC_PERMISSION_KEY, names));
+        self._clearedTold("topic_permission_deleted", name, vhost);
+    }
+    safe func _clearedTold(kind: string, name: string, vhost: string): void {
+        let e = self.store.events;
+        if (e.hears()) { e.done(kind, permissionAbout(name, vhost)); }
     }
     pub safe modifier func clearTopicPermissions(name: string, vhost: string): void {
         let u = self._userOrFail(name);
@@ -407,13 +477,15 @@ pub class AccessControl {
             None => {}
         }
         u.dropTopics(vhost);
+        self._clearedTold("topic_permission_deleted", name, vhost);
     }
 
     ## A virtual host goes, and everyone's permissions there with it.
     pub safe modifier func clearVhost(vhost: string): void {
         for (n in self.users.keys()) {
-            self.clearPermission(n, vhost);
-            self.clearTopicPermissions(n, vhost);
+            let u = self._userOrFail(n);
+            if (u.permissions.contains(vhost)) { self.clearPermission(n, vhost); }
+            if (u.topics.contains(vhost)) { self.clearTopicPermissions(n, vhost); }
         }
     }
 

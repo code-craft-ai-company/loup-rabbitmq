@@ -1,0 +1,152 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_event.erl (partial)
+
+# What happened on this node, for whoever wants to know: the event exchange and `rabbitmq-diagnostics consume_event_stream`.
+# (What changes all the time, the statistics, has its own way: rabbit_core_metrics.loup.)
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_LONGSTR, TableEntry);
+from rabbit_common.terms import (MapOf, fieldNamed, isMap, textAt);
+
+## Who does what the broker does by itself, and what the command line tools do.
+pub const INTERNAL_USER: string = "rmq-internal";
+pub const CLI_USER: string = "rmq-cli";
+
+pub class Happening {
+    ## As in `queue_created`.
+    pub let kind: string;
+    pub let props: FieldValue;
+    pub func constructor(kind: string, props: FieldValue) {
+        self.kind = kind;
+        self.props = props;
+    }
+}
+
+pub class EventLog {
+    ## Whether somebody wants to know.
+    pub var isOn: bool;
+    # What happens now is told elsewhere, or is part of something else.
+    var hushes: int;
+    ## Who does what is done now.
+    pub var actor: string;
+    pub var all: list[Happening];
+    pub func constructor() {
+        self.isOn = false;
+        self.hushes = 0;
+        self.actor = INTERNAL_USER;
+        self.all = [];
+    }
+    pub modifier func turn(on: bool): void {
+        self.isOn = on;
+        if (not on) { self.all.clear(); }
+    }
+    pub modifier func by(actor: string): void { self.actor = actor; }
+    pub modifier func hush(): void { self.hushes = self.hushes + 1; }
+    pub modifier func unhush(): void { self.hushes = self.hushes - 1; }
+    pub func hears(): bool { return self.isOn and self.hushes == 0; }
+    pub modifier func take(): list[Happening] {
+        let all = self.all;
+        self.all = [];
+        return all;
+    }
+    pub modifier func add(h: Happening): void { self.all.push(h); }
+
+    ## `about` is what is known of it, but for who did it.
+    pub safe modifier func done(kind: string, about: MapOf): void {
+        if (not self.hears()) { return; }
+        let m = about;
+        m.text("user_who_performed_action", self.actor);
+        self.add(Happening(kind, m.value()));
+    }
+    ## The same, by somebody in particular.
+    pub safe modifier func doneBy(kind: string, about: MapOf, actor: string): void {
+        if (not self.isOn) { return; }
+        let m = about;
+        m.text("user_who_performed_action", actor);
+        self.add(Happening(kind, m.value()));
+    }
+    ## Nobody did it.
+    pub safe modifier func happened(kind: string, about: MapOf): void {
+        if (self.isOn) { self.add(Happening(kind, about.value())); }
+    }
+
+    # ---- what connections of all protocols tell
+
+    ## `info` is what tools list of the connection, and `name` the user, "" if nobody can tell.
+    pub safe modifier func login(info: FieldValue, name: string, isIn: bool): void {
+        if (not self.isOn) { return; }
+        let m = MapOf();
+        m.atom("connection_type", "network");
+        if (name != "") { m.text("name", name); }
+        m.text("connection_name", textAt(info, "name"));
+        for (e in info.items) { if (OF_LOGIN.contains(e.key) and not isNothing(e.value)) { m.add(e.key, e.value); } }
+        var kind = "user_authentication_failure";
+        if (isIn) { kind = "user_authentication_success"; }
+        self.happened(kind, m);
+    }
+    pub safe modifier func opened(info: FieldValue, node: string, user: string): void {
+        if (not self.isOn) { return; }
+        let m = MapOf();
+        m.atom("type", "network");
+        addGivenName(m, info);
+        for (e in info.items) { if (not CHANGING.contains(e.key)) { m.add(e.key, e.value); } }
+        for (k in WITHOUT_TLS) { if (fieldNamed(info, k) == None) { m.text(k, ""); } }
+        m.atom("node", node);
+        self.doneBy("connection_created", m, user);
+    }
+    pub safe modifier func closed(info: FieldValue, node: string): void {
+        if (not self.isOn) { return; }
+        let m = MapOf();
+        addGivenName(m, info);
+        for (e in info.items) {
+            if (e.key == "name" or e.key == "pid" or e.key == "client_properties") { m.add(e.key, e.value); }
+        }
+        m.atom("node", node);
+        self.happened("connection_closed", m);
+    }
+    pub safe modifier func consumes(tag: string, exclusive: bool, acks: bool, channel: string, vhost: string, queue: string, prefetch: int,
+            args: list[TableEntry], user: string): void {
+        if (not self.isOn) { return; }
+        let m = consumerOf(tag, channel, vhost, queue);
+        m.flag("exclusive", exclusive);
+        m.flag("ack_required", acks);
+        m.number("prefetch_count", prefetch);
+        m.add("arguments", FieldValue.table(args));
+        self.doneBy("consumer_created", m, user);
+    }
+    pub safe modifier func consumesNoMore(tag: string, channel: string, vhost: string, queue: string, user: string): void {
+        if (self.isOn) { self.doneBy("consumer_deleted", consumerOf(tag, channel, vhost, queue), user); }
+    }
+}
+
+const OF_LOGIN: list[string] = ["host", "peer_host", "peer_port", "protocol", "auth_mechanism", "ssl", "ssl_protocol", "ssl_cipher",
+    "peer_cert_issuer", "peer_cert_subject", "peer_cert_serial_number", "peer_cert_validity"];
+const WITHOUT_TLS: list[string] = ["peer_cert_subject", "peer_cert_issuer", "peer_cert_serial_number", "peer_cert_validity",
+    "ssl_protocol", "ssl_key_exchange", "ssl_cipher", "ssl_hash"];
+# What is told of a connection, but not when it begins.
+const CHANGING: list[string] = ["state", "channels", "recv_oct", "recv_cnt", "send_oct", "send_cnt", "send_pend", "node", "publishers",
+    "subscriptions"];
+
+func isNothing(v: FieldValue): bool { return v.tag == TAG_LONGSTR and v.text == ""; }
+safe func consumerOf(tag: string, channel: string, vhost: string, queue: string): MapOf {
+    let m = MapOf();
+    m.text("consumer_tag", tag);
+    m.atom("channel", channel);
+    m.text("queue", queue);
+    m.text("vhost", vhost);
+    return m;
+}
+safe func addGivenName(to: MapOf, info: FieldValue): void {
+    match fieldNamed(info, "client_properties") {
+        Some(p) => {
+            let given = textAt(p, "connection_name");
+            if (given != "") {
+                let m = to;
+                m.text("user_provided_name", given);
+            }
+        }
+        None => {}
+    }
+}

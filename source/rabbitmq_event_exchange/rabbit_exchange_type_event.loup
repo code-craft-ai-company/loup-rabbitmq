@@ -1,0 +1,167 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_event_exchange/src/rabbit_exchange_type_event.erl
+
+# Events as messages: what happens on a node goes to the exchange `amq.rabbitmq.event`, with everything in the headers (or, by
+# choice, in the message annotations of AMQP 1.0) and nothing in the body.
+
+from io.buffer import (BufferView);
+from amqp10_common.amqp10_binary_generator import (writeBinary10, writeDescriptor10);
+from amqp10_common.amqp10_binary_parser import (V_LONG, V_TIMESTAMP, Value10, bool10, list10, map10, null10, number10, symbol10, utf810);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY, TAG_BOOL, TAG_LONG, TAG_LONGSTR, TAG_TABLE, TableEntry);
+from rabbit_common.rabbit_event import (Happening);
+from rabbit_common.rabbit_misc import (fieldTypeName, formatFieldTerm, isIntField);
+from rabbit_common.terms import (isAtom);
+from rabbit.mc import (Message, decodeProperties, newMessage);
+from rabbit.mc_amqp import (readMessage10, writeListSection, writeMapSection);
+from rabbit.mc_amqpl import (from091);
+from rabbit.mc_convert import (newMessage10);
+
+pub const EVENT_EXCHANGE: string = "amq.rabbitmq.event";
+pub const EVENT_PLUGIN: string = "rabbitmq_event_exchange";
+
+pub func eventKey(kind: string): string { return kind.split("_").join("."); }
+
+# Properties that are tables of AMQP; other maps are lists of properties.
+func isTable(key: string): bool { return key == "arguments" or key == "client_properties"; }
+
+func isAddress(key: string): bool { return key == "host" or key == "peer_host"; }
+# `127.0.0.1` as Erlang writes it: `{127,0,0,1}`.
+pub func addressTerm(host: string): string {
+    if (host.indexOf(":") < 0) { return "{" + host.replace(".", ",") + "}"; }
+    var groups: list[string] = [];
+    let halves = host.split("::");
+    let front = groupsOf(halves[0]);
+    for (g in front) { groups.push(g); }
+    if (halves.length() > 1) {
+        let back = groupsOf(halves[1]);
+        while (groups.length() + back.length() < 8) { groups.push("0"); }
+        for (g in back) { groups.push(g); }
+    }
+    return "{" + groups.join(",") + "}";
+}
+func groupsOf(s: string): list[string] {
+    var out: list[string] = [];
+    if (s == "") { return out; }
+    for (g in s.split(":")) {
+        var n = 0;
+        for (var i = 0; i < g.byteLength(); i = i + 1) { n = n * 16 + "0123456789abcdef".indexOf(g.to_lowercase().substring(i, i + 1)); }
+        out.push(n.to_string());
+    }
+    return out;
+}
+# `{0,9,1}`
+func tupleTerm(v: FieldValue): string {
+    if (v.tag != TAG_ARRAY) { return v.text; }
+    var parts: list[string] = [];
+    for (e in v.items) { parts.push(e.value.num.to_string()); }
+    return "{" + parts.join(",") + "}";
+}
+func eventText(key: string, v: FieldValue): string? {
+    if (isAddress(key) and v.text != "") { return Some(addressTerm(v.text)); }
+    if (key == "protocol") { return Some(tupleTerm(v)); }
+    return None;
+}
+
+# ---- as headers
+
+func eventHeader(key: string, v: FieldValue): FieldValue {
+    match eventText(key, v) {
+        Some(s) => { return FieldValue.longstr(s); }
+        None => {}
+    }
+    if (isTable(key)) {
+        var out: list[TableEntry] = [];
+        for (e in v.items) {
+            let shown = "{<<\"" + e.key + "\">>," + fieldTypeName(e.value.tag) + "," + formatFieldTerm(e.value) + "}";
+            out.push(TableEntry("", FieldValue.longstr(shown)));
+        }
+        return FieldValue.array(out);
+    }
+    if (v.tag == TAG_BOOL) { return FieldValue.bool(v.num != 0); }
+    if (isIntField(v.tag)) { return FieldValue.number(TAG_LONG, v.num); }
+    if (v.tag == TAG_TABLE) {
+        if (v.items.length() == 0) { return FieldValue.array(v.items); }
+        var out: list[TableEntry] = [];
+        for (e in v.items) { out.push(TableEntry(e.key, eventHeader("", e.value))); }
+        return FieldValue.table(out);
+    }
+    if (v.tag == TAG_ARRAY) {
+        var out: list[TableEntry] = [];
+        for (e in v.items) { out.push(TableEntry("", eventHeader("", e.value))); }
+        return FieldValue.array(out);
+    }
+    if (isAtom(v) or v.tag == TAG_LONGSTR) { return FieldValue.longstr(v.text); }
+    return v;
+}
+
+# ---- as annotations
+
+func noteName(key: string): string {
+    let k = key.replace("_", "-");
+    if (k.startsWith("x-")) { return k; }
+    return "x-opt-" + k;
+}
+func noteValue(key: string, v: FieldValue): Value10 {
+    match eventText(key, v) {
+        Some(s) => { return utf810(s); }
+        None => {}
+    }
+    if (isTable(key) and v.items.length() > 0) { return from091(v); }
+    if (v.tag == TAG_BOOL) { return bool10(v.num != 0); }
+    if (isIntField(v.tag)) { return number10(V_LONG, v.num); }
+    if (v.tag == TAG_TABLE and v.items.length() > 0) {
+        var out: list[Value10] = [];
+        for (e in v.items) {
+            out.push(utf810(e.key));
+            out.push(noteValue("", e.value));
+        }
+        return map10(out);
+    }
+    if (v.tag == TAG_TABLE or v.tag == TAG_ARRAY) {
+        var out: list[Value10] = [];
+        for (e in v.items) { out.push(noteValue("", e.value)); }
+        return list10(out);
+    }
+    if (isAtom(v)) { return utf810(v.text); }
+    return from091(v);
+}
+
+# Only who asks for the values of runtime parameters gets them: there may be passwords in them.
+func isTold(h: Happening, key: string, withValues: bool): bool { return h.kind != "parameter_set" or key != "value" or withValues; }
+
+## `at` is in milliseconds.
+pub safe func eventMessage(h: Happening, is10: bool, withValues: bool, at: int): Message {
+    if (is10) { return eventMessage10(h, withValues, at); }
+    var headers: list[TableEntry] = [TableEntry("timestamp_in_ms", FieldValue.number(TAG_LONG, at))];
+    for (e in h.props.items) { if (isTold(h, e.key, withValues)) { headers.push(TableEntry(e.key, eventHeader(e.key, e.value))); } }
+    let w = WireWriter(1024);
+    # (headers, delivery-mode, timestamp)
+    w.u16(12352);
+    w.table(headers);
+    w.u8(2);
+    w.u64(at / 1000);
+    let props = w.view();
+    return newMessage(EVENT_EXCHANGE, eventKey(h.kind), props, emptyView(), decodeProperties(props));
+}
+safe func eventMessage10(h: Happening, withValues: bool, at: int): Message {
+    var notes: list[Value10] = [];
+    for (e in h.props.items) {
+        if (isTold(h, e.key, withValues)) {
+            notes.push(symbol10(noteName(e.key)));
+            notes.push(noteValue(e.key, e.value));
+        }
+    }
+    let w = WireWriter(1024);
+    writeMapSection(edits: w, 114, notes);
+    let none = null10();
+    let fields = [none, none, none, none, none, none, none, none, none, number10(V_TIMESTAMP, at)];
+    writeListSection(edits: w, 115, fields);
+    writeDescriptor10(edits: w, 117);
+    writeBinary10(edits: w, emptyView());
+    let keys = [eventKey(h.kind)];
+    return newMessage10(readMessage10(w.view(), true), EVENT_EXCHANGE, keys);
+}

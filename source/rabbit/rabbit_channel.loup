@@ -236,6 +236,20 @@ class Subscription {
         self.deadline = -1;
     }
     pub modifier func setDeadline(at: int): void { self.deadline = at; }
+    pub func queueName(): string {
+        match self.queue {
+            Some(q) => { return q.name; }
+            None => {}
+        }
+        match self.stream {
+            Some(c) => { return c.member.queue.name; }
+            None => {}
+        }
+        match self.fifo {
+            Some(f) => { return f.queue.name; }
+            None => { return ""; }
+        }
+    }
 }
 
 # How many messages consumers of streams may have now.
@@ -335,6 +349,8 @@ const FOR_QUEUES: int = -1;
 const CANCEL_OK_TIMEOUT_MS: int = 10000;
 
 pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, StreamUser {
+    # It was told that it is there.
+    var isKnown: bool;
     pub let number: int;
     # The connection's number, and its name in the definitions.
     let connection: int;
@@ -401,6 +417,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             user: User, settings: Settings, out: ConnOutput, cancelNotify: bool, metrics: CoreMetrics) {
         self.key = key;
         self.metrics = metrics;
+        self.isKnown = false;
         let m = metrics;
         self.counts = m.channelOpened(pidOfKey(key, number), vhost.name);
         self.home = home;
@@ -452,6 +469,30 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.replyName = "";
     }
 
+    ## There is a new channel.
+    pub safe modifier func announce(connection: string): void {
+        self.isKnown = true;
+        let e = self.metrics.events;
+        if (not e.isOn) { return; }
+        let m = MapOf();
+        m.atom("pid", self.pid());
+        m.text("name", connection + " (" + self.number.to_string() + ")");
+        m.atom("connection", pidOfKey(self.key, 0));
+        m.number("number", self.number);
+        m.text("user", self.user.name);
+        m.text("vhost", self.vhost.name);
+        e.doneBy("channel_created", m, self.user.name);
+    }
+    safe func _consumes(tag: string, x: BasicConsume, queue: string): void {
+        let e = self.metrics.events;
+        if (e.isOn) {
+            e.consumes(tag, x.exclusive, not x.noAck, self.pid(), self.vhost.name, queue, self.prefetch, x.arguments, self.user.name);
+        }
+    }
+    safe func _consumesNoMore(s: Subscription): void {
+        let e = self.metrics.events;
+        if (e.isOn) { e.consumesNoMore(s.tag, self.pid(), self.vhost.name, s.queueName(), self.user.name); }
+    }
     pub func consumerCount(): int { return self.consumers.length(); }
     pub func unackedCount(): int { return self.unacked.length(); }
     pub func pid(): string { return pidOfKey(self.key, self.number); }
@@ -527,7 +568,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     }
 
     pub safe modifier func consumerCancelled(tag: string): void {
-        let gone = self.consumers.remove(tag);
+        match self.consumers.remove(tag) {
+            Some(s) => { self._consumesNoMore(s); }
+            None => {}
+        }
         if (self.cancelNotify and self.state == CHANNEL_RUNNING) { self._send(BasicCancel(tag, true)); }
     }
 
@@ -724,6 +768,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         if (not nowait) { self.reply = Some(Answer(m)); }
     }
 
+    pub func actor(): string { return self.user.name; }
     pub safe modifier func opDone(number: int, name: string, explanation: string): void {
         if (number != self.waitsFor or self.state != CHANNEL_RUNNING) { return; }
         self.error = name;
@@ -1037,12 +1082,14 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.state = CHANNEL_CLOSING;
         let counted = self.metrics;
         counted.channelClosed(self.counts);
+        let had = self.consumers.length();
         self.waitsFor = 0;
         self._dropReply();
         let subs = self.consumers.values();
         self.consumers = {};
         let v = self.vhost;
         for (s in subs) {
+            self._consumesNoMore(s);
             match s.queue {
                 Some(q) => { if (q.cancel(s.consumer!)) { self._deleteUnused(q); } }
                 None => {}
@@ -1064,6 +1111,13 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.txPublishes = [];
         self._perform(OP_REJECT, back);
         v.settle();
+        let e = self.metrics.events;
+        if (self.isKnown and e.isOn) {
+            let m = MapOf();
+            m.atom("pid", self.pid());
+            m.number("consumer_count", had);
+            e.doneBy("channel_closed", m, self.user.name);
+        }
     }
 
     # An auto-delete queue lost its last consumer.
@@ -1412,6 +1466,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                 self.askedTag = tag;
                 self.noReply = x.nowait;
             }
+            self._consumes(tag, x, name);
             return;
         }
         let q = here(r);
@@ -1419,6 +1474,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         q.addConsumer(c);
         self.consumers[tag] = Subscription(tag, Some(q), Some(c), None, None, None);
         self._reply(x.nowait, BasicConsumeOk(tag));
+        self._consumes(tag, x, name);
         q.run();
     }
 
@@ -1443,6 +1499,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                 about.add("arguments", FieldValue.table(x.arguments));
                 about.flag("exclusive", false);
                 m.describe(c.number, about.value());
+                self._consumes(tag, x, q.name);
             }
             None => { throw refused("stream " + q.rs() + " does not have a running replica on the local node"); }
         }
@@ -1452,6 +1509,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     safe modifier func _notConsumed(q: AmqQueue, why: string): void {
         match self.consumers.remove(self.askedTag) {
             Some(s) => {
+                self._consumesNoMore(s);
                 let f: FifoClient = s.fifo!;
                 f.forget(s.to!);
             }
@@ -1491,6 +1549,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         } else {
             match self.consumers.remove(tag) {
                 Some(s) => {
+                    self._consumesNoMore(s);
                     match s.queue {
                         Some(q) => { if (q.cancel(s.consumer!)) { gone = self.vhost.queue(q.name); } else { q.run(); } }
                         None => { self._leave(s); }
@@ -1531,7 +1590,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     }
     safe modifier func _drop(tag: string): void {
         match self.consumers.remove(tag) {
-            Some(s) => { self._leave(s); }
+            Some(s) => {
+                self._consumesNoMore(s);
+                self._leave(s);
+            }
             None => {}
         }
     }

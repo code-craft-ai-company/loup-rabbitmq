@@ -35,7 +35,7 @@ from rabbitmq_stream.rabbit_stream_manager import (StreamCreation, StreamDeletio
 from rabbitmq_stream.rabbit_stream_utils import (PublishScan, activityStatus, correctName, isLongReference, mayManageSuperStream,
     mayReadOrWrite, mayWriteAll, propertyOf, scanMessages);
 from rabbitmq_stream.stream_settings import (StreamSettings);
-from rabbitmq_stream.stream_subscription import (ChunkSink, StreamSubscription);
+from rabbitmq_stream.stream_subscription import (ChunkSink, StreamSubscription, streamTag);
 from rabbitmq_stream_common.rabbit_stream_core import (AUTHENTICATION_FAILURE, AUTHENTICATION_FAILURE_LOOPBACK,
     CANNOT_CHANGE_MECHANISM, CANNOT_CHANGE_USERNAME, CLOSE, CONSUMER_UPDATE, CREATE_STREAM, CREATE_SUPER_STREAM, CREDIT,
     DECLARE_PUBLISHER, DELETE_PUBLISHER, DELETE_STREAM, DELETE_SUPER_STREAM, DELIVER, EXCHANGE_COMMAND_VERSIONS, FRAME_TOO_LARGE,
@@ -438,6 +438,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         a.end();
         let h = self.home;
         for (l in self.links.values()) { h.dropStreamClient(l.client); }
+        for (s in self.subscriptions.values()) { self._unsubscribed(s); }
         self.subscriptions = {};
         self.links = {};
         self.publishers = {};
@@ -448,6 +449,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             self.isCounted = false;
             let n = h.coreMetrics();
             n.connectionClosed(self.id, self.vhostName, self.bytesIn, self.out.bytesOut);
+            let e = n.events;
+            if (e.isOn) { e.closed(self.info(), h.homeNode()); }
         }
     }
 
@@ -680,6 +683,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let metrics = self.home.coreMetrics();
         let a = metrics.attempts;
         a.add(hostOf(self.name.split(" -> ")[0]), self.tried, "stream", isIn);
+        let e = metrics.events;
+        if (e.isOn) { e.login(self.info(), self.tried, isIn); }
     }
     # Who it is; None if that was not to be, and the client was told.
     safe modifier func _login(c: StreamCommand): User? {
@@ -775,6 +780,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         self.isCounted = true;
         let n = h.coreMetrics();
         n.count(CONNECTION_CREATED);
+        let e = n.events;
+        if (e.isOn) { e.opened(self.info(), h.homeNode(), u.name); }
         self._log("info", "stream connection " + self.name + ": user '" + u.name + "' authenticated and granted access to vhost '"
             + c.name + "'");
     }
@@ -1133,6 +1140,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         if (not s.isSingle) {
             self.subscriptions[c.id] = s;
             s.begin(pidOfKey(self.key, 0));
+            self._subscribed(s);
             self._respond(SUBSCRIBE, c.correlation, STREAM_OK);
             s.open(s.from_, s.value);
             return;
@@ -1182,9 +1190,22 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         f.creditResponse(code, c.id);
         self._send();
     }
+    safe func _subscribed(s: StreamSubscription): void {
+        let e = self.home.coreMetrics().events;
+        if (e.isOn) {
+            var args: list[TableEntry] = [];
+            for (k in s.properties.keys()) { args.push(TableEntry(k, FieldValue.longstr(s.properties[k]))); }
+            e.consumes(streamTag(s.id), false, false, pidOfKey(self.key, 0), self.vhostName, s.stream, 0, args, self._userName());
+        }
+    }
+    safe func _unsubscribed(s: StreamSubscription): void {
+        let e = self.home.coreMetrics().events;
+        if (e.isOn) { e.consumesNoMore(streamTag(s.id), pidOfKey(self.key, 0), self.vhostName, s.stream, self._userName()); }
+    }
     safe modifier func _dropSubscription(id: int): void {
         match self.subscriptions.remove(id) {
             Some(s) => {
+                self._unsubscribed(s);
                 s.close();
                 if (not s.isSingle) { return; }
                 for (u in self.updates.values()) {
@@ -1255,6 +1276,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             }
         }
     }
+    pub func actor(): string { return self._userName(); }
     pub safe modifier func opDone(number: int, name: string, explanation: string): void {
         let a = self.awaited;
         if (self.done or a.what != FOR_GROUP or a.number != number) { return; }
@@ -1273,6 +1295,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         }
         self.subscriptions[s.id] = s;
         s.begin(pidOfKey(self.key, 0));
+        self._subscribed(s);
         self._respond(SUBSCRIBE, correlation, STREAM_OK);
     }
 
@@ -1429,7 +1452,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             if (k == CREATE_STREAM) {
                 h.administer(StreamCreation(v.name, name, c.properties, u.name, self));
             } else {
-                h.administer(StreamDeletion(v.name, name, self));
+                h.administer(StreamDeletion(v.name, name, self._userName(), self));
             }
             return STREAM_OK;
         }
@@ -1446,7 +1469,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         if (not mayManageSuperStream(u, v.name, name, partitions)) { return STREAM_ACCESS_REFUSED; }
         a.begin(FOR_WORK, c, self.host.nowMs() + ANSWER_MS);
         a.about(partitions);
-        h.administer(SuperStreamDeletion(v.name, name, self));
+        h.administer(SuperStreamDeletion(v.name, name, self._userName(), self));
         return STREAM_OK;
     }
     pub safe modifier func streamWorkDone(code: int, why: string): void {
