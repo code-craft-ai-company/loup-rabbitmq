@@ -1,0 +1,187 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_mqtt/test/packet_prop_SUITE.erl (partial)
+# Ports: deps/rabbitmq_mqtt/test/packet_fragment_SUITE.erl (partial)
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, viewOf);
+from rabbit.mc_amqpl import (viewOfText);
+from rabbitmq_mqtt.rabbit_mqtt_packet import (CONNACK, CONNECT, DISCONNECT, MAX_PACKET, MqttError, MqttLimits, MqttProps, PINGREQ,
+    PUBLISH, SUBSCRIBE, packetAt, packetSize, readConnect, readDisconnect, readPuback, readPublish, readSubscribe, readUnsubscribe,
+    returnCode, writeConnack, writeHead, writePuback, writePublishStart, writeSuback, writeUnsuback, writeVarInt);
+
+func some(s: string?): string {
+    match s {
+        Some(x) => { return x; }
+        None => { return "(none)"; }
+    }
+}
+safe func refusal(what: func(): void): string {
+    try { what(); } catch (MqttError as e) { return e.code.to_string() + " " + e.message; }
+    return "";
+}
+func hex(v: BufferView): string {
+    let out: list[string] = [];
+    for (var i = 0; i < v.length(); i = i + 1) { out.push((v.byteAt(i) as int).to_string()); }
+    return out.join(" ");
+}
+
+safe func test_places() {
+    let l = MqttLimits();
+    let v = viewOf(b"\xc0\x00\x3b\x02ab");
+    let a = packetAt(v, 0, l);
+    expect(a.isWhole and a.kind == PINGREQ and a.start == 2 and a.stop == 2, "a ping");
+    let b = packetAt(v, 2, l);
+    expect(b.isWhole and b.kind == PUBLISH and b.isDup and b.qos == 1 and b.isRetained, "flags");
+    expectEq(b.stop, 6, "end");
+    for (n in 2..6) { expect(not packetAt(v.slice(0, n), 2, l).isWhole, "a part of " + n.to_string()); }
+    let long = viewOf(b"\x30\xff\xff\xff\xff\x01");
+    expectEq(refusal(func(): void { let p = packetAt(long, 0, l); }), "-1 malformed_remaining_length", "five bytes of length");
+    let large = viewOf(b"\x30\xff\xff\xff\x7f");
+    expectEq(refusal(func(): void { let p = packetAt(large, 0, l); }),
+        "149 MQTT packet size (268435455 bytes, type 3) exceeds mqtt.max_packet_size_authenticated (16777216 bytes)", "too large");
+    let first = viewOf(b"\x10\x81\x80\x04");
+    expectEq(refusal(func(): void { let p = packetAt(first, 0, l); }),
+        "-1 CONNECT packet size (65537 bytes) exceeds mqtt.max_packet_size_unauthenticated (65536 bytes)", "CONNECT");
+}
+
+safe func test_variable_byte_integers() {
+    let w = WireWriter(8);
+    for (n in [0, 127, 128, 16383, 16384, 2097151, 2097152, MAX_PACKET]) {
+        w.reset();
+        writeHead(edits: w, 3, 0, n);
+        expectEq(packetSize(n) - n, w.length(), "size of the head of " + n.to_string());
+        let l = MqttLimits();
+        l.packet = MAX_PACKET;
+        let p = packetAt(w.view(), 0, l);
+        expectEq(p.stop - p.start, n, "read again");
+    }
+}
+
+safe func connectWith(version: int, flags: int, middle: bytes): BufferView {
+    let w = WireWriter(64);
+    w.u16(4);
+    w.text("MQTT");
+    w.u8(version);
+    w.u8(flags);
+    w.u16(60);
+    w.bytesOf(viewOf(middle));
+    return w.view();
+}
+safe func test_connect() {
+    let l = MqttLimits();
+    let c = readConnect(connectWith(4, 238, b"\x00\x02id\x00\x01t\x00\x02\xff\x00\x00\x01u\x00\x01p"), l);
+    expect(c.version == 4 and c.isClean and c.keepAlive == 60 and c.clientId == "id", "head");
+    expect(c.hasWill and c.isWillRetained and c.willQos == 1 and c.willTopic == "t" and c.willPayload.length() == 2, "will");
+    expectEq(some(c.user) + "/" + some(c.password), "u/p", "who");
+    let d = readConnect(connectWith(5, 4, b"\x0d\x11\x00\x00\x00\x0a\x21\x00\x05\x26\x00\x00\x00\x00\x00\x00\x05\x18\x00\x00\x00\x07\x00\x00\x00\x00"), l);
+    expect(not d.isClean and d.props.sessionExpiry == 10 and d.props.receiveMax == 5, "properties");
+    expectEq(d.props.user.length(), 2, "user property");
+    expectEq(d.willProps.willDelay, 7, "properties of the will");
+    expectEq(some(d.user), "(none)", "nobody");
+    for (bad in [b"", b"\x00\x02i", b"\x00\x00\x00"]) {
+        expect(refusal(func(): void { let x = readConnect(connectWith(4, 2, bad), l); }).startsWith("-1 malformed CONNECT"), "malformed");
+    }
+    expectEq(refusal(func(): void { let x = readConnect(connectWith(6, 2, b"\x00\x00"), l); }), "-1 unsupported protocol MQTT version 6", "6");
+    expectEq(refusal(func(): void { let x = readConnect(connectWith(5, 2, b"\x03\x21\x00\x00\x00\x00"), l); }), "-1 invalid_receive_maximum 0",
+        "receive maximum");
+    expectEq(refusal(func(): void { let x = readConnect(connectWith(5, 2, b"\x02\x01\x00\x00\x00"), l); }), "-1 invalid_property_id 1",
+        "a property of another packet");
+    expectEq(refusal(func(): void { let x = readConnect(connectWith(4, 2, b"\x00\x01\xff"), l); }),
+        "-1 malformed CONNECT: a text is not UTF-8", "text");
+}
+
+safe func test_publish() {
+    let l = MqttLimits();
+    let p = MqttProps();
+    p.payloadFormat = 1;
+    p.messageExpiry = 4294967295;
+    p.contentType = Some("t");
+    p.responseTopic = Some("ü");
+    p.setCorrelation(viewOf(b"\x00\xff"));
+    p.topicAlias = 3;
+    p.addUser("same name", "same value");
+    p.addUser("same name", "same value");
+    p.addUser("", "");
+    let w = WireWriter(64);
+    writePublishStart(edits: w, 5, "a/ü", 65535, p);
+    w.bytesOf(viewOf(b"\xfe"));
+    let x = readPublish(w.view(), 1, 5, l);
+    expect(x.topic == "a/ü" and x.id == 65535 and hex(x.payload) == "254", "all but the properties");
+    let q = x.props;
+    expect(q.payloadFormat == 1 and q.messageExpiry == 4294967295 and q.topicAlias == 3, "numbers");
+    expectEq(some(q.contentType) + some(q.responseTopic) + hex(q.correlation), "tü0 255", "texts");
+    expectEq(q.user.join("|"), "same name|same value|same name|same value||", "user properties");
+    w.reset();
+    writePublishStart(edits: w, 4, "t", 0, p);
+    expectEq(hex(w.view()), "0 1 116", "without properties");
+    expect(refusal(func(): void { let y = readPublish(viewOf(b"\x00\x01t\x00\x00"), 1, 4, l); }) != "", "packet identifier 0");
+    l.userProperties = 2;
+    w.reset();
+    writePublishStart(edits: w, 5, "t", 0, p);
+    let many = w.view();
+    expectEq(refusal(func(): void { let y = readPublish(many, 0, 5, l); }),
+        "151 MQTT packet contains more User Properties than mqtt.max_user_properties_per_packet (2)", "too many");
+}
+
+safe func test_subscribe() {
+    let l = MqttLimits();
+    let s = readSubscribe(viewOf(b"\x00\x07\x02\x0b\x05\x00\x01a\x2d\x00\x03b/#\x00"), 1, 5, l);
+    expectEq(s.id, 7, "packet");
+    expectEq(s.all.length(), 2, "two");
+    let o = s.all[0].options;
+    expect(o.qos == 1 and o.noLocal and o.asPublished and o.retainHandling == 2 and o.id == 5, "options");
+    expect(not o.isLike(s.all[1].options) and o.isLike(o), "not the same");
+    expectEq(s.all[1].filter, "b/#", "filter");
+    expect(refusal(func(): void { let x = readSubscribe(viewOf(b"\x00\x07\x00\x01a\x00"), 0, 4, l); }) != "", "its QoS is 1");
+    expect(refusal(func(): void { let x = readSubscribe(viewOf(b"\x00\x07"), 1, 4, l); }) != "", "nothing");
+    let u = readUnsubscribe(viewOf(b"\x00\x08\x00\x01a\x00\x01b"), 1, 4, l);
+    expectEq(u.filters.join(" "), "a b", "unsubscribe");
+    l.filters = 1;
+    let text = "151 MQTT packet contains more topic filters than mqtt.max_topic_filters_per_packet (1)";
+    expectEq(refusal(func(): void { let x = readUnsubscribe(viewOf(b"\x00\x08\x00\x01a\x00\x01b"), 1, 4, l); }), text, "unsubscribe");
+    expectEq(refusal(func(): void { let x = readSubscribe(viewOf(b"\x00\x08\x00\x01a\x00\x00\x01b\x00"), 1, 4, l); }), text, "subscribe");
+}
+
+safe func test_small_ones() {
+    let l = MqttLimits();
+    let a = readPuback(viewOf(b"\x00\x09\x80\x04\x1f\x00\x01x"), 5, l);
+    expect(a.id == 9 and a.code == 128, "PUBACK");
+    expectEq(readPuback(viewOf(b"\x00\x09"), 5, l).code, 0, "a short one");
+    expect(refusal(func(): void { let x = readPuback(viewOf(b"\x00\x09\x00"), 4, l); }) != "", "no code before version 5");
+    let d = readDisconnect(viewOf(b"\x04\x05\x11\x00\x00\x01\x00"), 5, l);
+    expect(d.code == 4 and d.sessionExpiry == 256, "DISCONNECT");
+    expectEq(readDisconnect(viewOf(b""), 4, l).sessionExpiry, -1, "an empty one");
+    let w = WireWriter(16);
+    writePuback(edits: w, 4, 258, 0);
+    expectEq(hex(w.view()), "1 2", "PUBACK");
+    w.reset();
+    writePuback(edits: w, 5, 258, 16);
+    expectEq(hex(w.view()), "1 2 16 0", "PUBACK of version 5");
+    w.reset();
+    writeSuback(edits: w, 3, 1, [1, 128]);
+    expectEq(hex(w.view()), "0 1 1 0", "SUBACK of version 3");
+    w.reset();
+    writeSuback(edits: w, 5, 1, [0, 135]);
+    expectEq(hex(w.view()), "0 1 0 0 135", "SUBACK of version 5");
+    w.reset();
+    writeUnsuback(edits: w, 4, 1, [0]);
+    expectEq(hex(w.view()), "0 1", "UNSUBACK");
+    w.reset();
+    writeUnsuback(edits: w, 5, 1, [17]);
+    expectEq(hex(w.view()), "0 1 0 17", "UNSUBACK of version 5");
+    w.reset();
+    writeConnack(edits: w, 4, true, 0, MqttProps());
+    expectEq(hex(w.view()), "1 0", "CONNACK");
+    w.reset();
+    let p = MqttProps();
+    p.maxQos = 1;
+    writeConnack(edits: w, 5, false, 0, p);
+    expectEq(hex(w.view()), "0 0 2 36 1", "CONNACK of version 5");
+    let codes: list[string] = [];
+    for (c in [0, 132, 133, 134, 135, 151, 128]) { codes.push(returnCode(c).to_string()); }
+    expectEq(codes.join(" "), "0 1 2 4 5 5 3", "return codes");
+}

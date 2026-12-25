@@ -25,7 +25,11 @@ The web pages of the management interface, `source/rabbitmq_management/www/`, ar
 libraries of others, whose licences are in `source/rabbitmq_management/LICENSE*`: ExplorerCanvas (Apache 2.0), base64.js (BSD), EJS,
 Flot, Sammy and jQuery (MIT); and oidc-client-ts (https://github.com/authts/oidc-client-ts, Apache 2.0, `LICENSE-APACHE2`).
 
-The pages of the examples, `source/rabbitmq_web_stomp_examples/www/`, are RabbitMQ's own too; `stomp.umd.min.js` among them is a part
+The pages of the examples, `source/rabbitmq_web_stomp_examples/www/`,
+    are RabbitMQ's own too; `stomp.umd.min.js` among them is a part
 of STOMP.js (https://github.com/stomp-js/stompjs, Apache 2.0, `source/rabbitmq_web_stomp_examples/LICENSE-APL2-StompJS`).
+So are those in `source/rabbitmq_web_mqtt_examples/www/`; `mqttws31.js` among them is a part of the Paho project
+(https://eclipse.org/paho/clients/js/), Copyright (c) 2013 IBM Corp., under the Eclipse Public License 1.0 and the Eclipse
+Distribution License 1.0.
 
 This project is not affiliated with or endorsed by Broadcom. RabbitMQ is a trademark of Broadcom Inc.

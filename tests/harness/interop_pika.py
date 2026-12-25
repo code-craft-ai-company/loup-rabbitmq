@@ -476,6 +476,30 @@ def backlog_to_a_slow_reader(c):
 
 
 @test
+def some_queues_are_through_with_it_at_once(c):
+    """A persistent message for queues that send it on without acknowledgements, and for others."""
+    ch = c.channel()
+    ch.confirm_delivery()
+    got = []
+    ch.exchange_declare("many", "fanout")
+    for q in ["m1", "m2", "m3"]:
+        ch.queue_declare(q, durable=True)
+        ch.queue_bind(q, "many")
+    for q in ["m1", "m3"]:
+        ch.basic_consume(q, lambda ch, m, p, b: got.append(b), auto_ack=True)
+    # (what comes and the confirm that waits for the disk are more than a small buffer)
+    body = b"x" * 20000
+    for _ in range(5):
+        ch.basic_publish("many", "", body, pika.BasicProperties(delivery_mode=2))
+    c.process_data_events(0.2)
+    assert got == [body] * 10, len(got)
+    assert ch.queue_declare("m2", passive=True).method.message_count == 5
+    ch.exchange_delete("many")
+    for q in ["m1", "m2", "m3"]:
+        ch.queue_delete(q)
+
+
+@test
 def dead_clients_are_dropped(c):
     """A client that stops reading (and sending) goes after its heartbeat time, and its messages come back."""
     ch = c.channel()

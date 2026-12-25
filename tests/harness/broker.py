@@ -38,7 +38,8 @@ class Broker:
             raise
 
     def command(self):
-        return [os.path.join(ROOT, "build", "loup-rabbitmq"), "--port", str(self.port), "--data", self.data] + self.options
+        return [os.environ.get("BROKER_PROGRAM") or os.path.join(ROOT, "build", "loup-rabbitmq"), "--port", str(self.port),
+            "--data", self.data] + self.options
 
     def environment(self):
         e = {k: v for k, v in os.environ.items() if not k.startswith("RABBITMQ_")}

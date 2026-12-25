@@ -1,0 +1,149 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_retainer.erl
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_retainer_sup.erl
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_retained_msg_store.erl
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_retained_msg_store_dets.erl
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_retained_msg_store_ets.erl
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_retained_msg_store_noop.erl
+
+# The last retained message of each topic, for whoever subscribes to it later. As upstream has it, a node knows only those that
+# were published at that node, and a subscription gets the one whose topic is its filter, letter by letter.
+#
+# Both stores that upstream has, on disk and in memory, are one here: records of the node (kept_records.loup).
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit.kept_records import (KeptRecords);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbitmq_mqtt.mc_mqtt import (MqttMessage);
+from rabbitmq_mqtt.mqtt_settings import (MqttSettings, RETAIN_IN_MEMORY, RETAIN_NOTHING);
+from rabbitmq_mqtt.rabbit_mqtt_packet import (MqttLimits, MqttProps, WILL, readProps, writeProps);
+from rabbitmq_mqtt.rabbit_mqtt_util import (amqpToMqtt);
+
+const SAY_NO_ROOM_MS: int = 60000;
+const SWEEP_MS: int = 60000;
+const IS_QOS1: int = 1;
+const HAS_EXPIRY: int = 2;
+
+# What a message counts for.
+func entrySize(m: MqttMessage): int {
+    let p = m.props;
+    var n: int = m.topic.byteLength() + m.payload.length();
+    n = n + lengthOf(p.contentType) + lengthOf(p.responseTopic);
+    if (p.hasCorrelation) { n = n + p.correlation.length(); }
+    for (u in p.user) { n = n + sizeInBytes(u); }
+    return n;
+}
+func sizeInBytes(s: string): int { return s.byteLength(); }
+func lengthOf(s: string?): int {
+    match s {
+        Some(x) => { return sizeInBytes(x); }
+        None => { return 0; }
+    }
+}
+func limitText(n: int): string {
+    if (n < 0) { return "infinity"; }
+    return n.to_string();
+}
+func storeName(s: MqttSettings): string {
+    if (s.retainStore == RETAIN_NOTHING) { return "rabbit_mqtt_retained_msg_store_noop"; }
+    if (s.retainStore == RETAIN_IN_MEMORY) { return "rabbit_mqtt_retained_msg_store_ets"; }
+    return "rabbit_mqtt_retained_msg_store_dets";
+}
+
+## The first connection to a virtual host makes this known.
+pub safe func startRetainer(k: KeptRecords, s: MqttSettings, host: BrokerHost): void {
+    if (k.sweptAt > 0) { return; }
+    let name = storeName(s);
+    host.log("info", "Starting MQTT retained message store " + name + " for vhost '" + k.vhost + "'");
+    var how = "Initialized";
+    if (k.count() > 0) { how = "Recovered"; }
+    host.log("info", how + " MQTT retained message store " + name + " for vhost '" + k.vhost + "'");
+    sweepRetained(k, host.wallMs());
+}
+
+safe func writeRetained(m: MqttMessage, wallMs: int): BufferView {
+    let w = WireWriter(m.payload.length() + 64);
+    var flags = 0;
+    if (m.qos == 1) { flags = IS_QOS1; }
+    if (m.props.messageExpiry >= 0) { flags = flags | HAS_EXPIRY; }
+    w.u8(flags);
+    w.u64(wallMs / 1000);
+    writeProps(edits: w, m.props);
+    w.bytesOf(m.payload);
+    return w.view();
+}
+
+## A retained message was published: it takes the place of the one before, and one without a payload only clears that.
+pub safe func retain(kept: KeptRecords, s: MqttSettings, host: BrokerHost, m: MqttMessage): void {
+    if (s.retainStore == RETAIN_NOTHING) { return; }
+    let k = kept;
+    let topic = amqpToMqtt(m.topic, s.sparkplug);
+    if (m.payload.length() == 0) {
+        k.drop(topic);
+        return;
+    }
+    let now = host.wallMs();
+    if (now - k.sweptAt >= SWEEP_MS) { sweepRetained(k, now); }
+    let size = entrySize(m);
+    let was = k.sizeOf(topic);
+    var bytes_ = k.bytes_ + size;
+    var count = k.count() + 1;
+    if (was >= 0) {
+        bytes_ = bytes_ - was;
+        # (one that is there already is in no way of the others)
+        count = 0;
+    }
+    if ((s.maxRetainedBytes >= 0 and bytes_ > s.maxRetainedBytes) or (s.maxRetained >= 0 and count > s.maxRetained)) {
+        if (k.saidAt == 0 or now - k.saidAt >= SAY_NO_ROOM_MS) {
+            k.saidNoRoom(now);
+            host.log("warning", "MQTT retained message store for virtual host '" + k.vhost + "' reached its limit (max_messages: "
+                + limitText(s.maxRetained) + ", max_size_bytes: " + limitText(s.maxRetainedBytes)
+                    + "), new retained messages are dropped");
+        }
+        return;
+    }
+    k.put(topic, writeRetained(m, now), size);
+}
+
+## That of a topic, if there is one; what is left of its time is in its properties.
+pub safe func retainedAt(kept: KeptRecords, topic: string, wallMs: int): MqttMessage? {
+    let k = kept;
+    match k.get(topic) {
+        Some(v) => {
+            let r = WireReader(v);
+            let flags = r.u8();
+            let since = r.u64();
+            let limits = MqttLimits();
+            limits.userProperties = 65536;
+            let p = readProps(r, WILL, limits);
+            p.willDelay = -1;
+            if ((flags & HAS_EXPIRY) != 0) {
+                let left = p.messageExpiry - (wallMs / 1000 - since);
+                if (left <= 0) {
+                    k.drop(topic);
+                    return None;
+                }
+                p.messageExpiry = left;
+            }
+            return Some(MqttMessage(true, flags & IS_QOS1, topic, v.slice(r.position(), v.length()), p));
+        }
+        None => { return None; }
+    }
+}
+
+## Drops those whose time is over.
+pub safe func sweepRetained(kept: KeptRecords, wallMs: int): void {
+    let k = kept;
+    k.swept(wallMs);
+    for (topic in k.sizes.keys()) {
+        match k.get(topic) {
+            Some(v) => { if ((v.byteAt(0) & HAS_EXPIRY) != 0) { let m = retainedAt(k, topic, wallMs); } }
+            None => {}
+        }
+    }
+}

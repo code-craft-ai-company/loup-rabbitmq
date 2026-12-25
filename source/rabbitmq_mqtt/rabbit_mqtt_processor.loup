@@ -1,0 +1,1809 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_processor.erl
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_reader.erl
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_keepalive.erl
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_qos0_queue_cleanup.erl
+
+# A client's connection that speaks MQTT 3.1, 3.1.1 or 5.0. As rabbit_reader.loup does for AMQP 0-9-1, it does no I/O itself.
+#
+# A subscription is a binding of a queue of the client's (one for each quality of service) to a topic exchange. Such a queue is
+# exclusive if the session ends with the connection, and else expires some time after it. What a packet asks for is done in
+# steps, as each may have to wait for the metadata store; the packets that come meanwhile wait too.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_LONG, TAG_UNSIGNEDBYTE, TAG_UNSIGNEDINT, TableEntry, WireError);
+from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED, QUEUE_CREATED, QUEUE_DECLARED);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, BasicAck, BasicConsume, BasicQos, BasicReject, MethodRecord);
+from rabbit_common.rabbit_misc import (AmqpError, base64url, codesOf, formatFieldTerm, lookupField, rsExchange, rsQueue,
+    sortFields);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, intOf);
+from rabbit.amqqueue import (AmqQueue, NodeNames, PlacedQueues, kindFor);
+from rabbit.kept_records import (KeptRecords);
+from rabbit.mc import (Message);
+from rabbit.pid import (pidOfKey);
+from rabbit.protocol_connection import (ProtocolConnection, ProtocolHome);
+from rabbit.rabbit_access_control import (CONFIGURE, READ, User, WRITE, checkResourceAccess, checkTopicAccessFor, checkVhostAccess);
+from rabbit.rabbit_channel import (Channel, ChannelHome);
+from rabbit.rabbit_exchange import (Binding);
+from rabbit.rabbit_fifo_client import (FifoClient, FifoUser);
+from rabbit.rabbit_khepri import (OpWaiter, bindOp, ownerGoneOp, queueAddOp, queueArgsOp, queueDeleteOp);
+from rabbit.rabbit_reader import (hostOf, portOf);
+from rabbit.rabbit_stream_queue import (StreamMember);
+from rabbit.rabbit_stream_sac_coordinator import (SacNews);
+from rabbit.rabbit_vhost import (BrokerHost, Route, VHost);
+from rabbit.rabbit_writer import (ChannelOutput, ConnOutput);
+from rabbitmq_mqtt.mc_mqtt import (MqttMessage, fromMqtt, toMqtt, waitingWill);
+from rabbitmq_mqtt.mqtt_settings import (MqttSettings, RETAIN_NOTHING);
+from rabbitmq_mqtt.rabbit_mqtt_confirms import (PacketIds, packetIdOf, wasDown, wasRouted);
+from rabbitmq_mqtt.rabbit_mqtt_packet import (CONNACK, CONNECT, ConnectPacket, DISCONNECT, MqttError, MqttProps, PINGREQ, PINGRESP,
+    PUBACK, PUBLISH, RC_BAD_AUTHENTICATION_METHOD, RC_BAD_USER_NAME_OR_PASSWORD, RC_CLIENT_IDENTIFIER_NOT_VALID,
+    RC_IMPLEMENTATION_SPECIFIC_ERROR, RC_KEEP_ALIVE_TIMEOUT, RC_NOT_AUTHORIZED, RC_NO_MATCHING_SUBSCRIBERS,
+    RC_NO_SUBSCRIPTION_EXISTED, RC_PROTOCOL_ERROR, RC_QOS_NOT_SUPPORTED, RC_QUOTA_EXCEEDED, RC_SERVER_SHUTTING_DOWN,
+    RC_SESSION_TAKEN_OVER, RC_SUCCESS, RC_TOPIC_ALIAS_INVALID, RC_UNSPECIFIED_ERROR, SUBACK, SUBSCRIBE, SubscriptionOptions,
+    UINT_MAX, UNSUBACK, UNSUBSCRIBE, PacketPlace, WantedSubscription, packetAt, packetSize, readConnect, readDisconnect,
+        readPuback, readPublish,
+    readSubscribe, readUnsubscribe, returnCode, writeConnack, writeHead, writePuback, writePublishStart, writeSuback,
+        writeUnsuback);
+from rabbitmq_mqtt.rabbit_mqtt_retainer import (retain, retainedAt, startRetainer);
+from rabbitmq_mqtt.rabbit_mqtt_util import (amqpToMqtt, filterTakes, mqttQueueName, mqttToAmqp, willQueueName);
+
+# How long who may not come in waits for the answer.
+const SILENT_CLOSE_MS: int = 3000;
+const MOST_EXPIRY_S: int = 315360000;
+const WILL_QUEUE_MARGIN_MS: int = 1000;
+# With so much waiting for its turn, the client is not listened to.
+const MOST_WAITING: int = 1048576;
+# The consumers of its queues, by the names that its channel has for them.
+const FROM_QOS1: string = "mqtt";
+const FROM_QOS0: string = "mqtt0";
+const ACK_NUMBER: int = 3932240;
+const NACK_NUMBER: int = 3932280;
+
+# What there is to do for a packet, one after the other.
+const DROP_QUEUE: int = 1;
+const CHECK_TOPICS: int = 2;
+const START_SESSION: int = 3;
+const SET_EXPIRY: int = 4;
+const FIND_SUBSCRIPTIONS: int = 5;
+const WELCOME: int = 6;
+const NEXT_WANTED: int = 7;
+const HAVE_QUEUE: int = 8;
+const MAKE_QUEUE: int = 9;
+const LOOK_AT_QUEUE: int = 10;
+const ADD_BINDING: int = 11;
+const DROP_BINDING: int = 12;
+const SUBSCRIBED: int = 13;
+const CONSUME_FROM: int = 14;
+const ALL_SUBSCRIBED: int = 15;
+const NEXT_UNWANTED: int = 16;
+const UNSUBSCRIBED: int = 17;
+const ALL_UNSUBSCRIBED: int = 18;
+const LEAVE: int = 19;
+# (after the connection is gone)
+const SEND_LATER: int = 20;
+
+class MqttStep {
+    pub let what: int;
+    pub let qos: int;
+    ## A filter, or the name of a queue.
+    pub let text: string;
+    pub let args: list[TableEntry];
+    pub func constructor(what: int, qos: int, text: string, args: list[TableEntry]) {
+        self.what = what;
+        self.qos = qos;
+        self.text = text;
+        self.args = args;
+    }
+}
+func step(what: int, qos: int, text: string): MqttStep {
+    let none: list[TableEntry] = [];
+    return MqttStep(what, qos, text, none);
+}
+
+class WaitingPacket {
+    pub let place: PacketPlace;
+    pub let body: BufferView;
+    pub func constructor(place: PacketPlace, body: BufferView) {
+        self.place = place;
+        self.body = body;
+    }
+}
+
+safe func kept(v: BufferView): BufferView {
+    if (v.length() == 0) { return emptyView(); }
+    let w = WireWriter(v.length());
+    w.bytesOf(v);
+    return w.view();
+}
+func one(qos: int): int { if (qos > 0) { return 1; } return 0; }
+func versionName(version: int): string {
+    if (version == 3) { return "mqtt310"; }
+    if (version == 4) { return "mqtt311"; }
+    return "mqtt50";
+}
+# As Erlang writes a binary.
+func asErlangText(s: string): string { return formatFieldTerm(FieldValue.longstr(s)); }
+
+## What a subscription has with its binding: nothing before MQTT 5.0.
+pub func subscriptionArguments(version: int, filter: string, o: SubscriptionOptions, sparkplug: bool): list[TableEntry] {
+    var out: list[TableEntry] = [];
+    if (version < 5) { return out; }
+    var t = [TableEntry("qos", FieldValue.number(TAG_UNSIGNEDBYTE, o.qos)), TableEntry("no-local", FieldValue.bool(o.noLocal)),
+        TableEntry("retain-as-published", FieldValue.bool(o.asPublished)),
+        TableEntry("retain-handling", FieldValue.number(TAG_UNSIGNEDBYTE, o.retainHandling))];
+    if (o.id >= 0) { t.push(TableEntry("id", FieldValue.number(TAG_UNSIGNEDINT, o.id))); }
+    let sorted = sortFields(t);
+    out.push(TableEntry("x-mqtt-subscription-opts", FieldValue.table(sorted)));
+    out.push(TableEntry("x-binding-key", FieldValue.longstr(mqttToAmqp(filter, sparkplug))));
+    return out;
+}
+func numberIn(t: list[TableEntry], key: string, default: int): int {
+    match lookupField(t, key) {
+        Some(v) => { return v.num; }
+        None => { return default; }
+    }
+}
+## The options that a binding says a subscription has, if it says so.
+pub func optionsOf(args: list[TableEntry], qos: int): SubscriptionOptions {
+    match lookupField(args, "x-mqtt-subscription-opts") {
+        Some(v) => {
+            let t = v.items;
+            return SubscriptionOptions(numberIn(t, "qos", qos), numberIn(t, "no-local", 0) != 0, numberIn(t,
+                "retain-as-published", 0) != 0,
+                numberIn(t, "retain-handling", 0), numberIn(t, "id", -1));
+        }
+        None => { return SubscriptionOptions(qos, false, false, 0, -1); }
+    }
+}
+
+pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutput, OpWaiter {
+    pub let id: int;
+    let key: string;
+    pub let name: string;
+    let loopback: bool;
+    let home: ProtocolHome;
+    let host: BrokerHost;
+    pub let out: ConnOutput;
+    let settings: MqttSettings;
+    let connectedAt: int;
+    let connectedMs: int;
+    ## Whether it comes by a WebSocket.
+    var isWeb: bool;
+    pub var done: bool;
+    var user: User?;
+    var tried: string;
+    var vhost: VHost?;
+    var vhostName: string;
+    ## 0 as long as there was no CONNECT.
+    var version: int;
+    var clientId: string;
+    var isIdOurs: bool;
+    var isClean: bool;
+    # In seconds, -1 for no limit.
+    var expiry: int;
+    var keepAlive: int;
+    var checkAt: int;
+    var checked: int;
+    var isSilent: bool;
+    var prefetch: int;
+    var maxPacket: int;
+    var maxAlias: int;
+    var will: MqttMessage?;
+    var userProperties: list[string];
+    var registered: string;
+    # Its only channel, by the number 0.
+    let channels: dict[int, Channel];
+    var isCounted: bool;
+    var hasPublished: bool;
+    var blocked: bool;
+    var bytesIn: int;
+    var receives: int;
+    let subscriptions: dict[string, SubscriptionOptions];
+    let consumes: dict[string, bool];
+    let unanswered: PacketIds;
+    var wasReturned: bool;
+    # The messages that the client is to acknowledge: the channel's tag of each packet.
+    let sent: dict[int, int];
+    var packetId: int;
+    # Of messages that need no answer of the client's: those that are settled, and those that are given up.
+    let settled: list[int];
+    let discarded: list[int];
+    let aliasesIn: dict[int, string];
+    let aliasesOut: dict[string, int];
+    # What was found to be allowed; forgotten soon.
+    let allowed: dict[string, bool];
+    # Packets that wait for their turn.
+    let held: list[WaitingPacket];
+    var nextHeld: int;
+    var heldBytes: int;
+    # The steps, last first, and the operation that is waited for.
+    let steps: list[MqttStep];
+    var awaited: int;
+    var isPresent: bool;
+    var wanted: list[WantedSubscription];
+    var unwanted: list[string];
+    var at: int;
+    var askedId: int;
+    var codes: list[int];
+    var failure: string;
+    let retained: list[WantedSubscription];
+    var sendsWill: bool;
+    # Consumers wait until the client has its answer.
+    var isQuiet: bool;
+    var wasQuiet: bool;
+    # When it is told that it may not come in, and with which code.
+    var rejectAt: int;
+    var rejectCode: int;
+    var closeCode: int;
+    var closeReason: string;
+
+    pub safe func constructor(id: int, key: string, name: string, loopback: bool, home: ProtocolHome, host: BrokerHost,
+        out: ConnOutput,
+            settings: MqttSettings) {
+        self.id = id;
+        self.key = key;
+        self.name = name;
+        self.loopback = loopback;
+        self.home = home;
+        self.host = host;
+        self.out = out;
+        self.settings = settings;
+        self.connectedAt = host.wallMs();
+        self.connectedMs = host.nowMs();
+        self.isWeb = false;
+        self.done = false;
+        self.user = None;
+        self.tried = "";
+        self.vhost = None;
+        self.vhostName = "";
+        self.version = 0;
+        self.clientId = "";
+        self.isIdOurs = false;
+        self.isClean = true;
+        self.expiry = 0;
+        self.keepAlive = 0;
+        self.checkAt = -1;
+        self.checked = 0;
+        self.isSilent = false;
+        self.prefetch = settings.prefetch;
+        self.maxPacket = -1;
+        self.maxAlias = 0;
+        self.will = None;
+        self.userProperties = [];
+        self.registered = "";
+        self.channels = {};
+        self.isCounted = false;
+        self.hasPublished = false;
+        self.blocked = home.alarmed() != 0;
+        self.bytesIn = 0;
+        self.receives = 0;
+        self.subscriptions = {};
+        self.consumes = {};
+        self.unanswered = PacketIds();
+        self.wasReturned = false;
+        self.sent = {};
+        self.packetId = 1;
+        self.settled = [];
+        self.discarded = [];
+        self.aliasesIn = {};
+        self.aliasesOut = {};
+        self.allowed = {};
+        self.held = [];
+        self.nextHeld = 0;
+        self.heldBytes = 0;
+        self.steps = [];
+        self.awaited = -1;
+        self.isPresent = false;
+        self.wanted = [];
+        self.unwanted = [];
+        self.at = 0;
+        self.askedId = 0;
+        self.codes = [];
+        self.failure = "";
+        self.retained = [];
+        self.sendsWill = false;
+        self.isQuiet = false;
+        self.wasQuiet = false;
+        self.rejectAt = -1;
+        self.rejectCode = 0;
+        self.closeCode = 1000;
+        self.closeReason = "MQTT died";
+    }
+    pub modifier func comesByWeb(): void { self.isWeb = true; }
+
+    func _log(level: string, text: string): void { self.host.log(level, text); }
+    func _userName(): string {
+        match self.user {
+            Some(u) => { return u.name; }
+            None => { return ""; }
+        }
+    }
+    # `MQTT`, or `Web MQTT`.
+    func _title(): string { if (self.isWeb) { return "Web MQTT"; } return "MQTT"; }
+
+    # ---- what goes on around it
+
+    pub func protocolName(): string { if (self.isWeb) { return "http/web-mqtt"; } return "mqtt"; }
+    pub func countedAs(): string {
+        if (self.version == 0) { return ""; }
+        return versionName(self.version);
+    }
+    pub func isOf(user: string, vhost: string): bool {
+        return self.isCounted and (user == "" or self._userName() == user) and (vhost == "" or self.vhostName == vhost);
+    }
+    pub func openVhost(): string {
+        if (self.done or not self.isCounted) { return ""; }
+        return self.vhostName;
+    }
+    pub func isDone(): bool { return self.done; }
+    pub safe modifier func terminate(why: string): void {
+        if (self.done) { return; }
+        if (self.isWeb) {
+            self._log("warning", "Web MQTT disconnecting client with ID '" + self.clientId + "' (" + asErlangText(self.name)
+                + "), reason: " + why);
+        } else {
+            self._log("warning", "MQTT disconnecting client " + asErlangText(self.name) + " with client ID '" + self.clientId
+                + "', reason: " + why);
+        }
+        if (why.contains("maintenance")) {
+            self._sayGoodbye(RC_SERVER_SHUTTING_DOWN);
+            self.closeCode = 1001;
+            self.closeReason = "server_initiated_disconnect";
+        }
+        self._leave(true);
+    }
+    ## Another connection has its client id now.
+    pub safe modifier func displaced(isQuiet: bool): void {
+        if (self.done) { return; }
+        if (self.isWeb) {
+            self._log("warning", "Web MQTT disconnecting a client with duplicate ID '" + self.clientId + "' ("
+                + asErlangText(self.name) + ")");
+        } else {
+            self._log("warning", "MQTT disconnecting client " + asErlangText(self.name) + " with duplicate id '"
+                + self.clientId + "'");
+        }
+        self._sayGoodbye(RC_SESSION_TAKEN_OVER);
+        self.closeReason = "server_initiated_disconnect";
+        self._leave(not isQuiet);
+    }
+    pub func bytesReceived(): int { return self.bytesIn; }
+    pub func bytesSent(): int { return self.out.bytesOut; }
+    pub func isBlocked(): bool { return self.blocked and not self.done; }
+    pub func isHeld(): bool {
+        if (self.done) { return false; }
+        if (self.rejectAt >= 0 or self.heldBytes > MOST_WAITING) { return true; }
+        for (c in self.channels.values()) { return c.isCrowded(); }
+        return false;
+    }
+    # One that has not published goes on reading while there is an alarm, and so does it once there is none.
+    modifier func _throttle(): void {
+        let must = self.home.alarmed() != 0 and (self.version == 0 or self.hasPublished);
+        if (self.blocked and not must) { self._startChecks(); }
+        self.blocked = must;
+    }
+    pub safe modifier func alarmsChanged(): void { self._throttle(); }
+    pub func groupTells(n: SacNews): void {}
+    pub func goOn(): void {}
+    pub safe modifier func drained(): void {
+        let o = self.out;
+        if (not o.stalled) { return; }
+        o.clearStalled();
+        self._resume();
+    }
+    safe modifier func _resume(): void {
+        for (c in self.channels.values()) { c.resume(); }
+        self._flush();
+        self._settle();
+    }
+    safe func _settle(): void {
+        match self.vhost {
+            Some(v) => { v.settle(); }
+            None => {}
+        }
+    }
+
+    ## The socket is closed.
+    pub safe modifier func lost(): void {
+        if (not self.done) {
+            if (not self.isWeb) {
+                var level = "info";
+                if (not self.isCounted) { level = "debug"; }
+                self._log(level, "MQTT connection " + asErlangText(self.name)
+                    + " will terminate because peer closed TCP connection");
+            }
+            self._leave(true);
+        }
+        if (self.isWeb) { self._log("info", "Web MQTT closing connection " + self.name); }
+    }
+    # The end of it, whoever wants that. The client gets what there is to send yet.
+    safe modifier func _leave(sendsWill: bool): void {
+        if (self.done) { return; }
+        self.done = true;
+        self.steps.clear();
+        self.awaited = -1;
+        let o = self.out;
+        o.closeWeb(self.closeCode, self.closeReason);
+        o.nudge();
+        for (c in self.channels.values()) {
+            # (what the client acknowledged just before does not come again)
+            self._settleAll(c);
+            c.flushAcks();
+            c.release();
+        }
+        self.channels.clear();
+        self.held.clear();
+        self.sent.clear();
+        self.settled.clear();
+        self.discarded.clear();
+        let h = self.home;
+        match self.vhost {
+            Some(v) => {
+                if (v.hasExclusive(self.key)) { let n = h.submit(ownerGoneOp(self.key, v.name), self); }
+            }
+            None => {}
+        }
+        if (self.registered != "") { h.leaveClientId(self.id, self.registered); }
+        if (self.isCounted) {
+            let row = self.info();
+            self.isCounted = false;
+            let n = h.coreMetrics();
+            n.connectionClosed(self.id, self.vhostName, self.bytesIn, self.out.bytesOut);
+            let e = n.events;
+            if (e.isOn) { e.closed(row, h.homeNode()); }
+            self.subscriptions.clear();
+            if (sendsWill) { self._sendWill(); }
+        }
+        if (self.steps.length() == 0) { self._gone(); }
+    }
+    safe modifier func _gone(): void {
+        self._settle();
+        self.vhost = None;
+        self.will = None;
+    }
+
+    pub safe modifier func tick(): void {
+        if (self.done) { return; }
+        let now = self.host.nowMs();
+        self.allowed.clear();
+        if (self.rejectAt >= 0) {
+            if (now >= self.rejectAt) { self._rejected(); }
+            return;
+        }
+        if (not self.isCounted) {
+            if (now - self.connectedMs >= self.settings.loginMs) {
+                self._log("error", "closing " + self._title() + " connection " + asErlangText(self.name) + " (login timeout)");
+                self._leave(false);
+            }
+            return;
+        }
+        for (c in self.channels.values()) { c.tick(); }
+        self._checkAlive(now);
+    }
+    modifier func _startChecks(): void {
+        if (self.keepAlive == 0) { return; }
+        self.checkAt = self.host.nowMs() + self.keepAlive * 750;
+    }
+    # Twice in a row nothing came.
+    safe modifier func _checkAlive(now: int): void {
+        if (self.checkAt < 0 or now < self.checkAt or self.blocked or self.isHeld()) { return; }
+        if (self.receives != self.checked) {
+            self.checked = self.receives;
+            self.isSilent = false;
+        } else if (not self.isSilent) {
+            self.isSilent = true;
+        } else {
+            if (self.isWeb) {
+                self._log("error", "keepalive timeout in Web MQTT connection " + asErlangText(self.name));
+            } else {
+                self._log("error", "closing MQTT connection " + asErlangText(self.name) + " (keepalive timeout)");
+            }
+            self._sayGoodbye(RC_KEEP_ALIVE_TIMEOUT);
+            self.closeReason = "server_initiated_disconnect";
+            self._leave(true);
+            return;
+        }
+        self._startChecks();
+    }
+
+    # ---- what the channel needs
+
+    pub safe modifier func submit(op: BufferView, waiter: OpWaiter): int {
+        let h = self.home;
+        return h.submit(op, waiter);
+    }
+    pub safe modifier func deleteQueue(q: AmqQueue): void {
+        let h = self.home;
+        h.deleteQueue(q);
+    }
+    pub func homeNode(): string { return self.home.homeNode(); }
+    pub safe modifier func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient {
+        let h = self.home;
+        return h.fifoOpen(q, user);
+    }
+    pub func isNodeUp(node: string): bool { return self.home.isNodeUp(node); }
+    pub func streamMember(queue: int): StreamMember? { return self.home.streamMember(queue); }
+    pub safe func placeQueue(kind: int, size: int, locator: string): NodeNames {
+        let h = self.home;
+        return h.placeQueue(kind, size, locator, PlacedQueues());
+    }
+    pub safe modifier func channelHasNews(number: int): void { self._flush(); }
+    pub safe modifier func channelReady(number: int): void {
+        for (c in self.channels.values()) {
+            if (c.isPaused()) {
+                try {
+                    c.goOn();
+                } catch (AmqpError as e) { self._failed(e.name, e.explanation); }
+            }
+        }
+        self._goOn();
+        self._flush();
+        self._settle();
+    }
+    ## A consumer took too long.
+    pub safe modifier func channelFails(number: int, e: AmqpError): void {
+        self._log("info", "Terminating " + self._title() + " connection because consumer on "
+            + rsQueue(self.vhostName, mqttQueueName(self.clientId, 1)) + " timed out");
+        self._leave(true);
+    }
+    pub func actor(): string { return self._userName(); }
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        if (number != self.awaited or self.awaited < 0) { return; }
+        self.awaited = -1;
+        if (name != "") { self._failed(name, explanation); }
+        self._goOn();
+        self._flush();
+        if (self.done) { self._gone(); } else { self._settle(); }
+    }
+
+    # Sends the acknowledgements that gathered, both ways.
+    safe modifier func _flush(): void {
+        for (c in self.channels.values()) {
+            c.flushConfirms();
+            self._settleAll(c);
+            c.flushAcks();
+        }
+    }
+    safe modifier func _settleAll(of: Channel): void {
+        let c = of;
+        # (settling one makes room for the next)
+        while (self.settled.length() > 0 or self.discarded.length() > 0) {
+            if (self.settled.length() > 0) {
+                let tag = self.settled.pop();
+                c.handle(AmqpMethod.BasicAck(BasicAck(tag, false)), emptyView(), emptyView());
+            } else {
+                let tag = self.discarded.pop();
+                c.handle(AmqpMethod.BasicReject(BasicReject(tag, false)), emptyView(), emptyView());
+            }
+        }
+    }
+
+    # ---- what is sent
+
+    # A packet whose body is `rest` and then `payload`; whether it is not too large for the client.
+    safe modifier func _put(kind: int, flags: int, rest: BufferView, payload: BufferView): bool {
+        let n = rest.length() + payload.length();
+        if (self.maxPacket >= 0 and packetSize(n) > self.maxPacket) { return false; }
+        let w = WireWriter(rest.length() + 5);
+        writeHead(edits: w, kind, flags, n);
+        w.bytesOf(rest);
+        let head = w.view();
+        let o = self.out;
+        o.mqttPacket(head, payload);
+        return true;
+    }
+    safe modifier func _sayGoodbye(code: int): void {
+        if (self.version != 5) { return; }
+        let w = WireWriter(2);
+        w.u8(code);
+        # (no properties)
+        w.u8(0);
+        let v = w.view();
+        let sent_ = self._put(DISCONNECT, 0, v, emptyView());
+    }
+    safe modifier func _answerPublish(id: int, code: int): void {
+        let w = WireWriter(8);
+        writePuback(edits: w, self.version, id, code);
+        let v = w.view();
+        let sent_ = self._put(PUBACK, 0, v, emptyView());
+    }
+    modifier func _nextPacketId(): int {
+        let id = self.packetId;
+        self.packetId = id + 1;
+        if (id >= 65535) { self.packetId = 1; }
+        return id;
+    }
+    # `tag`: that of the channel, 0 if the client's answer does not matter. Whether it was not too large.
+    safe modifier func _sendMessage(topic: string, p0: MqttProps, qos: int, isAgain: bool, isRetained: bool, payload: BufferView,
+            tag: int): bool {
+        let p = p0;
+        var shownTopic = topic;
+        var isNew = false;
+        if (self.maxAlias > 0) {
+            let known = self.aliasesOut.get(topic).unwrap_or(0);
+            if (known > 0) {
+                shownTopic = "";
+                p.topicAlias = known;
+            } else if (self.aliasesOut.length() < self.maxAlias and topic.byteLength() > 1) {
+                isNew = true;
+                p.topicAlias = self.aliasesOut.length() + 1;
+            }
+        }
+        var flags = qos << 1;
+        if (isAgain) { flags = flags | 8; }
+        if (isRetained) { flags = flags | 1; }
+        var id = 0;
+        if (qos > 0) { id = self.packetId; }
+        let w = WireWriter(topic.length() + 32);
+        writePublishStart(edits: w, self.version, shownTopic, id, p);
+        let v = w.view();
+        if (not self._put(PUBLISH, flags, v, payload)) { return false; }
+        if (isNew) { self.aliasesOut[topic] = p.topicAlias; }
+        if (qos > 0) {
+            let used = self._nextPacketId();
+            if (tag > 0) { self.sent[used] = tag; }
+        }
+        return true;
+    }
+
+    # ---- what the channel says
+
+    pub safe modifier func isFull(): bool {
+        if (self.isQuiet) {
+            self.wasQuiet = true;
+            return true;
+        }
+        let o = self.out;
+        return o.isFull();
+    }
+    pub safe modifier func hold(lsn: int): void {
+        let o = self.out;
+        o.hold(lsn);
+    }
+    pub safe modifier func method(channel: int, m: MethodRecord): void {
+        let id = m.methodNumber();
+        if (id != ACK_NUMBER and id != NACK_NUMBER) { return; }
+        let w = WireWriter(16);
+        m.encodeFields(edits: w);
+        let v = w.view();
+        var seq = 0;
+        for (i in 0..8) { seq = seq * 256 + v.byteAt(i); }
+        let u = self.unanswered;
+        let ids = u.take(seq, (v.byteAt(8) & 1) != 0);
+        for (x in ids) {
+            if (id == NACK_NUMBER) {
+                # (it is a full queue that refuses a message, or one that is down; before MQTT 5.0 there is no way to say so)
+                var code = RC_QUOTA_EXCEEDED;
+                if (wasDown(x)) { code = RC_IMPLEMENTATION_SPECIFIC_ERROR; }
+                if (self.version == 5) { self._answerPublish(packetIdOf(x), code); }
+            } else if (wasRouted(x)) {
+                self._answerPublish(packetIdOf(x), RC_SUCCESS);
+            } else {
+                self._answerPublish(packetIdOf(x), RC_NO_MATCHING_SUBSCRIBERS);
+            }
+        }
+    }
+    ## (a message that no queue got)
+    pub modifier func content(channel: int, m: MethodRecord, message: Message): void { self.wasReturned = true; }
+    pub safe modifier func deliver(channel: int, consumer: string, tag: int, redelivered: bool, message: Message): void {
+        let s = self.settings;
+        let is5 = self.version == 5;
+        let m = toMqtt(message, s.exchange, s.sparkplug, self.host.wallMs(), is5);
+        let acks = consumer == FROM_QOS1;
+        var qos = m.qos;
+        if (not acks) { qos = 0; }
+        if (qos == 0 and redelivered) {
+            if (acks) { self.settled.push(tag); }
+            return;
+        }
+        let p = m.props;
+        var isRetained = false;
+        if (is5) {
+            for (filter in self.subscriptions.keys()) {
+                let o = self.subscriptions[filter];
+                if ((o.qos == 1) == acks and filterTakes(filter, m.topic)) {
+                    if (o.id >= 0) { p.addSubscriptionId(o.id); }
+                    if (m.isRetained and o.asPublished) { isRetained = true; }
+                }
+            }
+        }
+        var answered = 0;
+        if (acks) { answered = tag; }
+        if (not self._sendMessage(m.topic, p, qos, redelivered, isRetained, m.payload, answered)) {
+            if (acks) { self.discarded.push(tag); }
+        } else if (acks and qos == 0) { self.settled.push(tag); }
+    }
+    ## The queue is gone.
+    pub safe modifier func cancelled(channel: int, consumer: string): void {
+        if (self.done) { return; }
+        var qos = 1;
+        if (consumer == FROM_QOS0) { qos = 0; }
+        self._log("info", "Terminating " + self._title() + " connection because consuming "
+            + rsQueue(self.vhostName, mqttQueueName(self.clientId, qos)) + " is down.");
+        self._leave(true);
+    }
+
+    # ---- what comes in
+
+    pub safe modifier func feed(data: BufferView): int {
+        self.receives = self.receives + 1;
+        var at = 0;
+        let n = data.length();
+        if (self.version == 0 and n > 1 and data.byteAt(0) == 22 and data.byteAt(1) == 3 and not self.isWeb) {
+            self._log("error", "MQTT detected TLS ClientHello from " + self.name
+                + ": TLS-enabled client is connecting to a non-TLS MQTT listener");
+            self._leave(false);
+            return n;
+        }
+        try {
+            var on = true;
+            while (on and at < n and not self.done and not self.blocked and not self.isHeld()) {
+                let p = packetAt(data, at, self.settings.limits());
+                on = p.isWhole;
+                if (on) {
+                    at = p.stop;
+                    let body = data.slice(p.start, p.stop);
+                    if (self._isBusy()) {
+                        self.held.push(WaitingPacket(p, kept(body)));
+                        self.heldBytes = self.heldBytes + body.length() + 1;
+                    } else {
+                        self._begin(p, body);
+                        self._goOn();
+                    }
+                }
+            }
+        } catch (MqttError as e) { self._unreadable(e); }
+        self._flush();
+        self._settle();
+        self.bytesIn = self.bytesIn + at;
+        if (self.done) { return n; }
+        return at;
+    }
+    safe modifier func _unreadable(e: MqttError): void {
+        self.closeCode = 1002;
+        if (e.code >= 0) {
+            self._sayGoodbye(e.code);
+            self.closeReason = "server_initiated_disconnect";
+        } else if (self.isWeb) {
+            self._log("warning", "Web MQTT protocol error " + e.message + " for connection " + asErlangText(self.name));
+            self.closeReason = e.message;
+        } else {
+            self._log("error", "MQTT detected a packet error on connection " + self.name + ": " + e.message);
+        }
+        self._leave(true);
+    }
+    func _isPaused(): bool {
+        if (self.awaited >= 0) { return true; }
+        for (c in self.channels.values()) { return c.isPaused(); }
+        return false;
+    }
+    func _isBusy(): bool { return not self.done and (self.steps.length() > 0 or self.awaited >= 0
+        or self.nextHeld < self.held.length()); }
+
+    # Goes on with what is to be done, until something has to be waited for.
+    safe modifier func _goOn(): void {
+        while (not self._isPaused() and (self.steps.length() > 0 or (not self.done and self._isBusy()))) {
+            if (self.steps.length() > 0) {
+                let s = self.steps.pop();
+                self._tryStep(s);
+            } else {
+                let p = self.held[self.nextHeld];
+                self.nextHeld = self.nextHeld + 1;
+                self.heldBytes = self.heldBytes - p.body.length() - 1;
+                if (self.nextHeld == self.held.length()) {
+                    self.held.clear();
+                    self.nextHeld = 0;
+                }
+                try {
+                    self._begin(p.place, p.body);
+                } catch (MqttError as e) { self._unreadable(e); }
+            }
+        }
+        if (self.isQuiet and self.steps.length() == 0 and self.awaited < 0) { self._hush(); }
+    }
+    # The client has its answer.
+    safe modifier func _hush(): void {
+        self.isQuiet = false;
+        if (not self.wasQuiet or self.done) { return; }
+        self.wasQuiet = false;
+        self._resume();
+    }
+    safe modifier func _begin(place: PacketPlace, body: BufferView): void {
+        let kind = place.kind;
+        let limits = self.settings.limits();
+        if (self.version == 0) {
+            if (kind != CONNECT) { throw MqttError(-1, "expected_connect_packet"); }
+            let b = kept(body);
+            self._connect(readConnect(b, limits));
+            return;
+        }
+        let v = self.version;
+        try {
+            if (kind == PUBLISH) {
+                let qos = place.qos;
+                if (qos == 2 and v == 5) {
+                    self._log("warning", "Received a PUBLISH with QoS2. Disconnecting MQTT client " + self.clientId);
+                    self._refuse(RC_QOS_NOT_SUPPORTED);
+                    return;
+                }
+                let p = readPublish(body, qos, v, limits);
+                self._published(p.topic, p.id, p.props, p.payload, one(qos), place.isRetained);
+            } else if (kind == PUBACK) {
+                let p = readPuback(body, v, limits);
+                match self.sent.remove(p.id) {
+                    Some(tag) => { if (p.code < 128) { self.settled.push(tag); } else { self.discarded.push(tag); } }
+                    None => {}
+                }
+            } else if (kind == SUBSCRIBE) {
+                let p = readSubscribe(body, place.qos, v, limits);
+                self.askedId = p.id;
+                self.wanted = p.all;
+                self._ask(NEXT_WANTED);
+            } else if (kind == UNSUBSCRIBE) {
+                let p = readUnsubscribe(body, place.qos, v, limits);
+                self.askedId = p.id;
+                self.unwanted = p.filters;
+                self._ask(NEXT_UNWANTED);
+            } else if (kind == PINGREQ) {
+                let sent_ = self._put(PINGRESP, 0, emptyView(), emptyView());
+            } else if (kind == DISCONNECT) {
+                let p = readDisconnect(body, v, limits);
+                self._disconnect(p.code, p.sessionExpiry);
+            } else {
+                self._log("error", self._title() + " packet processing failed on connection " + self.name + ": packet type "
+                    + kind.to_string());
+                self.closeCode = 1011;
+                self.closeReason = "";
+                self._leave(true);
+            }
+        } catch (AmqpError as e) { self._mayNot(e); }
+    }
+    modifier func _ask(what: int): void {
+        self.at = 0;
+        self.failure = "";
+        self.codes = [];
+        self.retained.clear();
+        self.isQuiet = true;
+        self.steps.push(step(what, 0, ""));
+    }
+    # The client has done what MQTT 5.0 has a code for.
+    safe modifier func _refuse(code: int): void {
+        if (not self.isWeb) {
+            self._log("error", "MQTT protocol error on connection " + self.name + ": {disconnect,server_initiated}");
+        }
+        self._sayGoodbye(code);
+        self.closeCode = 1002;
+        self.closeReason = "server_initiated_disconnect";
+        self._leave(true);
+    }
+    # Something failed that ends the connection.
+    safe modifier func _mayNot(e: AmqpError): void {
+        if (self.isWeb) {
+            self._log("warning", "Web MQTT protocol error " + e.name + " for connection " + asErlangText(self.name));
+        } else if (e.name == "access_refused") {
+            self._log("error", "MQTT connection " + self.name + " is closing due to an authorization failure");
+        } else {
+            self._log("error", "MQTT protocol error on connection " + self.name + ": " + e.name);
+        }
+        self.closeCode = 1002;
+        self.closeReason = e.name;
+        self._leave(true);
+    }
+
+    # ---- what it may do
+
+    func _mayQueue(what: int, name: string): void {
+        try {
+            checkResourceAccess(self.user!, what, "queue", self.vhostName, name);
+        } catch (AmqpError as e) {
+            self._log("error", "MQTT resource access refused: " + e.explanation);
+            throw e;
+        }
+    }
+    func _mayExchange(what: int, name: string): void {
+        try {
+            checkResourceAccess(self.user!, what, "exchange", self.vhostName, name);
+        } catch (AmqpError as e) {
+            self._log("error", "MQTT resource access refused: " + e.explanation);
+            throw e;
+        }
+    }
+    modifier func _mayTopic(what: int, topic: string): void {
+        let k = what.to_string() + topic;
+        if (self.allowed.contains(k)) { return; }
+        try {
+            checkTopicAccessFor(self.user!, what, self.vhostName, self.settings.exchange, mqttToAmqp(topic,
+                self.settings.sparkplug),
+                self.clientId);
+        } catch (AmqpError as e) {
+            self._log("error", "MQTT topic access refused: " + e.explanation);
+            throw e;
+        }
+        self.allowed[k] = true;
+    }
+
+    # ---- who it is
+
+    safe modifier func _attempted(isIn: bool): void {
+        let metrics = self.home.coreMetrics();
+        let a = metrics.attempts;
+        a.add(hostOf(self.name.split(" -> ")[0]), self.tried, "mqtt", isIn);
+        let e = metrics.events;
+        if (e.isOn) { e.login(self.info(), self.tried, isIn); }
+    }
+    # It may not come in, which it hears at once, or if someone may be trying out names after a while.
+    safe modifier func _reject(code: int, isAttempt: bool): void {
+        self.steps.clear();
+        self.rejectCode = code;
+        self.rejectAt = self.host.nowMs();
+        if (isAttempt) {
+            self._attempted(false);
+            self.rejectAt = self.rejectAt + SILENT_CLOSE_MS;
+        } else { self._rejected(); }
+    }
+    safe modifier func _rejected(): void {
+        var code = self.rejectCode;
+        if (self.version < 5) { code = returnCode(code); }
+        let w = WireWriter(8);
+        writeConnack(edits: w, self.version, false, code, MqttProps());
+        let v = w.view();
+        let sent_ = self._put(CONNACK, 0, v, emptyView());
+        if (self.isWeb) {
+            self._log("error", "Rejected Web MQTT connection " + self.name + ": " + self.rejectCode.to_string());
+        } else {
+            self._log("error", "Rejected MQTT connection " + self.name + " with Connect Reason Code "
+                + self.rejectCode.to_string());
+        }
+        self.closeCode = 1002;
+        self.closeReason = "connect_packet_rejected";
+        self._leave(false);
+    }
+    safe modifier func _connect(c0: ConnectPacket): void {
+        let c = c0;
+        let s = self.settings;
+        let p = c.props;
+        self.version = c.version;
+        self.isClean = c.isClean;
+        self.keepAlive = c.keepAlive;
+        self.maxPacket = p.maxPacket;
+        self.userProperties = p.user;
+        if (p.topicAliasMax > 0) {
+            self.maxAlias = p.topicAliasMax;
+            if (s.maxAlias < self.maxAlias) { self.maxAlias = s.maxAlias; }
+        }
+        if (p.receiveMax > 0 and p.receiveMax < s.prefetch) { self.prefetch = p.receiveMax; }
+        self.expiry = s.maxExpiry;
+        if (c.version == 5) {
+            self.expiry = self._shorter(p.sessionExpiry);
+            if (p.sessionExpiry < 0) { self.expiry = 0; }
+        } else if (c.isClean) { self.expiry = 0; }
+        match p.authMethod {
+            Some(m) => {
+                self._log("error", "Extended authentication (method " + asErlangText(m) + ") is not supported");
+                self._reject(RC_BAD_AUTHENTICATION_METHOD, false);
+                return;
+            }
+            None => {}
+        }
+        self.clientId = c.clientId;
+        if (c.clientId == "") {
+            if (not c.isClean and c.version < 5) {
+                self._log("error", "MQTT client ID must be provided for non-clean session in MQTT v" + c.version.to_string());
+                self._reject(RC_CLIENT_IDENTIFIER_NOT_VALID, false);
+                return;
+            }
+            self.clientId = base64url(self.host.randomBytes(16));
+            self.isIdOurs = true;
+        }
+        self._login(c);
+    }
+    # What a client asks for, as far as the settings let it.
+    func _shorter(seconds: int): int {
+        let most = self.settings.maxExpiry;
+        if (seconds == UINT_MAX) { return most; }
+        if (most >= 0 and seconds > most) { return most; }
+        return seconds;
+    }
+    safe modifier func _login(c: ConnectPacket): void {
+        let h = self.home;
+        var name = "";
+        var password = "";
+        if (c.user == None and c.password == None) {
+            name = h.brokerSettings().anonymousUser;
+            password = h.brokerSettings().anonymousPassword;
+            if (not self.settings.allowsAnonymous or name == "") {
+                self._log("error", "MQTT login failed: no credentials provided");
+                self._reject(RC_BAD_USER_NAME_OR_PASSWORD, true);
+                return;
+            }
+        } else {
+            match c.user {
+                Some(u) => { name = u; }
+                None => {
+                    self._log("error", "MQTT login failed: no username is provided");
+                    self._reject(RC_BAD_USER_NAME_OR_PASSWORD, true);
+                    return;
+                }
+            }
+            match c.password {
+                Some(x) => { password = x; }
+                None => {}
+            }
+            if (password == "") {
+                self.tried = name;
+                self._log("error", "MQTT login failed for user '" + name + "': no password provided");
+                self._reject(RC_BAD_USER_NAME_OR_PASSWORD, true);
+                return;
+            }
+        }
+        self.vhostName = self.settings.vhost;
+        let port = portOf(self.name.split(" -> ")[1]).to_string();
+        # (what stands before the last colon of the name goes before this)
+        let mapped = h.globalParameter("mqtt_port_to_vhost_mapping");
+        match mapped {
+            Some(m) => {
+                match lookupField(m.items, port) {
+                    Some(v) => { self.vhostName = v.text; }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        let colon = name.lastIndexOf(":");
+        if (colon >= 0) {
+            self.vhostName = name.substring(0, colon);
+            name = name.substring(colon + 1, name.length());
+        }
+        self.tried = name;
+        let v = h.vhostNamed(self.vhostName);
+        if (v == None) {
+            self._log("error", "MQTT connection failed: virtual host '" + self.vhostName + "' does not exist");
+            self._reject(RC_BAD_USER_NAME_OR_PASSWORD, true);
+            return;
+        }
+        let most = self.settings.maxConnections;
+        if (most >= 0 and h.connectionsOf("mqtt") >= most) {
+            self._log("error", "MQTT connection failed: node connection limit " + most.to_string() + " is reached");
+            self._reject(RC_QUOTA_EXCEEDED, false);
+            return;
+        }
+        let access = h.accessControl();
+        let outcome = access.checkLogin(name, password);
+        match outcome.user {
+            Some(u) => { self._enter(c, u, v!); }
+            None => {
+                self._log("error", "MQTT connection failed: access refused for user '" + name + "':" + outcome.refusal);
+                self._reject(RC_BAD_USER_NAME_OR_PASSWORD, true);
+            }
+        }
+    }
+    safe modifier func _enter(c: ConnectPacket, u: User, v: VHost): void {
+        let h = self.home;
+        try {
+            h.checkUserLimits(u, self.vhostName);
+        } catch (AmqpError as e) {
+            let text = e.explanation;
+            let limit = text.substring(text.lastIndexOf("(") + 1, text.lastIndexOf(")"));
+            if (text.startsWith("access to vhost")) {
+                self._log("error", "MQTT connection failed: connection limit " + limit + " is reached for vhost '"
+                    + self.vhostName + "'");
+            } else {
+                self._log("error", "MQTT connection failed: connection limit " + limit + " is reached for user " + u.name);
+            }
+            self._reject(RC_QUOTA_EXCEEDED, false);
+            return;
+        }
+        if (not u.mayEnter(self.vhostName)) {
+            self._log("error", "MQTT connection failed: access refused for user '" + u.name + "' to vhost '" + self.vhostName
+                + "'");
+            self._reject(RC_NOT_AUTHORIZED, true);
+            return;
+        }
+        if (not h.accessControl().mayComeFrom(u.name, self.loopback)) {
+            self._log("warning", "MQTT login failed: user '" + u.name + "' can only connect via localhost");
+            self._reject(RC_NOT_AUTHORIZED, true);
+            return;
+        }
+        self.user = Some(u);
+        self._attempted(true);
+        self.registered = self.vhostName.byteLength().to_string() + ":" + self.vhostName + self.clientId;
+        h.takeClientId(self.id, self.registered, not c.isClean and c.willProps.willDelay > 0);
+        if (c.hasWill) {
+            if (c.willQos == 2 and c.version == 5) {
+                self._reject(RC_QOS_NOT_SUPPORTED, false);
+                return;
+            }
+            let p = c.willProps;
+            if (p.messageExpiry > MOST_EXPIRY_S) { p.messageExpiry = MOST_EXPIRY_S; }
+            self.will = Some(MqttMessage(c.isWillRetained, one(c.willQos), c.willTopic, c.willPayload, p));
+        }
+        self.vhost = Some(v);
+        let n = h.coreMetrics();
+        let channel = Channel(0, self.id, self.key, self, self.host, v, u, h.brokerSettings(), self, true, n,
+            versionName(self.version));
+        channel.showTagsAs(FROM_QOS1, FROM_QOS0);
+        self.channels[0] = channel;
+        if (self.settings.retainStore != RETAIN_NOTHING) { startRetainer(h.keptFor(self.vhostName), self.settings, self.host); }
+        self.isQuiet = true;
+        # (the last one is the first one)
+        for (s in [step(WELCOME, 0, ""), step(FIND_SUBSCRIPTIONS, 0, ""), step(START_SESSION, 1, ""), step(START_SESSION, 0, ""),
+                step(CHECK_TOPICS, 0, ""), step(DROP_QUEUE, 0, willQueueName(self.clientId))]) {
+            self.steps.push(s);
+        }
+    }
+    safe modifier func _welcome(): void {
+        let s = self.settings;
+        let p = MqttProps();
+        p.maxQos = 1;
+        p.topicAliasMax = s.maxAlias;
+        p.maxPacket = s.maxPacket;
+        p.sharedSubscriptions = 0;
+        p.sessionExpiry = self.expiry;
+        if (self.expiry < 0) { p.sessionExpiry = UINT_MAX; }
+        if (self.isIdOurs) { p.assignedClientId = Some(self.clientId); }
+        let w = WireWriter(64);
+        writeConnack(edits: w, self.version, self.isPresent, RC_SUCCESS, p);
+        let v = w.view();
+        let sent_ = self._put(CONNACK, 0, v, emptyView());
+        self.isCounted = true;
+        self._startChecks();
+        self._throttle();
+        let h = self.home;
+        let n = h.coreMetrics();
+        n.count(CONNECTION_CREATED);
+        let e = n.events;
+        if (e.isOn) { e.opened(self.info(), h.homeNode(), self._userName()); }
+        self._log("info", "Accepted " + self._title() + " connection " + self.name + " for client ID " + self.clientId);
+    }
+    # A DISCONNECT may ask for the session to be kept longer or less long.
+    safe modifier func _disconnect(code: int, sessionExpiry: int): void {
+        self.sendsWill = code > 0;
+        self.steps.push(step(LEAVE, 0, ""));
+        var asked = sessionExpiry;
+        if (asked == UINT_MAX) { asked = -1; }
+        if (sessionExpiry < 0 or asked == self.expiry) { return; }
+        if (self.expiry == 0) {
+            var text = "infinity";
+            if (asked >= 0) { text = asked.to_string(); }
+            self._log("warning", "MQTT protocol error: Ignoring requested Session Expiry Interval " + text
+                + " in DISCONNECT because it was 0 in CONNECT.");
+            return;
+        }
+        self.expiry = self._shorter(sessionExpiry);
+        self.steps.push(step(SET_EXPIRY, 1, ""));
+        self.steps.push(step(SET_EXPIRY, 0, ""));
+    }
+
+    # ---- step by step
+
+    safe modifier func _tryStep(s: MqttStep): void {
+        try {
+            self._do(s);
+        } catch (AmqpError as e) { self._failed(e.name, e.explanation); }
+    }
+    # What the packet asked for did not work.
+    safe modifier func _failed(why: string, explanation: string): void {
+        if (self.done) {
+            self.steps.clear();
+            return;
+        }
+        var name = why;
+        if (why == "precondition_failed" and explanation.contains("queue limit in vhost")) {
+            self._log("error", explanation);
+            name = "queue_limit_exceeded";
+        }
+        if (not self.isCounted) {
+            var code = RC_IMPLEMENTATION_SPECIFIC_ERROR;
+            if (name == "access_refused") { code = RC_NOT_AUTHORIZED; } else {
+                self._log("error", "MQTT cannot start the session of client ID " + self.clientId + ": " + name + " " + explanation);
+            }
+            self._reject(code, false);
+            return;
+        }
+        # The next filter, or what comes after all of them.
+        var next = 0;
+        while (self.steps.length() > 0 and next == 0) {
+            let s = self.steps.pop();
+            if (s.what == NEXT_WANTED or s.what == NEXT_UNWANTED or s.what == LEAVE) {
+                next = s.what;
+                self.steps.push(s);
+            }
+        }
+        if (next == LEAVE or next == 0) { return; }
+        if (next == NEXT_WANTED) { self.failure = name; }
+        self.codes.push(self._codeFor(name));
+    }
+    func _codeFor(name: string): int {
+        if (self.version == 5 and name == "access_refused") { return RC_NOT_AUTHORIZED; }
+        if (self.version == 5 and name == "queue_limit_exceeded") { return RC_QUOTA_EXCEEDED; }
+        return RC_UNSPECIFIED_ERROR;
+    }
+    safe modifier func _await(op: BufferView): void {
+        let h = self.home;
+        self.awaited = h.submit(op, self);
+    }
+    # Its queue, if no other connection has it.
+    func _ownQueue(qos: int): AmqQueue? {
+        match self.vhost!.queue(mqttQueueName(self.clientId, qos)) {
+            Some(q) => {
+                if (q.owner == "" or q.owner == self.key) { return Some(q); }
+                return None;
+            }
+            None => { return None; }
+        }
+    }
+    safe modifier func _do(s: MqttStep): void {
+        let what = s.what;
+        if (what == DROP_QUEUE) {
+            self._dropQueue(s.text);
+        } else if (what == CHECK_TOPICS) {
+            self._checkTopics();
+        } else if (what == START_SESSION) {
+            self._startSession(s.qos);
+        } else if (what == SET_EXPIRY) {
+            self._setExpiry(s.qos);
+        } else if (what == FIND_SUBSCRIPTIONS) {
+            if (self.isPresent) {
+                self._findSubscriptions(1);
+                self._findSubscriptions(0);
+            }
+        } else if (what == WELCOME) {
+            self._welcome();
+        } else if (what == NEXT_WANTED) {
+            self._nextWanted();
+        } else if (what == HAVE_QUEUE) {
+            if (self._ownQueue(s.qos) != None) { return; }
+            self.steps.push(step(MAKE_QUEUE, s.qos, ""));
+            let name = mqttQueueName(self.clientId, s.qos);
+            if (self.vhost!.queue(name) != None) { self.steps.push(step(DROP_QUEUE, 0, name)); }
+        } else if (what == MAKE_QUEUE) {
+            self._makeQueue(s.qos);
+        } else if (what == LOOK_AT_QUEUE) {
+            self._lookAtQueue(s.qos);
+        } else if (what == ADD_BINDING or what == DROP_BINDING) {
+            self._changeBinding(what == ADD_BINDING, s.qos, s.text, s.args);
+        } else if (what == SUBSCRIBED) {
+            let w = self.wanted[self.at - 1];
+            self.subscriptions[s.text] = self._optionsFor(w);
+        } else if (what == CONSUME_FROM) {
+            self._consume(s.qos);
+            if (self.isCounted) { self.codes.push(s.qos); }
+        } else if (what == ALL_SUBSCRIBED) {
+            self._allSubscribed();
+        } else if (what == NEXT_UNWANTED) {
+            self._nextUnwanted();
+        } else if (what == UNSUBSCRIBED) {
+            let gone = self.subscriptions.remove(s.text);
+            self.codes.push(RC_SUCCESS);
+        } else if (what == ALL_UNSUBSCRIBED) {
+            let w = WireWriter(16);
+            writeUnsuback(edits: w, self.version, self.askedId, self.codes);
+            let v = w.view();
+            let sent_ = self._put(UNSUBACK, 0, v, emptyView());
+        } else if (what == SEND_LATER) {
+            self._sendLater();
+        } else {
+            if (not self.isWeb) { self._log("info", "closing MQTT connection " + asErlangText(self.name) + " (normal)"); }
+            self._leave(self.sendsWill);
+        }
+    }
+    safe modifier func _dropQueue(name: string): void {
+        match self.vhost!.queue(name) {
+            Some(q) => {
+                self._mayQueue(CONFIGURE, name);
+                self._await(queueDeleteOp(self.vhostName, name, q.id));
+            }
+            None => {}
+        }
+    }
+    # The bindings of its queue to the exchange of the settings.
+    safe func _bindingsOf(qos: int): list[Binding] {
+        var out: list[Binding] = [];
+        let v = self.vhost!;
+        let name = mqttQueueName(self.clientId, qos);
+        let from_ = self.settings.exchange;
+        match v.queue(name) {
+            Some(q) => { if (not q.sources.contains(from_)) { return out; } }
+            None => { return out; }
+        }
+        match v.exchange(from_) {
+            Some(x) => {
+                let all = x.allBindings();
+                for (b in all) { if (b.goesTo(true, name)) { out.push(b); } }
+            }
+            None => {}
+        }
+        return out;
+    }
+    safe modifier func _checkTopics(): void {
+        if (self.isClean) { return; }
+        for (qos in [0, 1]) {
+            let all = self._bindingsOf(qos);
+            for (b in all) { self._mayTopic(READ, amqpToMqtt(b.key, self.settings.sparkplug)); }
+        }
+    }
+    safe modifier func _startSession(qos: int): void {
+        match self._ownQueue(qos) {
+            Some(q) => {
+                if (self.isClean) {
+                    self.steps.push(step(DROP_QUEUE, 0, q.name));
+                    return;
+                }
+                self.isPresent = true;
+                self.steps.push(step(SET_EXPIRY, qos, ""));
+                self._consume(qos);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _setExpiry(qos: int): void {
+        match self.vhost!.queue(mqttQueueName(self.clientId, qos)) {
+            Some(q) => {
+                var ms = -1;
+                if (self.expiry >= 0) { ms = self.expiry * 1000; }
+                if (numberIn(q.args, "x-expires", -1) == ms) { return; }
+                var args: list[TableEntry] = [];
+                for (a in q.args) { if (a.key != "x-expires") { args.push(a); } }
+                if (ms >= 0) { args.push(TableEntry("x-expires", FieldValue.number(TAG_LONG, ms))); }
+                self._await(queueArgsOp(q, args));
+            }
+            None => {}
+        }
+    }
+    # What an earlier connection subscribed to. Its bindings are made anew where another version of MQTT has other ones.
+    safe modifier func _findSubscriptions(qos: int): void {
+        let sparkplug = self.settings.sparkplug;
+        let bindings = self._bindingsOf(qos);
+        for (b in bindings) {
+            let filter = amqpToMqtt(b.key, sparkplug);
+            var o = SubscriptionOptions(qos, false, false, 0, -1);
+            let args = b.args;
+            if (self.version == 5) { o = optionsOf(args, qos); }
+            let hasOptions = lookupField(args, "x-mqtt-subscription-opts") != None;
+            if (hasOptions != (self.version == 5)) {
+                self.steps.push(MqttStep(DROP_BINDING, qos, filter, args));
+                self.steps.push(MqttStep(ADD_BINDING, qos, filter, subscriptionArguments(self.version, filter, o, sparkplug)));
+            }
+            self.subscriptions[filter] = o;
+        }
+    }
+    func _optionsFor(w: WantedSubscription): SubscriptionOptions {
+        let o = w.options;
+        return SubscriptionOptions(one(o.qos), o.noLocal, o.asPublished, o.retainHandling, o.id);
+    }
+    func _isFatal(failure: string): bool {
+        return failure != "" and (failure != "access_refused" or self.settings.endsUnauthorized);
+    }
+    safe modifier func _nextWanted(): void {
+        # What failed last fails for all that come after it.
+        if (self._isFatal(self.failure)) {
+            while (self.at < self.wanted.length()) {
+                self.codes.push(self._codeFor(self.failure));
+                self.at = self.at + 1;
+            }
+        }
+        if (self.at >= self.wanted.length()) {
+            self.steps.push(step(ALL_SUBSCRIBED, 0, ""));
+            return;
+        }
+        self.failure = "";
+        self.steps.push(step(NEXT_WANTED, 0, ""));
+        let w = self.wanted[self.at];
+        self.at = self.at + 1;
+        let o = self._optionsFor(w);
+        let filter = w.filter;
+        let was = self.subscriptions.get(filter);
+        if (o.retainHandling == 0 or (o.retainHandling == 1 and was == None)) { self.retained.push(WantedSubscription(filter, o)); }
+        self.steps.push(step(CONSUME_FROM, o.qos, ""));
+        self.steps.push(step(SUBSCRIBED, 0, filter));
+        match was {
+            Some(x) => {
+                if (x.isLike(o)) {
+                    let c = self.steps.pop();
+                    let d = self.steps.pop();
+                    self.codes.push(o.qos);
+                    return;
+                }
+                self.steps.push(MqttStep(DROP_BINDING, x.qos, filter, subscriptionArguments(self.version, filter, x,
+                    self.settings.sparkplug)));
+            }
+            None => {}
+        }
+        self.steps.push(MqttStep(ADD_BINDING, o.qos, filter, subscriptionArguments(self.version, filter, o,
+            self.settings.sparkplug)));
+        self.steps.push(step(HAVE_QUEUE, o.qos, ""));
+    }
+    safe modifier func _allSubscribed(): void {
+        let w = WireWriter(16);
+        writeSuback(edits: w, self.version, self.askedId, self.codes);
+        let v = w.view();
+        let sent_ = self._put(SUBACK, 0, v, emptyView());
+        if (self._isFatal(self.failure)) {
+            self._mayNot(AmqpError("subscribe_error", ""));
+            return;
+        }
+        if (self.settings.retainStore == RETAIN_NOTHING) { return; }
+        let h = self.home;
+        let k = h.keptFor(self.vhostName);
+        for (r in self.retained) { self._sendRetained(k, r.filter, r.options.qos); }
+        self.retained.clear();
+    }
+    safe modifier func _sendRetained(k: KeptRecords, filter: string, most: int): void {
+        match retainedAt(k, amqpToMqtt(filter, self.settings.sparkplug), self.host.wallMs()) {
+            Some(m) => {
+                var qos = m.qos;
+                if (most < qos) { qos = most; }
+                let sent_ = self._sendMessage(m.topic, m.props, qos, false, true, m.payload, 0);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _nextUnwanted(): void {
+        if (self.at >= self.unwanted.length()) {
+            self.steps.push(step(ALL_UNSUBSCRIBED, 0, ""));
+            return;
+        }
+        self.steps.push(step(NEXT_UNWANTED, 0, ""));
+        let filter = self.unwanted[self.at];
+        self.at = self.at + 1;
+        match self.subscriptions.get(filter) {
+            Some(o) => {
+                self.steps.push(step(UNSUBSCRIBED, 0, filter));
+                self.steps.push(MqttStep(DROP_BINDING, o.qos, filter,
+                    subscriptionArguments(self.version, filter, o, self.settings.sparkplug)));
+            }
+            None => { self.codes.push(RC_NO_SUBSCRIPTION_EXISTED); }
+        }
+    }
+    safe modifier func _changeBinding(adds: bool, qos: int, filter: string, args: list[TableEntry]): void {
+        let v = self.vhost!;
+        let from_ = self.settings.exchange;
+        let name = mqttQueueName(self.clientId, qos);
+        try {
+            self._mayQueue(WRITE, name);
+            self._mayExchange(READ, from_);
+            self._mayTopic(READ, filter);
+            let b = Binding(from_, true, name, mqttToAmqp(filter, self.settings.sparkplug), args);
+            if (adds) { v.checkBinding(b, self.key); }
+            if (v.hasBinding(b) != adds) { self._await(bindOp(adds, self.vhostName, b, self.key)); }
+        } catch (AmqpError as e) {
+            var how = "remove";
+            if (adds) { how = "add"; }
+            self._log("error", "Failed to " + how + " binding between " + rsExchange(self.vhostName, from_) + " and "
+                + rsQueue(self.vhostName, name) + " for topic filter " + filter + ": " + e.name);
+            throw e;
+        }
+    }
+    safe modifier func _makeQueue(qos: int): void {
+        var args: list[TableEntry] = [];
+        if (self.expiry != 0) {
+            if (qos == 1 and self.settings.isQuorum) { args.push(TableEntry("x-queue-type", FieldValue.longstr("quorum"))); }
+            if (self.expiry > 0) { args.push(TableEntry("x-expires", FieldValue.number(TAG_LONG, self.expiry * 1000))); }
+        }
+        self._declare(mqttQueueName(self.clientId, qos), args, self.expiry == 0, qos == 0 and self.expiry == 0);
+        self.steps.push(step(LOOK_AT_QUEUE, qos, ""));
+    }
+    safe modifier func _declare(name: string, args: list[TableEntry], isExclusive: bool, isQos0: bool): void {
+        let h = self.home;
+        let v = self.vhost!;
+        self._mayQueue(CONFIGURE, name);
+        let n = h.coreMetrics();
+        n.count(QUEUE_DECLARED);
+        let its = h.brokerSettings();
+        if (its.queueMax >= 0 and v.queueCount() >= its.queueMax) {
+            self._log("error", "cannot declare queue '" + name + "': queue limit in cluster (" + its.queueMax.to_string()
+                + ") is reached");
+            throw AmqpError("queue_limit_exceeded", "");
+        }
+        var typed = args;
+        if (not isQos0 and lookupField(args, "x-queue-type") == None) {
+            typed = [TableEntry("x-queue-type", FieldValue.longstr(its.defaultQueueType))];
+        }
+        let kind = kindFor(typed);
+        var owner = "";
+        if (isExclusive) { owner = self.key; }
+        var nodes = [h.homeNode()];
+        if (not isExclusive) {
+            let placed = h.placeQueue(kind, 0, "", PlacedQueues());
+            nodes = placed.all;
+        }
+        let q = AmqQueue(self.vhostName, name, true, false, owner, args, kind, 0, nodes);
+        if (isQos0) { q.asQos0(); }
+        q.by(self._userName());
+        self._await(queueAddOp(self.vhostName, name, q.value()));
+    }
+    # Whether the queue that is there now is its own.
+    safe modifier func _lookAtQueue(qos: int): void {
+        match self._ownQueue(qos) {
+            Some(q) => {
+                let n = self.home.coreMetrics();
+                n.count(QUEUE_CREATED);
+                if (q.isQos0) {
+                    match q.classic {
+                        Some(c) => { c.asQos0(self.settings.mailboxLimit); }
+                        None => {}
+                    }
+                }
+            }
+            None => {
+                self._log("warning", "MQTT could not declare " + rsQueue(self.vhostName, mqttQueueName(self.clientId, qos))
+                    + " due to a concurrent declaration by another connection");
+                throw AmqpError("queue_declare", "");
+            }
+        }
+    }
+    safe modifier func _consume(qos: int): void {
+        let name = mqttQueueName(self.clientId, qos);
+        self._mayQueue(READ, name);
+        if (self.consumes.contains(name)) { return; }
+        var tag = FROM_QOS1;
+        if (qos == 0) { tag = FROM_QOS0; }
+        let none: list[TableEntry] = [];
+        for (c in self.channels.values()) {
+            c.handle(AmqpMethod.BasicQos(BasicQos(0, self.prefetch, false)), emptyView(), emptyView());
+            c.handle(AmqpMethod.BasicConsume(BasicConsume(0, name, tag, false, qos == 0, false, false, none)), emptyView(),
+                emptyView());
+        }
+        self.consumes[name] = true;
+    }
+
+    # ---- messages of the client's
+
+    safe modifier func _published(topic0: string, id: int, p0: MqttProps, payload: BufferView, qos: int, isRetained: bool): void {
+        let p = p0;
+        var topic = topic0;
+        if (p.topicAlias >= 0) {
+            let a = p.topicAlias;
+            if (a == 0 or a > self.settings.maxAlias) {
+                self._log("warning", "Invalid Topic Alias: " + a.to_string() + ". Disconnecting MQTT client " + self.clientId);
+                self._refuse(RC_TOPIC_ALIAS_INVALID);
+                return;
+            }
+            if (topic != "") {
+                self.aliasesIn[a] = topic;
+            } else {
+                match self.aliasesIn.get(a) {
+                    Some(t) => { topic = t; }
+                    None => {
+                        self._log("warning", "Unknown Topic Alias: " + a.to_string() + ". Disconnecting MQTT client "
+                            + self.clientId);
+                        self._refuse(RC_PROTOCOL_ERROR);
+                        return;
+                    }
+                }
+            }
+            p.topicAlias = -1;
+        }
+        self.hasPublished = true;
+        if (p.messageExpiry > MOST_EXPIRY_S) { p.messageExpiry = MOST_EXPIRY_S; }
+        self._throttle();
+        # (it comes again, and is not answered yet)
+        if (qos == 1 and self.unanswered.has(id)) { return; }
+        for (c in self.channels.values()) { self._publish(c, MqttMessage(isRetained, qos, topic, payload, p), id); }
+    }
+    # `id` 0 for one that is not answered: with QoS 0, or a will.
+    safe modifier func _publish(c0: Channel, m: MqttMessage, id: int): void {
+        let c = c0;
+        let s = self.settings;
+        let v = self.vhost!;
+        try {
+            self._mayExchange(WRITE, s.exchange);
+            self._mayTopic(WRITE, m.topic);
+        } catch (AmqpError as e) {
+            if (s.endsUnauthorized) { throw e; }
+            if (id > 0) { self._answerPublish(id, RC_NOT_AUTHORIZED); }
+            return;
+        }
+        match v.exchange(s.exchange) {
+            Some(x) => {
+                let message = fromMqtt(m, s.exchange, s.sparkplug, self.host.wallMs());
+                let all = v.route(x, message);
+                let to = self._withoutLocal(all, m.topic);
+                self.wasReturned = false;
+                let seq = c.publishMessage(message, to, id > 0, id > 0);
+                if (id > 0) {
+                    let u = self.unanswered;
+                    u.add(id, not self.wasReturned, c.lastDown == seq);
+                }
+            }
+            None => {
+                self._log("error", rsExchange(self.vhostName, s.exchange) + " not found");
+                throw AmqpError("exchange_not_found", "");
+            }
+        }
+        if (m.isRetained) {
+            let h = self.home;
+            retain(h.keptFor(self.vhostName), s, self.host, m);
+        }
+    }
+    # Without its own queues, if it does not want what it publishes itself.
+    safe func _withoutLocal(all: Route, topic: string): Route {
+        if (self.version != 5 or self.subscriptions.length() == 0) { return all; }
+        var isNone = true;
+        for (o in self.subscriptions.values()) { if (o.noLocal) { isNone = false; } }
+        if (isNone) { return all; }
+        let to = Route();
+        for (r in all.replies) { to.addReply(r); }
+        for (q in all.queues) {
+            var isWanted = true;
+            for (qos in [0, 1]) { if (q.name == mqttQueueName(self.clientId, qos)) { isWanted = self._wantsLocal(topic, qos); } }
+            if (isWanted) { to.addQueue(q); }
+        }
+        return to;
+    }
+    func _wantsLocal(topic: string, qos: int): bool {
+        var isKnown = false;
+        for (filter in self.subscriptions.keys()) {
+            let o = self.subscriptions[filter];
+            if (o.qos == qos and filterTakes(filter, topic)) {
+                if (not o.noLocal) { return true; }
+                isKnown = true;
+            }
+        }
+        return not isKnown;
+    }
+
+    # ---- its will
+
+    # A channel of the will's own: that of the client is gone, so that nothing goes to its queues' consumers any more.
+    safe modifier func _lastChannel(): Channel {
+        let h = self.home;
+        let n = h.coreMetrics();
+        return Channel(0, self.id, self.key, self, self.host, self.vhost!, self.user!, h.brokerSettings(), self, true, n,
+            versionName(self.version));
+    }
+    safe modifier func _sendWill(): void {
+        match self.will {
+            Some(w) => {
+                if (w.props.willDelay > 0 and self.expiry != 0) {
+                    self._keepWill(w);
+                    return;
+                }
+                let c = self._lastChannel();
+                try {
+                    self._publish(c, w, 0);
+                } catch (AmqpError as e) {
+                    self._log("debug", "failed to send Will Message to topic " + w.topic + " for MQTT client ID "
+                        + self.clientId + ": " + e.name);
+                }
+                c.flushAcks();
+                c.release();
+            }
+            None => {}
+        }
+    }
+    # It waits in a queue of its own, from where it is dead-lettered.
+    safe modifier func _keepWill(w: MqttMessage): void {
+        let s = self.settings;
+        let name = willQueueName(self.clientId);
+        var args: list[TableEntry] = [];
+        if (self.expiry > 0) {
+            args.push(TableEntry("x-expires", FieldValue.number(TAG_LONG, self.expiry * 1000 + WILL_QUEUE_MARGIN_MS)));
+        }
+        args.push(TableEntry("x-dead-letter-exchange", FieldValue.longstr(s.exchange)));
+        args.push(TableEntry("x-dead-letter-routing-key", FieldValue.longstr(mqttToAmqp(w.topic, s.sparkplug))));
+        try {
+            self._mayQueue(CONFIGURE, name);
+            self._mayQueue(READ, name);
+            self._mayExchange(WRITE, s.exchange);
+            self._declare(name, args, false, false);
+            self.steps.push(step(SEND_LATER, 0, ""));
+            # (from now on, for how long it waits)
+            self.checkAt = self.host.nowMs();
+        } catch (AmqpError as e) { self._willFailed(w.topic, e.name); }
+    }
+    func _willFailed(topic: string, why: string): void {
+        self._log("debug", "failed to schedule delayed Will Message to topic " + topic + " for MQTT client ID " + self.clientId
+            + ": " + why);
+    }
+    safe modifier func _sendLater(): void {
+        let w = self.will!;
+        let v = self.vhost!;
+        let name = willQueueName(self.clientId);
+        var delay = w.props.willDelay * 1000;
+        if (self.expiry > 0) {
+            var left = self.expiry * 1000 - (self.host.nowMs() - self.checkAt) - 5;
+            if (left < 0) { left = 0; }
+            if (left < delay) { delay = left; }
+        }
+        try {
+            self._mayExchange(WRITE, "");
+            self._mayTopic(WRITE, w.topic);
+        } catch (AmqpError as e) {
+            self._willFailed(w.topic, e.name);
+            return;
+        }
+        match v.queue(name) {
+            Some(q) => {
+                let s = self.settings;
+                let to = Route();
+                to.addQueue(q);
+                let c = self._lastChannel();
+                let seq = c.publishMessage(waitingWill(w, s.exchange, name, s.sparkplug, self.host.wallMs(), delay), to, false,
+                    false);
+                c.flushAcks();
+                c.release();
+            }
+            None => { self._willFailed(w.topic, "not_found"); }
+        }
+    }
+
+    # ---- what it is
+
+    pub safe func info(): FieldValue {
+        let m = MapOf();
+        m.atom("pid", pidOfKey(self.key, 0));
+        m.add("protocol", self._protocol());
+        let ends = self.name.split(" -> ");
+        if (ends.length() == 2) {
+            m.text("host", hostOf(ends[1]));
+            m.number("port", portOf(ends[1]));
+            m.text("peer_host", hostOf(ends[0]));
+            m.number("peer_port", portOf(ends[0]));
+        }
+        m.flag("ssl", false);
+        m.text("vhost", self.vhostName);
+        m.text("user", self._userName());
+        m.text("name", self.name);
+        m.text("client_id", self.clientId);
+        m.text("conn_name", self.name);
+        var properties: list[TableEntry] = [];
+        for ((i, u) in self.userProperties.enumerate()) {
+            if (i % 2 == 0) { properties.push(TableEntry(u, FieldValue.longstr(self.userProperties[i + 1]))); }
+        }
+        m.add("user_property", FieldValue.table(properties));
+        var state = "running";
+        if (self.version == 0) { state = "starting"; } else if (self.blocked) { state = "blocked"; }
+        m.atom("connection_state", state);
+        m.atom("state", state);
+        m.atom("connection", pidOfKey(self.key, 0));
+        m.atom("ssl_login_name", "none");
+        m.number("recv_cnt", self.receives);
+        m.number("recv_oct", self.bytesIn);
+        m.number("send_cnt", self.out.sends);
+        m.number("send_oct", self.out.bytesOut);
+        m.number("send_pend", self.out.length());
+        m.flag("clean_sess", self.isClean and self.expiry == 0);
+        match self.will {
+            Some(w) => { m.text("will_msg", w.topic); }
+            None => { m.atom("will_msg", "undefined"); }
+        }
+        m.text("exchange", self.settings.exchange);
+        m.number("prefetch", self.prefetch);
+        m.number("messages_unconfirmed", self.unanswered.count);
+        m.number("messages_unacknowledged", self.sent.length());
+        var client: list[TableEntry] = [];
+        client.push(TableEntry("client_id", FieldValue.longstr(self.clientId)));
+        if (properties.length() > 0) { client.push(TableEntry("user_property", FieldValue.table(properties))); }
+        m.add("client_properties", FieldValue.table(client));
+        m.atom("auth_mechanism", "none");
+        m.number("timeout", self.keepAlive);
+        m.number("frame_max", 0);
+        m.number("channel_max", 0);
+        m.number("channels", 0);
+        m.number("connected_at", self.connectedAt);
+        return m.value();
+    }
+    safe func _protocol(): FieldValue {
+        if (self.version == 0) { return atomOf("unknown"); }
+        let numbers = ListOf();
+        if (self.version == 5) {
+            numbers.add(intOf(5));
+            numbers.add(intOf(0));
+        } else {
+            numbers.add(intOf(3));
+            numbers.add(intOf(1));
+            numbers.add(intOf(self.version - 3));
+        }
+        let l = ListOf();
+        l.atom(self._title());
+        l.add(numbers.value());
+        return l.value();
+    }
+    pub func publisherCount(): int { if (self.hasPublished and not self.done) { return 1; } return 0; }
+    pub func consumerCount(): int { if (self.subscriptions.length() > 0) { return 1; } return 0; }
+    pub func rows(what: string, to: ListOf): void {}
+}

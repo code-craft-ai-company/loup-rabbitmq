@@ -1,0 +1,522 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_mqtt/src/mc_mqtt.erl
+
+# Messages of MQTT as the queues keep them, and any message as clients of MQTT get it.
+#
+# In a queue such a message is as clients of AMQP 0-9-1 get it. What that has no place for is its `origin` (mc.loup): that
+# it was to be retained, and with MQTT 5.0 all of its properties as they came.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_BOOL, TAG_BYTE, TAG_DOUBLE, TAG_FLOAT, TAG_LONG, TAG_LONGSTR,
+    TAG_SHORT, TAG_SIGNEDINT, TAG_TIMESTAMP, TAG_UNSIGNEDBYTE, TAG_UNSIGNEDINT, TAG_UNSIGNEDSHORT, TAG_VOID, TableEntry,
+    WireError, WireReader);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (PROP_CONTENT_TYPE, PROP_CORRELATION_ID, PROP_DELIVERY_MODE, PROP_EXPIRATION,
+    PROP_HEADERS);
+from rabbit_common.rabbit_misc import (lookupField, sortFields);
+from amqp10_common.amqp10_binary_generator import (writeBinary10, writeDescriptor10);
+from amqp10_common.amqp10_binary_parser import (SECTION_APPLICATION_PROPERTIES, SECTION_DATA, SECTION_FOOTER, SECTION_PROPERTIES,
+    V_BINARY, V_BOOL, V_BYTE, V_DOUBLE, V_FLOAT, V_INT, V_LONG, V_NULL, V_SHORT, V_SYMBOL, V_TIMESTAMP, V_UBYTE, V_UINT, V_ULONG,
+    V_USHORT, V_UTF8, V_UUID, Value10, bytes10, noValues, null10, sectionsOf, symbol10, utf810);
+from rabbitmq_web_dispatch.http import (percentDecoded, percentEncoded);
+from rabbit.mc import (Death, Message, ORIGIN_DEAD_TTL, ORIGIN_IS_MQTT, ORIGIN_PROPS, ORIGIN_RETAIN, ORIGIN_SPARKPLUG,
+    ORIGIN_TIMES, Properties, propertyList);
+from rabbit.mc_amqp import (Header10, Message10, P_CONTENT_TYPE, P_CORRELATION_ID, P_REPLY_TO, annotation, dataOf, readMessage10,
+    uuidOf, uuidText, writeListSection, writeMapSection);
+from rabbit.mc_amqpl import (Converted10, longstrOf, viewOfText);
+from rabbitmq_mqtt.rabbit_mqtt_packet import (MqttLimits, MqttProps, TEXT_MAX, WILL, readProps, writeProps);
+from rabbitmq_mqtt.rabbit_mqtt_util import (amqpToMqtt, mqttToAmqp);
+
+const CONTENT_TYPE_AMQP: string = "message/vnd.rabbitmq.amqp";
+
+## A message as MQTT has it.
+pub class MqttMessage {
+    pub let isRetained: bool;
+    ## 0 or 1.
+    pub let qos: int;
+    pub let topic: string;
+    pub let payload: BufferView;
+    pub let props: MqttProps;
+    pub func constructor(isRetained: bool, qos: int, topic: string, payload: BufferView, props: MqttProps) {
+        self.isRetained = isRetained;
+        self.qos = qos;
+        self.topic = topic;
+        self.payload = payload;
+        self.props = props;
+    }
+}
+
+# ---- ASCII and lengths
+
+func isAscii(s: string): bool { return s.byteLength() == s.length(); }
+func isShortText(s: string): bool { return s.byteLength() <= 255; }
+func isFine(s: string): bool { return s.byteLength() <= TEXT_MAX and not s.contains("\0"); }
+
+func hasProps(p: MqttProps): bool {
+    return p.payloadFormat >= 0 or p.messageExpiry >= 0 or p.contentType != None or p.responseTopic != None or p.hasCorrelation
+        or p.willDelay > 0 or p.user.length() > 0;
+}
+
+# ---- into the queues
+
+# (natively, a string that a `match` binds is not measured in a method or a larger function)
+func plainContentType(p: MqttProps): string {
+    match p.contentType {
+        Some(t) => { if (isShortText(t) and isAscii(t)) { return t; } }
+        None => {}
+    }
+    return "";
+}
+
+func headersFrom(p: MqttProps, correlation: FieldValue, sparkplug: bool): list[TableEntry] {
+    let out: list[TableEntry] = [];
+    let known: dict[string, bool] = {};
+    if (isLongId(correlation)) {
+        out.push(TableEntry("x-correlation-id", correlation));
+        known["x-correlation-id"] = true;
+    }
+    match p.responseTopic {
+        Some(t) => {
+            out.push(TableEntry("x-reply-to-topic", FieldValue.longstr(mqttToAmqp(t, sparkplug))));
+            known["x-reply-to-topic"] = true;
+        }
+        None => {}
+    }
+    for ((i, name) in p.user.enumerate()) {
+        if (i % 2 == 0 and isShortText(name) and not known.contains(name)) {
+            known[name] = true;
+            out.push(TableEntry(name, FieldValue.longstr(p.user[i + 1])));
+        }
+    }
+    return sortFields(out);
+}
+
+safe func originOf(m: MqttMessage, exchange: string, sparkplug: bool, wallMs: int, deadTtl: int): BufferView {
+    var flags = ORIGIN_IS_MQTT;
+    if (m.isRetained) { flags = flags | ORIGIN_RETAIN; }
+    let w = WireWriter(32);
+    let p = m.props;
+    if (not hasProps(p) and deadTtl < 0) {
+        w.u8(flags);
+        return w.view();
+    }
+    flags = flags | ORIGIN_TIMES | ORIGIN_PROPS;
+    if (deadTtl >= 0) { flags = flags | ORIGIN_DEAD_TTL; }
+    if (sparkplug) { flags = flags | ORIGIN_SPARKPLUG; }
+    w.u8(flags);
+    w.u64(wallMs);
+    if (deadTtl >= 0) { w.u64(deadTtl); } else { w.u64(0); }
+    if (p.willDelay > 0) { w.u32(p.willDelay); } else { w.u32(0); }
+    w.shortstr(exchange);
+    writeProps(edits: w, p);
+    return w.view();
+}
+
+## A client's message for the queues, by the exchange that the plugin's settings name. The payload is copied, as what is given
+## may be a part of a buffer that is used again.
+pub safe func fromMqtt(m: MqttMessage, exchange: string, sparkplug: bool, wallMs: int): Message {
+    var ttl = -1;
+    if (m.props.messageExpiry >= 0) { ttl = m.props.messageExpiry * 1000; }
+    return queued(m, exchange, exchange, mqttToAmqp(m.topic, sparkplug), sparkplug, wallMs, 1 + m.qos, ttl, -1);
+}
+## A will that is to wait in `queue`, for `delay` milliseconds.
+pub safe func waitingWill(m: MqttMessage, exchange: string, queue: string, sparkplug: bool, wallMs: int, delay: int): Message {
+    var after = -1;
+    if (m.props.messageExpiry >= 0) { after = m.props.messageExpiry * 1000; }
+    return queued(m, exchange, "", queue, sparkplug, wallMs, 2, delay, after);
+}
+
+safe func queued(m: MqttMessage, own: string, exchange: string, key: string, sparkplug: bool, wallMs: int, mode: int, ttl: int,
+        deadTtl: int): Message {
+    let p = m.props;
+    let none: list[Death] = [];
+    let keys = [key];
+    let bcc: list[string] = [];
+    let origin = originOf(m, own, sparkplug, wallMs, deadTtl);
+    let props = WireWriter(16);
+    let room = WireWriter(m.payload.length() + 1);
+    room.bytesOf(m.payload);
+    if (origin.length() == 1) {
+        let empty: list[TableEntry] = [];
+        props.u16(1 << (15 - PROP_DELIVERY_MODE));
+        props.u8(mode);
+        return Message(exchange, keys, bcc, props.view(), room.view(), Properties(false, empty, mode, -1, -1, "", false, ""), none,
+            false, noValues(), emptyView(), 0, origin);
+    }
+    let correlation = longstrOf(p.correlation);
+    let headers = headersFrom(p, correlation, sparkplug);
+    let isShortId = p.hasCorrelation and not isLongId(correlation);
+    let kind = plainContentType(p);
+    var flags = 1 << (15 - PROP_DELIVERY_MODE);
+    if (kind != "") { flags = flags | (1 << (15 - PROP_CONTENT_TYPE)); }
+    if (headers.length() > 0) { flags = flags | (1 << (15 - PROP_HEADERS)); }
+    if (isShortId) { flags = flags | (1 << (15 - PROP_CORRELATION_ID)); }
+    if (ttl >= 0) { flags = flags | (1 << (15 - PROP_EXPIRATION)); }
+    props.u16(flags);
+    if (kind != "") { props.shortstr(kind); }
+    if (headers.length() > 0) { props.table(headers); }
+    props.u8(mode);
+    if (isShortId) { props.shortstr(correlation.text); }
+    if (ttl >= 0) { props.shortstr(ttl.to_string()); }
+    let parsed = Properties(headers.length() > 0, headers, mode, -1, ttl, "", false, "");
+    return Message(exchange, keys, bcc, props.view(), room.view(), parsed, none, false, noValues(), emptyView(), 0, origin);
+}
+func isLongId(v: FieldValue): bool { return v.isRaw or not (isShortText(v.text) and not v.text.contains("\0")); }
+
+# ---- what they came as
+
+pub func isFromMqtt(m: Message): bool { return m.origin.length() > 0; }
+pub func hasMqttProps(m: Message): bool { return m.origin.length() > 1; }
+
+# What the origin has after its flags.
+class MqttOrigin {
+    pub let cameAt: int;
+    pub let delay: int;
+    pub let exchange: string;
+    pub let sparkplug: bool;
+    pub let props: MqttProps;
+    pub func constructor(cameAt: int, delay: int, exchange: string, sparkplug: bool, props: MqttProps) {
+        self.sparkplug = sparkplug;
+        self.cameAt = cameAt;
+        self.delay = delay;
+        self.exchange = exchange;
+        self.props = props;
+    }
+}
+func anyProps(): MqttLimits {
+    let l = MqttLimits();
+    return l;
+}
+safe func readOrigin(origin: BufferView): MqttOrigin {
+    let r = WireReader(origin);
+    let flags = r.u8();
+    let cameAt = r.u64();
+    let dead = r.u64();
+    let delay = r.u32();
+    let exchange = r.shortstr();
+    let limits = anyProps();
+    limits.userProperties = TEXT_MAX * 256;
+    return MqttOrigin(cameAt, delay, exchange, (flags & ORIGIN_SPARKPLUG) != 0, readProps(r, WILL, limits));
+}
+
+## A message of MQTT 5.0 for clients of AMQP 1.0.
+pub safe func mqttToAmqp10(m: Message): Converted10 {
+    let o = readOrigin(m.origin);
+    let p = o.props;
+    let notes = noValues();
+    let application = noValues();
+    let known: dict[string, bool] = {};
+    for ((i, name) in p.user.enumerate()) {
+        if (i % 2 == 0 and not known.contains(name)) {
+            if (not name.startsWith("x-")) {
+                known[name] = true;
+                application.push(utf810(name));
+                application.push(utf810(p.user[i + 1]));
+            } else if (isAscii(name)) {
+                known[name] = true;
+                notes.push(symbol10(name));
+                notes.push(utf810(p.user[i + 1]));
+            }
+        }
+    }
+    var kind = null10();
+    match p.contentType {
+        Some(t) => { if (isAscii(t)) { kind = symbol10(t); } }
+        None => {}
+    }
+    var correlation = null10();
+    if (p.hasCorrelation) { correlation = correlation10(p.correlation); }
+    var reply = null10();
+    match p.responseTopic {
+        Some(t) => {
+            let key = percentEncoded(mqttToAmqp(t, o.sparkplug));
+            reply = utf810("/exchanges/" + o.exchange + "/" + key.replace("+", "%20"));
+        }
+        None => {}
+    }
+    let w = WireWriter(m.body.length() + 256);
+    writeListSection(edits: w, SECTION_PROPERTIES, [null10(), null10(), null10(), null10(), reply, correlation, kind]);
+    writeMapSection(edits: w, SECTION_APPLICATION_PROPERTIES, application);
+    writeDescriptor10(edits: w, SECTION_DATA);
+    writeBinary10(edits: w, m.body);
+    var durable = 0;
+    if (m.parsed.deliveryMode == 2) { durable = 1; }
+    return Converted10(Header10(durable, -1, m.parsed.ttl), notes, w.view());
+}
+safe func correlation10(v: BufferView): Value10 {
+    let text = longstrOf(v);
+    if (not text.isRaw) {
+        match uuidOf(text.text) {
+            Some(raw) => { return bytes10(V_UUID, raw); }
+            None => {}
+        }
+    }
+    return bytes10(V_BINARY, v);
+}
+
+# ---- out of the queues
+
+## The message for a client. `exchange`: the plugin's. `wantsProps`: it speaks MQTT 5.0.
+pub safe func toMqtt(m: Message, exchange: string, sparkplug: bool, wallMs: int, wantsProps: bool): MqttMessage {
+    let topic = amqpToMqtt(m.routingKey(), sparkplug);
+    var qos = 0;
+    if (m.parsed.deliveryMode == 2) { qos = 1; }
+    if (isFromMqtt(m)) {
+        let isRetained = ((m.origin.byteAt(0) as int) & ORIGIN_RETAIN) != 0;
+        if (not wantsProps or not hasMqttProps(m)) { return MqttMessage(isRetained, qos, topic, m.body, MqttProps()); }
+        let o = readOrigin(m.origin);
+        let p = o.props;
+        p.willDelay = -1;
+        p.messageExpiry = -1;
+        if (m.parsed.ttl >= 0) {
+            var left = m.parsed.ttl - (wallMs - o.cameAt - o.delay * 1000);
+            if (left < 0) { left = 0; }
+            p.messageExpiry = left / 1000;
+        }
+        return MqttMessage(isRetained, qos, topic, m.body, p);
+    }
+    if (m.isTen) { return tenToMqtt(m, exchange, sparkplug, qos, topic, wantsProps); }
+    let p = MqttProps();
+    if (wantsProps) { propsOf091(p, m, sparkplug); }
+    return MqttMessage(false, qos, topic, m.body, p);
+}
+
+# Headers that the broker gave it.
+func isOfBroker(m: Message, name: string): bool {
+    if (name == "x-acquired-count" or name == "x-delivery-count") { return true; }
+    return m.deaths.length() > 0 and (name == "x-death" or name == "x-opt-deaths" or name.startsWith("x-first-death-")
+        or name.startsWith("x-last-death-"));
+}
+
+safe func propsOf091(to: MqttProps, m: Message, sparkplug: bool): void {
+    let p = to;
+    let all = propertyList(m.props);
+    match lookupField(all, "content_type") {
+        Some(v) => { if (isFine(v.text)) { p.contentType = Some(v.text); } }
+        None => {}
+    }
+    var hasId = false;
+    match lookupField(all, "correlation_id") {
+        Some(v) => {
+            hasId = true;
+            p.setCorrelation(viewOfText(v.text));
+        }
+        None => {}
+    }
+    var hasTopic = false;
+    for (h in m.parsed.headers) {
+        let v = h.value;
+        if (h.key == "x-reply-to-topic" and v.tag == TAG_LONGSTR and not hasTopic) {
+            hasTopic = true;
+            if (not v.isRaw and isFine(v.text)) { p.responseTopic = Some(amqpToMqtt(v.text, sparkplug)); }
+        } else if (h.key == "x-correlation-id" and v.tag == TAG_LONGSTR and not hasId) {
+            hasId = true;
+            let raw = rawOf(v);
+            if (raw.length() <= TEXT_MAX) { p.setCorrelation(raw); }
+        } else if (not isOfBroker(m, h.key) and not h.key.contains("\0")) {
+            match textOf091(v) {
+                Some(t) => { if (isFine(t)) { p.addUser(h.key, t); } }
+                None => {}
+            }
+        }
+    }
+}
+safe func rawOf(v: FieldValue): BufferView {
+    if (not v.isRaw) { return viewOfText(v.text); }
+    let w = WireWriter(v.raw.length() + 1);
+    for (b in v.raw) { w.u8(b as int); }
+    return w.view();
+}
+func boolWord(n: int): string {
+    if (n != 0) { return "true"; }
+    return "false";
+}
+func textOf091(v: FieldValue): string? {
+    let t = v.tag;
+    if (t == TAG_LONGSTR) {
+        if (v.isRaw) { return None; }
+        return Some(v.text);
+    }
+    if (t == TAG_BYTE or t == TAG_UNSIGNEDBYTE or t == TAG_SHORT or t == TAG_UNSIGNEDSHORT or t == TAG_SIGNEDINT
+            or t == TAG_UNSIGNEDINT or t == TAG_LONG or t == TAG_TIMESTAMP) { return Some(v.num.to_string()); }
+    if (t == TAG_DOUBLE) { return Some(floatText(v.num, 11, 52)); }
+    if (t == TAG_FLOAT) { return Some(floatText(v.num, 8, 23)); }
+    if (t == TAG_VOID) { return Some(""); }
+    if (t == TAG_BOOL) { return Some(boolWord(v.num)); }
+    return None;
+}
+
+# ---- from AMQP 1.0
+
+safe func tenToMqtt(m: Message, exchange: string, sparkplug: bool, qos: int, topic: string, wantsProps: bool): MqttMessage {
+    let x = readMessage10(m.bare, false);
+    let p = MqttProps();
+    var payload = emptyView();
+    let isData = x.bodyCode == SECTION_DATA;
+    if (isData) { payload = dataOf(x); } else { payload = encodedBody(x); }
+    if (wantsProps) {
+        if (not isData) {
+            p.contentType = Some(CONTENT_TYPE_AMQP);
+        } else {
+            let kind = x.property(P_CONTENT_TYPE);
+            if (kind.kind == V_SYMBOL and isFine(kind.text)) { p.contentType = Some(kind.text); }
+        }
+        let reply = x.property(P_REPLY_TO);
+        if (reply.kind == V_UTF8) {
+            match topicIn(reply.text, m.notes, exchange) {
+                Some(t) => { if (isFine(t)) { p.responseTopic = Some(amqpToMqtt(t, sparkplug)); } }
+                None => {}
+            }
+        }
+        match idFrom(x.property(P_CORRELATION_ID)) {
+            Some(raw) => { if (raw.length() <= TEXT_MAX) { p.setCorrelation(raw); } }
+            None => {}
+        }
+        addTexts(p, m, m.notes, V_SYMBOL);
+        addTexts(p, m, x.applicationProperties, V_UTF8);
+    }
+    return MqttMessage(false, qos, topic, payload, p);
+}
+# The body as it is encoded, without the footer.
+func encodedBody(x: Message10): BufferView {
+    let all = x.bare.slice(x.bodyAt, x.bare.length());
+    var end = all.length();
+    for (s in sectionsOf(all, false)) { if (s.code == SECTION_FOOTER) { end = s.start; } }
+    return all.slice(0, end);
+}
+func topicIn(address: string, notes: list[Value10], exchange: string): string? {
+    match annotation(notes, "x-opt-jms-reply-to") {
+        Some(v) => { if (v.kind == V_BYTE and (v.num == 1 or v.num == 3)) { return Some(address); } }
+        None => {}
+    }
+    let start = "/exchanges/" + exchange + "/";
+    if (not address.startsWith(start)) { return None; }
+    return percentDecoded(address.substring(start.length(), address.length()), false);
+}
+safe func idFrom(v: Value10): BufferView? {
+    if (v.kind == V_UUID) { return Some(viewOfText(uuidText(v.raw))); }
+    if (v.kind == V_ULONG) { return Some(viewOfText(v.num.to_string())); }
+    if (v.kind == V_BINARY) { return Some(v.raw); }
+    if (v.kind == V_UTF8) { return Some(viewOfText(v.text)); }
+    return None;
+}
+safe func addTexts(to: MqttProps, m: Message, items: list[Value10], keyKind: int): void {
+    let p = to;
+    for ((i, k) in items.enumerate()) {
+        if (i % 2 == 0 and k.kind == keyKind and isFine(k.text)) {
+            if (keyKind == V_UTF8 or (k.text.startsWith("x-") and not isOfBroker(m, k.text))) {
+                match textOf10(items[i + 1]) {
+                    Some(t) => { if (isFine(t)) { p.addUser(k.text, t); } }
+                    None => {}
+                }
+            }
+        }
+    }
+}
+func textOf10(v: Value10): string? {
+    let k = v.kind;
+    if (k == V_UTF8 or k == V_SYMBOL) { return Some(v.text); }
+    if (k == V_NULL) { return Some(""); }
+    if (k == V_UBYTE or k == V_USHORT or k == V_UINT or k == V_ULONG or k == V_BYTE or k == V_SHORT or k == V_INT or k == V_LONG) {
+        return Some(v.num.to_string());
+    }
+    if (k == V_TIMESTAMP) { return Some((v.num / 1000).to_string()); }
+    if (k == V_DOUBLE) { return Some(floatText(v.num, 11, 52)); }
+    if (k == V_FLOAT) { return Some(floatText(v.num, 8, 23)); }
+    if (k == V_BOOL) { return Some(boolWord(v.num)); }
+    return None;
+}
+
+# ---- numbers with a point, as Erlang's float_to_binary/1 writes them: twenty digits after it, and an exponent
+
+const LIMB: int = 1000000000;
+
+# Decimal digits, the lowest nine first.
+class BigNumber {
+    pub let limbs: list[int];
+    pub func constructor(n: int) {
+        self.limbs = [n % LIMB, n / LIMB % LIMB, n / LIMB / LIMB];
+    }
+    pub modifier func times(k: int): void {
+        var carry = 0;
+        for (var i = 0; i < self.limbs.length(); i = i + 1) {
+            let x = self.limbs[i] * k + carry;
+            self.limbs[i] = x % LIMB;
+            carry = x / LIMB;
+        }
+        if (carry > 0) { self.limbs.push(carry); }
+    }
+    pub func text(): string {
+        let parts: list[string] = [];
+        for (var i = self.limbs.length() - 1; i >= 0; i = i - 1) {
+            let nine = (self.limbs[i] + LIMB).to_string();
+            parts.push(nine.substring(1, 10));
+        }
+        let all = parts.join("");
+        var at = 0;
+        while (at < all.length() - 1 and all.byteAt(at) == 48) { at = at + 1; }
+        return all.substring(at, all.length());
+    }
+}
+
+pub safe func floatText(bits: int, exponents: int, fractions: int): string {
+    let top = (1 << exponents) - 1;
+    var e = (bits >> fractions) & top;
+    var m = bits & ((1 << fractions) - 1);
+    var sign = "";
+    if (((bits >> (exponents + fractions)) & 1) == 1) { sign = "-"; }
+    if (e == top) { return sign + "inf"; }
+    if (e == 0) { e = 1; } else { m = m + (1 << fractions); }
+    if (m == 0) { return sign + "0.00000000000000000000e+00"; }
+    var n = e - top / 2 - fractions;
+    while (m % 2 == 0) {
+        m = m / 2;
+        n = n + 1;
+    }
+    let big = BigNumber(m);
+    var point = 0;
+    for (var i = 0; i < n; i = i + 1) { big.times(2); }
+    for (var i = 0; i > n; i = i - 1) {
+        big.times(5);
+        point = point + 1;
+    }
+    let digits = big.text();
+    var exponent = digits.length() - 1 - point;
+    var shown = digits + "0".repeat(21);
+    let isUp = roundsUp(digits);
+    shown = shown.substring(0, 21);
+    if (isUp) {
+        shown = plusOne(shown);
+        if (shown.length() == 22) {
+            exponent = exponent + 1;
+            shown = shown.substring(0, 21);
+        }
+    }
+    var tail = "e+";
+    var size = exponent;
+    if (exponent < 0) {
+        tail = "e-";
+        size = 0 - exponent;
+    }
+    var pad = "";
+    if (size < 10) { pad = "0"; }
+    return sign + shown.substring(0, 1) + "." + shown.substring(1, 21) + tail + pad + size.to_string();
+}
+# To the nearest, and to the even one of two that are as near.
+func roundsUp(digits: string): bool {
+    if (digits.length() <= 21) { return false; }
+    let next = digits.byteAt(21);
+    if (next != 53) { return next > 53; }
+    for (var i = 22; i < digits.length(); i = i + 1) { if (digits.byteAt(i) != 48) { return true; } }
+    return digits.byteAt(20) % 2 == 1;
+}
+func plusOne(digits: string): string {
+    var i = digits.length() - 1;
+    while (i >= 0 and digits.byteAt(i) == 57) { i = i - 1; }
+    let zeros_ = "0".repeat(digits.length() - 1 - i);
+    if (i < 0) { return "1" + zeros_; }
+    return digits.substring(0, i) + (digits.byteAt(i) - 47).to_string() + zeros_;
+}

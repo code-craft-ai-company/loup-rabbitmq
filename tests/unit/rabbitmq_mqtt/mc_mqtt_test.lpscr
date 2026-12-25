@@ -1,0 +1,192 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_mqtt/test/mc_mqtt_SUITE.erl (partial)
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView, viewOf);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_DOUBLE, TAG_SIGNEDINT, TableEntry, WireReader);
+from rabbit.mc import (Message, Properties, newMessage, propertyList);
+from rabbit.mc_amqp import (annotation, readMessage10);
+from rabbit.mc_amqpl import (viewOfText);
+from rabbit.mc_convert import (asTen, deadLettered, message10, newMessage10);
+from rabbit.rabbit_store import (readMessage, writeMessage);
+from amqp10_common.amqp10_binary_parser import (V_BINARY, V_DOUBLE, V_UTF8, V_UUID, noValues);
+from rabbitmq_mqtt.mc_mqtt import (MqttMessage, floatText, fromMqtt, toMqtt, waitingWill);
+from rabbitmq_mqtt.rabbit_mqtt_packet import (MqttProps);
+from rabbitmq_mqtt.rabbit_mqtt_util import (amqpToMqtt, filterTakes, mqttToAmqp);
+
+const X: string = "amq.topic";
+
+safe func fullProps(): MqttProps {
+    let p = MqttProps();
+    p.contentType = Some("text-plain");
+    p.responseTopic = Some("/my/response/topic");
+    p.setCorrelation(viewOf(b"\x00\xff\x00"));
+    p.messageExpiry = 100;
+    p.payloadFormat = 1;
+    for (k in ["x-key-2", "x-key-3", "x-key-1", "key-2", "key-3", "key-1"]) { p.addUser(k, "val-" + k); }
+    return p;
+}
+safe func full(): Message {
+    return fromMqtt(MqttMessage(true, 1, "/my/topic", viewOfText("my payload"), fullProps()), X, false, 5000);
+}
+func some(s: string?): string {
+    match s {
+        Some(x) => { return x; }
+        None => { return "(none)"; }
+    }
+}
+safe func again(m: Message): Message {
+    let w = WireWriter(64);
+    writeMessage(edits: w, m);
+    return readMessage(WireReader(w.view()));
+}
+
+safe func test_round_trip_through_a_queue() {
+    let m = again(full());
+    expectEq(m.routingKey(), ".my.topic", "key");
+    expectEq(m.parsed.ttl, 100000, "ttl");
+    let x = toMqtt(m, X, false, 5000 + 30000, true);
+    expect(x.isRetained, "retained");
+    expectEq(x.qos, 1, "qos");
+    expectEq(x.topic, "/my/topic", "topic");
+    expectEq(x.payload.toText(), "my payload", "payload");
+    expectEq(x.props.messageExpiry, 70, "30 seconds of 100 are over");
+    expectEq(x.props.payloadFormat, 1, "format");
+    expectEq(some(x.props.contentType), "text-plain", "type");
+    expectEq(some(x.props.responseTopic), "/my/response/topic", "response topic");
+    expectEq(x.props.correlation.length(), 3, "correlation");
+    expectEq(x.props.user.join(" "), "x-key-2 val-x-key-2 x-key-3 val-x-key-3 x-key-1 val-x-key-1 key-2 val-key-2 key-3 val-key-3"
+        + " key-1 val-key-1", "user properties in their order");
+    let old = toMqtt(m, X, false, 5000, false);
+    expectEq(old.props.user.length(), 0, "none for versions before 5");
+}
+
+safe func test_as_amqp_0_9_1() {
+    let m = full();
+    expectEq(m.parsed.deliveryMode, 2, "mode");
+    var names: list[string] = [];
+    for (h in m.parsed.headers) { names.push(h.key); }
+    expectEq(names.join(" "), "key-1 key-2 key-3 x-correlation-id x-key-1 x-key-2 x-key-3 x-reply-to-topic", "headers in order");
+    var all: list[string] = [];
+    for (p in propertyList(m.props)) { all.push(p.key + "=" + p.value.text); }
+    expectEq(all.join(" "), "content_type=text-plain headers= delivery_mode= expiration=100000", "properties");
+    let short = MqttProps();
+    short.setCorrelation(viewOfText("ABC-123"));
+    short.contentType = Some("no-ascii🐇");
+    let n = fromMqtt(MqttMessage(false, 0, "a/b", emptyView(), short), X, false, 0);
+    all.clear();
+    for (p in propertyList(n.props)) { all.push(p.key + "=" + p.value.text); }
+    expectEq(all.join(" "), "delivery_mode= correlation_id=ABC-123", "a short correlation id, and no content type");
+    expectEq(n.parsed.deliveryMode, 1, "mode");
+}
+
+safe func test_plain_message() {
+    let m = again(fromMqtt(MqttMessage(false, 1, "a/+b", viewOfText("x"), MqttProps()), X, false, 0));
+    expectEq(m.props.length(), 3, "nothing but the delivery mode");
+    expectEq(m.routingKey(), "a.*b", "key");
+    let x = toMqtt(m, X, false, 0, true);
+    expectEq(x.topic, "a/+b", "topic");
+    expect(not x.isRetained and x.qos == 1, "flags");
+}
+
+safe func test_as_amqp_1_0_and_back() {
+    let ten = readMessage10(message10(full(), true, 0, noValues()), true);
+    expectEq(ten.property(4).text, "/exchanges/amq.topic/.my.response.topic", "reply to");
+    expectEq(ten.property(5).kind, V_BINARY, "correlation id");
+    expectEq(ten.property(6).text, "text-plain", "content type");
+    expectEq(ten.applicationProperties.length(), 6, "application properties");
+    expectEq(ten.header.ttl, 100000, "ttl");
+    match annotation(ten.annotations, "x-key-3") {
+        Some(v) => { expectEq(v.text, "val-x-key-3", "annotation"); }
+        None => { expect(false, "no annotation"); }
+    }
+    let m = again(newMessage10(ten, X, [".my.topic"]));
+    let x = toMqtt(m, X, false, 5000, true);
+    expectEq(some(x.props.responseTopic), "/my/response/topic", "response topic");
+    expectEq(x.props.correlation.length(), 3, "correlation");
+    expectEq(x.payload.toText(), "my payload", "payload");
+    expectEq(x.props.messageExpiry, -1, "it did not come by MQTT");
+    expectEq(some(toMqtt(m, "other", false, 0, true).props.responseTopic), "(none)", "of another exchange");
+}
+
+safe func test_uuid() {
+    let p = MqttProps();
+    p.setCorrelation(viewOfText("urn:uuid:521b1d39-9e33-4c0d-a65d-2f8e4b26c8a3"));
+    let c = asTen(fromMqtt(MqttMessage(false, 1, "t", emptyView(), p), X, false, 0));
+    let ten = readMessage10(c.bare, true);
+    expectEq(ten.property(5).kind, V_UUID, "uuid");
+    let x = toMqtt(newMessage10(ten, X, ["t"]), X, false, 0, true);
+    expectEq(x.props.correlation.toText(), "urn:uuid:521b1d39-9e33-4c0d-a65d-2f8e4b26c8a3", "and back");
+}
+
+safe func test_from_amqp_0_9_1() {
+    let none: list[TableEntry] = [];
+    let headers = [TableEntry("x-reply-to-topic", FieldValue.number(TAG_SIGNEDINT, 42)),
+        TableEntry("x-correlation-id", FieldValue.longstr("abc")), TableEntry("list", FieldValue.array(none)),
+        TableEntry("half", FieldValue.number(TAG_DOUBLE, 4602678819172646912)), TableEntry("nul", FieldValue.longstr("a\0")),
+        TableEntry("keep", FieldValue.longstr("val"))];
+    let w = WireWriter(64);
+    w.u16(1 << 13);
+    w.table(headers);
+    let m = newMessage(X, "a.b", w.view(), viewOfText("p"), Properties(true, headers, 0, -1, 12707, "", false, ""));
+    let x = toMqtt(m, X, false, 0, true);
+    expectEq(x.props.user.join(" "), "x-reply-to-topic 42 half 5.00000000000000000000e-01 keep val", "user properties");
+    expectEq(x.props.correlation.toText(), "abc", "correlation");
+    expectEq(some(x.props.responseTopic), "(none)", "not a text");
+    expectEq(x.qos, 0, "no delivery mode");
+    expectEq(x.props.messageExpiry, -1, "only messages of MQTT have one");
+}
+
+safe func test_will_that_waited() {
+    let p = MqttProps();
+    p.willDelay = 10;
+    p.messageExpiry = 60;
+    let w = waitingWill(MqttMessage(true, 0, "will/topic", viewOfText("bye"), p), X, "mqtt-will-c", false, 1000, 10000);
+    expectEq(w.exchange, "", "to its queue");
+    expectEq(w.routingKey(), "mqtt-will-c", "queue");
+    expectEq(w.parsed.ttl, 10000, "the delay");
+    expectEq(w.parsed.deliveryMode, 2, "durable");
+    let d = deadLettered(again(w), "expired", "mqtt-will-c", X, true, "will.topic", 11000);
+    expectEq(d.parsed.ttl, 60000, "from now on it may expire");
+    let x = toMqtt(again(d), X, false, 11000 + 5000, true);
+    expectEq(x.props.messageExpiry, 55, "from when it was due");
+    expectEq(x.props.user.length(), 0, "nothing of its death");
+    expectEq(x.topic, "will/topic", "topic");
+    expect(x.isRetained, "retained");
+    let e = deadLettered(d, "expired", "q", X, false, "", 20000);
+    expectEq(e.parsed.ttl, -1, "only once");
+}
+
+safe func test_numbers() {
+    expectEq(floatText(4607182418800017408, 11, 52), "1.00000000000000000000e+00", "1");
+    expectEq(floatText(4591870180066957722, 11, 52), "1.00000000000000005551e-01", "0.1");
+    expectEq(floatText(4621819117588971520, 11, 52), "1.00000000000000000000e+01", "10");
+    expectEq(floatText(1, 11, 52), "4.94065645841246544177e-324", "the smallest");
+    expectEq(floatText(9218868437227405311, 11, 52), "1.79769313486231570815e+308", "the largest");
+    expectEq(floatText(3217031168, 8, 23), "-1.50000000000000000000e+00", "-1.5");
+    expectEq(floatText(0, 11, 52), "0.00000000000000000000e+00", "0");
+}
+
+func test_topics() {
+    expectEq(mqttToAmqp("a/+/#", false), "a.*.#", "to AMQP");
+    expectEq(amqpToMqtt("a.*.#", false), "a/+/#", "to MQTT");
+    expectEq(mqttToAmqp("spBv1.0/g/x.y", true), "spBv1___0.g.x.y", "Sparkplug");
+    expectEq(amqpToMqtt("spBv1___0.g.x", true), "spBv1.0/g/x", "and back");
+    expectEq(mqttToAmqp("spBv1.0/g", false), "spBv1.0.g", "not asked for");
+    expectEq(mqttToAmqp("spCv1.0/g", true), "spCv1.0.g", "none");
+}
+
+func test_filters() {
+    for (s in ["a/b|a/b", "a/+|a/b", "#|a/b", "a/#|a", "a/#|a/b/c", "+/+|/x", "+|a", "a/+/c|a//c"]) {
+        let x = s.split("|");
+        expect(filterTakes(x[0], x[1]), s);
+    }
+    for (s in ["a/b|a", "a/+|a", "+|a/b", "a/+/c|a/b/d", "b/#|a/b"]) {
+        let x = s.split("|");
+        expect(not filterTakes(x[0], x[1]), s);
+    }
+}

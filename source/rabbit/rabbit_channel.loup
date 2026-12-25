@@ -24,9 +24,11 @@ from rabbit_common.rabbit_misc import (AmqpError, fieldTypeName, guidName, looku
 from rabbit_common.terms import (MapOf);
 from rabbit.pid import (pidOfKey);
 from rabbit.mc import (Message, Properties, decodeProperties, newMessage, rebuildProperties);
-from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkResourceAccess, checkTopicAccess, checkAnyResourceAccess,
+from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkResourceAccess, checkTopicAccess,
+    checkAnyResourceAccess,
     checkUserId);
-from rabbit.rabbit_amqqueue import (groupSizeIn, augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments, checkQuorumFits, checkStreamFits,
+from rabbit.rabbit_amqqueue import (groupSizeIn, augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments,
+    checkQuorumFits, checkStreamFits,
     deliveryTime, isQuorum, isStream, textArg);
 from rabbit.amqqueue import (AmqQueue, CLASSIC, NodeNames, QUORUM, STREAM, kindFor);
 from rabbit.rabbit_stream_client import (AcceptAll, StreamConsumer, StreamUser, streamMatcher, streamStart);
@@ -419,6 +421,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     # Direct reply-to: its consumer's tag, and the name replies come to ("" for none).
     var replyTag: string;
     var replyName: string;
+    var shownTag: string;
+    var quietTag: string;
+    ## The last publish that was refused as the node of a queue was down.
+    pub var lastDown: int;
 
     ## `protocol`: what its messages count for.
     pub safe func constructor(number: int, connection: int, key: string, home: ChannelHome, host: BrokerHost, vhost: VHost,
@@ -479,6 +485,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.txAcks = [];
         self.replyTag = "";
         self.replyName = "";
+        self.shownTag = "";
+        self.quietTag = "\n";
+        self.lastDown = 0;
     }
 
     ## There is a new channel.
@@ -497,13 +506,15 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     }
     safe func _consumes(tag: string, x: BasicConsume, queue: string): void {
         let e = self.metrics.events;
-        if (e.isOn) {
-            e.consumes(tag, x.exclusive, not x.noAck, self.pid(), self.vhost.name, queue, self.prefetch, x.arguments, self.user.name);
+        if (e.isOn and tag != self.quietTag) {
+            e.consumes(self.tagOf(tag), x.exclusive, not x.noAck, self.pid(), self.vhost.name, queue, self.prefetch, x.arguments,
+                self.user.name);
         }
     }
     safe func _consumesNoMore(s: Subscription): void {
         let e = self.metrics.events;
-        if (e.isOn) { e.consumesNoMore(s.tag, self.pid(), self.vhost.name, s.queueName(), self.user.name); }
+        if (e.isOn and s.tag != self.quietTag) { e.consumesNoMore(self.tagOf(s.tag), self.pid(), self.vhost.name, s.queueName(),
+            self.user.name); }
     }
     pub func consumerCount(): int { return self.consumers.length(); }
     pub func hasPublished(): bool { return self.counts.exchanges.length() > 0; }
@@ -514,7 +525,15 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     pub modifier func confirmNext(on: bool): void { self.confirming = on; }
     pub func unackedCount(): int { return self.unacked.length(); }
     pub func pid(): string { return pidOfKey(self.key, self.number); }
-    pub func tagOf(tag: string): string { return tag; }
+    ## What is said of its consumers' tags, whatever they are; of `quiet` there are no events.
+    pub modifier func showTagsAs(tag: string, quiet: string): void {
+        self.shownTag = tag;
+        self.quietTag = quiet;
+    }
+    pub func tagOf(tag: string): string {
+        if (self.shownTag != "") { return self.shownTag; }
+        return tag;
+    }
     pub func place(): string { return self.connection.to_string() + "." + self.number.to_string(); }
 
     ## By the names of `rabbitmqctl list_channels`.
@@ -556,7 +575,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             let u = self.unacked;
             u.push(classicAck(tag, q, m));
         }
-        self._delivered(q.id, q.name, CLASSIC, c.ackRequired, m.redelivered);
+        self._delivered(q.id, q.name, q.countedAs, c.ackRequired, m.redelivered);
         let o = self.out;
         o.deliver(self.number, c.tag, tag, m.redelivered, m.message);
     }
@@ -880,7 +899,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         } else if (self.then == THEN_DELETE) {
             if (self.ifEmpty and a.first > 0) { throw refused(q.rs() + " not empty"); }
             if (self.ifUnused and a.second > 0) { throw refused(q.rs() + " in use"); }
-            self._changeThenReply(queueDeleteOp(q.vhost, q.name, q.id), QUEUE_DELETION_TIMED_OUT, self.noReply, QueueDeleteOk(a.first));
+            self._changeThenReply(queueDeleteOp(q.vhost, q.name, q.id), QUEUE_DELETION_TIMED_OUT, self.noReply,
+                QueueDeleteOk(a.first));
         } else if (a.kind == FAILED and a.tag == "single_active_consumer") {
             throw AmqpError("resource_locked", "cannot obtain access to locked " + q.rs()
                 + ". basic.get operations are not supported by quorum queues with single active consumer");
@@ -1204,20 +1224,26 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         }
         if (parsed.hasUserId) { checkUserId(self.user, parsed.userId); }
         let to = v.route(e, m);
+        let seq = self.publishMessage(m, to, x.mandatory, self.confirming);
+    }
+    ## The message goes where it is routed to, and nobody asks any more whether it may. What comes back is its number if it
+    ## `confirms`: `method` of the connection hears of that when the queues have the message, or one refuses it; else 0.
+    pub safe modifier func publishMessage(m: Message, to: Route, mandatory: bool, confirms: bool): int {
+        let v = self.vhost;
         let cs = self.counts;
-        let count = cs.exchange(x.exchange);
+        let count = cs.exchange(m.exchange);
         count.published();
         let all = self.all;
-        all.received(body.length(), self.inTx or self.confirming);
+        all.received(m.body.length(), self.inTx or confirms);
         if (self.inTx) {
-            self.txPublishes.push(TxPublish(m, to, x.mandatory));
-            return;
+            self.txPublishes.push(TxPublish(m, to, mandatory));
+            return 0;
         }
-        let taken = self._deliverTo(m, to, x.mandatory);
+        let taken = self._deliverTo(m, to, mandatory);
         let quorum = queuesApart(to);
-        if (not self.confirming) {
+        if (not confirms) {
             if (quorum > 0) { self._enqueue(m, to, None); }
-            return;
+            return 0;
         }
         let seq = self.publishSeq;
         self.publishSeq = seq + 1;
@@ -1226,7 +1252,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                 self._confirmed(seq, v.deliveredAt);
                 count.confirmed();
             } else { self.rejected.push(seq); }
-            return;
+            return seq;
         }
         let u = Unconfirmed(seq, quorum, v.deliveredAt, Some(count));
         if (not taken) {
@@ -1235,6 +1261,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         }
         self.outstanding.push(u);
         self._enqueue(m, to, Some(u));
+        return seq;
     }
     # Into the quorum queues of the route.
     safe modifier func _enqueue(m: Message, to: Route, u: Unconfirmed?): void {
@@ -1258,6 +1285,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         match u {
             Some(x) => {
                 x.took();
+                self.lastDown = x.seq;
                 self.fifoSettled(x, false);
             }
             None => {}
@@ -1616,7 +1644,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         match gone {
             Some(r) => {
                 if (not r.closed) {
-                    self._changeThenReply(queueDeleteOp(r.vhost, r.name, r.id), QUEUE_DELETION_TIMED_OUT, nowait, BasicCancelOk(tag));
+                    self._changeThenReply(queueDeleteOp(r.vhost, r.name, r.id), QUEUE_DELETION_TIMED_OUT, nowait,
+                        BasicCancelOk(tag));
                     return;
                 }
             }
@@ -1749,7 +1778,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             None => {}
         }
         checkDeclareArguments(rs, args);
-        if (not durable and not x.exclusive and not self.settings.transientQueues) { throw AmqpError("internal_error", transientQueueWarning()); }
+        if (not durable and not x.exclusive and not self.settings.transientQueues) { throw AmqpError("internal_error",
+            transientQueueWarning()); }
         if (self.settings.queueMax >= 0 and v.queueCount() >= self.settings.queueMax) {
             throw refused("cannot declare queue '" + name + "': queue limit in cluster (" + self.settings.queueMax.to_string()
                 + ") is reached");
@@ -1974,7 +2004,7 @@ safe func messageOf(q: AmqQueue, d: FifoDelivery): Message {
     let props = rebuildProperties(m.props, true, headers, "", false);
     let parsed = Properties(true, headers, p.deliveryMode, p.priority, p.ttl, p.replyTo, p.hasUserId, p.userId);
     let routed = m.routingKeys;
-    return Message(m.exchange, routed, m.bccKeys, props, m.body, parsed, m.deaths);
+    return Message(m.exchange, routed, m.bccKeys, props, m.body, parsed, m.deaths, m.isTen, m.notes, m.bare, m.failures, m.origin);
 }
 
 func queuesApart(to: Route): int {

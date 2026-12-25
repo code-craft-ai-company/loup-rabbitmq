@@ -14,7 +14,8 @@ from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG
 from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit_common.rabbit_json import (jsonOf, parseJson);
 from rabbit_common.rabbit_global_counters import (LETTERS_AT_MOST_ONCE, LETTERS_DISABLED);
-from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64, base64Decode, codesOf, formatFieldTerm, lookupField, rsExchange, rsQueue,
+from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64, base64Decode, codesOf, formatFieldTerm, lookupField,
+    rsExchange, rsQueue,
     sortedTexts, textOfCodes);
 from rabbit_common.terms import (MapOf, fieldNamed, textList);
 from io.buffer import (BufferView);
@@ -31,7 +32,8 @@ from rabbit.rabbit_db import (Definitions, PARAMETER_KEY, VHOST_KEY, bindingKey,
 from rabbit.rabbit_store import (Place, Store, Stored, readTexts, writeTexts);
 from rabbit.rabbit_exchange import (Binding, Destinations, Exchange, exchangePlugin);
 from rabbitmq_consistent_hash_exchange.rabbit_exchange_type_consistent_hash import (weightOf);
-from rabbitmq_recent_history_exchange.rabbit_exchange_type_recent_history import (historyLength, historyMessages, historyWith, isForHistory);
+from rabbitmq_recent_history_exchange.rabbit_exchange_type_recent_history import (historyLength, historyMessages, historyWith,
+    isForHistory);
 
 ## What the broker gets from the machine it runs on.
 pub interface BrokerHost {
@@ -136,7 +138,8 @@ func nameOf(p: Policy?): string {
 pub func isReplyName(name: string): bool { return name.startsWith(REPLY_PREFIX); }
 ## The name of a queue that is only a channel's: what is routed to it comes to that channel.
 pub func newReplyName(connection: int, channel: int, node: string, random: bytes): string {
-    let codes = [connection >> 24 & 255, connection >> 16 & 255, connection >> 8 & 255, connection & 255, channel >> 8, channel & 255];
+    let codes = [connection >> 24 & 255, connection >> 16 & 255, connection >> 8 & 255, connection & 255, channel >> 8,
+        channel & 255];
     for (c in codesOf(node)) { codes.push(c); }
     return REPLY_PREFIX + "." + base64(bytesFromInts(codes)) + "." + base64(random);
 }
@@ -221,7 +224,11 @@ pub class VHostMetadata {
     }
 }
 
-pub func queueModule(kind: int): string {
+pub func moduleOf(q: AmqQueue): string {
+    if (q.isQos0) { return "rabbit_mqtt_qos0_queue"; }
+    return queueModule(q.kind);
+}
+func queueModule(kind: int): string {
     if (kind == QUORUM) { return "rabbit_quorum_queue"; }
     if (kind == STREAM) { return "rabbit_stream_queue"; }
     return "rabbit_classic_queue";
@@ -230,7 +237,7 @@ safe func queueAbout(q: AmqQueue): MapOf {
     let m = MapOf();
     m.text("name", q.name);
     m.text("vhost", q.vhost);
-    m.atom("type", queueModule(q.kind));
+    m.atom("type", moduleOf(q));
     m.flag("durable", q.durable);
     m.flag("auto_delete", q.autoDelete);
     if (q.kind != STREAM) { m.flag("exclusive", q.owner != ""); }
@@ -417,6 +424,7 @@ pub class VHost implements QueueHost {
         if (q.kind == CLASSIC) {
             let c = ClassicQueue(self, q.id, self.name, q.name, q.durable, q.autoDelete, q.args);
             q.setClassic(c);
+            if (q.isQos0) { c.asQos0(0); }
             if (q.policy.length() > 0) { c.applyPolicy(q.policy); }
             self.watch(c);
         }
@@ -424,12 +432,13 @@ pub class VHost implements QueueHost {
         l.queueHere(q);
     }
     func _policyFor(q: AmqQueue): list[TableEntry] {
-        return effectiveSettings(self.policies.forQueue(q.name, q.kind), self.operatorPolicies.forQueue(q.name, q.kind));
+        return effectiveSettings(self.policies.forQueue(q.name, q.countedAs()), self.operatorPolicies.forQueue(q.name,
+            q.countedAs()));
     }
 
     ## The names of the policies in force, "" for none.
-    pub func policyOf(q: AmqQueue): string { return nameOf(self.policies.forQueue(q.name, q.kind)); }
-    pub func operatorPolicyOf(q: AmqQueue): string { return nameOf(self.operatorPolicies.forQueue(q.name, q.kind)); }
+    pub func policyOf(q: AmqQueue): string { return nameOf(self.policies.forQueue(q.name, q.countedAs())); }
+    pub func operatorPolicyOf(q: AmqQueue): string { return nameOf(self.operatorPolicies.forQueue(q.name, q.countedAs())); }
     pub func exchangePolicyOf(x: Exchange): string { return nameOf(self.policies.forExchange(x.name)); }
     ## In their order.
     pub func queueNames(): list[string] { return sortedTexts(self.queues.keys()); }
@@ -450,7 +459,7 @@ pub class VHost implements QueueHost {
             let m = MapOf();
             m.text("name", q.name);
             m.text("vhost", self.name);
-            m.atom("type", queueModule(q.kind));
+            m.atom("type", moduleOf(q));
             e.done("queue_deleted", m);
         }
         self.takeQueue(q);
@@ -480,6 +489,25 @@ pub class VHost implements QueueHost {
                 c.close();
             }
             None => {}
+        }
+    }
+
+    ## It has other arguments than it had.
+    pub safe modifier func changeArgs(of: AmqQueue, args: list[TableEntry]): void {
+        let q = of;
+        q.setArgs(args);
+        let d = self.definitions;
+        d.put(queueKey(self.name, q.name), q.value());
+        match q.classic {
+            Some(c) => {
+                c.setArgs(args);
+                c.applyPolicy(q.policy);
+                self.watch(c);
+            }
+            None => {
+                let l = self.links;
+                l.queueSettings(q);
+            }
         }
     }
 
@@ -536,7 +564,7 @@ pub class VHost implements QueueHost {
 
     ## A node started anew: the queues are gone that lived only as long as it did.
     pub safe modifier func deleteTransient(node: string): void {
-        for (q in self.queues.values()) { if (not q.durable and q.isOn(node)) { self.deleteQueue(q); } }
+        for (q in self.queues.values()) { if ((not q.durable or q.owner != "") and q.isOn(node)) { self.deleteQueue(q); } }
     }
 
     # ---- exchanges and bindings
@@ -752,7 +780,7 @@ pub class VHost implements QueueHost {
         if (not b.toQueue) { throw AmqpError("precondition_failed", "Destination not found"); }
         let q = self.queueOrFail(b.destination);
         if (q.kind == CLASSIC) { return; }
-        throw AmqpError("precondition_failed", "Queue type " + queueModule(q.kind) + " not valid for this exchange type");
+        throw AmqpError("precondition_failed", "Queue type " + moduleOf(q) + " not valid for this exchange type");
     }
     safe modifier func _leaveRing(of: Exchange, toQueue: bool, name: string): void {
         let x = of;
@@ -823,7 +851,8 @@ pub class VHost implements QueueHost {
             Some(n) => { x.shard(n.num, textArg(settings, SHARD_KEY)); }
             None => { x.shard(-1, ""); }
         }
-        if (self.node == "" and was >= 0 and (x.shards < 0 or x.shardKey != key)) { self.unsharded.push(Unsharded(x.name, was, key)); }
+        if (self.node == "" and was >= 0 and (x.shards < 0 or x.shardKey != key)) { self.unsharded.push(Unsharded(x.name, was,
+            key)); }
     }
     # Without the plugin nobody knows these settings.
     func _checkSharding(policy: FieldValue): void {
@@ -884,7 +913,7 @@ pub class VHost implements QueueHost {
         let m = MapOf();
         m.text("name", q.name);
         m.text("vhost", self.name);
-        m.atom("type", queueModule(q.kind));
+        m.atom("type", moduleOf(q));
         for (e in about.items) { m.add(e.key, e.value); }
         var kind = "queue_policy_updated";
         if (about.items.length() == 0) { kind = "queue_policy_cleared"; }
@@ -1215,7 +1244,11 @@ pub class VHost implements QueueHost {
         self.refusedBy = "";
         var stored: Stored? = None;
         let log = self.store;
-        if (log.on and m.parsed.deliveryMode == 2) { stored = Some(Stored(m)); }
+        if (log.on and m.parsed.deliveryMode == 2) {
+            let one = Stored(m);
+            one.onItsWay();
+            stored = Some(one);
+        }
         for (r in to.queues) {
             match r.classic {
                 Some(q) => {
@@ -1231,6 +1264,7 @@ pub class VHost implements QueueHost {
         self.deliveredAt = 0;
         match stored {
             Some(s) => {
+                s.arrived();
                 log.add(s);
                 if (s.written) { self.deliveredAt = log.lsn; }
             }
@@ -1246,9 +1280,9 @@ pub class VHost implements QueueHost {
         let d = self.definitions.deaths;
         d.add(CLASSIC, LETTERS_AT_MOST_ONCE, reason, 1);
     }
-    pub safe func died(reason: string): void {
+    pub safe func died(kind: int, reason: string): void {
         let d = self.definitions.deaths;
-        d.add(CLASSIC, LETTERS_DISABLED, reason, 1);
+        d.add(kind, LETTERS_DISABLED, reason, 1);
     }
     pub safe modifier func deadLetterFrom(queue: string, settings: QueueSettings, m: Message, reason: string): void {
         self.dead.push(DeadLetter(queue, settings, m, reason));

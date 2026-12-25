@@ -142,7 +142,8 @@ def test_lists():
         assert name.endswith("-> 127.0.0.1:%d" % n.b.port) and (user, state, channels) == ("guest", "running", "1"), name
         (channel, of, confirm, unacked), = n.rows("list_channels", "pid", "connection", "confirm", "messages_unacknowledged")
         assert (of, confirm, unacked) == (pid, "true", "2")
-        assert [r[:5] for r in n.rows("list_consumers")] == [["a", channel, "tagged", "true", "1"], ["q1", channel, "qt", "true", "1"]]
+        assert [r[:5] for r in n.rows("list_consumers")] == [["a", channel, "tagged", "true", "1"], ["q1", channel, "qt", "true",
+            "1"]]
         assert n.rows("list_unresponsive_queues") == []
         has(n.ctl("list_channels", "nonsense", code=64), "Info key(s) nonsense are not supported")
         # what they do to queues and connections
@@ -305,10 +306,12 @@ def test_plugins():
         assert open(file).read() == "[rabbitmq_management].\n"
         until(http)
         out = tool("list")
-        has(out, "[E*] rabbitmq_management               4.4.2\n", "[e*] rabbitmq_web_dispatch             4.4.2\n", " | Status: * = running on " + LOCAL)
+        has(out, "[E*] rabbitmq_management               4.4.2\n", "[e*] rabbitmq_web_dispatch             4.4.2\n",
+            " | Status: * = running on " + LOCAL)
         has(tool("enable", "rabbitmq_web_dispatch"), "Plugin configuration unchanged.")
         assert tool("is_enabled", "rabbitmq_web_dispatch").endswith("Plugin rabbitmq_web_dispatch is enabled on node %s\n" % LOCAL)
-        has(tool("is_enabled", "x", "--offline", code=69), "Plugin x is not enabled. Enabled plugins and dependencies: " + ", ".join(all_))
+        has(tool("is_enabled", "x", "--offline", code=69), "Plugin x is not enabled. Enabled plugins and dependencies: "
+            + ", ".join(all_))
         has(tool("directories"), "Enabled plugins file: %s\n" % file)
         has(tool("disable", "rabbitmq_management_agent"), "disabled:\n  rabbitmq_management\n", "stopped 3 plugins.\n")
         until(lambda: not http())
@@ -318,7 +321,7 @@ def test_plugins():
         has(tool("list", "dispatch"), "[E ] rabbitmq_web_dispatch 4.4.2")
         has(tool("enable", "--all", "--online"), "Enabling ALL plugins on node " + LOCAL, "  rabbitmq_management\n", "\nstarted ")
         until(http)
-        has(tool("enable", "rabbitmq_mqtt", code=65), "not ported")
+        has(tool("enable", "rabbitmq_shovel", code=65), "not ported")
         has(tool("enable", code=64), "not enough arguments")
         n.b.environment = (lambda e: lambda: dict(e(), RABBITMQ_ENABLED_PLUGINS_FILE=file + "2"))(n.b.environment)
         has(tool("enable", "rabbitmq_web_dispatch", code=65), "uses a different path (%s)" % file)
@@ -330,7 +333,8 @@ def test_auth_attempts():
         n.connect().close()
         got = n.json("list_node_auth_attempt_stats", script="rabbitmq-diagnostics")
         assert (got["result"], got["node"]) == ("ok", LOCAL)
-        assert got["attempts"] == [{"protocol": "amqp091", "auth_attempts": 1, "auth_attempts_failed": 0, "auth_attempts_succeeded": 1}], got
+        assert got["attempts"] == [{"protocol": "amqp091", "auth_attempts": 1, "auth_attempts_failed": 0,
+            "auth_attempts_succeeded": 1}], got
         n.diag("enable_auth_attempt_source_tracking")
         n.connect().close()
         by = n.json("list_node_auth_attempt_stats", "--by-source", script="rabbitmq-diagnostics")["attempts"]

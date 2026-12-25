@@ -185,14 +185,15 @@ pub func routingKeysOf(key: string, p: Properties): list[string] {
 }
 
 ## The properties with other headers (`setHeaders`), another reply-to (when not empty) or no expiration; the rest is
-## copied as it was.
+## copied as it was. With `expiration`, that instead of the one there was.
 pub safe func rebuildProperties(view: BufferView, setHeaders: bool, headers: list[TableEntry], replyTo: string,
-        dropExpiration: bool): BufferView {
+        dropExpiration: bool, expiration: string = ""): BufferView {
     let r = WireReader(view);
     let old = r.u16();
     var flags = old;
     if (setHeaders) { flags = flags | (1 << (15 - PROP_HEADERS)); }
     if (dropExpiration) { flags = flags & (65535 - (1 << (15 - PROP_EXPIRATION))); }
+    if (expiration != "") { flags = flags | (1 << (15 - PROP_EXPIRATION)); }
     let w = WireWriter(view.length() + 256);
     w.u16(flags);
     for (var i = 0; i < PROP_COUNT; i = i + 1) {
@@ -214,6 +215,8 @@ pub safe func rebuildProperties(view: BufferView, setHeaders: bool, headers: lis
         }
         if (i == PROP_HEADERS and setHeaders) {
             w.table(headers);
+        } else if (i == PROP_EXPIRATION and expiration != "") {
+            w.shortstr(expiration);
         } else if (i == PROP_REPLY_TO and had and replyTo != "") {
             w.shortstr(replyTo);
         } else if (had and not (i == PROP_EXPIRATION and dropExpiration)) {
@@ -264,9 +267,13 @@ pub class Message {
     pub let bare: BufferView;
     ## How often its delivery failed in the queues it was in before (it is a dead letter).
     pub let failures: int;
+    ## Not empty if it came by MQTT: what AMQP 0-9-1 has no place for (rabbitmq_mqtt/mc_mqtt.loup knows more).
+    pub let origin: BufferView;
     pub func constructor(exchange: string, routingKeys: list[string], bccKeys: list[string], props: BufferView,
             body: BufferView, parsed: Properties, deaths: list[Death], isTen: bool = false,
-            notes: list[Value10] = noValues(), bare: BufferView = emptyView(), failures: int = 0) {
+            notes: list[Value10] = noValues(), bare: BufferView = emptyView(), failures: int = 0,
+            origin: BufferView = emptyView()) {
+        self.origin = origin;
         self.failures = failures;
         self.exchange = exchange;
         self.routingKeys = routingKeys;
@@ -287,7 +294,7 @@ pub class Message {
     }
     pub func failing(n: int): Message {
         return Message(self.exchange, self.routingKeys, self.bccKeys, self.props, self.body, self.parsed, self.deaths,
-            self.isTen, self.notes, self.bare, n);
+            self.isTen, self.notes, self.bare, n, self.origin);
     }
     ## With its properties.
     pub func wholeSize(): int {
@@ -368,12 +375,42 @@ pub func deadLettered091(m: Message, reason: string, queue: string, dlx: string,
     headers = setField(headers, "x-last-death-reason", FieldValue.longstr(reason));
     headers = setField(headers, "x-last-death-queue", FieldValue.longstr(queue));
     headers = setField(headers, "x-last-death-exchange", FieldValue.longstr(m.exchange));
-    let props = rebuildProperties(m.props, true, headers, "", true);
-    let parsed = Properties(true, headers, p.deliveryMode, p.priority, -1, p.replyTo, p.hasUserId, p.userId);
+    # (a will that waited for its delay may expire from now on)
+    let ttl = ttlAfterDeath(m.origin);
+    var expiration = "";
+    if (ttl >= 0) { expiration = ttl.to_string(); }
+    let props = rebuildProperties(m.props, true, headers, "", true, expiration);
+    let parsed = Properties(true, headers, p.deliveryMode, p.priority, ttl, p.replyTo, p.hasUserId, p.userId);
     var keys = m.routingKeys;
     if (hasKey) { keys = [key]; }
     let none = noValues();
-    return Message(dlx, keys, m.bccKeys, props, m.body, parsed, deaths, false, none, emptyView(), m.failures);
+    return Message(dlx, keys, m.bccKeys, props, m.body, parsed, deaths, false, none, emptyView(), m.failures,
+        withoutDeadTtl(m.origin));
+}
+
+# ---- the origin of a message that came by MQTT: these flags, and unless they are all, more after them
+
+pub const ORIGIN_RETAIN: int = 1;
+## When it came (in milliseconds), the time to live that it gets when it dies, and its delay (in seconds) follow.
+pub const ORIGIN_TIMES: int = 2;
+pub const ORIGIN_DEAD_TTL: int = 4;
+## After those, the exchange that MQTT has, and the properties.
+pub const ORIGIN_PROPS: int = 8;
+pub const ORIGIN_IS_MQTT: int = 16;
+pub const ORIGIN_SPARKPLUG: int = 32;
+
+func ttlAfterDeath(origin: BufferView): int {
+    if (origin.length() < 2 or ((origin.byteAt(0) as int) & ORIGIN_DEAD_TTL) == 0) { return -1; }
+    let r = WireReader(origin);
+    let at = r.skip(9);
+    return r.u64();
+}
+safe func withoutDeadTtl(origin: BufferView): BufferView {
+    if (ttlAfterDeath(origin) < 0) { return origin; }
+    let w = WireWriter(origin.length() + 1);
+    w.u8((origin.byteAt(0) as int) - ORIGIN_DEAD_TTL);
+    w.bytesOf(origin.slice(1, origin.length()));
+    return w.view();
 }
 
 ## Whether sending `m` to `queue` would close a circle of deaths none of which was a rejection.

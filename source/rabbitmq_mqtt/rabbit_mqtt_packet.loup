@@ -1,0 +1,685 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_packet.erl
+# Ports: deps/rabbitmq_mqtt/include/rabbit_mqtt_packet.hrl
+
+# The packets of MQTT 3.1, 3.1.1 and 5.0: `packetAt` finds where one ends, then there is a function to read each kind that
+# clients send. What a server sends is written to a `WireWriter`, without the first byte and the length: `writeHead`
+# puts them before it.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_binary_parser import (WireError, WireReader);
+
+pub const CONNECT: int = 1;
+pub const CONNACK: int = 2;
+pub const PUBLISH: int = 3;
+pub const PUBACK: int = 4;
+pub const SUBSCRIBE: int = 8;
+pub const SUBACK: int = 9;
+pub const UNSUBSCRIBE: int = 10;
+pub const UNSUBACK: int = 11;
+pub const PINGREQ: int = 12;
+pub const PINGRESP: int = 13;
+pub const DISCONNECT: int = 14;
+pub const AUTH: int = 15;
+# (no packet of its own, but with properties of its own)
+pub const WILL: int = 16;
+
+pub const RC_SUCCESS: int = 0;
+pub const RC_NO_MATCHING_SUBSCRIBERS: int = 16;
+pub const RC_NO_SUBSCRIPTION_EXISTED: int = 17;
+pub const RC_UNSPECIFIED_ERROR: int = 128;
+pub const RC_PROTOCOL_ERROR: int = 130;
+pub const RC_IMPLEMENTATION_SPECIFIC_ERROR: int = 131;
+pub const RC_CLIENT_IDENTIFIER_NOT_VALID: int = 133;
+pub const RC_BAD_USER_NAME_OR_PASSWORD: int = 134;
+pub const RC_NOT_AUTHORIZED: int = 135;
+pub const RC_SERVER_UNAVAILABLE: int = 136;
+pub const RC_SERVER_SHUTTING_DOWN: int = 139;
+pub const RC_BAD_AUTHENTICATION_METHOD: int = 140;
+pub const RC_KEEP_ALIVE_TIMEOUT: int = 141;
+pub const RC_SESSION_TAKEN_OVER: int = 142;
+pub const RC_TOPIC_ALIAS_INVALID: int = 148;
+pub const RC_PACKET_TOO_LARGE: int = 149;
+pub const RC_QUOTA_EXCEEDED: int = 151;
+pub const RC_QOS_NOT_SUPPORTED: int = 155;
+pub const RC_MAXIMUM_CONNECT_TIME: int = 160;
+
+pub const MAX_PACKET: int = 268435455;
+pub const UINT_MAX: int = 4294967295;
+pub const TEXT_MAX: int = 65535;
+
+## The client sent what it must not. `code`: the reason that it is told, -1 to close the connection without a word.
+pub class MqttError : Exception {
+    pub let code: int;
+    pub func constructor(code: int, message: string) {
+        super(message);
+        self.code = code;
+    }
+}
+
+## How much a client may send.
+pub class MqttLimits {
+    ## Of a CONNECT, and of all others.
+    pub var packetBefore: int;
+    pub var packet: int;
+    pub var filters: int;
+    pub var userProperties: int;
+    pub func constructor() {
+        self.packetBefore = 65536;
+        self.packet = 16777216;
+        self.filters = 512;
+        self.userProperties = 512;
+    }
+}
+
+## The properties of MQTT 5.0. Numbers are -1 when they are not there.
+pub class MqttProps {
+    pub var payloadFormat: int;
+    ## In seconds.
+    pub var messageExpiry: int;
+    pub var contentType: string?;
+    pub var responseTopic: string?;
+    pub var hasCorrelation: bool;
+    pub var correlation: BufferView;
+    ## What a SUBSCRIBE has at most one of, and a message for a client any number.
+    pub var subscriptionIds: list[int];
+    pub var sessionExpiry: int;
+    pub var assignedClientId: string?;
+    pub var authMethod: string?;
+    pub var receiveMax: int;
+    pub var topicAliasMax: int;
+    pub var topicAlias: int;
+    pub var maxQos: int;
+    pub var maxPacket: int;
+    pub var sharedSubscriptions: int;
+    pub var willDelay: int;
+    ## Names and values in turn.
+    pub var user: list[string];
+    pub func constructor() {
+        self.payloadFormat = -1;
+        self.messageExpiry = -1;
+        self.contentType = None;
+        self.responseTopic = None;
+        self.hasCorrelation = false;
+        self.correlation = emptyView();
+        self.subscriptionIds = [];
+        self.sessionExpiry = -1;
+        self.assignedClientId = None;
+        self.authMethod = None;
+        self.receiveMax = -1;
+        self.topicAliasMax = -1;
+        self.topicAlias = -1;
+        self.maxQos = -1;
+        self.maxPacket = -1;
+        self.sharedSubscriptions = -1;
+        self.willDelay = -1;
+        self.user = [];
+    }
+    pub modifier func setCorrelation(v: BufferView): void {
+        self.hasCorrelation = true;
+        self.correlation = v;
+    }
+    pub modifier func addUser(name: string, value: string): void {
+        self.user.push(name);
+        self.user.push(value);
+    }
+    pub modifier func addSubscriptionId(n: int): void { self.subscriptionIds.push(n); }
+}
+
+# ---- where a packet is
+
+pub class PacketPlace {
+    ## False as long as not all of it is there; then nothing else here counts but `size`.
+    pub let isWhole: bool;
+    pub let kind: int;
+    pub let isDup: bool;
+    pub let qos: int;
+    pub let isRetained: bool;
+    ## What is between here and there comes after its first byte and its length.
+    pub let start: int;
+    pub let stop: int;
+    pub func constructor(isWhole: bool, first: int, start: int, stop: int) {
+        self.isWhole = isWhole;
+        self.kind = first >> 4;
+        self.isDup = (first & 8) != 0;
+        self.qos = (first >> 1) & 3;
+        self.isRetained = (first & 1) != 0;
+        self.start = start;
+        self.stop = stop;
+    }
+}
+
+func tooLarge(kind: int, size: int, limits: MqttLimits): MqttError {
+    if (kind == CONNECT) {
+        return MqttError(-1, "CONNECT packet size (" + size.to_string() + " bytes) exceeds mqtt.max_packet_size_unauthenticated ("
+            + limits.packetBefore.to_string() + " bytes)");
+    }
+    return MqttError(RC_PACKET_TOO_LARGE, "MQTT packet size (" + size.to_string() + " bytes, type " + kind.to_string()
+        + ") exceeds mqtt.max_packet_size_authenticated (" + limits.packet.to_string() + " bytes)");
+}
+
+## The packet that begins at `from_`. One that is too large is refused as soon as its length is known.
+pub func packetAt(v: BufferView, from_: int, limits: MqttLimits): PacketPlace {
+    let end = v.length();
+    if (from_ >= end) { return PacketPlace(false, 0, from_, from_); }
+    let first = v.byteAt(from_) as int;
+    var size = 0;
+    var shift = 0;
+    var at = from_ + 1;
+    while (true) {
+        if (at >= end) { return PacketPlace(false, first, from_, from_); }
+        let b = v.byteAt(at) as int;
+        at = at + 1;
+        size = size + ((b & 127) << shift);
+        if (b < 128) { break; }
+        shift = shift + 7;
+        if (shift > 21) { throw MqttError(-1, "malformed_remaining_length"); }
+    }
+    let kind = first >> 4;
+    var most = limits.packet;
+    if (kind == CONNECT) { most = limits.packetBefore; }
+    if (size > most) { throw tooLarge(kind, size, limits); }
+    return PacketPlace(at + size <= end, first, at, at + size);
+}
+
+# ---- what clients send
+
+func malformed(what: string): MqttError { return MqttError(-1, "malformed " + what); }
+
+func mqttText(r: WireReader): string {
+    let raw = r.slice(r.u16());
+    return raw.toText();
+}
+func bytesAt(r: WireReader): BufferView { return r.slice(r.u16()); }
+pub func varIntAt(r: WireReader): int {
+    var n = 0;
+    var shift = 0;
+    while (shift <= 21) {
+        let b = r.u8();
+        n = n + ((b & 127) << shift);
+        if (b < 128) { return n; }
+        shift = shift + 7;
+    }
+    throw MqttError(-1, "malformed_variable_byte_integer");
+}
+
+# Whether a packet of that kind may have the property.
+func isFor(id: int, kind: int): bool {
+    if (id == 1 or id == 2 or id == 3 or id == 8 or id == 9) { return kind == PUBLISH or kind == WILL; }
+    if (id == 11) { return kind == SUBSCRIBE; }
+    if (id == 17) { return kind == CONNECT or kind == DISCONNECT; }
+    if (id == 21 or id == 22 or id == 23 or id == 25 or id == 33 or id == 34 or id == 39) { return kind == CONNECT; }
+    if (id == 24) { return kind == WILL; }
+    if (id == 28) { return kind == DISCONNECT; }
+    if (id == 31) { return kind == PUBACK or kind == DISCONNECT; }
+    if (id == 35) { return kind == PUBLISH; }
+    return id == 38;
+}
+
+## The properties of a packet (`kind`, or WILL), whose length comes before them.
+pub safe func readProps(r: WireReader, kind: int, limits: MqttLimits): MqttProps {
+    let p = MqttProps();
+    let size = varIntAt(r);
+    if (size == 0) { return p; }
+    let end = r.position() + size;
+    if (size > r.left()) { throw malformed("properties"); }
+    var users = 0;
+    while (r.position() < end) {
+        let id = r.u8();
+        if (not isFor(id, kind)) { throw MqttError(-1, "invalid_property_id " + id.to_string()); }
+        if (id == 38) {
+            users = users + 1;
+            if (users > limits.userProperties) {
+                throw MqttError(RC_QUOTA_EXCEEDED, "MQTT packet contains more User Properties than "
+                    + "mqtt.max_user_properties_per_packet (" + limits.userProperties.to_string() + ")");
+            }
+            let name = mqttText(r);
+            p.addUser(name, mqttText(r));
+        } else if (id == 1) {
+            p.payloadFormat = r.u8();
+        } else if (id == 2) {
+            p.messageExpiry = r.u32();
+        } else if (id == 3) {
+            p.contentType = Some(mqttText(r));
+        } else if (id == 8) {
+            p.responseTopic = Some(mqttText(r));
+        } else if (id == 9) {
+            p.setCorrelation(bytesAt(r));
+        } else if (id == 11) {
+            p.addSubscriptionId(varIntAt(r));
+        } else if (id == 17) {
+            p.sessionExpiry = r.u32();
+        } else if (id == 21) {
+            p.authMethod = Some(mqttText(r));
+        } else if (id == 23 or id == 25) {
+            let ignored = r.u8();
+        } else if (id == 24) {
+            p.willDelay = r.u32();
+        } else if (id == 33) {
+            p.receiveMax = r.u16();
+            if (p.receiveMax == 0) { throw MqttError(-1, "invalid_receive_maximum 0"); }
+        } else if (id == 34) {
+            p.topicAliasMax = r.u16();
+        } else if (id == 35) {
+            p.topicAlias = r.u16();
+        } else if (id == 39) {
+            p.maxPacket = r.u32();
+            if (p.maxPacket == 0) { throw malformed("properties: Maximum Packet Size 0"); }
+        } else {
+            # 22, 28, 31: what nobody asks for
+            let ignored = bytesAt(r);
+        }
+    }
+    if (r.position() != end) { throw malformed("properties"); }
+    return p;
+}
+safe func propsAt(r: WireReader, version: int, kind: int, limits: MqttLimits): MqttProps {
+    if (version < 5) { return MqttProps(); }
+    return readProps(r, kind, limits);
+}
+
+pub class ConnectPacket {
+    ## 3, 4 or 5.
+    pub var version: int;
+    pub var isClean: bool;
+    ## In seconds.
+    pub var keepAlive: int;
+    pub var props: MqttProps;
+    pub var clientId: string;
+    pub var user: string?;
+    pub var password: string?;
+    pub var hasWill: bool;
+    pub var isWillRetained: bool;
+    pub var willQos: int;
+    pub var willTopic: string;
+    pub var willPayload: BufferView;
+    pub var willProps: MqttProps;
+    pub func constructor(version: int, props: MqttProps, willProps: MqttProps) {
+        self.version = version;
+        self.isClean = true;
+        self.keepAlive = 0;
+        self.props = props;
+        self.clientId = "";
+        self.user = None;
+        self.password = None;
+        self.hasWill = false;
+        self.isWillRetained = false;
+        self.willQos = 0;
+        self.willTopic = "";
+        self.willPayload = emptyView();
+        self.willProps = willProps;
+    }
+}
+
+pub safe func readConnect(v: BufferView, limits: MqttLimits): ConnectPacket {
+    try {
+        let r = WireReader(v);
+        let name = mqttText(r);
+        let version = r.u8();
+        if (not ((name == "MQIsdp" and version == 3) or (name == "MQTT" and (version == 4 or version == 5)))) {
+            throw MqttError(-1, "unsupported protocol " + name + " version " + version.to_string());
+        }
+        let flags = r.u8();
+        let keepAlive = r.u16();
+        let props = propsAt(r, version, CONNECT, limits);
+        let clientId = mqttText(r);
+        let hasWill = (flags & 4) != 0;
+        var willVersion = 0;
+        if (hasWill) { willVersion = version; }
+        let willProps = propsAt(r, willVersion, WILL, limits);
+        let c = ConnectPacket(version, props, willProps);
+        c.isClean = (flags & 2) != 0;
+        c.keepAlive = keepAlive;
+        c.clientId = clientId;
+        c.hasWill = hasWill;
+        if (hasWill) {
+            c.isWillRetained = (flags & 32) != 0;
+            c.willQos = (flags >> 3) & 3;
+            if (c.willQos == 3) { throw malformed("CONNECT: the will has QoS 3"); }
+            c.willTopic = mqttText(r);
+            c.willPayload = bytesAt(r);
+        }
+        if ((flags & 128) != 0) { c.user = Some(mqttText(r)); }
+        if ((flags & 64) != 0) { c.password = Some(mqttText(r)); }
+        if (r.left() != 0) { throw malformed("CONNECT"); }
+        return c;
+    } catch (WireError as e) {
+        throw malformed("CONNECT");
+    } catch (ValueError as e) {
+        throw malformed("CONNECT: a text is not UTF-8");
+    }
+}
+
+pub class PublishPacket {
+    pub let topic: string;
+    ## 0 with QoS 0.
+    pub let id: int;
+    pub let props: MqttProps;
+    pub let payload: BufferView;
+    pub func constructor(topic: string, id: int, props: MqttProps, payload: BufferView) {
+        self.topic = topic;
+        self.id = id;
+        self.props = props;
+        self.payload = payload;
+    }
+}
+## `v` is what `packetAt` found; the packet is a part of it.
+pub safe func readPublish(v: BufferView, qos: int, version: int, limits: MqttLimits): PublishPacket {
+    try {
+        let r = WireReader(v);
+        if (qos == 3) { throw malformed("PUBLISH: QoS 3"); }
+        let topic = mqttText(r);
+        var id = 0;
+        if (qos > 0) {
+            id = r.u16();
+            if (id == 0) { throw malformed("PUBLISH: packet identifier 0"); }
+        }
+        let props = propsAt(r, version, PUBLISH, limits);
+        return PublishPacket(topic, id, props, r.slice(r.left()));
+    } catch (WireError as e) {
+        throw malformed("PUBLISH");
+    } catch (ValueError as e) {
+        throw malformed("PUBLISH: a text is not UTF-8");
+    }
+}
+
+pub class PubackPacket {
+    pub let id: int;
+    pub let code: int;
+    pub func constructor(id: int, code: int) {
+        self.id = id;
+        self.code = code;
+    }
+}
+pub safe func readPuback(v: BufferView, version: int, limits: MqttLimits): PubackPacket {
+    try {
+        let r = WireReader(v);
+        let id = r.u16();
+        var code = 0;
+        if (version == 5 and r.left() > 0) {
+            code = r.u8();
+            if (r.left() > 0) { let props = readProps(r, PUBACK, limits); }
+        }
+        if (r.left() != 0) { throw malformed("PUBACK"); }
+        return PubackPacket(id, code);
+    } catch (WireError as e) {
+        throw malformed("PUBACK");
+    } catch (ValueError as e) {
+        throw malformed("PUBACK: a text is not UTF-8");
+    }
+}
+
+## What a client wants of the messages that match a filter.
+pub class SubscriptionOptions {
+    pub let qos: int;
+    pub let noLocal: bool;
+    pub let asPublished: bool;
+    ## 0: retained messages are sent, 1: only if there was no such subscription, 2: they are not.
+    pub let retainHandling: int;
+    ## -1 for none.
+    pub let id: int;
+    pub func constructor(qos: int, noLocal: bool, asPublished: bool, retainHandling: int, id: int) {
+        self.qos = qos;
+        self.noLocal = noLocal;
+        self.asPublished = asPublished;
+        self.retainHandling = retainHandling;
+        self.id = id;
+    }
+    pub func isLike(o: SubscriptionOptions): bool {
+        return self.qos == o.qos and self.noLocal == o.noLocal and self.asPublished == o.asPublished
+            and self.retainHandling == o.retainHandling and self.id == o.id;
+    }
+}
+pub class WantedSubscription {
+    pub let filter: string;
+    pub let options: SubscriptionOptions;
+    pub func constructor(filter: string, options: SubscriptionOptions) {
+        self.filter = filter;
+        self.options = options;
+    }
+}
+func tooManyFilters(limits: MqttLimits): MqttError {
+    return MqttError(RC_QUOTA_EXCEEDED, "MQTT packet contains more topic filters than mqtt.max_topic_filters_per_packet ("
+        + limits.filters.to_string() + ")");
+}
+pub class SubscribePacket {
+    pub let id: int;
+    pub let all: list[WantedSubscription];
+    pub func constructor(id: int, all: list[WantedSubscription]) {
+        self.id = id;
+        self.all = all;
+    }
+}
+pub safe func readSubscribe(v: BufferView, qos: int, version: int, limits: MqttLimits): SubscribePacket {
+    try {
+        let r = WireReader(v);
+        if (qos != 1) { throw malformed("SUBSCRIBE: QoS " + qos.to_string()); }
+        let packetId = r.u16();
+        let props = propsAt(r, version, SUBSCRIBE, limits);
+        var id = -1;
+        for (n in props.subscriptionIds) { id = n; }
+        let all: list[WantedSubscription] = [];
+        while (r.left() > 0) {
+            if (all.length() == limits.filters) { throw tooManyFilters(limits); }
+            let filter = mqttText(r);
+            let o = r.u8();
+            if ((o & 3) == 3) { throw malformed("SUBSCRIBE: QoS 3"); }
+            all.push(WantedSubscription(filter, SubscriptionOptions(o & 3, (o & 4) != 0, (o & 8) != 0, (o >> 4) & 3, id)));
+        }
+        if (all.length() == 0) { throw malformed("SUBSCRIBE without a topic filter"); }
+        return SubscribePacket(packetId, all);
+    } catch (WireError as e) {
+        throw malformed("SUBSCRIBE");
+    } catch (ValueError as e) {
+        throw malformed("SUBSCRIBE: a text is not UTF-8");
+    }
+}
+
+pub class UnsubscribePacket {
+    pub let id: int;
+    pub let filters: list[string];
+    pub func constructor(id: int, filters: list[string]) {
+        self.id = id;
+        self.filters = filters;
+    }
+}
+pub safe func readUnsubscribe(v: BufferView, qos: int, version: int, limits: MqttLimits): UnsubscribePacket {
+    try {
+        let r = WireReader(v);
+        if (qos != 1) { throw malformed("UNSUBSCRIBE: QoS " + qos.to_string()); }
+        let packetId = r.u16();
+        let props = propsAt(r, version, UNSUBSCRIBE, limits);
+        let all: list[string] = [];
+        while (r.left() > 0) {
+            if (all.length() == limits.filters) { throw tooManyFilters(limits); }
+            all.push(mqttText(r));
+        }
+        return UnsubscribePacket(packetId, all);
+    } catch (WireError as e) {
+        throw malformed("UNSUBSCRIBE");
+    } catch (ValueError as e) {
+        throw malformed("UNSUBSCRIBE: a text is not UTF-8");
+    }
+}
+
+pub class DisconnectPacket {
+    pub let code: int;
+    ## In seconds, -1 if it does not say.
+    pub let sessionExpiry: int;
+    pub func constructor(code: int, sessionExpiry: int) {
+        self.code = code;
+        self.sessionExpiry = sessionExpiry;
+    }
+}
+pub safe func readDisconnect(v: BufferView, version: int, limits: MqttLimits): DisconnectPacket {
+    try {
+        let r = WireReader(v);
+        var code = 0;
+        var expiry = -1;
+        if (version == 5 and r.left() > 0) {
+            code = r.u8();
+            if (r.left() > 0) {
+                let props = readProps(r, DISCONNECT, limits);
+                expiry = props.sessionExpiry;
+            }
+        }
+        if (r.left() != 0) { throw malformed("DISCONNECT"); }
+        return DisconnectPacket(code, expiry);
+    } catch (WireError as e) {
+        throw malformed("DISCONNECT");
+    } catch (ValueError as e) {
+        throw malformed("DISCONNECT: a text is not UTF-8");
+    }
+}
+
+# ---- what the server sends
+
+## False if the text is too long for a packet.
+pub func fits(s: string): bool { return s.byteLength() <= TEXT_MAX; }
+
+safe func writeText(edits w: WireWriter, s: string): void {
+    let n: int = s.byteLength();
+    if (n > TEXT_MAX) { throw MqttError(RC_PACKET_TOO_LARGE, "mqtt_binary_too_large"); }
+    w.u16(n);
+    w.text(s);
+}
+pub safe func writeVarInt(edits w: WireWriter, n: int): void {
+    var left = n;
+    while (left > 127) {
+        w.u8((left & 127) | 128);
+        left = left >> 7;
+    }
+    w.u8(left);
+}
+func varIntSize(n: int): int {
+    if (n < 128) { return 1; }
+    if (n < 16384) { return 2; }
+    if (n < 2097152) { return 3; }
+    return 4;
+}
+
+safe func writeOptional(edits w: WireWriter, id: int, s: string?): void {
+    match s {
+        Some(x) => {
+            w.u8(id);
+            writeText(edits: w, x);
+        }
+        None => {}
+    }
+}
+## The properties without their length.
+pub safe func writeBareProps(edits w: WireWriter, p: MqttProps): void {
+    if (p.payloadFormat >= 0) {
+        w.u8(1);
+        w.u8(p.payloadFormat);
+    }
+    if (p.messageExpiry >= 0) {
+        w.u8(2);
+        w.u32(p.messageExpiry);
+    }
+    writeOptional(edits: w, 3, p.contentType);
+    writeOptional(edits: w, 8, p.responseTopic);
+    if (p.hasCorrelation) {
+        w.u8(9);
+        w.u16(p.correlation.length());
+        w.bytesOf(p.correlation);
+    }
+    for (n in p.subscriptionIds) {
+        w.u8(11);
+        writeVarInt(edits: w, n);
+    }
+    if (p.sessionExpiry >= 0) {
+        w.u8(17);
+        w.u32(p.sessionExpiry);
+    }
+    writeOptional(edits: w, 18, p.assignedClientId);
+    if (p.willDelay >= 0) {
+        w.u8(24);
+        w.u32(p.willDelay);
+    }
+    if (p.topicAliasMax >= 0) {
+        w.u8(34);
+        w.u16(p.topicAliasMax);
+    }
+    if (p.topicAlias >= 0) {
+        w.u8(35);
+        w.u16(p.topicAlias);
+    }
+    if (p.maxQos >= 0) {
+        w.u8(36);
+        w.u8(p.maxQos);
+    }
+    for ((i, s) in p.user.enumerate()) {
+        if (i % 2 == 0) { w.u8(38); }
+        writeText(edits: w, s);
+    }
+    if (p.maxPacket >= 0) {
+        w.u8(39);
+        w.u32(p.maxPacket);
+    }
+    if (p.sharedSubscriptions >= 0) {
+        w.u8(42);
+        w.u8(p.sharedSubscriptions);
+    }
+}
+pub safe func writeProps(edits w: WireWriter, p: MqttProps): void {
+    let all = WireWriter(128);
+    writeBareProps(edits: all, p);
+    writeVarInt(edits: w, all.length());
+    w.bytesOf(all.view());
+}
+
+## How large the packet is with so much after its length.
+pub func packetSize(rest: int): int { return 1 + varIntSize(rest) + rest; }
+
+## The first byte and the length, for `rest` bytes after them.
+pub safe func writeHead(edits w: WireWriter, kind: int, flags: int, rest: int): void {
+    w.u8((kind << 4) | flags);
+    writeVarInt(edits: w, rest);
+}
+
+## `code`: for versions before 5 a return code (see `returnCode`).
+pub safe func writeConnack(edits w: WireWriter, version: int, isPresent: bool, code: int, props: MqttProps): void {
+    if (isPresent) { w.u8(1); } else { w.u8(0); }
+    w.u8(code);
+    if (version == 5) { writeProps(edits: w, props); }
+}
+## What versions before 5 have for a reason code in a CONNACK.
+pub func returnCode(code: int): int {
+    if (code == RC_SUCCESS) { return 0; }
+    if (code == 132) { return 1; }
+    if (code == RC_CLIENT_IDENTIFIER_NOT_VALID) { return 2; }
+    if (code == RC_BAD_USER_NAME_OR_PASSWORD) { return 4; }
+    if (code == RC_NOT_AUTHORIZED or code == RC_QUOTA_EXCEEDED) { return 5; }
+    return 3;
+}
+pub safe func writeSuback(edits w: WireWriter, version: int, id: int, codes: list[int]): void {
+    w.u16(id);
+    if (version == 5) { w.u8(0); }
+    for (c in codes) { if (version == 3) { w.u8(c & 3); } else { w.u8(c); } }
+}
+pub safe func writeUnsuback(edits w: WireWriter, version: int, id: int, codes: list[int]): void {
+    w.u16(id);
+    if (version == 5) {
+        w.u8(0);
+        for (c in codes) { w.u8(c); }
+    }
+}
+pub safe func writePuback(edits w: WireWriter, version: int, id: int, code: int): void {
+    w.u16(id);
+    # (upstream does not leave out the code of success either)
+    if (version == 5) {
+        w.u8(code);
+        w.u8(0);
+    }
+}
+## All of a PUBLISH but its payload. `id` 0 with QoS 0.
+pub safe func writePublishStart(edits w: WireWriter, version: int, topic: string, id: int, props: MqttProps): void {
+    writeText(edits: w, topic);
+    if (id > 0) { w.u16(id); }
+    if (version == 5) { writeProps(edits: w, props); }
+}

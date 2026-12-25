@@ -10,6 +10,7 @@
 
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
 from core.math import (exp);
+from rabbit_common.rabbit_global_counters import (QOS0);
 from rabbit_common.rabbit_json import (floatOf);
 from rabbit_common.rabbit_misc import (AmqpError, rsQueue, assertBoolEquivalence, assertArgsEquivalence);
 from rabbit_common.terms import (ListOf, MapOf);
@@ -80,7 +81,7 @@ pub interface QueueHost {
     func forgetPlace(place: Place): void;
     func deadLetter(q: ClassicQueue, m: Message, reason: string): void;
     ## A message went without a letter.
-    func died(reason: string): void;
+    func died(kind: int, reason: string): void;
 }
 
 # How much of the time the consumers can take a message, what was lately counting the most.
@@ -239,11 +240,13 @@ pub class ClassicQueue {
     pub let name: string;
     pub let durable: bool;
     pub let autoDelete: bool;
-    pub let args: list[TableEntry];
+    pub var args: list[TableEntry];
     pub var settings: QueueSettings;
     pub let id: int;
     let host: QueueHost;
     pub var closed: bool;
+    ## Its type, as `rabbit_global_counters` has them.
+    pub var countedAs: int;
     var lanes: list[Lane];
     var ready: int;
     var readyBytes: int;
@@ -276,6 +279,7 @@ pub class ClassicQueue {
         let settings = QueueSettings(args, noPolicy);
         self.settings = settings;
         self.closed = false;
+        self.countedAs = 0;
         var lanes = [Lane()];
         for (var i = 0; i < settings.maxPriority; i = i + 1) { lanes.push(Lane()); }
         self.lanes = lanes;
@@ -322,8 +326,20 @@ pub class ClassicQueue {
         return self.host.nowMs() + ttl;
     }
 
+    ## It is a queue of MQTT's QoS 0: what its one consumer cannot take soon is lost, and policies say nothing of it. As in the
+    ## mailbox of a connection, no more than `most` messages wait there; 0: any number.
+    pub safe modifier func asQos0(most: int): void {
+        self.countedAs = QOS0;
+        let none: list[TableEntry] = [];
+        let settings = QueueSettings(none, none);
+        if (most > 0) { settings.holdAtMost(most); }
+        self.settings = settings;
+    }
+    pub func isQos0(): bool { return self.countedAs == QOS0; }
+
     ## What policies say of the queue has changed.
     pub safe modifier func applyPolicy(policy: list[TableEntry]): void {
+        if (self.isQos0()) { return; }
         let settings = QueueSettings(self.args, policy);
         self.settings = settings;
         self.touch();
@@ -351,6 +367,9 @@ pub class ClassicQueue {
             None => {}
         }
     }
+
+    ## Its arguments have changed, and what policies say comes after.
+    pub modifier func setArgs(args: list[TableEntry]): void { self.args = args; }
 
     ## The messages the log had for this queue; the highest place it ever gave out was `last`.
     pub safe modifier func restore(places: list[Place], last: int): void {
@@ -391,7 +410,7 @@ pub class ClassicQueue {
             if (over) {
                 if (s.overflow == OVERFLOW_REJECT_DLX) { self._deadLetterOf(m, "maxlen"); } else {
                     let h = self.host;
-                    h.died("maxlen");
+                    h.died(self.countedAs, "maxlen");
                 }
                 return false;
             }
@@ -400,7 +419,7 @@ pub class ClassicQueue {
         self.nextSeq = seq + 1;
         let expiry = self._expiryOf(m);
         var place: Place? = None;
-        if (self.durable) {
+        if (self.durable and self.countedAs != QOS0) {
             match stored {
                 Some(s) => {
                     var wall = -1;
@@ -457,7 +476,7 @@ pub class ClassicQueue {
     safe modifier func _deadLetterOf(m: Message, reason: string): void {
         let s = self.settings;
         let h = self.host;
-        if (s.hasDlx and h.hasExchange(s.dlx)) { h.deadLetter(self, m, reason); } else { h.died(reason); }
+        if (s.hasDlx and h.hasExchange(s.dlx)) { h.deadLetter(self, m, reason); } else { h.died(self.countedAs, reason); }
     }
 
     # Over its length or size, a queue drops messages from its head.
@@ -624,6 +643,8 @@ pub class ClassicQueue {
                         Some(q) => { self._handOver(c, q); }
                         None => {}
                     }
+                    # (what is at the head now may be over)
+                    self.dropExpired();
                 }
                 None => { return; }
             }
@@ -884,6 +905,7 @@ pub class ClassicQueue {
     }
     ## Its consumers, by the names of `rabbitmqctl list_consumers`.
     pub safe func consumerInfo(to: ListOf): void {
+        if (self.isQos0()) { return; }
         let out = to;
         for (c in self.consumers) {
             let m = MapOf();

@@ -269,7 +269,8 @@ def test_quorum_queues():
          "policies": [policy("q", "^p", {"max-length": 3}, 5, "quorum_queues"),
                       policy("c", "^p", {"max-length": 6}, 9, "classic_queues"),
                       policy("late", "^late", {"delayed-retry-type": "all", "delayed-retry-min": 400}),
-                      policy("drop", "^drop", {"delivery-limit": 0, "dead-letter-exchange": "", "dead-letter-routing-key": "dead"})]}
+                      policy("drop", "^drop", {"delivery-limit": 0, "dead-letter-exchange": "",
+                          "dead-letter-routing-key": "dead"})]}
     conf = "consumer_timeout = 300\nconsumer_timeout_response = close_channel\nquorum_queue.initial_cluster_size = 5\n"
     with Setup("quorum", conf, d) as s:
         c = s.connect()
@@ -392,7 +393,7 @@ default_users.extra.vhost_pattern = ^st
 default_users.extra.password = $(EXTRA_PASSWORD)
 default_users.extra.tags = policymaker,monitoring
 vm_memory_high_watermark.relative = 0.4
-mqtt.listeners.tcp.default = 1883
+auth_ldap.port = 389
 """
 
 
@@ -444,7 +445,7 @@ def test_configuration():
         c.close()
         log = open(s.log).read()
         assert "vm_memory_high_watermark" not in log, log
-        assert "mqtt.listeners.tcp.default is for a plugin" in log, log
+        assert "auth_ldap.port is for a plugin" in log, log
         assert "se#cret" not in log and "from-outside" not in log
 
 
@@ -504,7 +505,8 @@ def test_refused_to_start():
          '[{<<"what">>,1}] are not recognised policy settings'),
         ("json", '{"vhosts":[{"name":"/"}],"parameters":[{"vhost":"/","component":"shovel","name":"p","value":{}}]}',
          "component shovel not found"),
-        ("json", '{"vhosts":[{"name":"/"}],"queues":[{"vhost":"/","name":"p","arguments":{"x-max-length":-1}}]}', "invalid arg 'x-max-length'"),
+        ("json", '{"vhosts":[{"name":"/"}],"queues":[{"vhost":"/","name":"p","arguments":{"x-max-length":-1}}]}',
+            "invalid arg 'x-max-length'"),
     ]
     for kind, text, expected in cases:
         with tempfile.TemporaryDirectory() as d:
