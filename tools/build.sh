@@ -7,6 +7,17 @@ cd "$(dirname "$0")/.."
 python3 tools/check_names.py
 mkdir -p build
 loup build . --runtime libos -o build/loup-rabbitmq "$@"
+# (Loup 1.36.1 compiles functions wrongly where the ids of the program and of a module of the standard library meet: see
+# source/rabbit_common/numbers.loup. `parseInt` was the first to go, so see that it reads a number.)
+trial=$(mktemp -d)
+said=$(RABBITMQ_DIST_PORT=99999 timeout 10 build/loup-rabbitmq --port 1 --data "$trial" 2>&1 || true)
+rm -rf "$trial"
+if [[ "$said" != *"no port 99999"* ]]; then
+    echo "$said" >&2
+    rm -f build/loup-rabbitmq
+    echo "error: this build reads numbers wrongly (a compiler bug): see source/rabbit_common/numbers.loup" >&2
+    exit 1
+fi
 # the web pages of the management interface
 rm -rf build/www && mkdir -p build/www && cp -r source/rabbitmq_management/www build/www/rabbitmq_management
 loup run tools/precompile_ejs_templates.lpscr build/www/rabbitmq_management/js/management-ejs.js \

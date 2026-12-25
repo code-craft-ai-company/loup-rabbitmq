@@ -39,7 +39,7 @@ from rabbit.rabbit_quorum_queue import (consumerTimeout, rejectsWhenFull);
 from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_store import (sortedInts);
 from rabbit.rabbit_fifo_notes import (letterOf);
-from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, isReplyName, newReplyName);
+from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, isReplyName, newReplyName, shardName);
 from rabbit.rabbit_writer import (ConnOutput);
 from rabbit_common.rabbit_core_metrics import (ACK, ChannelCounts, CoreMetrics, DELIVER, DELIVER_NO_ACK, GET, GET_EMPTY,
     GET_NO_ACK, QUEUE_CREATED, QUEUE_DECLARED);
@@ -975,7 +975,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             AmqpMethod.BasicAck(x) => { self._settleTag(x.deliveryTag, x.multiple, OP_ACK); }
             AmqpMethod.BasicNack(x) => { self._settleTag(x.deliveryTag, x.multiple, nackOp(x.requeue)); }
             AmqpMethod.BasicReject(x) => { self._settleTag(x.deliveryTag, false, rejectOp(x.requeue)); }
-            AmqpMethod.BasicGet(x) => { self._get(self._queueName(x.queue), x.noAck); }
+            AmqpMethod.BasicGet(x) => { self._get(self._queueName(self._shardOf(x.queue)), x.noAck); }
             AmqpMethod.BasicConsume(x) => { self._consume(x); }
             AmqpMethod.BasicCancel(x) => { self._cancel(x.consumerTag, x.nowait); }
             AmqpMethod.BasicCancelOk(x) => { self._cancelOk(x.consumerTag); }
@@ -1008,14 +1008,17 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             }
             AmqpMethod.QueueDeclare(x) => { self._declareQueue(x); }
             AmqpMethod.QueueBind(x) => {
+                self._refuseShards(x.queue, "bind");
                 self._binding(true, x.exchange, true, self._queueName(x.queue), self._keyFor(x.queue, x.routingKey),
                     x.arguments, x.nowait, QueueBindOk());
             }
             AmqpMethod.QueueUnbind(x) => {
+                self._refuseShards(x.queue, "unbind");
                 self._binding(false, x.exchange, true, self._queueName(x.queue), self._keyFor(x.queue, x.routingKey),
                     x.arguments, false, QueueUnbindOk());
             }
             AmqpMethod.QueuePurge(x) => {
+                self._refuseShards(x.queue, "purge");
                 let name = self._queueName(x.queue);
                 self._allow(READ, "queue", name);
                 let r = self.vhost.queueOrFail(name);
@@ -1436,7 +1439,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             self._consumeReplies(x);
             return;
         }
-        let name = self._queueName(x.queue);
+        let name = self._queueName(self._shardOf(x.queue));
         self._allow(READ, "queue", name);
         var tag = x.consumerTag;
         if (tag == "") { tag = guidName("amq.ctag", self.host.randomBytes(16)); }
@@ -1614,8 +1617,11 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     }
 
     safe modifier func _declareQueue(x: QueueDeclare): void {
-        var name = stripCrLf(x.queue);
         let v = self.vhost;
+        var asked = x.queue;
+        # (the answer has to name a queue: upstream has the first shard for that)
+        if (v.isSharded(asked)) { asked = shardName(asked, self.home.homeNode(), 0); }
+        var name = stripCrLf(asked);
         if (isReplyName(name)) {
             if (not v.hasReplyClient(name)) { throw AmqpError("not_found", "no " + rsQueue(v.name, name)); }
             self._queueStands(name, x.nowait, 0, 1);
@@ -1758,7 +1764,20 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         }
     }
 
+    # The queue to consume from for a sharded exchange's name.
+    func _shardOf(queue: string): string {
+        let v = self.vhost;
+        if (not v.isSharded(queue)) { return queue; }
+        let best = v.leastConsumed(queue);
+        if (best == "") { throw refused("Error finding sharded queue for: <<\"" + queue + "\">>"); }
+        return best;
+    }
+    func _refuseShards(queue: string, what: string): void {
+        if (self.vhost.isSharded(queue)) { throw refused("Can't " + what + " sharded queue: <<\"" + queue + "\">>"); }
+    }
+
     safe modifier func _deleteQueue(x: QueueDelete): void {
+        self._refuseShards(x.queue, "delete");
         let name = stripCrLf(self._queueName(x.queue));
         self._allow(CONFIGURE, "queue", name);
         let v = self.vhost;

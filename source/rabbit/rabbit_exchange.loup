@@ -7,6 +7,7 @@
 # Ports: deps/rabbit/src/rabbit_db_topic_exchange.erl (partial)
 # Ports: deps/rabbit/src/rabbit_exchange_type_direct.erl
 # Ports: deps/rabbit/src/rabbit_exchange_type_fanout.erl
+# Ports: deps/rabbit/src/rabbit_exchange_type_modulus_hash.erl
 # Ports: deps/rabbit/src/rabbit_exchange_type_topic.erl
 # Ports: deps/rabbit/src/rabbit_exchange_type_headers.erl
 # Ports: deps/rabbit/src/rabbit_exchange_type_local_random.erl
@@ -16,11 +17,11 @@
 # exchanges themselves.
 
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONGSTR, TAG_VOID, TAG_TIMESTAMP);
-from rabbit_common.rabbit_misc import (AmqpError, lookupField, sameTable, rsExchange, fieldTypeName, formatFieldTerm,
-    assertBoolEquivalence, assertTextEquivalence, assertArgsEquivalence);
+from rabbit_common.rabbit_misc import (AmqpError, assertArgsEquivalence, assertBoolEquivalence, assertTextEquivalence,
+    fieldTypeName, formatFieldTerm, lookupField, rsExchange, sameTable, sortedTexts, textOfCodes);
 from rabbit.mc import (Message);
 from rabbitmq_consistent_hash_exchange.rabbit_exchange_type_consistent_hash import (CONSISTENT_HASH, HashRing, bucketOf,
-    checkHashArguments, weightOf);
+    checkHashArguments, phash2OfList, weightOf);
 from rabbitmq_jms_topic_exchange.sjx_evaluator import (JMS_TOPIC, JmsSelector);
 from rabbitmq_recent_history_exchange.rabbit_exchange_type_recent_history import (RECENT_HISTORY, checkHistoryArguments);
 
@@ -186,11 +187,25 @@ func matchHeaders(args: list[TableEntry], headers: list[TableEntry]): bool {
     return not any;
 }
 
+# By destination, so that a message goes the same way after a restart.
+func inOrder(bindings: dict[string, Binding]): list[Binding] {
+    var byPlace: dict[string, Binding] = {};
+    for (b in bindings.values()) {
+        var kind = "exchange ";
+        if (b.toQueue) { kind = "queue "; }
+        byPlace[kind + b.destination + textOfCodes([1]) + b.id] = b;
+    }
+    var out: list[Binding] = [];
+    for (k in sortedTexts(byPlace.keys())) { out.push(byPlace[k]); }
+    return out;
+}
+
 pub const LOCAL_RANDOM: string = "x-local-random";
 pub const RANDOM: string = "x-random";
+pub const MODULUS_HASH: string = "x-modulus-hash";
 
 func isExchangeType(name: string): bool {
-    return name == "direct" or name == "fanout" or name == "topic" or name == "headers" or name == LOCAL_RANDOM;
+    return name == "direct" or name == "fanout" or name == "topic" or name == "headers" or name == LOCAL_RANDOM or name == MODULUS_HASH;
 }
 ## The plugin that brings this type of exchanges; "" if the broker has it anyway, and nothing if there is no such type.
 pub func exchangePlugin(kind: string): string? {
@@ -214,6 +229,9 @@ pub class Exchange {
     pub let plugin: string;
     ## The alternate exchange's name, "" for none.
     pub var alternate: string;
+    ## How many queues it has on each node, -1 if it is not sharded, and what they are bound with: by a policy.
+    pub var shards: int;
+    pub var shardKey: string;
     var bindings: dict[string, Binding];
     # The bindings as a list, made anew when one came or went.
     var listed: list[Binding];
@@ -239,6 +257,8 @@ pub class Exchange {
         self.internal = internal;
         self.args = args;
         self.alternate = alternate;
+        self.shards = -1;
+        self.shardKey = "";
         self.bindings = {};
         self.listed = [];
         self.stale = false;
@@ -259,6 +279,12 @@ pub class Exchange {
         if (self.kind == CONSISTENT_HASH) { checkHashArguments(self.args); }
         if (self.kind == RECENT_HISTORY) { checkHistoryArguments(self.args); }
     }
+    ## It has queues of its own on each node (rabbit_sharding_shard.loup).
+    pub func isSharded(): bool { return self.shards >= 0; }
+    pub modifier func shard(n: int, key: string): void {
+        self.shards = n;
+        self.shardKey = key;
+    }
     ## Only one of the bindings that fit is for a message, whichever.
     pub func picksOne(): bool { return self.kind == RANDOM or self.kind == LOCAL_RANDOM; }
     pub func isLocal(): bool { return self.kind == LOCAL_RANDOM; }
@@ -276,7 +302,7 @@ pub class Exchange {
     pub func bindingCount(): int { return self.bindings.length(); }
     pub safe modifier func allBindings(): list[Binding] {
         if (self.stale) {
-            self.listed = self.bindings.values();
+            if (self.kind == MODULUS_HASH) { self.listed = inOrder(self.bindings); } else { self.listed = self.bindings.values(); }
             self.stale = false;
         }
         return self.listed;
@@ -375,6 +401,9 @@ pub class Exchange {
                 let words = splitTopic(k);
                 matchTopic(t, words, 0, edits: out);
             }
+        } else if (self.kind == MODULUS_HASH) {
+            let all = self.allBindings();
+            if (all.length() > 0) { out.add(all[phash2OfList(m.routingKeys) % all.length()]); }
         } else if (self.kind == CONSISTENT_HASH) {
             let ring = self.ring;
             if (ring.size == 0) { return; }

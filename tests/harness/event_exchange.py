@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Events as messages (rabbitmq_event_exchange), after upstream's system_SUITE. Needs `pip install pika`; run tools/build.sh first."""
-import os, sys, time, traceback
+import os, sys, threading, time, traceback
 import urllib.request, base64, json
 import pika
 from broker import Broker
@@ -279,6 +279,27 @@ def alarms():
     ctl("set_vm_memory_high_watermark", "0.6")
     e.hears("alarm.cleared", source="memory")
     e.close()
+
+
+@test
+def consumed_by_the_tool():
+    out = []
+    t = threading.Thread(target=lambda: out.append(B.tool("consume_event_stream", "--duration", "2", "--pattern", "^queue|^vhost",
+                                                          script="rabbitmq-diagnostics")))
+    t.start()
+    time.sleep(1)
+    c = connect(); ch = c.channel()
+    ch.queue_declare("told", durable=True, arguments={"x-max-length": 5}); ch.queue_delete("told")
+    c.close()
+    ctl("add_vhost", "tv", "--tags", "a,b"); ctl("delete_vhost", "tv")
+    t.join()
+    code, text, err = out[0]
+    assert code == 0, out
+    rows = [json.loads(l) for l in text.splitlines() if l]
+    assert [r["event"] for r in rows] == ["queue.created", "queue.deleted", "vhost.created", "vhost.deleted"], rows
+    assert rows[0]["name"] == "told" and rows[0]["vhost"] == "/" and rows[0]["durable"] is True, rows[0]
+    assert '{<<"x-max-length">>,signedint,5}' in rows[0]["arguments"] or '{<<"x-max-length">>,long,5}' in rows[0]["arguments"], rows[0]
+    assert rows[2]["tags"] == ["a", "b"] and rows[2]["user_who_performed_action"] == "rmq-cli", rows[2]
 
 
 @test

@@ -15,12 +15,13 @@ from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit_common.rabbit_json import (jsonOf, parseJson);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64, base64Decode, codesOf, formatFieldTerm, lookupField, rsExchange, rsQueue,
     sortedTexts, textOfCodes);
-from rabbit_common.terms import (MapOf, textList);
+from rabbit_common.terms import (MapOf, fieldNamed, textList);
 from io.buffer import (BufferView);
 from rabbit.pid import (pidOfKey);
 from rabbit.mc import (Message, isDeathCycle);
 from rabbit.mc_convert import (deadLettered);
 from rabbit.rabbit_amqqueue import (QueueSettings, hasArg, textArg);
+from rabbit.rabbit_policies import (SHARDS, SHARD_KEY);
 from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY, Policy, PolicySet, effectiveSettings, policyFrom);
 from rabbit.rabbit_amqqueue_process import (ClassicQueue, QueueHost);
 from rabbit.amqqueue import (AmqQueue, PlacedQueues, CLASSIC, NodeNames, QUORUM, QueuePlace, STREAM);
@@ -252,7 +253,24 @@ safe func bindingAbout(vhost: string, b: Binding): MapOf {
     return m;
 }
 
+pub const SHARDING_PLUGIN: string = "rabbitmq_sharding";
+pub func shardName(exchange: string, node: string, i: int): string {
+    return "sharding: " + exchange + " - " + node + " - " + i.to_string();
+}
+## An exchange that had shards.
+pub class Unsharded {
+    pub let exchange: string;
+    pub let shards: int;
+    pub let key: string;
+    pub func constructor(exchange: string, shards: int, key: string) {
+        self.exchange = exchange;
+        self.shards = shards;
+        self.key = key;
+    }
+}
+
 pub class VHost implements QueueHost {
+    var unsharded: list[Unsharded];
     pub let name: string;
     let host: BrokerHost;
     pub let store: Store;
@@ -284,6 +302,7 @@ pub class VHost implements QueueHost {
 
     pub func constructor(name: string, host: BrokerHost, store: Store, definitions: Definitions, node: string,
             links: QueueLinks) {
+        self.unsharded = [];
         self.links = links;
         self.definitions = definitions;
         self.node = node;
@@ -544,6 +563,7 @@ pub class VHost implements QueueHost {
     }
     pub safe modifier func putExchange(x: Exchange): void {
         self._setAlternate(x);
+        self._setShards(x);
         self.exchanges[x.name] = x;
     }
     ## It goes, but not what is bound to it or it to.
@@ -792,6 +812,69 @@ pub class VHost implements QueueHost {
         let settings = effectiveSettings(self.policies.forExchange(x.name), self.operatorPolicies.forExchange(x.name));
         x.setAlternate(textArg(settings, "alternate-exchange"));
     }
+    # Its shards are as the policy has it; the queues come and go with `shardExchanges`.
+    safe modifier func _setShards(of: Exchange): void {
+        let x = of;
+        let was = x.shards;
+        let key = x.shardKey;
+        let settings = effectiveSettings(self.policies.forExchange(x.name), self.operatorPolicies.forExchange(x.name));
+        match lookupField(settings, SHARDS) {
+            Some(n) => { x.shard(n.num, textArg(settings, SHARD_KEY)); }
+            None => { x.shard(-1, ""); }
+        }
+        if (self.node == "" and was >= 0 and (x.shards < 0 or x.shardKey != key)) { self.unsharded.push(Unsharded(x.name, was, key)); }
+    }
+    # Without the plugin nobody knows these settings.
+    func _checkSharding(policy: FieldValue): void {
+        if (self.host.hasPlugin(SHARDING_PLUGIN)) { return; }
+        match fieldNamed(policy, "definition") {
+            Some(d) => {
+                for (e in d.items) {
+                    if (e.key == SHARDS or e.key == SHARD_KEY) {
+                        throw AdminError("Validation failed\n\n[{<<\"" + e.key + "\">>," + formatFieldTerm(e.value)
+                            + "}] are not recognised policy settings");
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    ## Exchanges whose shards are not to be bound any more as they were.
+    pub modifier func takeUnsharded(): list[Unsharded] {
+        let all = self.unsharded;
+        self.unsharded = [];
+        return all;
+    }
+    ## The queues of this exchange stand for it when clients consume.
+    pub func isSharded(exchange: string): bool {
+        match self.exchanges.get(exchange) {
+            Some(x) => { return x.isSharded() and self.host.hasPlugin(SHARDING_PLUGIN); }
+            None => { return false; }
+        }
+    }
+    ## Of the exchange's queues on this node the first of those with the fewest consumers, "" if there are none.
+    pub safe func leastConsumed(exchange: string): string {
+        var best = "";
+        var least = 0;
+        for (i in 0..self.exchangeOrFail(exchange).shards) {
+            let name = shardName(exchange, self.node, i);
+            match self.queues.get(name) {
+                Some(q) => {
+                    match q.classic {
+                        Some(c) => {
+                            if (best == "" or c.consumerCount() < least or (c.consumerCount() == least and name < best)) {
+                                best = name;
+                                least = c.consumerCount();
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        return best;
+    }
 
     ## Policies changed: everything takes what now is for it.
     pub safe modifier func applyPolicies(): void { self._applyPolicies(None); }
@@ -828,7 +911,10 @@ pub class VHost implements QueueHost {
                 None => {}
             }
         }
-        for (x in self.exchanges.values()) { self._setAlternate(x); }
+        for (x in self.exchanges.values()) {
+            self._setAlternate(x);
+            self._setShards(x);
+        }
         self.settle();
     }
 
@@ -863,6 +949,7 @@ pub class VHost implements QueueHost {
 
     ## A runtime parameter: a policy, an operator policy or the limits.
     pub safe modifier func setParameter(component: string, name: string, value: FieldValue): void {
+        if (component != LIMITS) { self._checkSharding(value); }
         self.putParameter(component, name, value);
         let names = [self.name, component, name];
         let texts = [self.name, component, name, jsonOf(value)];

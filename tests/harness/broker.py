@@ -92,6 +92,12 @@ class Broker:
     def data_bytes(self):
         return sum(os.path.getsize(os.path.join(self.data, f)) for f in os.listdir(self.data))
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.stop()
+
     def stop(self):
         if self.alive():
             self.process.terminate()

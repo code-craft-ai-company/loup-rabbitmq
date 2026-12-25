@@ -11,7 +11,7 @@
 # `run` does what has gathered: it is to be called some time after `BrokerHost.wake`, and never from within the broker.
 
 from io.buffer import (BufferView);
-from system.text import (parseInt);
+from rabbit_common.numbers import (parseInt);
 from rabbit_common.rabbit_event import (EventLog, INTERNAL_USER);
 from rabbitmq_event_exchange.rabbit_exchange_type_event import (EVENT_EXCHANGE, EVENT_PLUGIN, eventKey, eventMessage);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
@@ -47,6 +47,7 @@ from rabbit.rabbit_alarm import (Alarms, ResourceMonitor, sourcesOf);
 from rabbit.pid import (pidOfKey);
 from rabbit.protocol_connection import (ProtocolConnection, ProtocolEntry, ProtocolHome, StreamClient, StreamClientEntry, StreamEndpoint);
 from rabbit.rabbit_reader import (Connection, ConnectionHome);
+from rabbit.rabbit_event_consumer import (EventStreams);
 from rabbit.rabbit_realm import (AdminWork, Closing, Realm);
 from rabbit.rabbit_stream_sac_coordinator import (SacCoordinator);
 from rabbit.rabbit_sole_conn import (SoleConnections, SoleHome);
@@ -55,7 +56,8 @@ from rabbit.rabbit_cuttlefish import (ListenAddress);
 from rabbit.rabbit_settings import (Settings, tagsValue);
 from rabbit.rabbit_fifo_notes import (letterOf);
 from rabbit.rabbit_store import (Store, StoreWaiter, readMessage, writeMessage);
-from rabbit.rabbit_vhost import (BrokerHost, QueueLinks, Replier, ReplyClient, VHost, VHostMetadata, replyNode);
+from rabbit.rabbit_vhost import (BrokerHost, QueueLinks, Replier, ReplyClient, SHARDING_PLUGIN, VHost, VHostMetadata, replyNode);
+from rabbitmq_sharding.rabbit_sharding_shard import (shardExchanges);
 from rabbit.rabbit_writer import (ConnOutput, Waker);
 
 # This much may wait to be written to the disk before clients are held up.
@@ -182,16 +184,41 @@ class FirstWork implements AdminWork {
     }
 }
 
-class Result {
+class OpOutcome {
     pub let waiter: OpWaiter;
     pub let number: int;
     pub let name: string;
     pub let explanation: string;
-    pub func constructor(waiter: OpWaiter, number: int, name: string, explanation: string) {
+    ## It is not all done before its exchange has its queues.
+    pub let getsShards: bool;
+    pub func constructor(waiter: OpWaiter, number: int, name: string, explanation: string, getsShards: bool) {
+        self.getsShards = getsShards;
         self.waiter = waiter;
         self.number = number;
         self.name = name;
         self.explanation = explanation;
+    }
+    pub safe func tell(): void {
+        let w = self.waiter;
+        w.opDone(self.number, self.name, self.explanation);
+    }
+}
+
+# Sharded exchanges get their queues (which `administer` sees to), and who waits for that hears of it.
+class ShardWork implements AdminWork {
+    let broker: Broker;
+    let result: OpOutcome?;
+    pub func constructor(broker: Broker, result: OpOutcome?) {
+        self.broker = broker;
+        self.result = result;
+    }
+    pub func work(on: Realm): void {}
+    pub safe func finished(why: string): void {
+        if (why != "") { self.broker.log("error", "sharded exchanges do not have all their queues: " + why); }
+        match self.result {
+            Some(r) => { r.tell(); }
+            None => {}
+        }
     }
 }
 
@@ -342,7 +369,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     let alarms: Alarms;
     pub let monitor: ResourceMonitor;
     var discovery: Discovery?;
-    var results: list[Result];
+    var results: list[OpOutcome];
     let going: Going;
     var connections: dict[int, Connection];
     # Those of plugins, and who of them has to do with streams, by name.
@@ -401,6 +428,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     # The exchange that events go to is there, or is being made or taken away.
     var hasEventExchange: bool;
     var isChangingEvents: bool;
+    # The exchange that was made last is a sharded one.
+    var getsShards: bool;
+    var hadSharding: bool;
+    pub let eventStreams: EventStreams;
     pub safe func constructor(host: BrokerHost, nodeName: string, store: Store, settings: Settings,
             links: NodeLinks? = None) {
         self.host = host;
@@ -420,7 +451,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let metrics = self.metrics;
         metrics.tellIn(realm.definitions.events);
         self.isChangingEvents = false;
+        self.getsShards = false;
+        self.hadSharding = false;
         self.hasEventExchange = false;
+        self.eventStreams = EventStreams();
         self.results = [];
         self.going = Going();
         self.connections = {};
@@ -685,8 +719,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             let some = self.results;
             self.results = [];
             for (x in some) {
-                let w = x.waiter;
-                w.opDone(x.number, x.name, x.explanation);
+                if (x.getsShards) { self.administer(ShardWork(self, Some(x))); } else { x.tell(); }
             }
             let called = self.called;
             self.called = [];
@@ -710,7 +743,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     ## Time passed: messages expire, unused queues go, and what other nodes do not answer is asked again.
     pub safe modifier func tickQueues(): void {
         let had = self.keepsHistories;
-        if (self.isReady) { let there = self.lookAtEvents(); }
+        if (self.isReady) {
+            let there = self.lookAtEvents();
+            let hasSharding = self.host.hasPlugin(SHARDING_PLUGIN);
+            if (hasSharding and not self.hadSharding) { self.administer(ShardWork(self, None)); }
+            self.hadSharding = hasSharding;
+        }
         self.keepsHistories = self.host.hasPlugin("rabbitmq_recent_history_exchange");
         if (had and not self.keepsHistories) { self.dropHistories(); }
         match self.desk {
@@ -1380,7 +1418,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub safe modifier func lookAtEvents(): bool {
         let on = self.host.hasPlugin(EVENT_PLUGIN);
         let e = self.metrics.events;
-        if (e.isOn != on) { e.turn(on); }
+        let listeners = self.eventStreams;
+        listeners.tick(self.nowMs());
+        let isHeard = on or not listeners.isEmpty();
+        if (e.isOn != isHeard) { e.turn(isHeard); }
         if (self.isChangingEvents) { return false; }
         if (on and not self.hasEventExchange) {
             self.isChangingEvents = true;
@@ -1398,6 +1439,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     safe modifier func _publishEvents(): void {
         let e = self.metrics.events;
         let all = e.take();
+        let listeners = self.eventStreams;
+        if (not listeners.isEmpty()) {
+            for (h in all) { listeners.hear(h, self.host.wallMs()); }
+            self.wake();
+        }
+        if (not self.hasEventExchange) { return; }
         match self.realm.vhostNamed(self.eventVhost()) {
             Some(v) => {
                 if (not v.isHeard(EVENT_EXCHANGE)) { return; }
@@ -1413,12 +1460,18 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
     }
 
+    func _running(): list[string] {
+        var out = [self.nodeName];
+        for (n in self.links.upNodes()) { out.push(n); }
+        return out;
+    }
     pub safe modifier func administer(what: AdminWork): void {
         let w = what;
         let meta = self.meta;
         let trial = self.realm.trial(meta.version);
         try {
             w.work(trial);
+            if (self.host.hasPlugin(SHARDING_PLUGIN)) { shardExchanges(trial, self._running(), self.host); }
         } catch (AdminError as e) {
             w.finished(e.message);
             return;
@@ -1440,7 +1493,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.wake();
     }
     pub safe modifier func opResult(waiter: OpWaiter, number: int, name: string, explanation: string): void {
-        self.results.push(Result(waiter, number, name, explanation));
+        self.results.push(OpOutcome(waiter, number, name, explanation, self.getsShards));
+        self.getsShards = false;
         self.wake();
     }
     pub safe modifier func replaceDefinitions(by: Pairs): void {
@@ -1556,6 +1610,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 let x = readExchange(vhost, r);
                 let args = x.args;
                 let made = v.addExchange(name, x.kind, x.durable, x.autoDelete, x.internal, args);
+                self.getsShards = v.isSharded(name);
             }
         } else if (kind == OP_EXCHANGE_DELETE) {
             match v.exchange(name) {
