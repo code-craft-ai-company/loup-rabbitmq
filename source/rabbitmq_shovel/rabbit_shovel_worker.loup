@@ -8,20 +8,29 @@
 # A shovel: messages from its source go to its destination, and when that has them, the source hears of it.
 
 from rabbitmq_shovel.rabbit_amqp091_shovel import (Amqp091End);
-from rabbitmq_shovel.rabbit_shovel_behaviour import (ShovelMessage, EndReason, ShovelEvents, ShovelHome, TagList, saidReason,
-    termReason);
-from rabbitmq_shovel.rabbit_shovel_parameters import (LOCAL, ShovelConfig, UNLIMITED);
+from rabbitmq_shovel.rabbit_amqp10_shovel import (Amqp10End);
+from rabbitmq_shovel.rabbit_shovel_behaviour import (EndReason, NOT_YET, NOWHERE, OVERSIZED, PASSED, ShovelEnd, ShovelEvents,
+    ShovelHome, ShovelMessage, TagList, saidReason, termReason);
+from rabbitmq_shovel.rabbit_shovel_parameters import (AMQP10, ShovelConfig, UNLIMITED);
 from rabbitmq_shovel.rabbit_shovel_status import (ShovelReport);
 
 ## So many messages may wait for a destination that is blocked before the source is asked for no more.
 const MOST_WAITING: int = 2000;
+## So long a message waits for the destination to take more, when that speaks AMQP 1.0.
+const CREDIT_TIMEOUT_MS: int = 20000;
+
+func endOf(protocol: string, number: int, isSource: bool, config: ShovelConfig, home: ShovelHome,
+        events: ShovelEvents): ShovelEnd {
+    if (protocol == AMQP10) { return Amqp10End(number, isSource, config, home, events); }
+    return Amqp091End(number, isSource, config, home, events);
+}
 
 pub class ShovelWorker {
     let number: int;
     let config: ShovelConfig;
     let home: ShovelHome;
-    let source: Amqp091End;
-    let dest: Amqp091End;
+    let source: ShovelEnd;
+    let dest: ShovelEnd;
     ## What is to be seen of it.
     pub let report: ShovelReport;
     ## It will do nothing any more: someone may start another one, unless there was nothing left to do.
@@ -37,12 +46,14 @@ pub class ShovelWorker {
     var isPaused: bool;
     # -1 for never.
     var expiresAt: int;
+    # Since when a message waits for credit, -1 if none does.
+    var shortSince: int;
     pub func constructor(number: int, config: ShovelConfig, home: ShovelHome, events: ShovelEvents, report: ShovelReport) {
         self.number = number;
         self.config = config;
         self.home = home;
-        self.source = Amqp091End(number, true, config, home, events);
-        self.dest = Amqp091End(number, false, config, home, events);
+        self.source = endOf(config.source.protocol, number, true, config, home, events);
+        self.dest = endOf(config.dest.protocol, number, false, config, home, events);
         self.report = report;
         self.isOver = false;
         self.isFinished = false;
@@ -54,6 +65,7 @@ pub class ShovelWorker {
         self.head = 0;
         self.isPaused = false;
         self.expiresAt = -1;
+        self.shortSince = -1;
     }
     func _name(): string { return "'" + self.config.name + "' in virtual host '" + self.config.vhost + "'"; }
     func _say(level: string, text: string): void { self.home.log(level, "Shovel " + self._name() + " " + text); }
@@ -101,10 +113,10 @@ pub class ShovelWorker {
         self._say("debug", "connected to destination");
         d.setUp();
     }
-    pub safe modifier func endUnreachable(isSource: bool): void {
+    pub safe modifier func endUnreachable(isSource: bool, why: string): void {
         var which = "destination";
         if (isSource) { which = "source"; }
-        self._say("warning", "could not connect to " + which + ": error failed_to_connect_using_provided_uris");
+        self._say("warning", "could not connect to " + which + ": " + why);
         self._fail(saidReason("failed to connect to " + which));
     }
     pub safe modifier func endReady(isSource: bool, remaining: int, now: int, floor: int): void {
@@ -160,12 +172,19 @@ pub class ShovelWorker {
         } else { self._say("warning", "detected destination shovel failure: " + why.term); }
         self._fail(why);
     }
+    pub safe modifier func endStopped(isSource: bool, why: EndReason): void {
+        if (self.isOver) { return; }
+        if (isSource) { self._say("warning", "decided to stop due a message from source: " + why.term); } else {
+            self._say("debug", "decided to stop due a message from destination: " + why.term);
+        }
+        self._fail(why);
+    }
 
     # ---- messages
 
     pub safe modifier func arrived(m: ShovelMessage): void {
         if (self.isOver or not self.isAtWork) { return; }
-        if (self.isBlocked or self.waiting.length() > 0) {
+        if (self.isBlocked or self.waiting.length() > 0 or not self._forward(m)) {
             self.waiting.push(m);
             if (not self.isPaused and self.waiting.length() - self.head >= MOST_WAITING) {
                 self.isPaused = true;
@@ -173,18 +192,24 @@ pub class ShovelWorker {
                 o.pause(self.source.line(), true);
             }
             self._count();
-            return;
         }
-        self._forward(m);
     }
-    safe modifier func _forward(m: ShovelMessage): void {
-        if (self.unsent == 0) { return; }
+    # Whether it need not wait.
+    safe modifier func _forward(m: ShovelMessage): bool {
+        if (self.unsent == 0) { return true; }
         let s = self.source;
         let d = self.dest;
-        if (not d.forward(m)) {
-            self.endClosed(false, termReason("queue_deleted"));
-            return;
+        let done = d.forward(m);
+        if (done == NOT_YET) { self.isBlocked = true; return false; }
+        if (done == OVERSIZED) {
+            self.home.log("warning", "Shovel " + self.config.name + " cannot forward a " + d.oversize().to_string()
+                + " byte message: it exceeds the destination's maximum message size");
+            self._refuse(m.tag);
+            return true;
         }
+        if (done == NOWHERE) { self.endClosed(false, termReason("no_destination_exchange")); return true; }
+        if (done != PASSED) { self.endClosed(false, termReason("queue_deleted")); return true; }
+        if (d.isFull()) { self.isBlocked = true; }
         let r = self.report;
         r.forward();
         if (self.unsent > 0) { self.unsent = self.unsent - 1; }
@@ -192,6 +217,17 @@ pub class ShovelWorker {
         if (mode == "on-publish") { s.ack(m.tag, false); }
         self._count();
         if (mode != "on-confirm") { self._arrivedThere(1); }
+        return true;
+    }
+    safe modifier func _refuse(tag: int): void {
+        let s = self.source;
+        if (self.config.ackMode != "no-ack") { s.refuse(tag); }
+        self._arrivedThere(1);
+    }
+    pub safe modifier func unreadable(tag: int, why: string): void {
+        if (self.isOver) { return; }
+        self.home.log("warning", "Shovel " + self.config.name + " could not parse a source message: " + why);
+        self._refuse(tag);
     }
     safe modifier func _arrivedThere(n: int): void {
         if (self.remaining < 0) { return; }
@@ -207,17 +243,17 @@ pub class ShovelWorker {
         if (self.isOver) { return; }
         let s = self.source;
         let all = tags.all;
-        if (isTaken) { s.ack(all[all.length() - 1], multiple); } else { for (t in all) { s.reject(t, true); } }
+        if (isTaken) { s.ack(all[all.length() - 1], multiple); } else { s.nack(tags); }
         self._arrivedThere(all.length());
     }
-    pub safe modifier func destBlocked(on: bool): void {
+    pub safe modifier func destBlocked(on: bool, shown: string): void {
         self.isBlocked = on;
+        self.shortSince = -1;
         let r = self.report;
-        r.blocked(on);
+        r.shows(shown);
         while (not self.isBlocked and not self.isOver and self.head < self.waiting.length()) {
             let m = self.waiting[self.head];
-            self.head = self.head + 1;
-            self._forward(m);
+            if (self._forward(m)) { self.head = self.head + 1; }
         }
         if (self.isOver) { return; }
         if (self.head >= self.waiting.length()) {
@@ -237,5 +273,13 @@ pub class ShovelWorker {
     }
     pub safe modifier func tick(now: int): void {
         if (self.expiresAt >= 0 and now >= self.expiresAt and not self.isOver) { self._finish(); }
+        if (self.isOver) { return; }
+        let s = self.source;
+        let d = self.dest;
+        s.tick(now);
+        d.tick(now);
+        if (self.waiting.length() == 0 or not d.lacksCredit()) { self.shortSince = -1; return; }
+        if (self.shortSince < 0) { self.shortSince = now; }
+        if (now - self.shortSince >= CREDIT_TIMEOUT_MS) { self.endStopped(true, termReason("credited_timeout")); }
     }
 }

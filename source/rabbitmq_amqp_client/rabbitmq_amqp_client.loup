@@ -1,0 +1,176 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_amqp_client/src/rabbitmq_amqp_client.erl
+
+# Declares, binds and deletes over AMQP 1.0, as RabbitMQ lets clients do: requests go to a node of the broker, and what it
+# answers comes back, by a pair of links. Whoever uses a `LinkPair10` tells it what its client's user hears.
+
+from io.buffer import (BufferView);
+from amqp10_client.amqp10_client_connection import (Client10);
+from amqp10_client.amqp10_client_session import (AttachArgs10, SETTLE_SETTLED);
+from amqp10_client.amqp10_msg import (ClientMessage10, M_CORRELATION_ID, M_MESSAGE_ID, M_REPLY_TO, M_SUBJECT, M_TO,
+    readClientMessage10, valueMessage10);
+from amqp10_common.amqp10_binary_parser import (V_BINARY, V_MAP, Value10, bool10, bytes10, map10, noValues, null10, symbol10,
+    utf810);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbitmq_amqp_client.rabbitmq_amqp_address import (uriQuoted);
+
+const MANAGEMENT_NODE: string = "/management";
+
+## What is asked for.
+pub class Request10 {
+    pub let method: string;
+    pub let target: string;
+    pub let body: Value10;
+    pub func constructor(method: string, target: string, body: Value10) {
+        self.method = method;
+        self.target = target;
+        self.body = body;
+    }
+}
+
+func putFlag(edits to: list[Value10], key: string, on: bool): void {
+    if (not on) { return; }
+    to.push(utf810(key));
+    to.push(bool10(true));
+}
+func putArguments(edits to: list[Value10], arguments: list[Value10]): void {
+    to.push(utf810("arguments"));
+    to.push(map10(arguments));
+}
+## `arguments`: keys, as utf8, and values in turn, as everywhere here.
+pub func declareQueue10(name: string, isExclusive: bool, isAutoDelete: bool, arguments: list[Value10]): Request10 {
+    let body = noValues();
+    putFlag(edits: body, "exclusive", isExclusive);
+    putFlag(edits: body, "auto_delete", isAutoDelete);
+    putArguments(edits: body, arguments);
+    return Request10("PUT", "/queues/" + uriQuoted(name), map10(body));
+}
+pub func getQueue10(name: string): Request10 { return Request10("GET", "/queues/" + uriQuoted(name), null10()); }
+pub func deleteQueue10(name: string): Request10 { return Request10("DELETE", "/queues/" + uriQuoted(name), null10()); }
+pub func purgeQueue10(name: string): Request10 { return Request10("DELETE", "/queues/" + uriQuoted(name) + "/messages", null10()); }
+pub func declareExchange10(name: string, type_: string, isAutoDelete: bool, isInternal: bool,
+        arguments: list[Value10]): Request10 {
+    let body = [utf810("type"), utf810(type_)];
+    putFlag(edits: body, "auto_delete", isAutoDelete);
+    putFlag(edits: body, "internal", isInternal);
+    putArguments(edits: body, arguments);
+    return Request10("PUT", "/exchanges/" + uriQuoted(name), map10(body));
+}
+pub func deleteExchange10(name: string): Request10 { return Request10("DELETE", "/exchanges/" + uriQuoted(name), null10()); }
+pub func bind10(source: string, isToQueue: bool, destination: string, key: string, arguments: list[Value10]): Request10 {
+    var kind = "destination_exchange";
+    if (isToQueue) { kind = "destination_queue"; }
+    let body = [utf810("source"), utf810(source), utf810(kind), utf810(destination), utf810("binding_key"), utf810(key)];
+    putArguments(edits: body, arguments);
+    return Request10("POST", "/bindings", map10(body));
+}
+func destinationChar(isToQueue: bool): string {
+    if (isToQueue) { return "q"; }
+    return "e";
+}
+pub func listBindings10(source: string, isToQueue: bool, destination: string, key: string): Request10 {
+    return Request10("GET", "/bindings?src=" + uriQuoted(source) + "&dst" + destinationChar(isToQueue) + "="
+        + uriQuoted(destination) + "&key=" + uriQuoted(key), null10());
+}
+## The binding without arguments. One that has some is deleted by its `location`, which `listBindings10` leads to.
+pub func unbind10(source: string, isToQueue: bool, destination: string, key: string): Request10 {
+    return deleteBinding10("/bindings/src=" + uriQuoted(source) + ";dst" + destinationChar(isToQueue) + "="
+        + uriQuoted(destination) + ";key=" + uriQuoted(key) + ";args=");
+}
+pub func deleteBinding10(location: string): Request10 { return Request10("DELETE", location, null10()); }
+pub func setToken10(token: BufferView): Request10 { return Request10("PUT", "/auth/tokens", bytes10(V_BINARY, token)); }
+
+pub class Response10 {
+    ## As of HTTP, "" if it does not say.
+    pub let status: string;
+    ## The number of the request.
+    pub let number: int;
+    pub let body: Value10;
+    pub func constructor(m: ClientMessage10) {
+        self.status = m.properties.at(M_SUBJECT).text;
+        var n = -1;
+        let id = m.properties.at(M_CORRELATION_ID);
+        if (id.kind == V_BINARY and id.raw.length() == 8) { n = numberIn(id.raw); }
+        self.number = n;
+        self.body = m.body.at(0);
+    }
+    pub func isSuccess(): bool { return self.status.length() == 3 and (self.status.startsWith("2")
+        or self.status.startsWith("3")); }
+    ## A field of the map that it is: such as `message_count`, or `name` of a queue. Null if it is not there.
+    pub func field(key: string): Value10 {
+        if (self.body.kind == V_MAP) {
+            for ((i, k) in self.body.items.enumerate()) { if (i % 2 == 0 and k.text == key) { return self.body.items[i + 1]; } }
+        }
+        return null10();
+    }
+}
+func numberIn(v: BufferView): int {
+    var n = 0;
+    for (i in 4..8) { n = n * 256 + (v.byteAt(i) as int); }
+    return n;
+}
+
+pub class LinkPair10 {
+    pub let session: int;
+    var outgoing: int;
+    var incoming: int;
+    var there: int;
+    var gone: int;
+    var last: int;
+    pub func constructor(session: int) {
+        self.session = session;
+        self.outgoing = -1;
+        self.incoming = -1;
+        self.there = 0;
+        self.gone = 0;
+        self.last = 0;
+    }
+    pub safe modifier func attach(on: Client10, name: string): void {
+        self.outgoing = on.attach(self.session, self._args(name, true));
+        self.incoming = on.attach(self.session, self._args(name, false));
+    }
+    safe func _args(name: string, isSender: bool): AttachArgs10 {
+        let a = AttachArgs10(name, isSender, MANAGEMENT_NODE, SETTLE_SETTLED);
+        let paired = [symbol10("paired"), bool10(true)];
+        a.with_(map10(paired));
+        return a;
+    }
+    ## Whether this link is one of the pair.
+    pub func has(link: int): bool { return link == self.outgoing or link == self.incoming; }
+    ## One of the pair is attached: whether both are now.
+    pub modifier func attached(): bool {
+        self.there = self.there + 1;
+        return self.there == 2;
+    }
+    pub func isReady(): bool { return self.there >= 2 and self.gone == 0; }
+    ## One is detached: whether both are now.
+    pub modifier func detached(): bool {
+        self.gone = self.gone + 1;
+        return self.gone == 2;
+    }
+    ## Its number, or why it was not sent.
+    pub safe modifier func request(on: Client10, r: Request10): int {
+        on.flowLink(self.session, self.incoming, 1, 0, false);
+        self.last = self.last + 1;
+        let id = WireWriter(8);
+        id.u64(self.last);
+        let m = valueMessage10(r.body);
+        let p = m.properties;
+        p.put(M_MESSAGE_ID, bytes10(V_BINARY, id.view()));
+        p.put(M_TO, utf810(r.target));
+        p.put(M_SUBJECT, utf810(r.method));
+        p.put(M_REPLY_TO, utf810("$me"));
+        let sent = on.transfer(self.session, self.outgoing, emptyView(), true, m.encoded());
+        if (sent < 0) { return sent; }
+        return self.last;
+    }
+    pub safe func detach(on: Client10): void {
+        let a = on.detach(self.session, self.outgoing);
+        let b = on.detach(self.session, self.incoming);
+    }
+}
+## What came by the incoming link. Throws a `WireError` for what is no message.
+pub safe func response10(message: BufferView): Response10 { return Response10(readClientMessage10(message)); }

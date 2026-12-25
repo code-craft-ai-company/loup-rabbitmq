@@ -1,0 +1,865 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/amqp10_client/src/amqp10_client_session.erl (partial)
+# Ports: deps/amqp10_client/src/amqp10_raw_msg.erl
+
+# A session of an AMQP 1.0 client, and its links. It writes frames into what it shares with its connection
+# (amqp10_client_connection.loup) and tells the client's user what happens. Partial: there are no checksums in footers, and
+# the properties that flows carry are not told.
+
+from io.buffer import (Buffer, BufferView);
+from amqp10_common.amqp10_binary_generator import (AMQP_FRAME, writeFrameHeader10);
+from amqp10_common.amqp10_binary_parser import (V_BINARY, V_MAP, V_SYMBOL, V_UBYTE, V_ULONG, V_USHORT, V_UTF8, Value10, bool10,
+    noValues, null10, number10, symbol10, utf810);
+from amqp10_common.amqp10_framing import (ACCEPTED, ATTACH, ATTACH_HANDLE, ATTACH_INITIAL_DELIVERY_COUNT,
+    ATTACH_MAX_MESSAGE_SIZE, ATTACH_NAME, ATTACH_ROLE, ATTACH_SOURCE, ATTACH_TARGET, BEGIN, BEGIN_INCOMING_WINDOW,
+    BEGIN_NEXT_OUTGOING_ID, DETACH, DETACH_ERROR, DETACH_HANDLE, DISPOSITION, DISPOSITION_FIRST, DISPOSITION_LAST,
+    DISPOSITION_ROLE, DISPOSITION_SETTLED, DISPOSITION_STATE, END, ERROR, E_MESSAGE_SIZE, E_NOT_ALLOWED, E_TRANSFER_LIMIT, FLOW,
+    FLOW_AVAILABLE, FLOW_DELIVERY_COUNT, FLOW_DRAIN, FLOW_HANDLE, FLOW_INCOMING_WINDOW, FLOW_LINK_CREDIT,
+    FLOW_NEXT_INCOMING_ID, FLOW_NEXT_OUTGOING_ID, MODIFIED, Performative, RECEIVED, RECEIVER, REJECTED, RELEASED, SENDER, SOURCE,
+    TARGET, TRANSFER, TRANSFER_DELIVERY_ID, TRANSFER_HANDLE, TRANSFER_MORE, TRANSFER_SETTLED, composite10, error10,
+    uint10, writePerformative, writeTransfer);
+from amqp10_common.serial_number import (linkCredit, serialAdd, serialDiff, serialSize);
+from rabbit_common.line_client import (ClientWaker);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+
+const INCOMING_WINDOW: int = 100000;
+const UINT_MAX: int = 4294967295;
+const FIRST_DELIVERY_ID: int = 4294967295;
+const FIRST_TRANSFER_ID: int = 4294967294;
+const FIRST_DELIVERY_COUNT: int = 4294967293;
+const MOST_CREDIT: int = 2147483647;
+const E_ERRANT_LINK: string = "amqp:session:errant-link";
+
+# What becomes of settling a delivery.
+pub const SETTLE_UNSETTLED: int = 0;
+pub const SETTLE_SETTLED: int = 1;
+pub const SETTLE_MIXED: int = 2;
+# How durable an end of a link is.
+pub const DURABLE_NONE: int = 0;
+pub const DURABLE_CONFIGURATION: int = 1;
+pub const DURABLE_UNSETTLED_STATE: int = 2;
+
+# Why something was not sent.
+pub const NO_WINDOW: int = -1;
+pub const NO_CREDIT: int = -2;
+pub const ATTACH_REFUSED: int = -3;
+pub const HALF_ATTACHED: int = -4;
+pub const NO_SUCH_LINK: int = -5;
+pub const TOO_LARGE: int = -6;
+pub const FRAME_TOO_SMALL: int = -7;
+
+## Whom a client tells what happens. `session` and `link` are the numbers that `begin` and `attach` gave. Why something
+## ended is said as upstream prints it.
+pub interface ClientUser10 {
+    func connectionOpened(): void;
+    func sessionBegun(session: int): void;
+    func sessionEnded(session: int, why: string): void;
+    func linkAttached(session: int, link: int): void;
+    func linkDetached(session: int, link: int, why: string): void;
+    ## It can send again.
+    func linkCredited(session: int, link: int): void;
+    ## No more will come unless there is new credit.
+    func creditExhausted(session: int, link: int): void;
+    ## `message` is only good until this returns.
+    func delivered(session: int, link: int, id: int, isSettled: bool, message: BufferView): void;
+    ## What became of what was sent as `id`: ACCEPTED and so on, 0 if that is not said.
+    func outcome(session: int, id: int, how: int): void;
+    ## The sender settled this by itself.
+    func disposed(session: int, link: int, id: int, how: int): void;
+    ## Not after `close`.
+    func connectionEnded(why: string): void;
+}
+class UserOf10 {
+    pub let of: ClientUser10;
+    pub func constructor(of: ClientUser10) { self.of = of; }
+}
+class WakerOf10 {
+    pub let of: ClientWaker;
+    pub func constructor(of: ClientWaker) { self.of = of; }
+}
+
+## What a connection and its sessions share: what there is to send, and who hears of what happens.
+pub class Common10 {
+    pub var w: WireWriter;
+    var inner: WireWriter;
+    ## The largest frame that the other side takes.
+    pub var frameMax: int;
+    ## A link that has so much credit left takes no more transfers.
+    pub let margin: int;
+    # None once nobody wants to hear any more: it holds the client, too.
+    var user: UserOf10?;
+    var waker: WakerOf10?;
+    pub func constructor(margin: int, user: ClientUser10, waker: ClientWaker) {
+        self.w = WireWriter(4096);
+        self.inner = WireWriter(256);
+        self.frameMax = 512;
+        self.margin = margin;
+        self.user = Some(UserOf10(user));
+        self.waker = Some(WakerOf10(waker));
+    }
+    pub modifier func limit(frameMax: int): void { self.frameMax = frameMax; }
+    pub modifier func forgetUser(): void { self.user = None; }
+    pub modifier func forgetWaker(): void { self.waker = None; }
+    pub func hasUser(): bool { return self.user != None; }
+    pub safe modifier func takeAll(spare: Buffer): Buffer {
+        let w = self.w;
+        return w.exchange(spare);
+    }
+    pub safe modifier func wake(): void {
+        match self.waker {
+            Some(x) => { x.of.wakeClient(); }
+            None => {}
+        }
+    }
+    pub safe modifier func send(kind: int, channel: int, code: int, fields: list[Value10]): void {
+        let i = self.inner;
+        i.reset();
+        writePerformative(edits: i, code, fields);
+        let w = self.w;
+        writeFrameHeader10(edits: w, channel, kind, i.length());
+        w.bytesOf(i.view());
+        self.wake();
+    }
+    ## A message in as many frames as it takes: how many, or why not.
+    pub safe modifier func transfer(channel: int, handle: int, id: int, tag: BufferView, isSettled: bool,
+        message: BufferView): int {
+        let i = self.inner;
+        i.reset();
+        writeTransfer(edits: i, handle, id, tag, isSettled, false);
+        let room = self.frameMax - 8 - i.length();
+        if (room <= 0) { return FRAME_TOO_SMALL; }
+        let w = self.w;
+        let n = message.length();
+        var at = 0;
+        var frames = 0;
+        while (frames == 0 or at < n) {
+            var end = at + room;
+            if (end > n) { end = n; }
+            if (end < n or frames > 0) {
+                i.reset();
+                writeTransfer(edits: i, handle, id, tag, isSettled, end < n);
+            }
+            writeFrameHeader10(edits: w, channel, AMQP_FRAME, i.length() + end - at);
+            w.bytesOf(i.view());
+            w.bytesOf(message.slice(at, end));
+            at = end;
+            frames = frames + 1;
+        }
+        self.wake();
+        return frames;
+    }
+
+    # ---- what is told
+
+    pub safe func opened(): void {
+        match self.user {
+            Some(u) => { u.of.connectionOpened(); }
+            None => {}
+        }
+    }
+    pub safe func begun(session: int): void {
+        match self.user {
+            Some(u) => { u.of.sessionBegun(session); }
+            None => {}
+        }
+    }
+    pub safe func sessionEnded(session: int, why: string): void {
+        match self.user {
+            Some(u) => { u.of.sessionEnded(session, why); }
+            None => {}
+        }
+    }
+    pub safe func attached(session: int, link: int): void {
+        match self.user {
+            Some(u) => { u.of.linkAttached(session, link); }
+            None => {}
+        }
+    }
+    pub safe func detached(session: int, link: int, why: string): void {
+        match self.user {
+            Some(u) => { u.of.linkDetached(session, link, why); }
+            None => {}
+        }
+    }
+    pub safe func credited(session: int, link: int): void {
+        match self.user {
+            Some(u) => { u.of.linkCredited(session, link); }
+            None => {}
+        }
+    }
+    pub safe func exhausted(session: int, link: int): void {
+        match self.user {
+            Some(u) => { u.of.creditExhausted(session, link); }
+            None => {}
+        }
+    }
+    pub safe func delivered(session: int, link: int, id: int, isSettled: bool, message: BufferView): void {
+        match self.user {
+            Some(u) => { u.of.delivered(session, link, id, isSettled, message); }
+            None => {}
+        }
+    }
+    pub safe func outcome(session: int, id: int, how: int): void {
+        match self.user {
+            Some(u) => { u.of.outcome(session, id, how); }
+            None => {}
+        }
+    }
+    pub safe func disposed(session: int, link: int, id: int, how: int): void {
+        match self.user {
+            Some(u) => { u.of.disposed(session, link, id, how); }
+            None => {}
+        }
+    }
+    ## Nobody hears of anything after this.
+    pub safe modifier func ended(why: string): void {
+        let to = self.user;
+        self.user = None;
+        match to {
+            Some(u) => { u.of.connectionEnded(why); }
+            None => {}
+        }
+    }
+}
+
+# ---- how terms are printed
+
+func quoted10(s: string): string { return "<<\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\">>"; }
+## As upstream prints a value.
+pub func termOf10(v: Value10): string {
+    if (v.isNull()) { return "undefined"; }
+    if (v.kind == V_SYMBOL) { return "{symbol," + quoted10(v.text) + "}"; }
+    if (v.kind == V_UTF8) { return "{utf8," + quoted10(v.text) + "}"; }
+    if (v.kind == V_MAP) {
+        var parts: list[string] = [];
+        for ((i, k) in v.items.enumerate()) {
+            if (i % 2 == 0) { parts.push("{" + termOf10(k) + "," + termOf10(v.items[i + 1]) + "}"); }
+        }
+        return "{map,[" + parts.join(",") + "]}";
+    }
+    return v.num.to_string();
+}
+## An error, `normal` for none.
+pub func reasonOf10(p: Performative): string {
+    if (p.code != ERROR) { return "normal"; }
+    return "{'v1_0.error'," + termOf10(p.at(0)) + "," + termOf10(p.at(1)) + "," + termOf10(p.at(2)) + "}";
+}
+let KNOWN: list[string] = ["amqp:internal-error", "amqp:not-found", "amqp:unauthorized-access", "amqp:decode-error",
+    "amqp:resource-limit-exceeded", "amqp:not-allowed", "amqp:invalid-field", "amqp:not-implemented", "amqp:resource-locked",
+    "amqp:precondition-failed", "amqp:resource-deleted", "amqp:illegal-state", "amqp:frame-size-too-small"];
+## What a connection was closed with, `none` for nothing.
+pub func closeReason10(p: Performative): string {
+    if (p.code != ERROR) { return "none"; }
+    let condition = p.word(0);
+    var what = termOf10(p.at(0));
+    if (KNOWN.contains(condition)) { what = condition.substring(5, condition.length()).replace("-", "_"); }
+    if (condition == "amqp:connection:forced") { what = "forced"; }
+    if (condition == "amqp:connection:framing-error") { what = "framing_error"; }
+    if (condition == "amqp:connection:redirect") { what = "redirect"; }
+    var text = "undefined";
+    if (p.has(1)) { text = quoted10(p.word(1)); }
+    return "{" + what + "," + text + "}";
+}
+
+# ---- outcomes
+
+pub func accepted10(): Value10 { return composite10(ACCEPTED, noValues()); }
+pub func rejected10(): Value10 { return composite10(REJECTED, noValues()); }
+pub func released10(): Value10 { return composite10(RELEASED, noValues()); }
+pub func modified10(hasFailed: bool, isNotForHere: bool): Value10 {
+    let fields = [bool10(hasFailed), bool10(isNotForHere)];
+    return composite10(MODIFIED, fields);
+}
+
+# ---- links
+
+pub class AttachArgs10 {
+    pub let name: string;
+    pub let isSender: bool;
+    ## Where it sends to, or receives from.
+    pub let address: string;
+    pub var durable: int;
+    pub var settleMode: int;
+    ## Of a receiver: a map, or null.
+    pub var filter: Value10;
+    pub var properties: Value10;
+    ## Of what a receiver takes, 0 for any.
+    pub var maxMessageSize: int;
+    ## Of its end at the other side: an array of symbols, or null.
+    pub var capabilities: Value10;
+    pub func constructor(name: string, isSender: bool, address: string, settleMode: int) {
+        self.name = name;
+        self.isSender = isSender;
+        self.address = address;
+        self.durable = DURABLE_NONE;
+        self.settleMode = settleMode;
+        self.filter = null10();
+        self.properties = null10();
+        self.maxMessageSize = 0;
+        self.capabilities = null10();
+    }
+    pub modifier func lasting(durable: int): void { self.durable = durable; }
+    pub modifier func filtered(by: Value10): void { self.filter = by; }
+    pub modifier func with_(properties: Value10): void { self.properties = properties; }
+    pub modifier func most(size: int): void { self.maxMessageSize = size; }
+    pub modifier func able(capabilities: Value10): void { self.capabilities = capabilities; }
+}
+
+const LINK_SENT: int = 0;
+const LINK_ATTACHED: int = 1;
+const LINK_REFUSED: int = 2;
+const LINK_LEAVING: int = 3;
+
+class ClientLink10 {
+    pub let handle: int;
+    pub let name: string;
+    pub let isSender: bool;
+    pub var state: int;
+    ## The other side's handle, -1 before there is one.
+    pub var input: int;
+    ## 0 for no limit.
+    pub var maxMessageSize: int;
+    ## -1 before it is known.
+    pub var deliveryCount: int;
+    pub var credit: int;
+    var available: int;
+    # 0: credit is not renewed by itself.
+    var renewBelow: int;
+    var renewTo: int;
+    ## Of a receiver: what came and was not settled.
+    pub var unsettled: dict[int, int];
+    ## The parts of a message that is not all there.
+    pub var isPartial: bool;
+    var parts: WireWriter;
+    pub var partId: int;
+    pub var partSettled: bool;
+    pub func constructor(handle: int, args: AttachArgs10) {
+        self.handle = handle;
+        self.name = args.name;
+        self.isSender = args.isSender;
+        self.state = LINK_SENT;
+        self.input = -1;
+        self.maxMessageSize = 0;
+        self.deliveryCount = -1;
+        if (args.isSender) { self.deliveryCount = FIRST_DELIVERY_COUNT; } else { self.maxMessageSize = args.maxMessageSize; }
+        self.credit = 0;
+        self.available = 0;
+        self.renewBelow = 0;
+        self.renewTo = 0;
+        self.unsettled = {};
+        self.isPartial = false;
+        self.parts = WireWriter(1);
+        self.partId = 0;
+        self.partSettled = false;
+    }
+    pub modifier func answered(input: int, isRefused: bool, deliveryCount: int, maxMessageSize: int): void {
+        self.input = input;
+        self.state = LINK_ATTACHED;
+        if (isRefused) { self.state = LINK_REFUSED; }
+        if (self.isSender) { self.maxMessageSize = maxMessageSize; } else { self.deliveryCount = deliveryCount; }
+    }
+    pub modifier func leaving(): void { self.state = LINK_LEAVING; }
+    pub modifier func grant(credit: int, renewBelow: int): void {
+        self.credit = credit;
+        self.renewBelow = renewBelow;
+        self.renewTo = credit;
+    }
+    pub func isRenewed(): bool { return self.renewBelow > 0; }
+    ## The credit to give anew, -1 for none.
+    pub func due(): int {
+        if (self.renewBelow > 0 and self.credit + self.unsettled.length() < self.renewBelow) { return self.renewTo; }
+        return -1;
+    }
+    pub func renewal(): int { return self.renewBelow; }
+    pub func availableNow(): int { return self.available; }
+    pub modifier func mayStillSend(credit: int): void { self.credit = credit; }
+    pub modifier func drained(theirs: int): void {
+        self.credit = 0;
+        self.deliveryCount = serialAdd(self.deliveryCount, theirs);
+    }
+    ## What a flow says to a receiver.
+    pub modifier func told(deliveryCount: int, available: int, isDrained: bool): void {
+        self.deliveryCount = deliveryCount;
+        self.available = available;
+        if (isDrained) { self.credit = 0; }
+    }
+    pub modifier func sent(): void {
+        self.credit = self.credit - 1;
+        self.deliveryCount = serialAdd(self.deliveryCount, 1);
+    }
+    pub modifier func came(): void {
+        self.credit = self.credit - 1;
+        if (self.deliveryCount >= 0) { self.deliveryCount = serialAdd(self.deliveryCount, 1); }
+        if (self.available > 0) { self.available = self.available - 1; }
+    }
+    pub modifier func open_(id: int): void { self.unsettled[id] = 1; }
+    pub modifier func settle(id: int): bool { return self.unsettled.remove(id) != None; }
+    ## False if it is too large by now.
+    pub safe modifier func part(id: int, isSettled: bool, v: BufferView): bool {
+        if (not self.isPartial) {
+            self.isPartial = true;
+            self.partId = id;
+            self.partSettled = isSettled;
+            self.parts = WireWriter(v.length() * 2 + 1);
+        }
+        let p = self.parts;
+        p.bytesOf(v);
+        return self.maxMessageSize == 0 or p.length() <= self.maxMessageSize;
+    }
+    pub safe modifier func whole(): BufferView {
+        let p = self.parts;
+        self.isPartial = false;
+        self.parts = WireWriter(1);
+        return p.view();
+    }
+}
+
+const SESSION_UNMAPPED: int = 0;
+const SESSION_SENT: int = 1;
+const SESSION_MAPPED: int = 2;
+const SESSION_LEAVING: int = 3;
+const SESSION_OVER: int = 4;
+
+pub class ClientSession10 {
+    pub let channel: int;
+    let common: Common10;
+    var state: int;
+    var links: dict[int, ClientLink10];
+    # By the other side's handle.
+    var inputs: dict[int, int];
+    var nextHandle: int;
+    # What is attached once the session is there.
+    var early: list[AttachArgs10];
+    var nextIncomingId: int;
+    var incomingWindow: int;
+    # 0: it is not made larger by itself.
+    var widenBelow: int;
+    var widenTo: int;
+    var nextOutgoingId: int;
+    var remoteWindow: int;
+    var deliveryId: int;
+    # What was sent and not settled: the link of each delivery.
+    var unsettled: dict[int, int];
+    pub func constructor(channel: int, common: Common10) {
+        self.channel = channel;
+        self.common = common;
+        self.state = SESSION_UNMAPPED;
+        self.links = {};
+        self.inputs = {};
+        self.nextHandle = 0;
+        self.early = [];
+        self.nextIncomingId = -1;
+        self.incomingWindow = INCOMING_WINDOW;
+        self.widenBelow = INCOMING_WINDOW / 2;
+        self.widenTo = INCOMING_WINDOW;
+        self.nextOutgoingId = FIRST_TRANSFER_ID;
+        self.remoteWindow = 0;
+        self.deliveryId = FIRST_DELIVERY_ID;
+        self.unsettled = {};
+    }
+    pub func isOver(): bool { return self.state == SESSION_OVER; }
+    pub func isMapped(): bool { return self.state == SESSION_MAPPED; }
+    safe func _send(code: int, fields: list[Value10]): void {
+        let c = self.common;
+        c.send(AMQP_FRAME, self.channel, code, fields);
+    }
+
+    # ---- what its user wants
+
+    ## The connection is open.
+    pub safe modifier func start(): void {
+        if (self.state != SESSION_UNMAPPED) { return; }
+        self.state = SESSION_SENT;
+        let fields = [null10(), uint10(self.nextOutgoingId), uint10(self.incomingWindow), uint10(UINT_MAX)];
+        self._send(BEGIN, fields);
+    }
+    pub safe modifier func end(): void {
+        if (self.state == SESSION_UNMAPPED) { self.state = SESSION_OVER; return; }
+        if (self.state != SESSION_SENT and self.state != SESSION_MAPPED) { return; }
+        self._end("", "");
+    }
+    safe modifier func _end(condition: string, description: string): void {
+        self.state = SESSION_LEAVING;
+        let fields = noValues();
+        if (condition != "") { fields.push(error10(condition, description)); }
+        self._send(END, fields);
+    }
+    ## The number of the new link.
+    pub safe modifier func attach(args: AttachArgs10): int {
+        let handle = self.nextHandle;
+        self.nextHandle = handle + 1;
+        self.links[handle] = ClientLink10(handle, args);
+        if (self.state == SESSION_MAPPED) { self._attach(handle, args); } else { self.early.push(args); }
+        return handle;
+    }
+    safe modifier func _attach(handle: int, args: AttachArgs10): void {
+        let source = noValues();
+        let target = noValues();
+        var count = null10();
+        var size = null10();
+        if (args.isSender) {
+            for (v in [utf810(args.address), uint10(args.durable), null10(), null10(), bool10(false), null10(),
+                    args.capabilities]) { target.push(v); }
+            count = uint10(FIRST_DELIVERY_COUNT);
+        } else {
+            for (v in [utf810(args.address), uint10(args.durable), null10(), null10(), bool10(false), null10(), null10(),
+                    args.filter, null10(), null10(), args.capabilities]) { source.push(v); }
+            if (args.maxMessageSize > 0) { size = number10(V_ULONG, args.maxMessageSize); }
+        }
+        let fields = [utf810(args.name), uint10(handle), bool10(not args.isSender), number10(V_UBYTE, args.settleMode),
+            number10(V_UBYTE, 0), composite10(SOURCE, source), composite10(TARGET, target), null10(), null10(), count, size,
+            null10(), null10(), args.properties];
+        self._send(ATTACH, fields);
+    }
+    ## Why not, "" if it is on its way.
+    pub safe modifier func detach(handle: int): string {
+        match self.links.get(handle) {
+            Some(l) => {
+                if (l.input < 0) { return "half_attached"; }
+                l.leaving();
+                let fields = [uint10(handle), bool10(true)];
+                self._send(DETACH, fields);
+                return "";
+            }
+            None => { return "link_not_found"; }
+        }
+    }
+    safe modifier func _detachWith(l: ClientLink10, condition: string): void {
+        let link = l;
+        link.leaving();
+        let fields = [uint10(link.handle), bool10(true), error10(condition, "")];
+        self._send(DETACH, fields);
+    }
+    ## A receiver may get so many messages. With `renewBelow` > 0 it gets as many again when fewer than that are on their way
+    ## or unsettled.
+    pub safe modifier func flowLink(handle: int, credit: int, renewBelow: int, isDrained: bool): void {
+        if (self.state != SESSION_MAPPED) { return; }
+        match self.links.get(handle) {
+            Some(l) => {
+                if (l.state == LINK_REFUSED or l.isSender) { return; }
+                l.grant(credit, renewBelow);
+                self._flow(handle, l.deliveryCount, credit, l.availableNow(), isDrained);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _flow(handle: int, count: int, credit: int, available: int, isDrained: bool): void {
+        let fields = self._flowFields();
+        fields.push(uint10(handle));
+        if (count < 0) { fields.push(null10()); } else { fields.push(uint10(count)); }
+        fields.push(uint10(credit));
+        fields.push(uint10(available));
+        if (isDrained) { fields.push(bool10(true)); }
+        self._send(FLOW, fields);
+    }
+    func _flowFields(): list[Value10] {
+        let out = noValues();
+        if (self.nextIncomingId < 0) { out.push(null10()); } else { out.push(uint10(self.nextIncomingId)); }
+        var window = self.incomingWindow;
+        if (window < 0) { window = 0; }
+        out.push(uint10(window));
+        out.push(uint10(self.nextOutgoingId));
+        out.push(uint10(UINT_MAX));
+        return out;
+    }
+    ## So many frames may come; with `renewBelow` > 0 as many again when fewer than that are left.
+    pub safe modifier func flowSession(window: int, renewBelow: int): void {
+        if (self.state != SESSION_MAPPED) { return; }
+        self.incomingWindow = window;
+        self.widenBelow = renewBelow;
+        self.widenTo = window;
+        self._send(FLOW, self._flowFields());
+    }
+    ## What a receiver says of deliveries.
+    pub safe modifier func dispose(handle: int, first: int, last: int, isSettled: bool, how: Value10): void {
+        if (self.state != SESSION_MAPPED) { return; }
+        match self.links.get(handle) {
+            Some(l) => {
+                let fields = [bool10(RECEIVER), uint10(first), uint10(last), bool10(isSettled), how];
+                self._send(DISPOSITION, fields);
+                let gone = TagsOf10();
+                gone.between(l.unsettled, first, last);
+                for (id in gone.all) { let had = l.settle(id); }
+                self._renew(l);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _renew(l: ClientLink10): void {
+        let credit = l.due();
+        if (credit >= 0) { self.flowLink(l.handle, credit, l.renewal(), false); }
+    }
+    ## The number of the delivery, or why there is none.
+    pub safe modifier func transfer(handle: int, tag: BufferView, isSettled: bool, message: BufferView): int {
+        if (self.state != SESSION_MAPPED) { return HALF_ATTACHED; }
+        if (self.remoteWindow <= 0) { return NO_WINDOW; }
+        match self.links.get(handle) {
+            Some(l) => {
+                if (l.state == LINK_REFUSED) { return ATTACH_REFUSED; }
+                if (l.input < 0) { return HALF_ATTACHED; }
+                if (l.credit <= 0) { return NO_CREDIT; }
+                if (l.maxMessageSize > 0 and message.length() > l.maxMessageSize) { return TOO_LARGE; }
+                let id = self.deliveryId;
+                let c = self.common;
+                let frames = c.transfer(self.channel, handle, id, tag, isSettled, message);
+                if (frames < 0) { return frames; }
+                if (not isSettled) { self.unsettled[id] = handle; }
+                self.nextOutgoingId = serialAdd(self.nextOutgoingId, frames);
+                self.deliveryId = serialAdd(id, 1);
+                self.remoteWindow = self.remoteWindow - frames;
+                l.sent();
+                return id;
+            }
+            None => { return NO_SUCH_LINK; }
+        }
+    }
+    ## Whether something could be sent now.
+    pub func maySend(handle: int): bool { return self.hasWindow() and self.creditOf(handle) > 0; }
+    pub func hasWindow(): bool { return self.remoteWindow > 0; }
+    pub func creditOf(handle: int): int {
+        match self.links.get(handle) {
+            Some(l) => { return l.credit; }
+            None => { return 0; }
+        }
+    }
+
+    # ---- what the other side says
+
+    pub safe modifier func frame(p: Performative): void {
+        if (self.state == SESSION_OVER) { return; }
+        if (p.code == END) {
+            let isAnswer = self.state == SESSION_LEAVING;
+            if (not isAnswer) { self._end("", ""); }
+            self.state = SESSION_OVER;
+            let c = self.common;
+            let error = p.part(0);
+            c.sessionEnded(self.channel, reasonOf10(error));
+            return;
+        }
+        if (self.state == SESSION_SENT and p.code == BEGIN) { self._begun(p); return; }
+        if (self.state != SESSION_MAPPED) { return; }
+        if (p.code == ATTACH) { self._attached(p); }
+        if (p.code == DETACH) { self._detached(p); }
+        if (p.code == FLOW) { self._flowed(p); }
+        if (p.code == TRANSFER) { self._transferred(p); }
+        if (p.code == DISPOSITION) { self._disposed(p); }
+    }
+    safe modifier func _begun(p: Performative): void {
+        self.state = SESSION_MAPPED;
+        self.nextIncomingId = p.number(BEGIN_NEXT_OUTGOING_ID);
+        self.remoteWindow = p.number(BEGIN_INCOMING_WINDOW);
+        for ((i, a) in self.early.enumerate()) { self._attach(i, a); }
+        let c = self.common;
+        c.begun(self.channel);
+    }
+    safe modifier func _attached(p: Performative): void {
+        let name = p.word(ATTACH_NAME);
+        let isSender = p.flag(ATTACH_ROLE) == RECEIVER;
+        var handle = -1;
+        for (l in self.links.values()) { if (l.name == name and l.isSender == isSender and l.input < 0) { handle = l.handle; } }
+        match self.links.get(handle) {
+            Some(l) => {
+                let input = p.number(ATTACH_HANDLE);
+                let source = p.part(ATTACH_SOURCE);
+                let target = p.part(ATTACH_TARGET);
+                var isRefused = source.code != SOURCE;
+                if (isSender) { isRefused = target.code != TARGET; }
+                var size = p.number(ATTACH_MAX_MESSAGE_SIZE);
+                if (size < 0) { size = 0; }
+                l.answered(input, isRefused, p.number(ATTACH_INITIAL_DELIVERY_COUNT), size);
+                self.inputs[input] = handle;
+                let c = self.common;
+                c.attached(self.channel, handle);
+            }
+            None => { self._end(E_ERRANT_LINK, ""); }
+        }
+    }
+    func _handleOf(p: Performative, at: int): int {
+        match self.inputs.get(p.number(at)) {
+            Some(h) => { return h; }
+            None => { return -1; }
+        }
+    }
+    safe modifier func _detached(p: Performative): void {
+        let handle = self._handleOf(p, DETACH_HANDLE);
+        if (handle < 0) { self._end(E_ERRANT_LINK, ""); return; }
+        let a = self.links.remove(handle);
+        let b = self.inputs.remove(p.number(DETACH_HANDLE));
+        let c = self.common;
+        let error = p.part(DETACH_ERROR);
+        c.detached(self.channel, handle, reasonOf10(error));
+    }
+    safe modifier func _flowed(p: Performative): void {
+        var theirs = p.number(FLOW_NEXT_INCOMING_ID);
+        if (theirs < 0) { theirs = FIRST_TRANSFER_ID; }
+        # (a flow that says they have more than was sent is no news of the window)
+        let hadWindow = self.remoteWindow > 0;
+        let size = serialSize(theirs, self.nextOutgoingId);
+        if (size >= 0) {
+            var window = p.number(FLOW_INCOMING_WINDOW) - (size - 1);
+            if (window < 0) { window = 0; }
+            self.remoteWindow = window;
+        }
+        self.nextIncomingId = p.number(FLOW_NEXT_OUTGOING_ID);
+        let c = self.common;
+        if (not p.has(FLOW_HANDLE)) {
+            # (upstream's users look again after a while)
+            for (h in self._ready()) { c.credited(self.channel, h); }
+            return;
+        }
+        match self.links.get(self._handleOf(p, FLOW_HANDLE)) {
+            Some(l) => { self._flowedLink(p, l, hadWindow); }
+            None => { self._end(E_ERRANT_LINK, ""); }
+        }
+    }
+    func _ready(): list[int] {
+        var out: list[int] = [];
+        if (self.remoteWindow > 0) { for (l in self.links.values()) { if (l.isSender and l.credit > 0) { out.push(l.handle); } } }
+        return out;
+    }
+    safe modifier func _flowedLink(p: Performative, of: ClientLink10, hadWindow: bool): void {
+        let l = of;
+        let c = self.common;
+        var credit = p.number(FLOW_LINK_CREDIT);
+        if (credit > MOST_CREDIT) { credit = MOST_CREDIT; }
+        if (credit < 0) { credit = 0; }
+        if (l.isSender) {
+            if (p.flag(FLOW_DRAIN)) {
+                l.drained(credit);
+                self._flow(l.handle, l.deliveryCount, 0, 0, true);
+                return;
+            }
+            var count = p.number(FLOW_DELIVERY_COUNT);
+            if (count < 0) { count = FIRST_DELIVERY_COUNT; }
+            let had = l.credit;
+            l.mayStillSend(linkCredit(count, credit, l.deliveryCount));
+            if ((had <= 0 or not hadWindow) and l.credit > 0) { c.credited(self.channel, l.handle); }
+            return;
+        }
+        var available = p.number(FLOW_AVAILABLE);
+        if (available < 0) { available = 0; }
+        let isDrained = p.flag(FLOW_DRAIN) and credit == 0;
+        let had = l.credit;
+        l.told(p.number(FLOW_DELIVERY_COUNT), available, isDrained);
+        if (isDrained and had > 0 and not l.isRenewed()) { c.exhausted(self.channel, l.handle); }
+    }
+    safe modifier func _transferred(p: Performative): void {
+        match self.links.get(self._handleOf(p, TRANSFER_HANDLE)) {
+            Some(l) => { self._message(p, l); }
+            None => { self._end(E_ERRANT_LINK, ""); }
+        }
+    }
+    safe modifier func _message(p: Performative, of: ClientLink10): void {
+        let l = of;
+        let c = self.common;
+        if (l.isSender) { self._endLink(l, E_NOT_ALLOWED); return; }
+        self.nextIncomingId = serialAdd(self.nextIncomingId, 1);
+        self.incomingWindow = self.incomingWindow - 1;
+        if (self.incomingWindow < self.widenBelow) { self.flowSession(self.widenTo, self.widenBelow); }
+        if (p.flag(TRANSFER_MORE) or l.isPartial) {
+            if (not l.part(p.number(TRANSFER_DELIVERY_ID), p.flag(TRANSFER_SETTLED), p.payload)) {
+                self._endLink(l, E_MESSAGE_SIZE);
+                return;
+            }
+            if (p.flag(TRANSFER_MORE)) { return; }
+        }
+        if (l.credit == c.margin) { self._detachWith(l, E_TRANSFER_LIMIT); return; }
+        var id = p.number(TRANSFER_DELIVERY_ID);
+        var isSettled = p.flag(TRANSFER_SETTLED);
+        let isLong = l.isPartial;
+        if (isLong) {
+            id = l.partId;
+            isSettled = l.partSettled;
+        }
+        if (not isSettled) { l.open_(id); }
+        l.came();
+        if (isLong) {
+            let whole = l.whole();
+            c.delivered(self.channel, l.handle, id, isSettled, whole);
+        } else { c.delivered(self.channel, l.handle, id, isSettled, p.payload); }
+        if (l.credit == 0 and not l.isRenewed()) { c.exhausted(self.channel, l.handle); }
+        self._renew(l);
+    }
+    safe modifier func _endLink(l: ClientLink10, condition: string): void {
+        let c = self.common;
+        self._end(condition, "");
+        c.detached(self.channel, l.handle, "{'v1_0.error',{symbol,<<\"" + condition + "\">>},undefined,undefined}");
+    }
+    safe modifier func _disposed(p: Performative): void {
+        let first = p.number(DISPOSITION_FIRST);
+        var last = p.number(DISPOSITION_LAST);
+        if (last < 0) { last = first; }
+        if (serialSize(first, last) < 0) { return; }
+        let state = p.part(DISPOSITION_STATE);
+        let how = state.code;
+        let c = self.common;
+        if (p.flag(DISPOSITION_ROLE) == RECEIVER) {
+            if (not p.flag(DISPOSITION_SETTLED)) { return; }
+            let mine = TagsOf10();
+            mine.between(self.unsettled, first, last);
+            for (id in mine.all) { let had = self.unsettled.remove(id); }
+            for (id in mine.all) { c.outcome(self.channel, id, how); }
+            return;
+        }
+        for (h in self._receivers()) {
+            match self.links.get(h) {
+                Some(l) => {
+                    let these = TagsOf10();
+                    these.between(l.unsettled, first, last);
+                    for (id in these.all) {
+                        let had = l.settle(id);
+                        c.disposed(self.channel, h, id, how);
+                    }
+                    if (these.all.length() > 0) { self._renew(l); }
+                }
+                None => {}
+            }
+        }
+        if (not p.flag(DISPOSITION_SETTLED)) {
+            let fields = [bool10(RECEIVER), uint10(first), uint10(last), bool10(true), p.at(DISPOSITION_STATE)];
+            self._send(DISPOSITION, fields);
+        }
+    }
+    func _receivers(): list[int] {
+        var out: list[int] = [];
+        for (l in self.links.values()) { if (not l.isSender) { out.push(l.handle); } }
+        return out;
+    }
+}
+
+# Numbers of deliveries, in their order.
+class TagsOf10 {
+    pub var all: list[int];
+    pub func constructor() { self.all = []; }
+    ## Those of `known` from `first` to `last`, however many numbers that are.
+    pub modifier func between(known: dict[int, int], first: int, last: int): void {
+        let size = serialSize(first, last);
+        if (size <= known.length()) {
+            for (i in 0..size) {
+                let id = serialAdd(first, i);
+                if (known.contains(id)) { self.all.push(id); }
+            }
+            return;
+        }
+        for (id in known.keys()) {
+            let at = serialSize(first, id);
+            if (at >= 0 and at <= size) { self.all.push(id); }
+        }
+        self._sort();
+    }
+    # (they come nearly in order)
+    modifier func _sort(): void {
+        for (var i = 1; i < self.all.length(); i = i + 1) {
+            let x = self.all[i];
+            var j = i - 1;
+            while (j >= 0 and serialDiff(self.all[j], x) > 0) {
+                self.all[j + 1] = self.all[j];
+                j = j - 1;
+            }
+            self.all[j + 1] = x;
+        }
+    }
+}

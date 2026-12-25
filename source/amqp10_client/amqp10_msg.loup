@@ -1,0 +1,160 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/amqp10_client/src/amqp10_msg.erl (partial)
+
+# A message as an AMQP 1.0 client makes or reads it. Partial: what belongs to its delivery, not to the message, is with the
+# session.
+
+from io.buffer import (BufferView);
+from amqp10_common.amqp10_binary_generator import (writeCompound10, writeDescriptor10, writeValue10);
+from amqp10_common.amqp10_binary_parser import (SECTION_APPLICATION_PROPERTIES, SECTION_DATA, SECTION_DELIVERY_ANNOTATIONS,
+    SECTION_FOOTER, SECTION_HEADER, SECTION_MESSAGE_ANNOTATIONS, SECTION_PROPERTIES, SECTION_VALUE, V_BINARY, V_SYMBOL, Value10,
+    bool10, bytes10, noValues, null10, readValue10, sectionsOf, symbol10, text10, utf810);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+
+# Where the properties are.
+pub const M_MESSAGE_ID: int = 0;
+pub const M_USER_ID: int = 1;
+pub const M_TO: int = 2;
+pub const M_SUBJECT: int = 3;
+pub const M_REPLY_TO: int = 4;
+pub const M_CORRELATION_ID: int = 5;
+const PROPERTY_COUNT: int = 13;
+const HEADER_COUNT: int = 5;
+
+## Fields of a section.
+pub class Fields10 {
+    let isMap: bool;
+    ## Of a map: keys and values in turn.
+    pub var items: list[Value10];
+    pub func constructor(isMap: bool) {
+        self.isMap = isMap;
+        self.items = [];
+    }
+    pub modifier func add(v: Value10): void { self.items.push(v); }
+    pub modifier func put(at: int, v: Value10): void {
+        while (self.items.length() <= at) { self.items.push(null10()); }
+        self.items[at] = v;
+    }
+    pub func at(i: int): Value10 {
+        if (i < self.items.length()) { return self.items[i]; }
+        return null10();
+    }
+    pub modifier func set(key: Value10, v: Value10): void {
+        for (i in 0..self.items.length() / 2) {
+            if (self.items[2 * i].text == key.text) { self.items[2 * i + 1] = v; return; }
+        }
+        self.items.push(key);
+        self.items.push(v);
+    }
+    ## Null if it is not there.
+    pub func get(key: string): Value10 {
+        for ((i, k) in self.items.enumerate()) { if (i % 2 == 0 and k.text == key) { return self.items[i + 1]; } }
+        return null10();
+    }
+    pub safe func write(edits w: WireWriter, code: int): void {
+        if (self.items.length() == 0) { return; }
+        writeDescriptor10(edits: w, code);
+        let inner = WireWriter(256);
+        for (v in self.items) { writeValue10(edits: inner, v); }
+        writeCompound10(edits: w, self.isMap, self.items.length(), inner.view());
+    }
+}
+
+pub class ClientMessage10 {
+    ## durable, priority, ttl, first acquirer and delivery count
+    pub let header: Fields10;
+    pub let deliveryAnnotations: Fields10;
+    pub let messageAnnotations: Fields10;
+    pub let properties: Fields10;
+    pub let applicationProperties: Fields10;
+    pub let footer: Fields10;
+    ## SECTION_DATA, SECTION_SEQUENCE or SECTION_VALUE
+    pub var bodyCode: int;
+    ## What each section of the body holds.
+    pub let body: Fields10;
+    pub func constructor(bodyCode: int) {
+        self.header = Fields10(false);
+        self.deliveryAnnotations = Fields10(true);
+        self.messageAnnotations = Fields10(true);
+        self.properties = Fields10(false);
+        self.applicationProperties = Fields10(true);
+        self.footer = Fields10(true);
+        self.bodyCode = bodyCode;
+        self.body = Fields10(false);
+    }
+    pub modifier func bodyIs(code: int): void { self.bodyCode = code; }
+    ## The bytes of a body that is one section of data, else its sections as they are sent.
+    pub safe func bodyBytes(): BufferView {
+        if (self.bodyCode == SECTION_DATA and self.body.items.length() == 1) { return self.body.items[0].raw; }
+        let w = WireWriter(256);
+        self._writeBody(edits: w);
+        return w.view();
+    }
+    safe func _writeBody(edits w: WireWriter): void {
+        for (v in self.body.items) {
+            writeDescriptor10(edits: w, self.bodyCode);
+            writeValue10(edits: w, v);
+        }
+    }
+    pub safe func encoded(): BufferView {
+        let w = WireWriter(256);
+        self.header.write(edits: w, SECTION_HEADER);
+        self.deliveryAnnotations.write(edits: w, SECTION_DELIVERY_ANNOTATIONS);
+        self.messageAnnotations.write(edits: w, SECTION_MESSAGE_ANNOTATIONS);
+        self.properties.write(edits: w, SECTION_PROPERTIES);
+        self.applicationProperties.write(edits: w, SECTION_APPLICATION_PROPERTIES);
+        self._writeBody(edits: w);
+        self.footer.write(edits: w, SECTION_FOOTER);
+        return w.view();
+    }
+}
+
+## A durable message with these bytes.
+pub safe func dataMessage10(body: BufferView): ClientMessage10 {
+    let m = ClientMessage10(SECTION_DATA);
+    let h = m.header;
+    h.add(bool10(true));
+    let b = m.body;
+    b.add(bytes10(V_BINARY, body));
+    return m;
+}
+pub safe func valueMessage10(body: Value10): ClientMessage10 {
+    let m = ClientMessage10(SECTION_VALUE);
+    let h = m.header;
+    h.add(bool10(true));
+    let b = m.body;
+    b.add(body);
+    return m;
+}
+
+safe func fillFields(to: Fields10, v: Value10): void {
+    let f = to;
+    for (x in v.items) { f.add(x); }
+}
+## Throws a `WireError` for what is no message. It holds parts of `view`.
+pub safe func readClientMessage10(view: BufferView): ClientMessage10 {
+    let m = ClientMessage10(SECTION_DATA);
+    for (s in sectionsOf(view, false)) {
+        let v = readValue10(WireReader(view.slice(s.value, s.stop)));
+        if (s.code == SECTION_HEADER) { fillFields(m.header, v); } else if (s.code == SECTION_DELIVERY_ANNOTATIONS) {
+            fillFields(m.deliveryAnnotations, v);
+        } else if (s.code == SECTION_MESSAGE_ANNOTATIONS) {
+            fillFields(m.messageAnnotations, v);
+        } else if (s.code == SECTION_PROPERTIES) {
+            fillFields(m.properties, v);
+        } else if (s.code == SECTION_APPLICATION_PROPERTIES) {
+            fillFields(m.applicationProperties, v);
+        } else if (s.code == SECTION_FOOTER) {
+            fillFields(m.footer, v);
+        } else {
+            m.bodyIs(s.code);
+            let b = m.body;
+            b.add(v);
+        }
+    }
+    return m;
+}

@@ -1,0 +1,391 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/amqp10_client/src/amqp10_client_connection.erl (partial)
+# Ports: deps/amqp10_client/src/amqp10_client_frame_reader.erl (partial)
+
+# A client of AMQP 1.0, for shovels to other brokers. It only reads and writes bytes; who moves them is not its business.
+# Partial: there is no AMQP over WebSocket.
+
+from io.buffer import (Buffer, BufferView);
+from amqp10_client.amqp10_client import (MIN_MAX_FRAME_SIZE, Params10, SASL_EXTERNAL, SASL_PLAIN);
+from amqp10_client.amqp10_client_session import (AttachArgs10, ClientUser10, Common10, NO_SUCH_LINK, ClientSession10,
+    closeReason10);
+from amqp10_client.amqp10_msg import (Fields10);
+from amqp10_common.amqp10_binary_generator import (AMQP_FRAME, SASL_FRAME, writeFrameHeader10);
+from amqp10_common.amqp10_binary_parser import (V_BINARY, V_USHORT, Value10, bytes10, map10, noValues, null10, number10, symbol10,
+    utf810);
+from amqp10_common.amqp10_framing import (BEGIN, CLOSE, E_LIMIT, OPEN, OPEN_IDLE_TIME_OUT, OPEN_MAX_FRAME_SIZE, Performative,
+    SASL_INIT, SASL_MECHANISMS, SASL_OUTCOME, error10, namesOf, readPerformative, uint10);
+from rabbit_common.line_client import (ClientWaker, LineClient);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (WireError);
+from rabbit_common.rabbit_misc import (SERVER_VERSION);
+
+const UINT_MAX: int = 4294967295;
+const MOST_CHANNELS: int = 100;
+const HANDSHAKE_MS: int = 60000;
+## How long the other side may take to say goodbye, too.
+const CLOSING_MS: int = 5000;
+
+# What a client waits for.
+const OF_SOCKET: int = 0;
+const OF_SASL_HEADER: int = 1;
+const OF_MECHANISMS: int = 2;
+const OF_OUTCOME: int = 3;
+const OF_HEADER: int = 4;
+const OF_OPEN: int = 5;
+const OPENED: int = 6;
+const CLOSING: int = 7;
+const OVER: int = 8;
+const STATES: list[string] = ["expecting_socket", "sasl_hdr_sent", "sasl_hdr_rcvds", "sasl_init_sent", "hdr_sent", "open_sent"];
+
+pub class Client10 implements LineClient {
+    let params: Params10;
+    let containerId: string;
+    let common: Common10;
+    var state: int;
+    # What the client says of itself.
+    let about: Fields10;
+    var sessions: dict[int, ClientSession10];
+    # By the other side's channel.
+    var inputs: dict[int, int];
+    var nextChannel: int;
+    # In milliseconds: how often something is to be sent, 0 for never.
+    var heartbeatMs: int;
+    # Since when nothing was heard or sent; -1: as of the next `tick`.
+    var heardAt: int;
+    var sentAt: int;
+    var startedAt: int;
+    pub safe func constructor(params: Params10, containerId: string, user: ClientUser10, waker: ClientWaker) {
+        self.params = params;
+        self.containerId = containerId;
+        self.common = Common10(params.transferLimitMargin, user, waker);
+        self.state = OF_SOCKET;
+        self.about = Fields10(true);
+        self.about.set(symbol10("product"), utf810("AMQP 1.0 client"));
+        self.about.set(symbol10("version"), utf810(SERVER_VERSION));
+        self.about.set(symbol10("platform"), utf810("Loup"));
+        self.sessions = {};
+        self.inputs = {};
+        self.nextChannel = 1;
+        self.heartbeatMs = 0;
+        self.heardAt = -1;
+        self.sentAt = -1;
+        self.startedAt = -1;
+    }
+    pub safe modifier func says(key: string, value: Value10): void {
+        let a = self.about;
+        a.set(symbol10(key), value);
+    }
+    pub func isOpen(): bool { return self.state == OPENED; }
+    pub func isConnecting(): bool { return self.state == OF_SOCKET; }
+    pub func isOver(): bool { return self.state == OVER; }
+
+    # ---- the socket
+
+    pub func length(): int { return self.common.w.length(); }
+    pub safe modifier func take(spare: Buffer): Buffer {
+        self.sentAt = -1;
+        let c = self.common;
+        return c.takeAll(spare);
+    }
+    safe modifier func _header(protocol: int): void {
+        let c = self.common;
+        let w = c.w;
+        w.text("AMQP");
+        w.u8(protocol);
+        w.u8(1);
+        w.u8(0);
+        w.u8(0);
+        c.wake();
+    }
+    pub safe modifier func connected(): void {
+        if (self.state != OF_SOCKET) { return; }
+        self.state = OF_SASL_HEADER;
+        self._header(3);
+    }
+    pub safe modifier func failed(why: string): void { self._finish(why); }
+    pub safe modifier func lost(): void {
+        if (self.state == OPENED) { self._finish("shutdown"); } else { self._finish("reader_down"); }
+    }
+    safe modifier func _finish(why: string): void {
+        let c = self.common;
+        let was = self.state;
+        self.state = OVER;
+        c.wake();
+        c.forgetWaker();
+        if (was == OVER) { return; }
+        c.ended(why);
+        self.sessions = {};
+    }
+    pub modifier func excused(): void { self.heardAt = -1; }
+
+    pub safe modifier func feed(data: BufferView): int {
+        self.heardAt = -1;
+        let n = data.length();
+        var at = 0;
+        while (n - at >= 8 and self.state != OVER) {
+            var used = 0;
+            try { used = self._piece(data, at, n); } catch (WireError as e) {
+                self._sayClose("");
+                self._finish("{decode_error,\"" + e.message.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}");
+                return n;
+            }
+            if (used == 0) { return at; }
+            at = at + used;
+        }
+        if (self.state == OVER) { return n; }
+        return at;
+    }
+    # A header or a frame at `at`; its length, or 0 if it is not all there.
+    safe modifier func _piece(data: BufferView, at: int, n: int): int {
+        if (data.byteAt(at) == 65 and data.byteAt(at + 1) == 77 and data.byteAt(at + 2) == 81 and data.byteAt(at + 3) == 80) {
+            let h = data.slice(at + 4, at + 8);
+            self._heardHeader(h.byteAt(0) as int, h.byteAt(1) == 1 and h.byteAt(2) == 0 and h.byteAt(3) == 0);
+            return 8;
+        }
+        let size = (((data.byteAt(at) as int) << 24) | ((data.byteAt(at + 1) as int) << 16)
+            | ((data.byteAt(at + 2) as int) << 8) | (data.byteAt(at + 3) as int));
+        let offset = (data.byteAt(at + 4) as int) * 4;
+        let kind = data.byteAt(at + 5) as int;
+        let channel = ((data.byteAt(at + 6) as int) << 8) | (data.byteAt(at + 7) as int);
+        var why = "";
+        if (offset < 8 or kind > SASL_FRAME) { why = "invalid_protocol_header"; } else if (size > self.params.maxFrameSize) {
+            why = "framing_error";
+        } else if (size < offset) { why = "frame_size_too_small"; }
+        if (why != "") {
+            if (self.state == OPENED or self.state == CLOSING) { why = "shutdown"; } else { why = "reader_down"; }
+            self._finish(why);
+            return n - at;
+        }
+        if (n - at < size) { return 0; }
+        if (size > offset) {
+            let p = readPerformative(data.slice(at + offset, at + size));
+            if (kind == SASL_FRAME) { self._sasl(p); } else { self._performative(channel, p); }
+        }
+        return size;
+    }
+
+    # ---- who it is
+
+    safe modifier func _unexpected(what: string): void { self._finish("{unexpected_frame," + what + "}"); }
+    safe modifier func _heardHeader(protocol: int, isVersion1: bool): void {
+        if (self.state == OF_SASL_HEADER and protocol == 3 and isVersion1) {
+            self.state = OF_MECHANISMS;
+        } else if (self.state == OF_HEADER and protocol == 0 and isVersion1) {
+            self.state = OF_OPEN;
+            self._open();
+        } else if (self.state == OF_HEADER) {
+            self._finish("normal");
+        } else { self._unexpected("{protocol_header_received," + protocol.to_string() + "}"); }
+    }
+    safe modifier func _sasl(p: Performative): void {
+        if (self.state == OF_MECHANISMS and p.code == SASL_MECHANISMS) {
+            let names = namesOf(p.at(0));
+            let mechanism = self.params.sasl;
+            if (not names.contains(mechanism)) { self._finish("{sasl_not_supported," + mechanism.to_lowercase() + "}"); return; }
+            let fields = [symbol10(mechanism)];
+            if (mechanism == SASL_EXTERNAL or mechanism == SASL_PLAIN) {
+                let r = WireWriter(64);
+                if (mechanism == SASL_PLAIN) {
+                    r.u8(0);
+                    r.text(self.params.user);
+                    r.u8(0);
+                    r.text(self.params.password);
+                }
+                fields.push(bytes10(V_BINARY, r.view()));
+            }
+            self.state = OF_OUTCOME;
+            let c = self.common;
+            c.send(SASL_FRAME, 0, SASL_INIT, fields);
+        } else if (self.state == OF_OUTCOME and p.code == SASL_OUTCOME) {
+            if (p.number(0) != 0) { self._finish("sasl_auth_failure"); return; }
+            self.state = OF_HEADER;
+            self._header(0);
+        } else { self._unexpected(p.code.to_string()); }
+    }
+    safe modifier func _open(): void {
+        let p = self.params;
+        var id = p.containerId;
+        if (id == "") { id = self.containerId; }
+        let fields = [utf810(id), utf810(p.hostname), uint10(p.maxFrameSize), number10(V_USHORT, MOST_CHANNELS),
+            uint10(p.idleTimeOut), null10(), null10(), null10(), null10(), map10(self.about.items)];
+        let c = self.common;
+        c.send(AMQP_FRAME, 0, OPEN, fields);
+    }
+
+    # ---- frames
+
+    safe modifier func _performative(channel: int, p: Performative): void {
+        if (p.code == OPEN) {
+            if (self.state == OF_OPEN) { self._opened(p); } else if (self.state != CLOSING) { self._unexpected("open"); }
+            return;
+        }
+        if (p.code == CLOSE) {
+            if (self.state != CLOSING) {
+                if (self.state != OF_OPEN and self.state != OPENED) { self._unexpected("close"); return; }
+                self._sayClose("");
+            }
+            let error = p.part(0);
+            self._finish(closeReason10(error));
+            return;
+        }
+        if (self.state == CLOSING) { return; }
+        if (self.state != OPENED) { self._unexpected(p.code.to_string()); return; }
+        if (p.code == BEGIN) { self.inputs[channel] = p.number(0); }
+        match self.inputs.get(channel) {
+            Some(mine) => {
+                match self.sessions.get(mine) {
+                    Some(s) => {
+                        s.frame(p);
+                        if (s.isOver()) {
+                            let a = self.sessions.remove(mine);
+                            let b = self.inputs.remove(channel);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => { throw WireError("a frame on a channel without a session"); }
+        }
+    }
+    safe modifier func _opened(p: Performative): void {
+        let idle = p.number(OPEN_IDLE_TIME_OUT);
+        if (idle > 0) { self.heartbeatMs = idle / 2; }
+        var most = p.number(OPEN_MAX_FRAME_SIZE);
+        if (most < 0) { most = UINT_MAX; }
+        if (most < MIN_MAX_FRAME_SIZE) {
+            self._sayClose("");
+            self._finish("{invalid_peer_max_frame_size," + most.to_string() + "}");
+            return;
+        }
+        let c = self.common;
+        c.limit(most);
+        self.state = OPENED;
+        for (n in self.sessions.keys()) { self._start(n); }
+        c.opened();
+    }
+    safe func _start(n: int): void {
+        match self.sessions.get(n) {
+            Some(s) => { s.start(); }
+            None => {}
+        }
+    }
+
+    # ---- what its user wants
+
+    ## The number of a new session.
+    pub safe modifier func begin(): int {
+        let n = self.nextChannel;
+        self.nextChannel = n + 1;
+        self.sessions[n] = ClientSession10(n, self.common);
+        if (self.state == OPENED) { self._start(n); }
+        return n;
+    }
+    pub safe modifier func endSession(session: int): void {
+        match self.sessions.get(session) {
+            Some(s) => {
+                s.end();
+                if (s.isOver()) { let gone = self.sessions.remove(session); }
+            }
+            None => {}
+        }
+    }
+    ## The number of a new link of the session, -1 if there is no such session.
+    pub safe func attach(session: int, args: AttachArgs10): int {
+        match self.sessions.get(session) {
+            Some(s) => { return s.attach(args); }
+            None => { return -1; }
+        }
+    }
+    pub safe func detach(session: int, link: int): string {
+        match self.sessions.get(session) {
+            Some(s) => { return s.detach(link); }
+            None => { return "noproc"; }
+        }
+    }
+    pub safe func flowLink(session: int, link: int, credit: int, renewBelow: int, isDrained: bool): void {
+        match self.sessions.get(session) {
+            Some(s) => { s.flowLink(link, credit, renewBelow, isDrained); }
+            None => {}
+        }
+    }
+    pub safe func flowSession(session: int, window: int, renewBelow: int): void {
+        match self.sessions.get(session) {
+            Some(s) => { s.flowSession(window, renewBelow); }
+            None => {}
+        }
+    }
+    pub safe func dispose(session: int, link: int, first: int, last: int, isSettled: bool, how: Value10): void {
+        match self.sessions.get(session) {
+            Some(s) => { s.dispose(link, first, last, isSettled, how); }
+            None => {}
+        }
+    }
+    ## Sends a message: the number of its delivery, or a negative one that says why not.
+    pub safe func transfer(session: int, link: int, tag: BufferView, isSettled: bool, message: BufferView): int {
+        match self.sessions.get(session) {
+            Some(s) => { return s.transfer(link, tag, isSettled, message); }
+            None => { return NO_SUCH_LINK; }
+        }
+    }
+    pub func creditOf(session: int, link: int): int {
+        match self.sessions.get(session) {
+            Some(s) => { return s.creditOf(link); }
+            None => { return 0; }
+        }
+    }
+    pub func maySend(session: int, link: int): bool {
+        match self.sessions.get(session) {
+            Some(s) => { return s.maySend(link); }
+            None => { return false; }
+        }
+    }
+    safe modifier func _sayClose(why: string): void {
+        let fields = noValues();
+        if (why != "") { fields.push(error10(E_LIMIT, why)); }
+        let c = self.common;
+        c.send(AMQP_FRAME, 0, CLOSE, fields);
+    }
+    pub safe modifier func close(): void {
+        let c = self.common;
+        c.forgetUser();
+        if (self.state != OPENED and self.state != OF_OPEN) { self._finish(""); return; }
+        self._sayClose("");
+        self.state = CLOSING;
+        self.startedAt = -1;
+    }
+
+    ## Heartbeats and deadlines.
+    pub safe modifier func tick(now: int): void {
+        if (self.state == OVER) { return; }
+        if (self.startedAt < 0) { self.startedAt = now; }
+        if (self.state == OPENED) { self.startedAt = now; }
+        if (self.state == CLOSING) {
+            if (now - self.startedAt > CLOSING_MS) { self._finish(""); }
+            return;
+        }
+        if (self.state != OPENED) {
+            if (self.state != OF_SOCKET and now - self.startedAt > HANDSHAKE_MS) { self._finish("reader_down"); }
+            return;
+        }
+        if (self.heardAt < 0) { self.heardAt = now; }
+        if (self.sentAt < 0) { self.sentAt = now; }
+        let idle = self.params.idleTimeOut;
+        if (idle > 0 and now - self.heardAt > 2 * idle) {
+            self._sayClose("remote idle-time-out");
+            self._finish("{resource_limit_exceeded,<<\"remote idle-time-out\">>}");
+            return;
+        }
+        # (`tick` comes about once a second)
+        if (self.heartbeatMs > 0 and now - self.sentAt >= self.heartbeatMs - 1000) {
+            self.sentAt = now;
+            let c = self.common;
+            let w = c.w;
+            writeFrameHeader10(edits: w, 0, AMQP_FRAME, 0);
+            c.wake();
+        }
+    }
+}

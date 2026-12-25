@@ -22,7 +22,8 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicAck, BasicConsume, Bas
     BasicReject, ConfirmSelect, MethodRecord, QueueBind, QueueDeclare);
 from rabbit_common.rabbit_misc import (lookupField);
 from rabbit_common.terms import (MapOf);
-from rabbitmq_shovel.rabbit_shovel_behaviour import (ShovelMessage, ShovelEnd, ShovelEvents, ShovelHome, TagList, binaryReason,
+from rabbitmq_shovel.rabbit_shovel_behaviour import (NOWHERE, NO_QUEUE, PASSED, ShovelMessage, ShovelEnd, ShovelEvents,
+    ShovelHome, TagList, binaryReason,
     carriedOf,
     termReason);
 from rabbitmq_shovel.rabbit_shovel_parameters import (LOCAL, QUEUE_LENGTH, ShovelConfig, UNLIMITED);
@@ -48,6 +49,7 @@ const AT_AN_END: int = 10;
 ## What upstream says to people of a connection that could not be made.
 pub func connectionError(why: string): string {
     if (why.startsWith("{auth_failure,\"")) { return why.substring(15, why.length() - 2).replace("\\\"", "\""); }
+    if (why == "sasl_auth_failure") { return "authentication failure (SASL)"; }
     if (why == "not_allowed") { return "access to target virtual host was refused"; }
     if (why == "unknown_host") { return "unknown host (failed to resolve hostname)"; }
     if (why == "econnrefused") { return "connection to target host was refused (ECONNREFUSED)"; }
@@ -59,6 +61,11 @@ pub func connectionError(why: string): string {
             + "a reserved IP address used as destination";
     }
     return why;
+}
+
+func shownBlocked(on: bool): string {
+    if (on) { return "blocked"; }
+    return "running";
 }
 
 pub class Amqp091End implements ShovelEnd, ClientUser {
@@ -121,7 +128,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             }
             self.phase = AT_AN_END;
             let e = self.events;
-            e.endUnreachable(self.number, self.isSource);
+            e.endUnreachable(self.number, self.isSource, "error failed_to_connect_using_provided_uris");
             return;
         }
         var i = 0;
@@ -330,7 +337,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     }
     pub safe modifier func connectionBlocked(on: bool): void {
         let e = self.events;
-        if (not self.isSource) { e.destBlocked(self.number, on); }
+        if (not self.isSource) { e.destBlocked(self.number, on, shownBlocked(on)); }
     }
 
     # ---- from the source
@@ -348,14 +355,18 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             }
             return;
         }
-        if (self.phase == AT_WORK) { e.arrived(self.number, ShovelMessage(tag, exchange, key, props, body)); }
+        if (self.phase == AT_WORK) { e.arrived(self.number, ShovelMessage(tag, true, exchange, key, props, body)); }
     }
     pub safe modifier func ack(tag: int, multiple: bool): void { self._cast(MAIN, BasicAck(tag, multiple)); }
-    pub safe modifier func reject(tag: int, requeue: bool): void { self._cast(MAIN, BasicReject(tag, requeue)); }
+    pub safe modifier func nack(tags: TagList): void { for (t in tags.all) { self._cast(MAIN, BasicReject(t, true)); } }
+    pub safe modifier func refuse(tag: int): void { self._cast(MAIN, BasicReject(tag, false)); }
+    pub func oversize(): int { return 0; }
+    pub func isFull(): bool { return false; }
+    pub func lacksCredit(): bool { return false; }
+    pub func tick(now: int): void {}
 
     # ---- to the destination
 
-    ## The other end is this one: messages say where they were.
     pub safe modifier func comesFrom(source: string): void {
         let c = self.config;
         let s = c.source;
@@ -407,7 +418,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         }
         return out;
     }
-    pub safe modifier func forward(m: ShovelMessage): bool {
+    pub safe modifier func forward(m: ShovelMessage): int {
         let d = self.config.dest;
         var exchange = m.exchange;
         var key = m.key;
@@ -415,12 +426,13 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             exchange = "";
             key = d.queue;
         } else {
+            if (not d.hasExchange and not m.hasOrigin) { return NOWHERE; }
             if (d.hasExchange) { exchange = d.exchange; }
             if (d.hasKey) { key = d.key; }
         }
         var seq = 0;
         if (self.isLocal) {
-            if (d.hasQueue and not self.home.hasQueue(self.config.vhost, d.queue)) { return false; }
+            if (d.hasQueue and not self.home.hasQueue(self.config.vhost, d.queue)) { return NO_QUEUE; }
             var keys: list[string] = [];
             if (d.hasQueue or d.hasKey) { keys.push(key); }
             let notes = self._notes();
@@ -439,7 +451,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             }
         }
         if (seq > 0) { self.unconfirmed[seq] = m.tag; }
-        return true;
+        return PASSED;
     }
     pub safe modifier func confirmed(channel: int, seq: int, multiple: bool, isTaken: bool): void {
         let tags = TagList();

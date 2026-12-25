@@ -10,13 +10,18 @@
 # client holds its user, so that the user must not hold the client.
 
 from io.buffer import (Buffer);
-from amqp_client.amqp_connection import (AmqpClient, ClientUser, ClientWaker);
-from amqp_client.amqp_uri import (AmqpParams);
+from amqp10_client.amqp10_client import (Params10);
+from amqp10_client.amqp10_client_connection import (Client10);
+from amqp10_client.amqp10_client_session import (ClientUser10);
+from amqp_client.amqp_connection import (AmqpClient, ClientUser);
+from amqp_client.amqp_uri import (AmqpParams, socketParams);
+from amqp10_common.amqp10_binary_parser import (Value10);
 from rabbit.mc import (Message, MessageTray);
 from rabbit.rabbit import (Broker, BrokerPart);
 from rabbit.rabbit_access_control import (User, anyoneIn);
 from rabbit.rabbit_reader import (Connection);
 from rabbit.rabbit_writer import (Waker);
+from rabbit_common.line_client import (ClientWaker, LineClient);
 from rabbit_common.rabbit_binary_parser import (FieldValue);
 from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicPublish);
@@ -90,7 +95,10 @@ class LineBell implements ClientWaker, Waker {
 pub class OutgoingLine {
     pub let number: int;
     pub let params: AmqpParams;
-    pub let client: AmqpClient;
+    pub let client: LineClient;
+    ## The same: one of these has it, by what it speaks. A connection within the broker is always of the first kind.
+    pub let clients: list[AmqpClient];
+    pub let clients10: list[Client10];
     let bell: LineBell;
     ## The number of the line that what comes from here goes to, 0 if none does.
     pub var onward: int;
@@ -110,10 +118,13 @@ pub class OutgoingLine {
     var userName: string;
     var unread: WireWriter;
     var spare: Buffer;
-    pub func constructor(number: int, params: AmqpParams, client: AmqpClient, bell: LineBell, tradesMessages: bool) {
+    pub func constructor(number: int, params: AmqpParams, client: LineClient, clients: list[AmqpClient],
+            clients10: list[Client10], bell: LineBell, tradesMessages: bool) {
         self.number = number;
         self.params = params;
         self.client = client;
+        self.clients = clients;
+        self.clients10 = clients10;
         self.bell = bell;
         self.onward = 0;
         self.isDialled = false;
@@ -156,7 +167,7 @@ pub class OutgoingLine {
     }
     pub safe func publish(channel: int, m: BasicPublish, message: Message): int {
         let t = self.toBroker;
-        let c = self.client;
+        let c = self.clients[0];
         if (not c.isOpen()) { return 0; }
         t.put(message);
         let nothing = WireWriter(2);
@@ -167,7 +178,7 @@ pub class OutgoingLine {
     pub safe modifier func alarms(on: bool): void {
         if (self.connection == None or on == self.isBlocked) { return; }
         self.isBlocked = on;
-        let c = self.client;
+        let c = self.clients[0];
         c.tellBlocked(on);
     }
     ## Of the connection within the broker; "" for others.
@@ -208,7 +219,7 @@ pub class OutgoingLine {
     }
     safe modifier func _enter(broker: Broker): void {
         let b = broker;
-        let c = self.client;
+        let c = self.clients[0];
         if (not b.isReady) { c.failed("broker_not_found_on_node"); return; }
         match directUser(b, self.params) {
             Some(u) => {
@@ -343,13 +354,44 @@ pub class OutgoingLines implements BrokerPart {
         self.last = self.last + 1;
         let n = self.last;
         let bell = LineBell(self.rung, n);
-        self.lines[n] = OutgoingLine(n, params, AmqpClient(params, name, user, bell), bell, tradesMessages);
+        let c = AmqpClient(params, name, user, bell);
+        let mine = [c];
+        let none: list[Client10] = [];
+        self.lines[n] = OutgoingLine(n, params, c, mine, none, bell, tradesMessages);
         self._ring(n);
+        return n;
+    }
+    ## One that speaks AMQP 1.0; it is never within the broker. It gives up after `timeout` milliseconds.
+    pub safe modifier func open10(params: Params10, containerId: string, properties: list[Value10], user: ClientUser10,
+            timeout: int): int {
+        self.last = self.last + 1;
+        let n = self.last;
+        let bell = LineBell(self.rung, n);
+        let c = Client10(params, containerId, user, bell);
+        for ((i, k) in properties.enumerate()) { if (i % 2 == 0) { c.says(k.text, properties[i + 1]); } }
+        let none: list[AmqpClient] = [];
+        let mine = [c];
+        let to = socketParams(params.host, params.port, timeout);
+        self.lines[n] = OutgoingLine(n, to, c, none, mine, bell, false);
         return n;
     }
     pub func client(n: int): AmqpClient? {
         match self.lines.get(n) {
-            Some(l) => { return Some(l.client); }
+            Some(l) => {
+                if (l.clients.length() == 0) { return None; }
+                let c = l.clients[0];
+                return Some(c);
+            }
+            None => { return None; }
+        }
+    }
+    pub func client10(n: int): Client10? {
+        match self.lines.get(n) {
+            Some(l) => {
+                if (l.clients10.length() == 0) { return None; }
+                let c = l.clients10[0];
+                return Some(c);
+            }
             None => { return None; }
         }
     }
@@ -376,7 +418,8 @@ pub class OutgoingLines implements BrokerPart {
             Some(l) => {
                 let c = l.client;
                 if (l.isWithin()) {
-                    c.forget();
+                    let mine = l.clients[0];
+                    mine.forget();
                     l.closing();
                     self._ring(n);
                     return;
@@ -447,7 +490,7 @@ pub class OutgoingLines implements BrokerPart {
             match self.lines.get(n) {
                 Some(l) => {
                     if (l.isWithin() and l.isClosing) {
-                        if (l.client.isOpen()) { l.exchange(b, true); }
+                        if (l.clients[0].isOpen()) { l.exchange(b, true); }
                         l.hangUp();
                         self._drop(n, false);
                     } else if (l.isWithin()) {

@@ -1,0 +1,438 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_shovel/src/rabbit_amqp10_shovel.erl
+
+# An end of a shovel that speaks AMQP 1.0 over a socket. It only uses the first of its URIs, as upstream does.
+
+from io.buffer import (BufferView);
+from amqp10_client.amqp10_client import (Uri10Error, parseUri10);
+from amqp10_client.amqp10_client_connection import (Client10);
+from amqp10_client.amqp10_client_session import (AttachArgs10, ClientUser10, DURABLE_UNSETTLED_STATE, SETTLE_SETTLED,
+    SETTLE_UNSETTLED, TOO_LARGE, accepted10, modified10, rejected10);
+from amqp10_common.amqp10_binary_parser import (V_LONG, V_ULONG, Value10, bool10, described10, list10, map10, noValues,
+    null10, number10, symbol10, utf810);
+from amqp10_common.amqp10_framing import (ACCEPTED, uint10);
+from amqp10_common.serial_number import (serialAdd, serialRanges);
+from amqp_client.amqp_uri import (withoutCredentials);
+from rabbit.mc_amqp import (readMessage10);
+from rabbit.mc_convert import (NoteList, message10, passed10);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireError);
+from rabbit_common.rabbit_misc import (isIntField);
+from rabbitmq_amqp_client.rabbitmq_amqp_address import (queueInAddress10);
+from rabbitmq_amqp_client.rabbitmq_amqp_client import (LinkPair10, declareQueue10);
+from rabbitmq_shovel.rabbit_amqp091_shovel import (connectionError);
+from rabbitmq_shovel.rabbit_shovel_behaviour import (NOT_YET, OVERSIZED, PASSED, ShovelEnd, ShovelEvents, ShovelHome,
+    ShovelMessage, TagList, carriedTen, termReason);
+from rabbitmq_shovel.rabbit_shovel_parameters import (AMQP10, ShovelConfig, UNLIMITED);
+
+const CONNECT_MS: int = 60000;
+## So long the other side may take over the links.
+const SETUP_MS: int = 20000;
+
+const T_CONNECT: int = 0;
+const T_SESSION: int = 1;
+const T_MANAGE: int = 2;
+const T_ATTACH: int = 3;
+const T_OPENED: int = 4;
+const T_WORK: int = 5;
+const T_END: int = 6;
+
+func filterValue10(v: FieldValue): Value10 {
+    if (isIntField(v.tag)) { return uint10(v.num); }
+    if (v.items.length() > 0) {
+        let all = noValues();
+        for (e in v.items) { all.push(filterValue10(e.value)); }
+        return list10(all);
+    }
+    return utf810(v.text);
+}
+## What the other side is to send, from the arguments of a consumer.
+pub func filterOf(args: list[TableEntry]): Value10 {
+    if (args.length() == 0) { return null10(); }
+    let out = noValues();
+    for (a in args) {
+        var name = a.key;
+        if (name == "x-stream-offset") { name = "rabbitmq:stream-offset-spec"; }
+        out.push(symbol10(name));
+        out.push(described10(symbol10(name), filterValue10(a.value)));
+    }
+    return map10(out);
+}
+
+pub class Amqp10End implements ShovelEnd, ClientUser10 {
+    let number: int;
+    let isSource: bool;
+    let config: ShovelConfig;
+    let home: ShovelHome;
+    let events: ShovelEvents;
+    var current: string;
+    var address: string;
+    var predeclared: bool;
+    var connection: int;
+    var phase: int;
+    # Since when it is in this phase; -1: as of the next `tick`.
+    var since: int;
+    var session: int;
+    var link: int;
+    # While the queue is declared.
+    var pair: LinkPair10;
+    var isPairOpen: bool;
+    var isAsked: bool;
+    # The first delivery that may not be settled.
+    var first: int;
+    # What was sent and not settled: the source's tag of each delivery.
+    var unsettled: dict[int, int];
+    var wasCredited: bool;
+    var large: int;
+    # What messages are given that go there.
+    var cached: NoteList;
+    pub func constructor(number: int, isSource: bool, config: ShovelConfig, home: ShovelHome, events: ShovelEvents) {
+        self.number = number;
+        self.isSource = isSource;
+        self.config = config;
+        self.home = home;
+        self.events = events;
+        self.current = "";
+        if (isSource) {
+            self.current = config.source.uris[0];
+            self.address = config.source.address;
+            self.predeclared = config.source.predeclared;
+        } else {
+            self.current = config.dest.uris[0];
+            self.address = config.dest.address;
+            self.predeclared = config.dest.predeclared;
+        }
+        self.connection = 0;
+        self.phase = T_CONNECT;
+        self.since = -1;
+        self.session = 0;
+        self.link = -1;
+        self.pair = LinkPair10(0);
+        self.isPairOpen = false;
+        self.isAsked = false;
+        self.first = -1;
+        self.unsettled = {};
+        self.wasCredited = false;
+        self.large = 0;
+        self.cached = NoteList();
+    }
+    pub func uri(): string { return withoutCredentials(self.current); }
+    pub func line(): int { return self.connection; }
+    func _client(): Client10? { return self.home.outgoing().client10(self.connection); }
+    modifier func _go(phase: int): void {
+        self.phase = phase;
+        self.since = -1;
+    }
+
+    # ---- connecting
+
+    pub safe modifier func open(): void {
+        var why = "";
+        let o = self.home.outgoing();
+        try {
+            let p = parseUri10(self.current);
+            if (p.isTls) { throw Uri10Error("tls_not_supported"); }
+            let about = [symbol10("ignore-maintenance"), bool10(true)];
+            self.connection = o.open10(p, self.home.nodeName() + "_" + self.home.sixteen(), about, self, CONNECT_MS);
+        } catch (Uri10Error as e) { why = e.message; }
+        if (why != "") { self._unreachable(why); }
+    }
+    safe modifier func _unreachable(why: string): void {
+        let c = self.config;
+        self.home.log("warning", "Shovel '" + c.name + "' in vhost '" + c.vhost + "' failed to connect (URI: " + self.uri()
+            + "): " + connectionError(why));
+        self.phase = T_END;
+        let e = self.events;
+        e.endUnreachable(self.number, self.isSource, "exit {shutdown,{connection_failed," + why + "}}");
+    }
+    pub safe modifier func connectionOpened(): void {
+        match self._client() {
+            Some(c) => {
+                self._go(T_SESSION);
+                self.session = c.begin();
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func sessionBegun(session: int): void {
+        match self._client() {
+            Some(c) => {
+                if (not self.predeclared and queueInAddress10(self.address) != None) {
+                    self._go(T_MANAGE);
+                    self.pair = LinkPair10(session);
+                    self.isPairOpen = true;
+                    self.isAsked = false;
+                    let p = self.pair;
+                    p.attach(c, "mgmt link pair");
+                } else { self._attach(c); }
+            }
+            None => {}
+        }
+    }
+    # Once both links are there, and the other side takes a request.
+    safe modifier func _declare(c: Client10): void {
+        if (self.isAsked or not self.pair.isReady()) { return; }
+        match queueInAddress10(self.address) {
+            Some(q) => {
+                let none = noValues();
+                let p = self.pair;
+                self.isAsked = p.request(c, declareQueue10(q, false, false, none)) > 0;
+            }
+            None => {}
+        }
+    }
+    safe modifier func _attach(on: Client10): void {
+        let c = on;
+        self._go(T_ATTACH);
+        let mode = self.config.ackMode;
+        var settles = SETTLE_UNSETTLED;
+        if (mode == "no-ack" or (mode == "on-publish" and not self.isSource)) { settles = SETTLE_SETTLED; }
+        var name = "";
+        if (self.isSource) { name = self.config.source.consumerName; }
+        if (name == "") {
+            name = self.config.name + "_" + self.home.sixteen();
+            if (self.isSource) { name = name + "_receiver"; } else { name = name + "_sender"; }
+        }
+        let args = AttachArgs10(name, not self.isSource, self.address, settles);
+        args.lasting(DURABLE_UNSETTLED_STATE);
+        if (self.isSource) {
+            args.filtered(filterOf(self.config.source.consumerArgs));
+            args.most(self.home.maxMessageSize());
+        }
+        self.link = c.attach(self.session, args);
+        if (self.isSource) { self._opened(); }
+    }
+    safe modifier func _opened(): void {
+        self._go(T_OPENED);
+        let e = self.events;
+        e.endOpened(self.number, self.isSource);
+    }
+    pub safe modifier func setUp(): void {
+        let e = self.events;
+        if (not self.isSource) {
+            self._go(T_WORK);
+            if (self.isFull()) { e.destBlocked(self.number, true, "flow"); } else { self._isCredited(); }
+            e.endReady(self.number, false, UNLIMITED);
+            return;
+        }
+        let s = self.config.source;
+        match self._client() {
+            Some(c) => {
+                self._go(T_WORK);
+                var renewBelow = (s.prefetch + 5) / 10;
+                if (renewBelow < 1) { renewBelow = 1; }
+                # (it knows how many are to go before the first of them comes)
+                e.endReady(self.number, true, s.deleteAfter);
+                if (s.deleteAfter != 0) { c.flowLink(self.session, self.link, s.prefetch, renewBelow, false); }
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func close(): void {
+        self.phase = T_END;
+        match self._client() {
+            Some(c) => {
+                if (self.link >= 0) { let why = c.detach(self.session, self.link); }
+                if (self.session > 0) { c.endSession(self.session); }
+            }
+            None => {}
+        }
+        let o = self.home.outgoing();
+        if (self.connection != 0) { o.close(self.connection); }
+    }
+    pub safe modifier func tick(now: int): void {
+        if (self.phase == T_CONNECT or self.phase >= T_OPENED) { return; }
+        if (self.since < 0) { self.since = now; }
+        if (now - self.since > SETUP_MS) {
+            let o = self.home.outgoing();
+            o.close(self.connection);
+            self.connection = 0;
+            self._unreachable("timeout");
+        }
+    }
+
+    # ---- what the client says
+
+    func _isPair(link: int): bool { return self.isPairOpen and self.pair.has(link); }
+    pub safe modifier func linkAttached(session: int, link: int): void {
+        if (self._isPair(link)) {
+            let p = self.pair;
+            if (p.attached()) {
+                match self._client() {
+                    Some(c) => { self._declare(c); }
+                    None => {}
+                }
+            }
+            return;
+        }
+        if (self.phase == T_ATTACH and link == self.link) { self._opened(); }
+    }
+    pub safe modifier func linkDetached(session: int, link: int, why: string): void {
+        if (self.phase == T_END) { return; }
+        if (self._isPair(link)) {
+            let p = self.pair;
+            if (p.detached()) {
+                self.isPairOpen = false;
+                match self._client() {
+                    Some(c) => { self._attach(c); }
+                    None => {}
+                }
+            }
+            return;
+        }
+        if (link == self.link) { self._lost("link_detached", why); }
+    }
+    # Something ended that is needed.
+    safe modifier func _lost(what: string, why: string): void {
+        if (self.phase == T_END) { return; }
+        if (self.phase < T_OPENED) { self._unreachable(why); return; }
+        self.phase = T_END;
+        let e = self.events;
+        if (self.isSource) {
+            e.endStopped(self.number, true, termReason("{inbound_" + what + "," + why + "}"));
+        } else if (what == "link_detached") {
+            e.endStopped(self.number, false, termReason("{outbound_link_detached," + why + "}"));
+        } else { e.endLost(self.number, false, why); }
+    }
+    pub safe modifier func sessionEnded(session: int, why: string): void { self._lost("session_ended", why); }
+    pub safe modifier func connectionEnded(why: string): void {
+        self.connection = 0;
+        if (self.phase >= T_OPENED and self.phase != T_END) {
+            var which = "destination";
+            if (self.isSource) { which = "source"; }
+            self.home.log("info", "Shovel " + self.config.name + " " + which + " connection closed. Reason: " + why);
+        }
+        self._lost("conn_closed", why);
+    }
+    pub safe modifier func delivered(session: int, link: int, id: int, isSettled: bool, message: BufferView): void {
+        if (self._isPair(link)) {
+            # (whether the queue is there is seen when it is used)
+            match self._client() {
+                Some(c) => { self.pair.detach(c); }
+                None => {}
+            }
+            return;
+        }
+        if (self.phase != T_WORK) { return; }
+        if (self.first < 0) { self.first = id; }
+        let e = self.events;
+        let w = WireWriter(message.length() + 1);
+        w.bytesOf(message);
+        var why = "";
+        try {
+            let m = readMessage10(w.view(), true);
+            let c = carriedTen(id, m, self.config.dest.protocol != AMQP10);
+            e.arrived(self.number, c);
+        } catch (WireError as x) { why = x.message; }
+        if (why != "") { e.unreadable(self.number, id, why); }
+    }
+    pub func creditExhausted(session: int, link: int): void {}
+    pub func disposed(session: int, link: int, id: int, how: int): void {}
+    pub safe modifier func linkCredited(session: int, link: int): void {
+        if (self._isPair(link)) {
+            match self._client() {
+                Some(c) => { self._declare(c); }
+                None => {}
+            }
+            return;
+        }
+        if (link == self.link and self.phase == T_WORK) { self._isCredited(); }
+    }
+    safe modifier func _isCredited(): void {
+        self.wasCredited = true;
+        let e = self.events;
+        if (not self.isSource) { e.destBlocked(self.number, self.isFull(), "running"); }
+    }
+
+    # ---- to the source
+
+    safe func _dispose(first: int, last: int, how: Value10): void {
+        match self._client() {
+            Some(c) => { c.dispose(self.session, self.link, first, last, true, how); }
+            None => {}
+        }
+    }
+    pub safe modifier func ack(tag: int, multiple: bool): void {
+        if (not multiple or self.first < 0) { self._dispose(tag, tag, accepted10()); return; }
+        self._dispose(self.first, tag, accepted10());
+        self.first = serialAdd(tag, 1);
+    }
+    pub safe modifier func nack(tags: TagList): void {
+        for (r in serialRanges(tags.all)) { self._dispose(r.first, r.last, modified10(true, false)); }
+    }
+    pub safe modifier func refuse(tag: int): void { self._dispose(tag, tag, rejected10()); }
+
+    # ---- to the destination
+
+    pub safe modifier func comesFrom(source: string): void {
+        if (not self.config.dest.addsHeaders) { return; }
+        let n = self.cached;
+        n.add("x-opt-shovelled-by", utf810(self.home.clusterName()));
+        n.add("x-opt-shovel-type", utf810("dynamic"));
+        n.add("x-opt-shovel-name", utf810(self.config.name));
+    }
+    pub func isFull(): bool {
+        match self._client() {
+            Some(c) => { return not c.maySend(self.session, self.link); }
+            None => { return true; }
+        }
+    }
+    pub func lacksCredit(): bool {
+        if (not self.wasCredited) { return false; }
+        match self._client() {
+            Some(c) => { return c.creditOf(self.session, self.link) <= 0; }
+            None => { return false; }
+        }
+    }
+    pub func oversize(): int { return self.large; }
+    safe func _notes(): NoteList {
+        let out = NoteList();
+        for ((i, k) in self.cached.items.enumerate()) { if (i % 2 == 0) { out.add(k.text, self.cached.items[i + 1]); } }
+        if (self.config.dest.addsTimestamp) { out.add("x-opt-shovelled-timestamp", number10(V_LONG, self.home.wallMs())); }
+        return out;
+    }
+    pub safe modifier func forward(m: ShovelMessage): int {
+        if (self.isFull()) { return NOT_YET; }
+        let notes = self._notes();
+        if (m.ten.length() > 0) {
+            let there = m.ten[0];
+            let v = passed10(there, notes.items);
+            return self._send(m.tag, v);
+        }
+        let whole = m.message();
+        let v = message10(whole, true, 0, notes.items);
+        return self._send(m.tag, v);
+    }
+    safe modifier func _send(tag: int, message: BufferView): int {
+        let isSettled = self.config.ackMode != "on-confirm";
+        let t = WireWriter(8);
+        t.u64(tag);
+        match self._client() {
+            Some(c) => {
+                let id = c.transfer(self.session, self.link, t.view(), isSettled, message);
+                if (id == TOO_LARGE) { self.large = message.length(); return OVERSIZED; }
+                if (id < 0) { return NOT_YET; }
+                if (not isSettled) { self.unsettled[id] = tag; }
+                return PASSED;
+            }
+            None => { return NOT_YET; }
+        }
+    }
+    pub safe modifier func outcome(session: int, id: int, how: int): void {
+        match self.unsettled.remove(id) {
+            Some(tag) => {
+                let tags = TagList();
+                tags.add(tag);
+                let e = self.events;
+                e.settled(self.number, tags, false, how == ACCEPTED);
+            }
+            None => {
+                self.home.log("warning", "Shovel " + self.config.name + " amqp10 destination disposition tag not found: "
+                    + id.to_string());
+            }
+        }
+    }
+}

@@ -3,8 +3,8 @@
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
 streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP, Web STOMP,
-MQTT, Web MQTT, shovels and federation are done, but for what belongs to later parts. Next come shovels over AMQP 1.0, then authentication backends and
-TLS, then the rest.
+MQTT, Web MQTT, shovels and federation are done, but for what belongs to later parts. Next come authentication
+backends and TLS, then the rest.
 
 ## Works
 
@@ -162,14 +162,21 @@ message interceptor, and no tracing yet.
 ## Shovels
 
 `rabbitmq-plugins enable rabbitmq_shovel` (also `rabbitmq_shovel_management` and `rabbitmq_shovel_prometheus`): dynamic shovels, set as
-parameters, with `src-protocol` and `dest-protocol` `amqp091` or `local`, by the network or within the broker (`amqp://` without a host).
+parameters, with `src-protocol` and `dest-protocol` `amqp091`, `amqp10` or `local`, by the network or within the broker (`amqp://` without a
+host; not for `amqp10`).
 Each runs on one node of a cluster and moves to another if that one goes. `shovel_status`, `restart_shovel` and `delete_shovel`, the
-management API and its pages (which are not yet tested in a browser), and the metrics are there. `source/amqp_client` is the client library
-beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`). Missing, and refused:
+management API and its pages (which are not yet tested in a browser), and the metrics are there. `source/amqp_client`, `source/amqp10_client`
+and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`). Missing, and refused:
 
-- `amqps://`, until there is TLS, and `amqp10`, until there is a client for AMQP 1.0.
+- `amqps://`, until there is TLS.
 - Static shovels: there is no `advanced.config` yet.
-- The connections of shovels within the broker are not in the lists of connections, and the status `flow` is never reported.
+- The connections of shovels within the broker are not in the lists of connections, and the status `flow` is only
+  reported for a destination over AMQP 1.0.
+- A shovel from `amqp10` to `amqp091` or `local` that is not told an exchange or a queue to send to ends with
+  `no_destination_exchange`, and starts again after its delay; upstream's crashes.
+- The client for AMQP 1.0 has no WebSockets, puts no checksums into footers and does not tell its user the properties of flows.
+- A shovel over AMQP 1.0 that starts again leaves 2 to 4 KB behind. In the broker, a client of AMQP 1.0 that detaches a receiver right
+  after giving it credit leaves about 600 bytes.
 
 ## Federation
 
@@ -228,6 +235,7 @@ Each of these leaks memory; the code works around them.
 - `option.unwrap_or(object.value()).items` with objects: what the option held stays. Use `match`.
 - A list or dict that crosses an interface, as argument or result; wrap it in an object, and bind that before use.
 - A list that an early return leaves behind.
+- `self.list = other()`, where the field held a list already: the values of the new one stay. Clear the old one and push into it.
 - Two objects that refer to each other; break the circle.
 - `let v = self.vhost!; match v.queue(name) { Some(q) => ... }`, where `vhost` is an optional field: what is found keeps a
   reference for good. Give `v` to a function of its own. (For something that lives long, the count of references, 32 bits,

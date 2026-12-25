@@ -1,0 +1,333 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/amqp10_client/src/amqp10_client_session.erl (partial)
+# Ports: deps/amqp10_client/test/system_SUITE.erl (partial)
+# Ports: deps/amqp10_client/test/msg_SUITE.erl (partial)
+# Ports: deps/rabbitmq_amqp_client/test/management_SUITE.erl (partial)
+
+# The client of AMQP 1.0 against another end of a few lines.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from amqp10_client.amqp10_client import (parseUri10);
+from amqp10_client.amqp10_client_connection import (Client10);
+from amqp10_client.amqp10_client_session import (AttachArgs10, ClientUser10, NO_CREDIT, NO_WINDOW, SETTLE_UNSETTLED, TOO_LARGE,
+    accepted10, modified10);
+from amqp10_client.amqp10_msg import (M_SUBJECT, dataMessage10, readClientMessage10, valueMessage10);
+from amqp10_common.amqp10_binary_generator import (AMQP_FRAME, SASL_FRAME, writeFrameHeader10);
+from amqp10_common.amqp10_binary_parser import (V_MAP, V_UBYTE, Value10, bool10, map10, noValues, null10, number10, symbol10,
+    utf810);
+from amqp10_common.amqp10_framing import (ACCEPTED, ATTACH, BEGIN, CLOSE, DETACH, DISPOSITION, END, FLOW, OPEN, RELEASED,
+    SASL_MECHANISMS,
+    SASL_OUTCOME, SOURCE, TARGET, TRANSFER, composite10, error10, readPerformative, symbols10, uint10, writePerformative,
+    writeTransfer);
+from rabbit_common.line_client import (ClientWaker);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
+from rabbitmq_amqp_client.rabbitmq_amqp_client import (LinkPair10, declareQueue10, getQueue10, listBindings10, response10,
+    unbind10);
+from rabbitmq_shovel.rabbit_amqp10_shovel import (filterOf);
+
+class Heard implements ClientUser10, ClientWaker {
+    pub var all: list[string];
+    pub func constructor() { self.all = []; }
+    safe modifier func _say(s: string): void { self.all.push(s); }
+    pub safe modifier func taken(): string {
+        let t = self.all.join("; ");
+        self.all.clear();
+        return t;
+    }
+    pub func wakeClient(): void {}
+    pub safe modifier func connectionOpened(): void { self._say("opened"); }
+    pub safe modifier func sessionBegun(session: int): void { self._say("begun " + session.to_string()); }
+    pub safe modifier func sessionEnded(session: int, why: string): void { self._say("ended " + session.to_string() + " " + why); }
+    pub safe modifier func linkAttached(session: int, link: int): void { self._say("attached " + link.to_string()); }
+    pub safe modifier func linkDetached(session: int, link: int, why: string): void {
+        self._say("detached " + link.to_string() + " " + why);
+    }
+    pub safe modifier func linkCredited(session: int, link: int): void { self._say("credited " + link.to_string()); }
+    pub safe modifier func creditExhausted(session: int, link: int): void { self._say("exhausted " + link.to_string()); }
+    pub safe modifier func delivered(session: int, link: int, id: int, isSettled: bool, message: BufferView): void {
+        self._say("delivered " + id.to_string() + " " + isSettled.to_string() + " " + message.length().to_string());
+    }
+    pub safe modifier func outcome(session: int, id: int, how: int): void {
+        self._say("outcome " + id.to_string() + " " + how.to_string());
+    }
+    pub safe modifier func disposed(session: int, link: int, id: int, how: int): void { self._say("disposed " + id.to_string()); }
+    pub safe modifier func connectionEnded(why: string): void { self._say("gone " + why); }
+}
+safe func bytesIn(s: string): BufferView {
+    let w = WireWriter(16);
+    w.text(s);
+    return w.view();
+}
+safe func tell(to: Client10, kind: int, channel: int, body: WireWriter): void {
+    let c = to;
+    let w = WireWriter(256);
+    writeFrameHeader10(edits: w, channel, kind, body.length());
+    w.bytesOf(body.view());
+    let all = w.view();
+    # (a part of the header alone first, as a network may do it)
+    expectEq(c.feed(all.slice(0, 5)), 0, "nothing is whole yet");
+    expectEq(c.feed(all), all.length(), "all of it");
+}
+safe func say(to: Client10, code: int, fields: list[Value10]): void {
+    let w = WireWriter(256);
+    writePerformative(edits: w, code, fields);
+    var kind = AMQP_FRAME;
+    var channel = 5;
+    if (code >= 64) { kind = SASL_FRAME; }
+    if (code == OPEN or code == CLOSE or code >= 64) { channel = 0; }
+    tell(to, kind, channel, w);
+}
+safe func header(to: Client10, protocol: int): void {
+    let c = to;
+    let w = WireWriter(8);
+    w.text("AMQP");
+    w.u8(protocol);
+    w.u8(1);
+    w.u16(0);
+    expectEq(c.feed(w.view()), 8, "a header");
+}
+# The codes of the frames that the client sent, and how long those with a message were.
+safe func heard(from_: Client10): string {
+    let c = from_;
+    let b = c.take(Buffer.allocate(64));
+    let r = WireReader(b.filled());
+    var out: list[string] = [];
+    while (r.left() > 0) {
+        let n = r.u32();
+        if (n == 1095586128) {
+            out.push("header " + r.u8().to_string());
+            let rest = r.skip(3);
+        } else {
+            let more = r.u32();
+            if (n == 8) { out.push("nothing"); continue; }
+            let p = readPerformative(r.slice(n - 8));
+            var text = p.code.to_string();
+            if (p.code == TRANSFER) { text = text + ":" + p.payload.length().to_string(); }
+            if (p.code == FLOW and p.has(6)) { text = text + ":" + p.number(6).to_string(); }
+            if (p.code == DISPOSITION) { text = text + ":" + p.number(1).to_string() + "-" + p.number(2).to_string(); }
+            out.push(text);
+        }
+    }
+    return out.join(" ");
+}
+safe func openedWith(log: Heard, uri: string, frameMax: int): Client10 {
+    let l = log;
+    let c = Client10(parseUri10(uri), "me", l, l);
+    let s = c.begin();
+    c.connected();
+    expectEq(heard(c), "header 3", "what a client says first");
+    header(c, 3);
+    say(c, SASL_MECHANISMS, [symbols10(["PLAIN", "ANONYMOUS"])]);
+    expectEq(heard(c), "65", "who it is");
+    say(c, SASL_OUTCOME, [number10(V_UBYTE, 0)]);
+    expectEq(heard(c), "header 0", "then AMQP");
+    header(c, 0);
+    expectEq(heard(c), "16", "it opens");
+    say(c, OPEN, [utf810("them"), null10(), uint10(frameMax), null10(), uint10(4000)]);
+    expectEq(heard(c), "17", "the session is begun as soon as it is open");
+    expectEq(l.taken(), "opened", "it is open");
+    say(c, BEGIN, [number10(5, 1), uint10(7), uint10(3), uint10(100)]);
+    expectEq(l.taken(), "begun 1", "and the session is there");
+    return c;
+}
+func terminus(code: int): Value10 { return composite10(code, [utf810("/queues/q")]); }
+safe func sender(c: Client10, log: Heard, maxSize: int): int {
+    let l = log;
+    let n = c.attach(1, AttachArgs10("out", true, "/queues/q", SETTLE_UNSETTLED));
+    expectEq(heard(c), "18", "it attaches");
+    say(c, ATTACH, [utf810("out"), uint10(9), bool10(true), null10(), null10(), terminus(SOURCE), terminus(TARGET), null10(),
+        null10(),
+        null10(), uint10(maxSize)]);
+    expectEq(l.taken(), "attached 0", "attached");
+    return n;
+}
+# A flow for the client's sender: what it knows of the session, then the link.
+safe func credit(c: Client10, theirs: int, window: int, count: int, n: int): void {
+    say(c, FLOW, [uint10(theirs), uint10(window), uint10(7), uint10(100), uint10(9), uint10(count), uint10(n)]);
+}
+
+safe func test_who_it_is(): void {
+    let l = Heard();
+    let c = Client10(parseUri10("amqp://u:p@h"), "me", l, l);
+    c.connected();
+    header(c, 3);
+    say(c, SASL_MECHANISMS, [symbols10(["EXTERNAL"])]);
+    expectEq(l.taken(), "gone {sasl_not_supported,plain}", "a mechanism that the other side does not know");
+    let d = Client10(parseUri10("amqp://u:p@h"), "me", l, l);
+    d.connected();
+    header(d, 3);
+    say(d, SASL_MECHANISMS, [symbols10(["PLAIN"])]);
+    say(d, SASL_OUTCOME, [number10(V_UBYTE, 1)]);
+    expectEq(l.taken(), "gone sasl_auth_failure", "refused");
+    expect(d.isOver(), "and over");
+    let e = Client10(parseUri10("amqp://h"), "me", l, l);
+    e.failed("econnrefused");
+    expectEq(l.taken(), "gone econnrefused", "never there");
+}
+safe func test_sending(): void {
+    let l = Heard();
+    let c = openedWith(l, "amqp://u:p@h", 512);
+    let n = sender(c, l, 2000);
+    let small = dataMessage10(bytesIn("hello")).encoded();
+    let tag = bytesIn("t");
+    expectEq(c.transfer(1, n, tag, false, small), NO_CREDIT, "nobody asked for it");
+    credit(c, 4294967294, 5, 4294967293, 2);
+    expectEq(l.taken(), "credited 0", "now it may");
+    expectEq(c.creditOf(1, n), 2, "twice");
+    let a = c.transfer(1, n, tag, false, small);
+    expectEq(a, 4294967295, "the first number");
+    expect(heard(c).startsWith("20:"), "sent");
+    let large = bytesIn("A".repeat(3000));
+    expectEq(c.transfer(1, n, tag, false, large), TOO_LARGE, "more than it takes");
+    let b = c.transfer(1, n, tag, false, large.slice(0, 1200));
+    expectEq(b, 0, "the numbers begin anew");
+    let parts = heard(c).split(" ");
+    expectEq(parts.length(), 3, "in as many frames as it takes");
+    expectEq(c.transfer(1, n, tag, false, small), NO_CREDIT, "two are out");
+    say(c, DISPOSITION, [bool10(true), uint10(a), uint10(b), bool10(true), accepted10()]);
+    expectEq(l.taken(), "outcome 4294967295 36; outcome 0 36", "both, in their order");
+    credit(c, 2, 1, 4294967295, 5);
+    expectEq(l.taken(), "credited 0", "more");
+    let x = c.transfer(1, n, tag, true, small);
+    expectEq(c.transfer(1, n, tag, true, small), NO_WINDOW, "the session has no room");
+    credit(c, 3, 1, 0, 5);
+    expectEq(l.taken(), "credited 0", "room is as good as credit");
+}
+# handle_link_flow_sender_drain_test
+safe func test_draining(): void {
+    let l = Heard();
+    let c = openedWith(l, "amqp://u:p@h", 512);
+    let n = sender(c, l, 0);
+    credit(c, 4294967294, 5, 4294967293, 20);
+    say(c, FLOW, [uint10(4294967294), uint10(5), uint10(7), uint10(100), uint10(9), uint10(4294967293), uint10(42), null10(),
+        bool10(true)]);
+    expectEq(c.creditOf(1, n), 0, "none is left");
+    expectEq(heard(c), "19:0", "and it says so");
+    credit(c, 4294967294, 5, 39, 1);
+    expectEq(c.creditOf(1, n), 1, "it counts what it did not send");
+}
+safe func deliver(to: Client10, id: int, more: bool, payload: string, isFirst: bool): void {
+    let w = WireWriter(256);
+    writeTransfer(edits: w, 4, id, bytesIn("x"), false, more);
+    w.text(payload);
+    tell(to, AMQP_FRAME, 5, w);
+}
+safe func test_receiving(): void {
+    let l = Heard();
+    let c = openedWith(l, "amqp://u:p@h", 512);
+    let args = AttachArgs10("in", false, "/queues/q", SETTLE_UNSETTLED);
+    args.most(12);
+    let n = c.attach(1, args);
+    c.flowLink(1, n, 4, 2, false);
+    expectEq(heard(c), "18 19:4", "it attaches, and asks for four");
+    say(c, ATTACH, [utf810("in"), uint10(4), bool10(false), null10(), null10(), terminus(SOURCE), terminus(TARGET), null10(),
+        null10(),
+        uint10(0)]);
+    expectEq(l.taken(), "attached 0", "attached");
+    deliver(c, 0, false, "abc", true);
+    deliver(c, 1, true, "abc", true);
+    expectEq(l.taken(), "delivered 0 false 3", "the first; the second is not all there");
+    deliver(c, 1, false, "defg", false);
+    expectEq(l.taken(), "delivered 1 false 7", "whole");
+    deliver(c, 2, false, "a", true);
+    expectEq(heard(c), "", "enough are unsettled");
+    c.dispose(1, n, 0, 1, true, accepted10());
+    expectEq(heard(c), "21:0-1", "still enough");
+    c.dispose(1, n, 2, 2, true, modified10(true, false));
+    expectEq(heard(c), "21:2-2 19:4", "it asks for more by itself");
+    deliver(c, 3, true, "abcdefgh", true);
+    let before = l.taken();
+    deliver(c, 3, false, "ijklmn", false);
+    expectEq(heard(c), "23", "too large: the session ends");
+    expect(l.taken().contains("amqp:link:message-size-exceeded"), "and why");
+}
+safe func test_ends(): void {
+    let l = Heard();
+    let c = openedWith(l, "amqp://u:p@h", 512);
+    let n = sender(c, l, 0);
+    say(c, DETACH, [uint10(9), bool10(true), error10("amqp:resource-deleted", "it is gone")]);
+    expectEq(l.taken(), "detached 0 {'v1_0.error',{symbol,<<\"amqp:resource-deleted\">>},{utf8,<<\"it is gone\">>},undefined}",
+        "as upstream prints it");
+    say(c, END, [error10("amqp:not-found", "no")]);
+    expectEq(l.taken(), "ended 1 {'v1_0.error',{symbol,<<\"amqp:not-found\">>},{utf8,<<\"no\">>},undefined}", "the session");
+    expectEq(heard(c), "23", "it ends, too");
+    say(c, CLOSE, [error10("amqp:connection:forced", "bye")]);
+    expectEq(l.taken(), "gone {forced,<<\"bye\">>}", "the connection");
+    expectEq(heard(c), "24", "and it closes");
+    expect(c.isOver(), "it is over");
+}
+safe func test_time(): void {
+    let l = Heard();
+    let c = openedWith(l, "amqp://u:p@h?idle_time_out=5000", 512);
+    c.tick(1000);
+    c.tick(1500);
+    expectEq(heard(c), "", "nothing yet");
+    c.tick(2000);
+    c.tick(3100);
+    expectEq(heard(c), "nothing", "an empty frame in time");
+    c.tick(11001);
+    expect(l.taken().contains("remote idle-time-out"), "nothing was heard for long");
+    let d = openedWith(l, "amqp://u:p@h", 512);
+    d.close();
+    expectEq(heard(d), "24", "goodbye");
+    expect(not d.isOver(), "it waits for the other's");
+    d.tick(100);
+    d.tick(6000);
+    expect(d.isOver(), "but not for ever");
+    expectEq(l.taken(), "", "and nobody hears of it");
+}
+safe func test_messages(): void {
+    let m = dataMessage10(bytesIn("body"));
+    m.properties.put(M_SUBJECT, utf810("s"));
+    m.applicationProperties.set(utf810("k"), utf810("v"));
+    m.applicationProperties.set(utf810("k"), utf810("w"));
+    m.messageAnnotations.set(symbol10("x-a"), uint10(5));
+    let back = readClientMessage10(m.encoded());
+    expectEq(back.bodyBytes().toText(), "body", "body");
+    expectEq(back.properties.at(M_SUBJECT).text, "s", "subject");
+    expectEq(back.applicationProperties.get("k").text, "w", "the last of a name");
+    expectEq(back.applicationProperties.get("none").isNull(), true, "not there");
+    expectEq(back.messageAnnotations.get("x-a").num, 5, "annotation");
+    expectEq(readClientMessage10(valueMessage10(utf810("hi")).encoded()).body.at(0).text, "hi", "a value");
+}
+safe func test_filters(): void {
+    let none: list[TableEntry] = [];
+    expect(filterOf(none).isNull(), "none");
+    let f = filterOf([TableEntry("x-stream-offset", FieldValue.longstr("first")), TableEntry("x-priority", FieldValue.number(73,
+        5))]);
+    expectEq(f.kind, V_MAP, "a map");
+    expectEq(f.items[0].text, "rabbitmq:stream-offset-spec", "by the name that brokers know");
+    expectEq(f.items[1].items[1].text, "first", "and its value");
+    expectEq(f.items[3].items[1].num, 5, "a number");
+}
+safe func test_managing(): void {
+    let l = Heard();
+    let c = openedWith(l, "amqp://u:p@h", 4096);
+    let p = LinkPair10(1);
+    p.attach(c, "pair");
+    expectEq(heard(c), "18 18", "both ways");
+    say(c, ATTACH, [utf810("pair"), uint10(1), bool10(true), null10(), null10(), terminus(SOURCE), terminus(TARGET)]);
+    expect(not p.attached(), "one of them");
+    say(c, ATTACH, [utf810("pair"), uint10(2), bool10(false), null10(), null10(), terminus(SOURCE), terminus(TARGET), null10(),
+        null10(), uint10(0)]);
+    expect(p.attached(), "and the other");
+    say(c, FLOW, [uint10(4294967294), uint10(5), uint10(7), uint10(100), uint10(1), uint10(4294967293), uint10(9)]);
+    let none = noValues();
+    expectEq(p.request(c, declareQueue10("a b", false, true, none)), 1, "asked");
+    expect(heard(c).startsWith("19:1 20:"), "it asks for one answer first");
+    expectEq(getQueue10("a/b").target, "/queues/a%2Fb", "a queue");
+    expectEq(listBindings10("x", true, "q", "k ey").target, "/bindings?src=x&dstq=q&key=k%20ey", "bindings");
+    expectEq(unbind10("x", false, "q", "").target, "/bindings/src=x;dste=q;key=;args=", "one binding");
+    let body = [utf810("message_count"), uint10(3)];
+    let m = valueMessage10(map10(body));
+    m.properties.put(M_SUBJECT, utf810("201"));
+    let r = response10(m.encoded());
+    expect(r.isSuccess(), "it worked");
+    expectEq(r.field("message_count").num, 3, "a field");
+    expect(r.field("other").isNull(), "none of it");
+}

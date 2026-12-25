@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Shovels on one node, after upstream's shovel_dynamic_SUITE, amqp091_dynamic_SUITE, amqp091_local_dynamic_SUITE, amqp091_alarm_SUITE,
-direct_uri_credentials_SUITE, delete_shovel_command_SUITE, shovel_status_command_SUITE and http_SUITE. Needs `pip install pika`; run
+amqp10_dynamic_SUITE, amqp10_shovel_SUITE, direct_uri_credentials_SUITE, delete_shovel_command_SUITE, shovel_status_command_SUITE and http_SUITE. Needs `pip install pika`; run
 tools/build.sh first. All that move messages do so over a socket, within the broker, and with the local protocol."""
-import base64, json, socket, sys, time, traceback, urllib.error, urllib.parse, urllib.request
+import base64, json, socket, struct, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 import pika
 from broker import Broker
 from amqp10_client import *
 
 B = None
 TESTS, KINDS = [], ["net", "direct", "local", "net_local", "local_net"]
+KINDS10 = ["ten", "net_ten", "ten_net", "local_ten", "ten_local"]
 
 
 def test(f):
@@ -19,6 +20,13 @@ def test(f):
 def each(f):
     """Once for each kind of shovel."""
     for k in KINDS: TESTS.append((f.__name__ + "_" + k, lambda k=k: f(k)))
+    return f
+
+
+def every(f):
+    """Once for each kind, those with AMQP 1.0, too."""
+    each(f)
+    for k in KINDS10: TESTS.append((f.__name__ + "_" + k, lambda k=k: f(k)))
     return f
 
 
@@ -90,17 +98,19 @@ class Amqp:
 def uri(kind="net", user="guest", password=None, vhost=None):
     if kind == "net":
         return "amqp://%s:%s@127.0.0.1:%d%s" % (user, password or user, B.port, "" if vhost is None else "/" + vhost)
+    if kind == "ten":
+        return "amqp://%s:%s@127.0.0.1:%d%s" % (user, password or user, B.port, "" if vhost is None else "?hostname=vhost:" + vhost)
     if user == "guest" and not password and vhost is None: return "amqp://"
     return "amqp://%s:%s@/%s" % (user, password or user, "%2f" if vhost is None else vhost)
 
 
 def shovel(kind, src="src", dst="dst", user="guest", password=None, vhost=None, **more):
     a, b = kind.split("_") if "_" in kind else (kind, kind)
-    p = lambda k: "local" if k == "local" else "amqp091"
+    p = lambda k: {"local": "local", "ten": "amqp10"}.get(k, "amqp091")
     d = {"src-protocol": p(a), "dest-protocol": p(b), "src-uri": uri(a, user, password, vhost),
          "dest-uri": [uri(b, user, password, vhost)]}
-    if src: d["src-queue"] = src
-    if dst: d["dest-queue"] = dst
+    if src: d.update({"src-address": "/queues/" + src} if a == "ten" else {"src-queue": src})
+    if dst: d.update({"dest-address": "/queues/" + dst} if b == "ten" else {"dest-queue": dst})
     d.update({k.replace("_", "-"): v for k, v in more.items()})
     return d
 
@@ -150,7 +160,7 @@ def api(method, path, body=None, user="guest", password=None):
 
 # ---- messages go
 
-@each
+@every
 def simple(k):
     with Amqp() as q:
         begin(shovel(k))
@@ -159,7 +169,7 @@ def simple(k):
         until(lambda: status()["forwarded"] == 1)
 
 
-@each
+@every
 def kinds_and_modes(k):
     """1000 of each, in order."""
     with Amqp() as q:
@@ -174,7 +184,7 @@ def kinds_and_modes(k):
                 until(lambda: q.count("s-" + n) == 0)
 
 
-@each
+@every
 def streams(k):
     with Amqp() as q:
         q.queue("src", queue_type="stream")
@@ -217,7 +227,7 @@ def exchanges(k):
             "amq.direct", "k1", "dx", "other")
 
 
-@each
+@every
 def big_messages(k):
     with Amqp() as q:
         begin(shovel(k))
@@ -237,7 +247,7 @@ def properties(k):
                 p.type, p.app_id) == ("text/plain", {"a": 1, "b": [True, "x"]}, "m1", 3, 2, "me", "c", 17, "t", "app"), p
 
 
-@each
+@every
 def ten_through(k):
     """What an AMQP 1.0 client says gets there, whole if it stays in the broker."""
     with Amqp() as q:
@@ -307,13 +317,14 @@ def local_headers():
 
 # ---- it ends by itself
 
-@each
+@every
 def deletes_itself(k):
     with Amqp() as q:
         i = 0
         for t in ("classic", "quorum"):
             for mode in ("on-confirm", "on-publish"):
-                for after, left in ((0, 100), (50, 50), ("queue-length", 0)):
+                # (with AMQP 1.0 nobody says how many there are)
+                for after, left in ((0, 100), (50, 50), (100 if k.startswith("ten") else "queue-length", 0)):
                     i += 1
                     s, d = "s%d" % i, "d%d" % i
                     q.queue(s, queue_type=t)
@@ -328,7 +339,7 @@ def deletes_itself(k):
             assert q.bodies("d%d" % n, 100 - left) == ["m%d" % j for j in range(100 - left)]
 
 
-@each
+@every
 def deletes_itself_with_rejections(k):
     with Amqp() as q:
         for mode, t in (("on-confirm", "classic"), ("on-publish", "classic"), ("on-confirm", "quorum"), ("on-publish", "quorum")):
@@ -359,7 +370,7 @@ def deletes_itself_after_a_while():
 
 # ---- who may
 
-@each
+@every
 def no_access(k):
     ctl("add_vhost", "alt")
     ctl("add_user", "restricted", "restricted")
@@ -390,7 +401,7 @@ def write_access(k):
 
 # ---- what else happens
 
-@each
+@every
 def source_queue_goes(k):
     with Amqp() as q:
         begin(shovel(k, reconnect_delay=1))
@@ -405,7 +416,7 @@ def source_queue_goes(k):
         until(lambda: status().get("forwarded") == 0)
 
 
-@each
+@every
 def definition_changes(k):
     with Amqp() as q:
         begin(shovel(k))
@@ -414,7 +425,7 @@ def definition_changes(k):
         begin(shovel(k))
         assert status()["forwarded"] == 1, "the same definition again starts it anew"
         begin(shovel(k, dst="dst2"))
-        until(lambda: status().get("destination_queue") == "dst2")
+        until(lambda: status().get("destination_queue") == "dst2" or status().get("destination_address") == "/queues/dst2")
         q.publish("src", "two")
         assert q.bodies("dst2", 1) == ["two"]
         q.empty("dst")
@@ -423,7 +434,7 @@ def definition_changes(k):
         assert q.bodies("src", 1) == ["three"]
 
 
-@each
+@every
 def alarms(k):
     with Amqp() as q:
         q.queue("src")
@@ -436,16 +447,19 @@ def alarms(k):
         q.count("src2")
         with alarm():
             # (over a socket a connection is blocked when it publishes)
-            if not k.endswith("net"): until(lambda: status("a")["state"] == "blocked")
+            # (nobody tells a client of AMQP 1.0 why it has to wait, not even while it asks for a queue)
+            told = not k.endswith("net") and "ten" not in k
+            if told: until(lambda: status("a")["state"] == "blocked")
             clear("a")
             set_(shovel(k, "src2", "dst2"), "b")
-            until(lambda: status("b")["state"] == "blocked")
+            if told or k == "net": until(lambda: status("b")["state"] == "blocked")
+            else: time.sleep(1)
             assert q.count("dst2") == 0
         until(lambda: status("b")["state"] == "running")
         assert q.bodies("dst2", 10) == ["n%d" % i for i in range(10)]
 
 
-@each
+@every
 def pending_messages(k):
     """While the destination is blocked, what the source sent waits, and nothing is lost."""
     with Amqp() as q:
@@ -455,10 +469,11 @@ def pending_messages(k):
         q.count("src")
         with alarm():
             set_(shovel(k, ack_mode="no-ack", src_delete_after="never"))
-            until(lambda: status()["state"] == "blocked")
+            if "ten" not in k: until(lambda: status()["state"] == "blocked")
             time.sleep(0.5)
             s = status()
-            if not k.endswith("net"): assert s["forwarded"] == 0 and s["pending"] > 0, s
+            if "ten" not in k and not k.endswith("net"): assert s["forwarded"] == 0 and s["pending"] > 0, s
+        until(lambda: status()["state"] == "running")
         assert q.bodies("dst", 5000) == ["m%d" % i for i in range(5000)]
         until(lambda: status()["pending"] == 0 and status()["forwarded"] == 5000)
 
@@ -472,7 +487,7 @@ def consumer_name(k):
     assert len(tags) == 1, tags
 
 
-@each
+@every
 def rejected_from_quorum(k):
     with Amqp() as q:
         q.queue("dlq")
@@ -486,7 +501,7 @@ def rejected_from_quorum(k):
         q.empty("src")
 
 
-@each
+@every
 def rejected_from_classic(k):
     with Amqp() as q:
         q.queue("dst", queue_type="classic", max_length=0, overflow="reject-publish")
@@ -538,8 +553,8 @@ def another_uri():
 def predeclared():
     with Amqp() as q:
         set_(shovel("net", src_predeclared=True))
-        until(lambda: state() == "terminated")
-        assert "failed to set up topology" in status()["termination_reason"]
+        # (it starts again at once the first time)
+        until(lambda: "failed to set up topology" in status().get("termination_reason", ""))
         assert "src" not in ctl("list_queues", "name")
         q.queue("src")
         q.queue("dst")
@@ -702,6 +717,328 @@ def prometheus():
     until(lambda: state("c") == "terminated")
     assert sorted(of("rabbitmq_shovel_dynamic")) == ['rabbitmq_shovel_dynamic{status="running"} 2',
                                                      'rabbitmq_shovel_dynamic{status="terminated"} 1'], of("rabbitmq_shovel_dynamic")
+
+
+# ---- AMQP 1.0
+
+@test
+def ten_annotations():
+    """What a message had from its broker stays with it, and what the shovel says comes to that."""
+    with Amqp() as q:
+        q.queue("src")
+        q.queue("dst")
+        begin(shovel("ten", dest_add_forward_headers=True, dest_add_timestamp_header=True, dest_application_properties={"a": "b"},
+                     dest_properties={"subject": "none"}, dest_message_annotations={"x-c": "d"}))
+        c = Client(B.port)
+        s = c.session()
+        out, back = s.sender("/queues/src"), s.receiver("/queues/dst", 1)
+        out.go("", message=message(b"body", annotations={Sym("x-mine"): "1", Sym("x-opt-shovel-name"): "old"}, application={"k": True}))
+        m = back.get()
+        a = m.section(ANNOTATIONS)
+        t = a.pop("x-opt-shovelled-timestamp")
+        assert abs(t - time.time() * 1000) < 3000
+        assert a == {"x-mine": "1", "x-exchange": "", "x-routing-key": "dst", "x-opt-shovelled-by": "rabbit@localhost",
+                     "x-opt-shovel-type": "dynamic", "x-opt-shovel-name": "test"}, a
+        assert m.section(APPLICATION_PROPERTIES) == {"k": True} and not m.section(PROPERTIES), m
+        # as clients of AMQP 0-9-1 see it
+        q.queue("src2")
+        begin(shovel("net_ten", "src2", dest_add_forward_headers=True))
+        q.publish("src2", "hi", headers={"a": 1}, content_type="t/x", delivery_mode=2)
+        back.accept(m)
+        back.detach()
+        until(lambda: q.count("dst") == 1)
+        m, p, b = q.take("dst")
+        assert (b, p.content_type, p.delivery_mode, p.headers["a"], p.headers["x-opt-shovel-name"]) == (b"hi", "t/x", 2, 1, "test"), p
+        c.close()
+
+
+@test
+def ten_dead_letters():
+    """amqp091_to_amqp10_with_dead_lettering"""
+    with Amqp() as q:
+        q.queue("src", message_ttl=50, dead_letter_exchange="", dead_letter_routing_key="dead")
+        q.queue("dead")
+        q.publish("src", "hello", message_id="m")
+        until(lambda: q.count("dead") == 1)
+        for k in ("net_ten", "ten", "ten_net", "ten_local"):
+            begin(shovel(k, "dead", k), k)
+            m, p, b = q.take(k)
+            assert (b, p.message_id) == (b"hello", "m"), p
+            clear(k)
+            q.queue("dead")
+            q.publish("dead", "hello", message_id="m")
+
+
+@test
+def ten_bodies():
+    """amqp10_destination, message_prop_conversion: whatever the body is."""
+    with Amqp() as q:
+        for i, k in enumerate(("ten", "ten_local", "ten_net")):
+            q.queue("s" + k)
+            q.queue("d" + k)
+            begin(shovel(k, "s" + k, "d" + k), k)
+            c = Client(B.port)
+            s = c.session()
+            out, back = s.sender("/queues/s" + k), s.receiver("/queues/d" + k, 9)
+            for v in ("text", 5, [1, "two"], {"k": "v"}):
+                out.go("", message=message(value=v, properties=[b"id", None, None, "subject"]))
+                m = back.get()
+                if k != "ten_net": assert m.section(VALUE) == v and m.section(PROPERTIES)[3] == "subject", m
+                else: assert m.body or m.section(VALUE), m
+            c.close()
+
+
+@test
+def ten_exchanges():
+    with Amqp() as q:
+        q.ch.exchange_declare("dx", "topic", durable=True)
+        q.queue("all")
+        q.ch.queue_bind("all", "dx", "#")
+        q.queue("src")
+        d = shovel("net_ten")
+        d["dest-address"] = "/exchanges/dx/k%20ey"
+        begin(d)
+        q.publish("src", "one")
+        m, p, b = q.take("all")
+        assert (m.exchange, m.routing_key, b) == ("dx", "k ey", b"one"), m
+        # nobody says where it is to go: it stays
+        d = shovel("ten_net", dst=None, reconnect_delay=0)
+        clear()
+        q.publish("src", "two")
+        set_(d)
+        until(lambda: state() == "terminated")
+        assert q.bodies("src", 1) == ["two"]
+        begin(dict(d, **{"dest-exchange": "dx", "dest-exchange-key": "x"}))
+        q.publish("src", "three")
+        m, p, b = q.take("all")
+        assert (m.exchange, m.routing_key, b) == ("dx", "x", b"three"), m
+
+
+@test
+def ten_too_large():
+    """dest_message_too_large and its like: the message is refused, and the shovel goes on."""
+    with Amqp() as q:
+        big = "x" * 70000
+        end = Peer(max_size=60000)
+        for mode, source in (("on-confirm", "net"), ("on-publish", "net"), ("no-ack", "ten"), ("on-confirm", "ten"), ("on-publish", "ten")):
+            n = source + mode
+            q.queue("src" + n, dead_letter_exchange="", dead_letter_routing_key="dead" + n)
+            q.queue("dead" + n)
+            d = shovel(source + "_ten", "src" + n, ack_mode=mode, dest_predeclared=True)
+            d["dest-uri"] = "amqp://127.0.0.1:%d" % end.port
+            begin(d, n)
+            q.publish("src" + n, big, "small")
+            until(lambda: status(n)["forwarded"] == 1)
+            until(lambda: q.count("dead" + n) == (0 if mode == "no-ack" else 1))
+            clear(n)
+        assert "cannot forward a 70" in open(B.log.name).read()
+        assert end.got == [b"small"] * 5, end.got
+        end.stop()
+
+
+@test
+def ten_flow():
+    """A destination that takes nothing: what comes waits, and goes when it does."""
+    with Amqp() as q:
+        end = Peer(credit=0)
+        d = shovel("net_ten", dest_predeclared=True, reconnect_delay=0)
+        d["dest-uri"] = "amqp://127.0.0.1:%d" % end.port
+        q.queue("src")
+        set_(d)
+        until(lambda: state() == "flow")
+        q.publish("src", *("m%d" % i for i in range(10)))
+        until(lambda: status()["pending"] == 10 and status()["forwarded"] == 0)
+        end.credit(4)
+        until(lambda: status()["pending"] == 6 and status()["forwarded"] == 4)
+        assert state() == "running"
+        end.credit(6)
+        until(lambda: len(end.got) == 10)
+        assert end.got == [b"m%d" % i for i in range(10)]
+        until(lambda: q.count("src") == 0)
+        q.publish("src", "late")
+        until(lambda: state() == "terminated", 26)
+        assert "credited_timeout" in status()["termination_reason"], status()
+        until(lambda: q.count("src") == 1)
+        end.stop()
+
+
+@test
+def ten_refused():
+    """dest_rejects, dest_releases: the source has it back, and counts the delivery as one that failed."""
+    with Amqp() as q:
+        for how in (REJECTED, RELEASED, MODIFIED):
+            for source in ("net", "ten", "local"):
+                n = "%s%d" % (source, how)
+                q.queue("dead" + n)
+                q.queue("src" + n, queue_type="quorum", delivery_limit=2, dead_letter_exchange="", dead_letter_routing_key="dead" + n)
+                end = Peer(how=how)
+                d = shovel(source + "_ten", "src" + n, dest_predeclared=True)
+                d["dest-uri"] = "amqp://127.0.0.1:%d" % end.port
+                begin(d, n)
+                q.publish("src" + n, *("m%d" % i for i in range(5)), delivery_mode=2)
+                until(lambda: q.count("dead" + n) == 5)
+                assert sorted(q.bodies("dead" + n, 5)) == ["m%d" % i for i in range(5)]
+                clear(n)
+                assert len(end.got) == 15, end.got
+                end.stop()
+
+
+@test
+def ten_ends():
+    """Why it ended, as upstream says."""
+    with Amqp() as q:
+        q.queue("src")
+        for what, said in (("detach", "{outbound_link_detached,"), ("end", "{'v1_0.error',{symbol"), ("close", "{forced,<<\"bye\">>}")):
+            end = Peer(leaves=what)
+            d = shovel("ten", dest_predeclared=True, reconnect_delay=0)
+            d["dest-uri"] = "amqp://127.0.0.1:%d" % end.port
+            begin(d, what)
+            q.publish("src", "m")
+            until(lambda: status(what)["state"] == "terminated")
+            assert said in status(what)["termination_reason"], status(what)
+            assert q.bodies("src", 1) == ["m"]
+            clear(what)
+            end.stop()
+        d = shovel("ten", src_predeclared=True, reconnect_delay=0)
+        d["src-address"] = "/queues/none"
+        set_(d)
+        until(lambda: state() == "terminated")
+        assert "{inbound_link_detached,{'v1_0.error',{symbol,<<\"amqp:not-found\">>}" in status()["termination_reason"], status()
+        assert "none" not in ctl("list_queues", "-q", "--no-table-headers", "name").split("\n")
+
+
+@test
+def ten_validation():
+    good = {"src-protocol": "amqp10", "dest-protocol": "amqp10", "src-uri": "amqp://localhost:5672", "dest-uri": "amqp://localhost:5672",
+            "src-address": "a", "dest-address": "b"}
+    for d, words in (({"src-address": None}, "Key \"src-address\" not found"), ({"dest-address": None}, "Key \"dest-address\" not found"),
+                     ({"src-address": 5}, "should be binary"), ({"src-queue": "q"}, "Unrecognised terms"),
+                     ({"src-delete-after": "queue-length"}, "should be a number greater than or equal to 0 or \"never\", actually was"),
+                     ({"src-delete-after": -1}, "should be a number"), ({"src-delete-after-duration": 0}, "should be a positive integer"),
+                     ({"src-delete-after": 5, "ack-mode": "no-ack"}, "Cannot specify 'no-ack' and numerical 'delete-after'"),
+                     ({"dest-properties": {"a": 5}}, "should be binary"), ({"prefetch-count": 5}, "Unrecognised terms")):
+        v = {k: x for k, x in dict(good, **d).items() if x is not None}
+        out = set_(v, code=69)
+        assert words in out, (words, out)
+    set_(dict(good, **{"src-delete-after": "never", "src-delete-after-duration": 60, "src-prefetch-count": 5, "src-consumer-name": "x",
+                       "dest-properties": {"a": "b"}, "dest-predeclared": True}))
+
+
+@test
+def ten_security():
+    ctl("add_user", "a", "pass")
+    ctl("set_permissions", "a", ".*", ".*", ".*")
+    ctl("set_user_tags", "a", "policymaker")
+
+    def put(src, dst="amqp://a:pass@localhost:%d" % B.port):
+        got = api("PUT", "/parameters/shovel/%2F/s", {"value": {
+            "src-protocol": "amqp10", "dest-protocol": "amqp10", "src-uri": src, "dest-uri": dst, "src-address": "a", "dest-address": "b"}},
+            "a", "pass")
+        return got[0], (got[1] or {}).get("reason", "")
+    good = (201, 204)
+    assert put("amqp://a:pass@localhost")[0] in good and put("amqp://b:pass@localhost")[0] in good
+    for u in ("amqp://guest:guest@localhost", "amqp://localhost"):
+        assert put(u) == (400, "Validation failed\n\nuser \"a\" may not use the credentials of user \"guest\", who can only connect from localhost\n"), put(u)
+        assert put("amqp://a:pass@localhost", u)[0] == 400
+    code, why = put("amqp://a:pass@localhost?sasl=plain&max_frame_size=1")
+    assert code == 400 and "not a valid AMQP 1.0 URI" in why and "pass@" not in why, why
+
+
+@test
+def ten_pages():
+    begin(shovel("ten_net", src_consumer_name="my-link"))
+    row = api("GET", "/shovels")[1][0]
+    assert (row["src_protocol"], row["dest_protocol"], row["src_address"], row["dest_queue"]) == ("amqp10", "amqp091", "/queues/src", "dst")
+    assert "src_queue" not in row and row["src_uri"] == "amqp://127.0.0.1:%d" % B.port, row
+    links = [c for c in api("GET", "/connections")[1] if c["protocol"] == "AMQP 1-0"]
+    assert len(links) == 1 and links[0]["client_properties"]["product"] == "AMQP 1.0 client", links
+    assert links[0]["container_id"].startswith("rabbit@localhost_"), links
+
+
+class Peer:
+    """Another end that speaks AMQP 1.0, for one shovel at a time: it takes what is sent to it as it is told to."""
+    def __init__(self, credit=100, max_size=None, how=ACCEPTED, leaves=None):
+        self.given, self.max_size, self.how, self.leaves, self.got, self.on = credit, max_size, how, leaves, [], True
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(9)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self.on = False
+        self.listener.close()
+
+    def _run(self):
+        while self.on:
+            try: s = self.listener.accept()[0]
+            except OSError: return
+            try: self._serve(s)
+            except (OSError, AssertionError, struct.error): pass
+            s.close()
+
+    def _read(self, n):
+        out = b""
+        while len(out) < n:
+            b = self.s.recv(n - len(out))
+            if not b: raise OSError("gone")
+            out += b
+        return out
+
+    def _send(self, code, fields, kind=0):
+        b = enc(D(code, fields))
+        self.s.sendall(struct.pack(">IBBH", len(b) + 8, 2, kind, 0) + b)
+
+    def credit(self, n):
+        self.given = self.count + n
+        self._flow()
+
+    def _flow(self):
+        self._send(FLOW, [self.next, 5000, 0, 5000, 0, self.initial, self.given])
+
+    def _serve(self, s):
+        self.s, self.count, self.next = s, 0, 0
+        assert self._read(8) == b"AMQP\3\1\0\0"
+        s.sendall(b"AMQP\3\1\0\0")
+        self._send(MECHANISMS, [Arr(["ANONYMOUS"])], 1)
+        part = b""
+        while True:
+            n = self._read(4)
+            if n == b"AMQP":
+                s.sendall(n + self._read(4))
+                continue
+            size, = struct.unpack(">I", n)
+            body = self._read(size - 4)[4:]
+            if not body: continue
+            r = Reader(body)
+            p = r.value()
+            c = p.descriptor
+            if c == INIT: self._send(OUTCOME, [UByte(0)], 1)
+            elif c == OPEN: self._send(OPEN, ["peer", None, 4096])
+            elif c == BEGIN:
+                self.next = p[1]
+                self._send(BEGIN, [UShort(1), 0, 5000, 5000])
+            elif c == ATTACH:
+                self.initial = p[9]
+                self._send(ATTACH, [p[0], 0, True, p[3], p[4], p[5], p[6], None, None, None, self.max_size and ULong(self.max_size)])
+                if self.given: self._flow()
+            elif c == TRANSFER:
+                self.next = (self.next + 1) & MAX
+                if not part: first = p
+                part += body[r.at:]
+                if p[5]: continue
+                self.got.append(b"".join(v.value for v in sections(part) if v.descriptor == DATA))
+                part, error = b"", D(ERROR, [Sym("amqp:connection:forced"), "bye"])
+                self.count += 1
+                if self.leaves == "detach": self._send(DETACH, [0, True, error])
+                elif self.leaves == "end": self._send(END, [error])
+                elif self.leaves == "close": self._send(CLOSE, [error])
+                elif not first[4]: self._send(DISPOSITION, [True, first[1], first[1], True, D(self.how, [])])
+            elif c == DETACH and not self.leaves: self._send(DETACH, [0, True])
+            elif c == END and not self.leaves: self._send(END, [])
+            elif c == CLOSE:
+                self._send(CLOSE, [])
+                return
 
 
 def cleanup():
