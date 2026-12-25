@@ -343,6 +343,36 @@ class Receiver:
         return self.s.expect(DETACH)
 
 
+class Management:
+    """The link pair for requests to the management node."""
+    def __init__(self, s, name="management", credit=100):
+        self.s, self.n = s, 0
+        paired = {Sym("paired"): True}
+        h = s.handles
+        s.handles += 2
+        self.sender = Sender(s, h, s.attach_raw([name, UInt(h), SENDER, UByte(1), None, D(SOURCE, ["me"]), D(TARGET, ["/management"]), None, None, UInt(0),
+                                                 None, None, None, paired]))
+        f = s.expect(FLOW)
+        assert f[4] == h and f[6] == 8, f
+        self.sender.credit = 8
+        a = s.attach_raw([name, UInt(h + 1), RECEIVER, None, None, D(SOURCE, ["/management"]), D(TARGET, ["me"]), None, None, None, None, None, None,
+                          paired])
+        self.receiver = Receiver(s, h + 1, a)
+        if credit: self.receiver.flow(credit)
+    def ask(self, method, to, body=None, id=None):
+        self.n += 1
+        id = id or UInt(self.n)
+        self.sender.put("", settled=True, message=enc(D(PROPERTIES, [id, None, to, method, "$me"])) + enc(D(VALUE, body)))
+        return id
+    def answer(self, id):
+        m = self.receiver.get()
+        p = m.section(PROPERTIES)
+        assert p[5] == id and m.section(APPLICATION_PROPERTIES) == {"http:response": "1.1"} and m.settled and m.tag == b"", m.sections
+        return int(p[3]), m.section(VALUE)
+    def __call__(self, method, to, body=None):
+        return self.answer(self.ask(method, to, body))
+
+
 def message(body=None, header=None, annotations=None, properties=None, application=None, value=None):
     out = b""
     if header is not None: out += enc(D(HEADER, header))

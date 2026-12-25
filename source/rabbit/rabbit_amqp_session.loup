@@ -41,7 +41,8 @@ from rabbit.protocol_connection import (ProtocolHome);
 from rabbit.rabbit_access_control import (CONFIGURE, READ, User, WRITE, checkResourceAccess, checkTopicAccess, checkUserId);
 from rabbit.rabbit_amqp_filter_sql import (SqlClock);
 from rabbit.rabbit_amqp_links import (AN_ANSWER, A_CREDIT_REPLY, A_FLOW, A_MESSAGE, CreditRequest, Ending, FROM_CLASSIC, FROM_FIFO, FROM_NOWHERE,
-    FROM_STREAM, MIXED, Outgoing, OutgoingList, RefusedMessage, SETTLED, SourceLink, TargetLink, UNSETTLED, Unsettled, creditOut, messageOut);
+    FROM_STREAM, LinkPair, MIXED, Outgoing, OutgoingList, RefusedMessage, SETTLED, SourceLink, TargetLink, UNSETTLED, Unsettled, answerOut, creditOut, messageOut);
+from rabbit.rabbit_amqp_management import (Management10, ManagementSession);
 from rabbit.rabbit_amqp_terminus import (LinkError10, MANAGEMENT_ADDRESS, TEMPORARY_QUEUE, VOLATILE_QUEUE, attachArguments, chooseFilters,
     distributionMode, dynamicProperties, dynamicQueueName, isTopic, linkCapabilities, outcomesOf, parseTarget, queueAddress, refusedAttach,
     releasedOutcome, sourceQueue, targetOf, term10, unsupported10, wantsVolatile);
@@ -73,6 +74,9 @@ const WAITS_FOR_NOTHING: int = 0;
 const FOR_DECLARE: int = 1;
 # A queue on another node is to take the consumer.
 const FOR_CONSUMER: int = 2;
+# The request of a client to the management node is not answered yet.
+const FOR_MANAGEMENT: int = 3;
+const MANAGEMENT_CREDIT: int = 8;
 
 ## The connection that the session is of.
 pub interface SessionOwner {
@@ -162,7 +166,7 @@ func conditionOf(name: string): string {
 }
 let MODES: list[string] = ["unsettled", "settled", "mixed"];
 
-pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, StreamUser {
+pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, StreamUser, ManagementSession {
     let number: int;
     let connectionId: int;
     let key: string;
@@ -211,7 +215,10 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     var again: BufferView;
     var declared: string;
     var joining: SourceLink?;
-    var answer: list[Value10];
+    var pairs: list[LinkPair];
+    # The request that waits, and the links it came over.
+    var asking: Management10?;
+    var askingPair: LinkPair?;
     var held: list[HeldFrame];
     var over: bool;
 
@@ -261,7 +268,9 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         self.again = emptyView();
         self.declared = "";
         self.joining = None;
-        self.answer = noValues();
+        self.pairs = [];
+        self.asking = None;
+        self.askingPair = None;
         self.held = [];
         self.over = false;
     }
@@ -430,6 +439,9 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         self.byTag = {};
         self.targets = {};
         self.fifos = {};
+        self.pairs = [];
+        self.asking = None;
+        self.askingPair = None;
         self.held = [];
         self.joining = None;
         self.waitsFor = WAITS_FOR_NOTHING;
@@ -479,14 +491,14 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
             throw Error10(E_FRAMING, "link handle value (" + handle.to_string() + ") exceeds maximum link handle value ("
                 + self.handleMax.to_string() + ")");
         }
-        if (self.sources.contains(handle) or self.targets.contains(handle)) {
+        if (self.sources.contains(handle) or self.targets.contains(handle) or self._pairOf(handle) != None) {
             throw Error10(E_HANDLE_IN_USE, "handle " + handle.to_string() + " is already associated with a link");
         }
         self._check(p);
         var condition = "";
         var why = "";
         try {
-            if (p.flag(ATTACH_ROLE) == SENDER) { self._attachTarget(p, handle, body); } else { self._attachSource(p, handle, body); }
+            if (self._isManagement(p)) { self._attachHalf(p, handle); } else if (p.flag(ATTACH_ROLE) == SENDER) { self._attachTarget(p, handle, body); } else { self._attachSource(p, handle, body); }
         } catch (LinkError10 as e) {
             condition = e.condition;
             why = e.description;
@@ -526,7 +538,6 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         let wanted = compositeOf(p.at(ATTACH_TARGET));
         let name = p.word(ATTACH_NAME);
         if (wanted.code == 0) { throw refusedAttach("{bad_address,undefined}"); }
-        if (wanted.at(TERMINUS_ADDRESS).text == MANAGEMENT_ADDRESS) { throw unsupported10("management over AMQP 1.0 is not there yet"); }
         var fields = withFields(wanted, 7);
         var exchange = "";
         var key = "";
@@ -606,7 +617,12 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         self.askedFor = h.submit(queueAddOp(v.name, name, q.value()), self);
     }
     pub safe modifier func opDone(number: int, name: string, explanation: string): void {
-        if (self.over or self.waitsFor != FOR_DECLARE or number != self.askedFor) { return; }
+        if (self.over or number != self.askedFor) { return; }
+        if (self.waitsFor == FOR_MANAGEMENT) {
+            self._resume(name, explanation, None);
+            return;
+        }
+        if (self.waitsFor != FOR_DECLARE) { return; }
         self.waitsFor = WAITS_FOR_NOTHING;
         let body = self.again;
         self.again = emptyView();
@@ -623,7 +639,6 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         let wanted = compositeOf(p.at(ATTACH_SOURCE));
         let name = p.word(ATTACH_NAME);
         if (wanted.code == 0) { throw refusedAttach("source_required"); }
-        if (wanted.at(TERMINUS_ADDRESS).text == MANAGEMENT_ADDRESS) { throw unsupported10("management over AMQP 1.0 is not there yet"); }
         let isSettled = p.number(ATTACH_SND_SETTLE_MODE) == 1;
         let capabilities = namesOf(wanted.at(SOURCE_CAPABILITIES));
         if (self.isJms and isTopic(wanted.at(SOURCE_CAPABILITIES))) {
@@ -776,6 +791,13 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
             }
             None => {}
         }
+        match self._pairOf(handle) {
+            Some(l) => {
+                had = true;
+                self._detachHalf(l, handle);
+            }
+            None => {}
+        }
         if (had) { self._send(DETACH, [uint10(handle), p.at(DETACH_CLOSED), p.at(2)]); }
     }
     safe modifier func _drop(l: SourceLink): void {
@@ -818,6 +840,177 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         self._news();
     }
 
+    # ---- the management node: requests come over one link, and their answers go over the other
+
+    func _isManagement(p: Performative): bool {
+        var at = ATTACH_SOURCE;
+        if (p.flag(ATTACH_ROLE) == SENDER) {
+            if (p.number(ATTACH_SND_SETTLE_MODE) != 1) { return false; }
+            at = ATTACH_TARGET;
+        }
+        let address = compositeOf(p.at(at)).at(TERMINUS_ADDRESS);
+        return address.kind == V_UTF8 and address.text == MANAGEMENT_ADDRESS;
+    }
+    func _pairOf(handle: int): LinkPair? {
+        for (l in self.pairs) { if (l.inHandle == handle or l.outHandle == handle) { return Some(l); } }
+        return None;
+    }
+    safe modifier func _attachHalf(p: Performative, handle: int): void {
+        let given = p.entries(ATTACH_PROPERTIES);
+        var isPaired = false;
+        for ((i, x) in given.enumerate()) {
+            if (i % 2 == 1 and given[i - 1].kind == V_SYMBOL and given[i - 1].text == "paired" and x.kind == V_BOOL and x.num == 1) { isPaired = true; }
+        }
+        if (not isPaired) { throw LinkError10(E_INVALID_FIELD, "Link property 'paired' is not set to boolean value 'true'"); }
+        let fromClient = p.flag(ATTACH_ROLE) == SENDER;
+        let name = p.word(ATTACH_NAME);
+        var at = ATTACH_TARGET;
+        if (fromClient) { at = ATTACH_SOURCE; }
+        let client = term10(compositeOf(p.at(at)).at(TERMINUS_ADDRESS));
+        var had: LinkPair? = None;
+        for (l in self.pairs) { if (l.name == name) { had = Some(l); } }
+        match had {
+            Some(l) => {
+                var own = l.outHandle;
+                if (fromClient) { own = l.inHandle; }
+                if (l.client != client or own >= 0) {
+                    throw LinkError10(E_PRECONDITION, "received invalid attach " + term10(composite10(ATTACH, p.fields))
+                        + " for management link pair '" + name + "'");
+                }
+            }
+            None => {
+                let made = LinkPair(name, client);
+                self.pairs.push(made);
+                had = Some(made);
+            }
+        }
+        let l: LinkPair = had!;
+        if (not fromClient) {
+            var most = p.number(ATTACH_MAX_MESSAGE_SIZE);
+            if (most < 0) { most = 0; }
+            l.attachOut(handle, most);
+            self._send(ATTACH, [p.at(ATTACH_NAME), p.at(ATTACH_HANDLE), bool10(SENDER), number10(V_UBYTE, 1), p.at(ATTACH_RCV_SETTLE_MODE),
+                p.at(ATTACH_SOURCE), p.at(ATTACH_TARGET), null10(), null10(), uint10(0), p.at(ATTACH_MAX_MESSAGE_SIZE), null10(), null10(),
+                p.at(ATTACH_PROPERTIES)]);
+            return;
+        }
+        var count = p.number(ATTACH_INITIAL_DELIVERY_COUNT);
+        if (count < 0) { count = 0; }
+        var credit = MANAGEMENT_CREDIT;
+        if (l.waiting > 0) { credit = 0; }
+        let most = self.settings.maxMessageSize;
+        l.attachIn(handle, count, credit, most);
+        self._send(ATTACH, [p.at(ATTACH_NAME), p.at(ATTACH_HANDLE), bool10(RECEIVER), number10(V_UBYTE, 1), number10(V_UBYTE, 0),
+            p.at(ATTACH_SOURCE), p.at(ATTACH_TARGET), null10(), null10(), null10(), number10(V_ULONG, most), null10(), null10(),
+            p.at(ATTACH_PROPERTIES)]);
+        self._flow(handle, count, credit, -1, false, null10());
+    }
+    safe modifier func _detachHalf(who: LinkPair, handle: int): void {
+        let l = who;
+        if (l.inHandle == handle) {
+            l.detachIn();
+        } else {
+            let waiting = self.pending;
+            if (l.waiting > 0) { waiting.dropAnswers(handle); }
+            l.detachOut();
+            self._tellPair(l);
+        }
+        if (l.inHandle >= 0 or l.outHandle >= 0) { return; }
+        let left: list[LinkPair] = [];
+        for (x in self.pairs) { if (x.name != l.name) { left.push(x); } }
+        self.pairs = left;
+    }
+    # Once all answers are sent, the client may ask more, and hears of the credit it gave.
+    safe func _tellPair(who: LinkPair): void {
+        let l = who;
+        if (l.waiting > 0) { return; }
+        if (l.tellsFlow and l.outHandle >= 0) {
+            self._flow(l.outHandle, l.outCount, l.outCredit, 0, l.isDrain, null10());
+            l.tell(false, false);
+        }
+        if (l.inHandle >= 0 and l.inCredit <= MANAGEMENT_CREDIT / 2) {
+            l.grant(MANAGEMENT_CREDIT);
+            self._flow(l.inHandle, l.inCount, MANAGEMENT_CREDIT, -1, false, null10());
+        }
+    }
+    safe modifier func _pairCredited(who: LinkPair, p: Performative): void {
+        let l = who;
+        var seen = p.number(FLOW_DELIVERY_COUNT);
+        if (seen < 0) { seen = 0; }
+        let drain = self._boolean(p, FLOW_DRAIN, "drain");
+        let echo = self._boolean(p, FLOW_ECHO, "echo");
+        let credit = linkCredit(seen, p.number(FLOW_LINK_CREDIT), l.outCount);
+        if (drain) { l.credited(serialAdd(l.outCount, credit), 0); } else { l.credited(l.outCount, credit); }
+        if (echo or drain or l.tellsFlow) { l.tell(true, drain); }
+        if (l.waiting == 0 and l.tellsFlow) {
+            self._flow(l.outHandle, l.outCount, l.outCredit, 0, l.isDrain, null10());
+            l.tell(false, false);
+        }
+    }
+    safe modifier func _request(l: LinkPair, handle: int, p: Performative): void {
+        if (l.inHandle != handle) { throw Error10(E_UNATTACHED_HANDLE, "Unknown link handle: " + handle.to_string()); }
+        if (not p.flag(TRANSFER_SETTLED) or p.flag(TRANSFER_MORE)) {
+            throw Error10(E_INTERNAL, "a management request has to be settled, and one frame");
+        }
+        if (l.inCredit <= 0) {
+            throw Error10(E_TRANSFER_LIMIT, "insufficient credit (" + l.inCredit.to_string() + ") for management link from client to RabbitMQ");
+        }
+        if (l.outHandle < 0) { throw Error10(E_PRECONDITION, "received transfer on half open management link pair"); }
+        if (l.outCredit <= 0) {
+            throw Error10(E_PRECONDITION, "insufficient credit (" + l.outCredit.to_string() + ") for management link from RabbitMQ to client");
+        }
+        checkSize(p.payload.length(), l.inMost);
+        self.askingPair = Some(l);
+        let m = Management10(self, self.home, self.host, self.vhost, self.user, self.key);
+        m.handle(p.payload);
+        if (self.waitsFor == FOR_MANAGEMENT) { self.asking = Some(m); }
+    }
+    # The metadata store or a queue did what a request needs.
+    safe modifier func _resume(name: string, explanation: string, e: FifoEvent?): void {
+        self.waitsFor = WAITS_FOR_NOTHING;
+        let m: Management10 = self.asking!;
+        self.asking = None;
+        var condition = "";
+        var why = "";
+        try {
+            match e {
+                Some(x) => { m.counted(x); }
+                None => { m.changed(name, explanation); }
+            }
+        } catch (Error10 as x) {
+            condition = x.condition;
+            why = x.description;
+        }
+        if (self.waitsFor == FOR_MANAGEMENT) { self.asking = Some(m); }
+        if (condition != "") { self._fail(condition, why); }
+        self._goOn();
+    }
+    pub safe modifier func change(op: BufferView): void {
+        self.waitsFor = FOR_MANAGEMENT;
+        let h = self.home;
+        self.askedFor = h.submit(op, self);
+    }
+    pub safe modifier func askCounts(q: AmqQueue): void {
+        let f = self._fifo(q);
+        self.waitsFor = FOR_MANAGEMENT;
+        self.askedFor = f.askCounts();
+    }
+    pub safe modifier func askPurge(q: AmqQueue): void {
+        let f = self._fifo(q);
+        self.waitsFor = FOR_MANAGEMENT;
+        self.askedFor = f.purge();
+    }
+    pub safe modifier func respond(message: BufferView): void {
+        let l: LinkPair = self.askingPair!;
+        self.askingPair = None;
+        checkSize(message.length(), l.outMost);
+        let all = self.pending;
+        all.push(answerOut(l.outHandle, self.nextDeliveryId, message));
+        self.nextDeliveryId = serialAdd(self.nextDeliveryId, 1);
+        l.answered();
+        self._news();
+    }
+
     # ---- credit
 
     safe modifier func _flowed(p: Performative): void {
@@ -838,6 +1031,13 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         self.remoteOutgoingWindow = p.number(FLOW_OUTGOING_WINDOW);
         self.remoteIncomingWindow = window;
         if (handle < 0) { return; }
+        match self._pairOf(handle) {
+            Some(l) => {
+                if (l.outHandle == handle) { self._pairCredited(l, p); }
+                return;
+            }
+            None => {}
+        }
         match self.sources.get(handle) {
             Some(l) => { self._credited(l, p); }
             None => {
@@ -1132,6 +1332,15 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     safe modifier func _sent(one: Outgoing): void {
         let x = one;
         x.isSent();
+        if (x.kind == AN_ANSWER) {
+            match self._pairOf(x.handle) {
+                Some(l) => {
+                    l.sent();
+                    self._tellPair(l);
+                }
+                None => {}
+            }
+        }
         if (x.kind != A_MESSAGE) { return; }
         let l: SourceLink = x.link!;
         l.sentOne(serialAdd(l.count, 1), serialAdd(l.queueCount, 1));
@@ -1263,7 +1472,12 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
                     self._detach(handle, error);
                 }
             }
-            None => { throw Error10(E_UNATTACHED_HANDLE, "Unknown link handle: " + handle.to_string()); }
+            None => {
+                match self._pairOf(handle) {
+                    Some(l) => { self._request(l, handle, p); }
+                    None => { throw Error10(E_UNATTACHED_HANDLE, "Unknown link handle: " + handle.to_string()); }
+                }
+            }
         }
         if (isLow) { self._flow(-1, 0, 0, -1, false, null10()); }
     }
@@ -1464,7 +1678,12 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     # ---- what else queues tell
 
     pub safe modifier func fifoAnswers(c: FifoClient, number: int, e: FifoEvent): void {
-        if (self.over or self.waitsFor != FOR_CONSUMER or number != self.askedFor) { return; }
+        if (self.over or number != self.askedFor) { return; }
+        if (self.waitsFor == FOR_MANAGEMENT) {
+            self._resume("", "", Some(e));
+            return;
+        }
+        if (self.waitsFor != FOR_CONSUMER) { return; }
         self.waitsFor = WAITS_FOR_NOTHING;
         let l: SourceLink = self.joining!;
         let body = self.again;
@@ -1642,6 +1861,35 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         m.number("remote_outgoing_window", self.remoteOutgoingWindow);
         m.number("outgoing_unsettled_deliveries", self.unsettled.length);
         let ins = ListOf();
+        let outs = ListOf();
+        for (l in self.pairs) {
+            if (l.inHandle >= 0) {
+                let x = MapOf();
+                x.number("handle", l.inHandle);
+                x.text("link_name", l.name);
+                x.atom("snd_settle_mode", MODES[SETTLED]);
+                x.text("target_address", MANAGEMENT_ADDRESS);
+                x.number("max_message_size", l.inMost);
+                x.number("delivery_count", l.inCount);
+                x.number("credit", l.inCredit);
+                x.number("unconfirmed_messages", 0);
+                ins.add(x.value());
+            }
+            if (l.outHandle >= 0) {
+                let x = MapOf();
+                x.number("handle", l.outHandle);
+                x.text("link_name", l.name);
+                x.text("source_address", MANAGEMENT_ADDRESS);
+                x.text("queue_name", "");
+                x.flag("send_settled", true);
+                if (l.outMost == 0) { x.atom("max_message_size", "unlimited"); } else { x.number("max_message_size", l.outMost); }
+                x.add("filter", filterInfo(null10()));
+                x.number("delivery_count", l.outCount);
+                x.number("credit", l.outCredit);
+                x.flag("consumer_timeout", false);
+                outs.add(x.value());
+            }
+        }
         for (l in self.targets.values()) {
             let x = MapOf();
             x.number("handle", l.handle);
@@ -1655,7 +1903,6 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
             ins.add(x.value());
         }
         m.add("incoming_links", ins.value());
-        let outs = ListOf();
         for (l in self.sources.values()) {
             let x = MapOf();
             x.number("handle", l.handle);

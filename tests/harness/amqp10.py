@@ -827,6 +827,149 @@ def direct_replies():
     delete("a")
 
 
+# ---- the management node
+
+@test
+def managing_queues():
+    c = client()
+    s = c.session()
+    m = Management(s)
+    code, q = m("PUT", "/queues/a%2Fb", {"durable": True, "arguments": {"x-max-length": Long(5), "x-queue-type": "classic"}})
+    assert code == 201 and q == {
+        "leader": "rabbit@localhost", "message_count": 0, "consumer_count": 0, "name": "a/b", "vhost": "/", "durable": True, "auto_delete": False,
+        "exclusive": False, "type": "classic", "arguments": {"x-max-length": 5, "x-queue-type": "classic"}, "replicas": ["rabbit@localhost"]}, (code, q)
+    fill(s, "a%2Fb", 3)
+    assert m("PUT", "/queues/a%2Fb", {"arguments": {"x-max-length": Long(5), "x-queue-type": "classic"}}) == (200, dict(q, message_count=3))
+    assert m("GET", "/queues/a%2Fb") == (200, dict(q, message_count=3))
+    code, why = m("PUT", "/queues/a%2Fb", {"arguments": {"x-max-length": Long(6), "x-queue-type": "classic"}})
+    assert code == 409 and why.startswith("inequivalent arg 'x-max-length' for queue 'a/b' in vhost '/'"), why
+    assert m("DELETE", "/queues/a%2Fb/messages") == (200, {"message_count": 3})
+    fill(s, "a%2Fb", 2)
+    assert m("DELETE", "/queues/a%2Fb") == (200, {"message_count": 2})
+    assert m("DELETE", "/queues/a%2Fb") == (200, {"message_count": 0})
+    assert m("GET", "/queues/a%2Fb") == (404, "queue 'a/b' in vhost '/' not found")
+    assert m("DELETE", "/queues/a%2Fb/messages") == (404, "no queue 'a/b' in vhost '/'")
+    for kind in ("quorum", "stream"):
+        a = {"arguments": {"x-queue-type": kind}}
+        code, q = m("PUT", "/queues/" + kind, a)
+        assert code == 201 and q["type"] == kind and q["message_count"] == 0 and q["leader"] == "rabbit@localhost", (code, q)
+        fill(s, kind, 2)
+        until(lambda: m("GET", "/queues/" + kind)[1]["message_count"], 2)
+        assert m("PUT", "/queues/" + kind, a)[0] == 200
+        if kind == "quorum": assert m("DELETE", "/queues/quorum/messages") == (200, {"message_count": 2})
+        else: assert m("DELETE", "/queues/stream/messages") == (400, "purge not supported by queue 'stream' in vhost '/'")
+        assert m("DELETE", "/queues/" + kind) == (200, {"message_count": 0})
+    c.close()
+
+
+@test
+def managing_badly():
+    c = client()
+    s = c.session()
+    m = Management(s)
+    assert m("PUT", "/queues/", {}) == (400, "declare queue with empty name not allowed")
+    assert m("PUT", "/queues/a%0Ab", {}) == (400, "Bad name 'a\nb': line feed and carriage return characters not allowed")
+    assert m("PUT", "/queues/amq.a", {}) == (403, "queue 'amq.a' in vhost '/' starts with reserved prefix 'amq.'")
+    code, why = m("PUT", "/queues/a", {"durable": "yes"})
+    assert code == 400 and why == 'bad queue property {{utf8,<<"durable">>},{utf8,<<"yes">>}}', why
+    code, why = m("PUT", "/queues/a", {"arguments": {"x-a": D(Sym("a"), "b")}})
+    assert code == 400 and why.startswith('unsupported argument name or value {{utf8,<<"x-a">>},'), why
+    code, why = m("PUT", "/queues/a", {"arguments": {"x-queue-type": "none"}})
+    assert code in (400, 409), (code, why)
+    code, why = m("PUT", "/queues/a", {"exclusive": True, "arguments": {"x-queue-type": "quorum"}})
+    assert (code, why) == (400, "invalid property 'exclusive-owner' for queue 'a' in vhost '/'"), (code, why)
+    assert m("PUT", "/exchanges/a", {"type": "none"}) == (400, "unknown exchange type 'none'")
+    assert m("PUT", "/exchanges/", {}) == (403, "operation not permitted on the default exchange")
+    assert m("PUT", "/exchanges/amq.x", {}) == (403, "exchange 'amq.x' in vhost '/' starts with reserved prefix 'amq.'")
+    assert m("DELETE", "/exchanges/amq.direct") == (403, "exchange 'amq.direct' in vhost '/' starts with reserved prefix 'amq.'")
+    assert m("DELETE", "/bindings/x") == (400, "bad binding path segment 'x'")
+    code, why = m("GET", "/bindings?src=a&key=b")
+    assert code == 400 and why.startswith("missing 'dste' or 'dstq' in query: "), why
+    assert m("POST", "/bindings", {"source": "", "destination_queue": "a", "binding_key": "k"})[0] == 403
+    code, why = m("POST", "/bindings", {"source": "absent", "destination_queue": "a", "binding_key": "k"})
+    assert code == 400 and why == "no exchange 'absent' in vhost '/'" or "no queue 'a'" in why, why
+    code, why = m("POST", "/bindings", {"what": 1})
+    assert code == 400 and why == 'bad binding field {{utf8,<<"what">>},{uint,1}}', why
+    m.ask("GET", "/nothing")
+    f = s.expect(END)
+    assert f[0][0] == "amqp:internal-error", f
+    c.close()
+
+
+@test
+def managing_exchanges_and_bindings():
+    c = client()
+    s = c.session()
+    m = Management(s)
+    declare("a")
+    assert m("PUT", "/exchanges/x%20y", {"type": "topic", "arguments": {"alternate-exchange": "amq.fanout"}}) == (204, None)
+    assert m("PUT", "/exchanges/x%20y", {"type": "topic", "arguments": {"alternate-exchange": "amq.fanout"}}) == (204, None)
+    code, why = m("PUT", "/exchanges/x%20y", {})
+    assert code == 409 and why.startswith("inequivalent arg 'type' for exchange 'x y' in vhost '/'"), why
+    for args in ({}, {"n": Int(1)}, {"n": Int(2)}):
+        assert m("POST", "/bindings", {"source": "x y", "destination_queue": "a", "binding_key": "k.#", "arguments": args}) == (204, None)
+    assert m("POST", "/bindings", {"source": "x y", "destination_exchange": "amq.direct", "binding_key": "", "arguments": {}}) == (204, None)
+    code, l = m("GET", "/bindings?src=x%20y&dstq=a&key=k.%23")
+    assert code == 200 and len(l) == 3 and l[0]["source"] == "x y" and l[0]["destination_queue"] == "a" and l[0]["binding_key"] == "k.#", l
+    assert l[0]["location"].startswith("/bindings/src=x%20y;dstq=a;key=k.%23;args="), l
+    one = [b for b in l if b["arguments"] == {"n": 1}][0]
+    assert m("DELETE", one["location"]) == (204, None)
+    assert m("DELETE", one["location"]) == (204, None)
+    code, l = m("GET", "/bindings?src=x%20y&dstq=a&key=k.%23")
+    assert sorted(str(b["arguments"]) for b in l) == ["{'n': 2}", "{}"], l
+    code, l = m("GET", "/bindings?src=x%20y&dste=amq.direct&key=")
+    assert len(l) == 1 and l[0]["destination_exchange"] == "amq.direct" and l[0]["location"].endswith(";dste=amq.direct;key=;args="), l
+    assert m("DELETE", "/exchanges/x%20y") == (204, None)
+    assert m("DELETE", "/exchanges/x%20y") == (204, None)
+    assert m("PUT", "/auth/tokens", b"token") == (204, None)
+    c.close()
+    delete("a")
+
+
+@test
+def exclusive_queues():
+    c, c2 = client(), client()
+    s = c.session()
+    m, m2 = Management(s), Management(c2.session())
+    code, q = m("PUT", "/queues/ex", {"exclusive": True})
+    assert code == 201 and q["exclusive"] is True and q["durable"] is True, q
+    code, why = m2("DELETE", "/queues/ex")
+    assert code == 400 and why.startswith("cannot obtain exclusive access to locked queue 'ex' in vhost '/'"), why
+    assert m2("PUT", "/queues/ex", {"exclusive": True})[0] == 400
+    assert m2("DELETE", "/queues/ex/messages")[0] == 400
+    c.close()
+    until(lambda: m2("GET", "/queues/ex")[0], 404)
+    c2.close()
+
+
+@test
+def management_links():
+    c = client()
+    s = c.session()
+    refused(lambda: s.attach_raw(["m", UInt(0), SENDER, UByte(1), None, D(SOURCE, ["me"]), D(TARGET, ["/management"]), None, None, UInt(0)]),
+            "amqp:invalid-field", "Link property 'paired' is not set to boolean value 'true'")
+    m = Management(s, credit=0)
+    m.receiver.flow(20)
+    ids = [m.ask("GET", "/queues/none%d" % i) for i in range(8)]
+    for i, id in enumerate(ids): assert m.answer(id) == (404, "queue 'none%d' in vhost '/' not found" % i)
+    f = s.expect(FLOW)
+    assert f[4] == m.sender.handle and f[5] == 8 and f[6] == 8, f
+    m.sender.credit = 8
+    m.receiver.flow(20, drain=True)
+    f = s.expect(FLOW)
+    assert f[4] == m.receiver.handle and f[5] == 28 and f[6] == 0 and f[7] == 0 and f[8] is True, f
+    m.ask("GET", "/queues/x")
+    f = s.expect(END)
+    assert f[0][0] == "amqp:precondition-failed" and f[0][1] == "insufficient credit (0) for management link from RabbitMQ to client", f
+    s = c.session(1)
+    m = Management(s)
+    m.receiver.detach()
+    m.ask("GET", "/queues/x")
+    f = s.expect(END)
+    assert f[0][1] == "received transfer on half open management link pair", f
+    c.close()
+
+
 # ---- alarms and tools
 
 @test
@@ -856,7 +999,7 @@ def told_by_tools():
     l = s.sender("/queues/a")
     r = s.receiver("/queues/a", 5)
     out = ctl("list_connections", "container_id", "protocol", "user", "state", "channels")
-    assert "tool-test\t{1, 0}\tguest\trunning\t1" in out, out
+    assert "tool-test\t[1, 0]\tguest\trunning\t1" in out, out
     out = ctl("list_consumers", "queue_name", "ack_required", "active")
     assert "a\ttrue\ttrue" in out, out
     out = ctl("close_all_connections", "bye")

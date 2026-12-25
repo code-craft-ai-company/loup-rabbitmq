@@ -1,0 +1,796 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_amqp_management.erl
+
+# What a client asks over its management links, in messages that look like HTTP requests: to declare, bind, purge and
+# delete, and to be told of queues and bindings. One request is answered at a time; the session waits meanwhile.
+
+from io.buffer import (BufferView);
+from amqp10_common.amqp10_binary_generator import (encodeValue10, writeDescriptor10, writeValue10);
+from amqp10_common.amqp10_binary_parser import (SECTION_APPLICATION_PROPERTIES, SECTION_PROPERTIES, SECTION_VALUE, V_BINARY, V_BOOL, V_MAP,
+    V_SYMBOL, V_UINT, V_ULONG, V_UTF8, Value10, array10, bool10, list10, map10, noValues, null10, number10, readValue10, sectionsOf, utf810);
+from amqp10_common.amqp10_framing import (E_INTERNAL, E_UNAUTHORIZED, Error10);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (TAG_LONGSTR, TableEntry, WireReader);
+from rabbit_common.rabbit_core_metrics import (QUEUE_CREATED, QUEUE_DECLARED);
+from rabbit_common.rabbit_misc import (AmqpError, base64url, fieldTypeName, lookupField, rsExchange, rsQueue, sortFields);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, PlacedQueues, STREAM, kindFor, kindName);
+from rabbit.mc_amqpl import (from091, isUnconvertible, to091);
+from rabbit.protocol_connection import (ProtocolHome);
+from rabbit.rabbit_access_control import (CONFIGURE, READ, User, WRITE, checkAnyResourceAccess, checkResourceAccess, checkTopicAccess);
+from rabbit.rabbit_amqp_terminus import (term10);
+from rabbit.rabbit_amqqueue import (augmentDeclareArgs, checkDeclareArguments, checkQuorumFits, checkStreamFits, groupSizeIn, textArg);
+from rabbit.rabbit_channel import (nodeDown, transientQueueWarning);
+from rabbit.rabbit_db import (exchangeValue);
+from rabbit.rabbit_exchange import (Binding, Exchange, isExchangeType);
+from rabbit.rabbit_fifo_msg import (FAILED, FifoEvent);
+from rabbit.rabbit_khepri import (bindOp, exchangeAddOp, exchangeDeleteOp, queueAddOp, queueDeleteOp);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_vhost import (BrokerHost, VHost, isReplyName, replyNode);
+from rabbitmq_web_dispatch.http import (percentDecoded, percentEncoded);
+
+const LONGEST_IN_ERROR: int = 200;
+
+# What the metadata store or a queue is asked at the moment.
+const TO_NOTHING: int = 0;
+const TO_MAKE_QUEUE: int = 1;
+const TO_MAKE_EXCHANGE: int = 2;
+const TO_ANSWER_COUNT: int = 3;
+const TO_ANSWER_NOTHING: int = 4;
+const TO_TELL_QUEUE: int = 5;
+const TO_COUNT_AND_DELETE: int = 6;
+const TO_PURGE: int = 7;
+
+## The session, to what follows.
+pub interface ManagementSession {
+    ## `changed` tells what came of it.
+    func change(op: BufferView): void;
+    ## `counted` tells.
+    func askCounts(q: AmqQueue): void;
+    func askPurge(q: AmqQueue): void;
+    func respond(message: BufferView): void;
+}
+
+# The request fails, and the client is told so.
+class RequestError : Exception {
+    pub let status: string;
+    pub let why: string;
+    pub func constructor(status: string, why: string) {
+        super(why);
+        self.status = status;
+        self.why = why;
+    }
+}
+func badRequest10(why: string): RequestError { return RequestError("400", why); }
+
+# What a request says of the queue, exchange or binding that it is about.
+class Wanted10 {
+    var flags: dict[string, bool];
+    var texts: dict[string, string];
+    pub var args: list[TableEntry];
+    ## `what` it is, which properties are true or false, and which are texts.
+    pub func constructor(body: Value10, what: string, flags: list[string], texts: list[string]) {
+        self.flags = {};
+        self.texts = {};
+        self.args = [];
+        if (body.kind != V_MAP) { throw Error10(E_INTERNAL, "the request's body is not a map"); }
+        for ((i, x) in body.items.enumerate()) {
+            if (i % 2 == 0) { continue; }
+            let k = body.items[i - 1];
+            if (k.kind == V_UTF8 and x.kind == V_BOOL and flags.contains(k.text)) {
+                self.flags[k.text] = x.num == 1;
+            } else if (k.kind == V_UTF8 and x.kind == V_UTF8 and texts.contains(k.text)) {
+                self.texts[k.text] = x.text;
+            } else if (k.kind == V_UTF8 and k.text == "arguments") {
+                self.args = argumentsFrom(x);
+            } else {
+                throw badRequest10("bad " + what + " " + pairTerm(k, x));
+            }
+        }
+    }
+    pub func isOn(name: string, unless: bool): bool {
+        match self.flags.get(name) {
+            Some(x) => { return x; }
+            None => { return unless; }
+        }
+    }
+    pub func has(name: string): bool { return self.texts.contains(name); }
+    pub func word(name: string, unless: string): string {
+        match self.texts.get(name) {
+            Some(x) => { return x; }
+            None => { return unless; }
+        }
+    }
+}
+
+func short10(s: string): string {
+    if (s.byteLength() <= LONGEST_IN_ERROR) { return s; }
+    var n = s.length();
+    if (n > LONGEST_IN_ERROR) { n = LONGEST_IN_ERROR; }
+    return s.substring(0, n) + "...";
+}
+func decodedPart(s: string, of: string): string {
+    match percentDecoded(s, false) {
+        Some(x) => { return x; }
+        None => { throw badRequest10("failed to normalize URI '" + short10(of) + "': invalid_percent_encoding \"" + s + "\""); }
+    }
+}
+func pairTerm(k: Value10, v: Value10): string { return "{" + term10(k) + "," + term10(v) + "}"; }
+func argumentsFrom(v: Value10): list[TableEntry] {
+    if (v.kind != V_MAP) { throw Error10(E_INTERNAL, "the arguments are not a map"); }
+    let out: list[TableEntry] = [];
+    for ((i, x) in v.items.enumerate()) {
+        if (i % 2 == 1) {
+            let k = v.items[i - 1];
+            if (k.kind != V_UTF8 and k.kind != V_SYMBOL) { throw badRequest10("unsupported argument " + pairTerm(k, x)); }
+            if (k.text.byteLength() > 255 or isUnconvertible(x)) { throw badRequest10("unsupported argument name or value " + pairTerm(k, x)); }
+            out.push(TableEntry(k.text, to091(x)));
+        }
+    }
+    return out;
+}
+func argumentsTo(args: list[TableEntry]): Value10 {
+    let out = noValues();
+    for (e in args) {
+        out.push(utf810(e.key));
+        out.push(from091(e.value));
+    }
+    return map10(out);
+}
+## Tells apart bindings that differ only in their arguments. (Only what this broker gave out itself comes back to it, so it
+## need not be the number upstream would have.)
+pub safe func argumentsHash(args: list[TableEntry]): string {
+    if (args.length() == 0) { return ""; }
+    let w = WireWriter(128);
+    w.table(sortFields(args));
+    let v = w.view();
+    var h = 2166136261;
+    for (var i = 0; i < v.length(); i = i + 1) { h = ((h ^ (v.byteAt(i) as int)) * 16777619) & 4294967295; }
+    return base64url(bytesFromInts([h >> 24, (h >> 16) & 255, (h >> 8) & 255, h & 255]));
+}
+func quotedPart(s: string): string { return percentEncoded(s).replace("+", "%20"); }
+pub safe func bindingLocation(b: Binding): string {
+    var kind = "e";
+    if (b.toQueue) { kind = "q"; }
+    return "/bindings/src=" + quotedPart(b.source) + ";dst" + kind + "=" + quotedPart(b.destination) + ";key=" + quotedPart(b.key) + ";args="
+        + argumentsHash(b.args);
+}
+func isPlain(s: string, more: string): bool {
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let c = s.byteAt(i) as int;
+        let isWord = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122);
+        if (not isWord and more.indexOf(s.substring(i, i + 1)) < 0) { return false; }
+    }
+    return true;
+}
+# Of a binding's location: its source, "e" or "q", its destination, key and the hash of its arguments.
+func locationParts(segment: string): list[string] {
+    let parts = segment.split(";");
+    let bad = "bad binding path segment '" + short10(segment) + "'";
+    if (parts.length() != 4) { throw badRequest10(bad); }
+    let values: list[string] = [];
+    var kind = "";
+    for ((i, p) in parts.enumerate()) {
+        let at = p.indexOf("=");
+        if (at < 0) { throw badRequest10(bad); }
+        let name = p.substring(0, at);
+        let value = p.substring(at + 1, p.length());
+        var ok = i == 0 and name == "src" and value != "";
+        if (i == 1 and (name == "dste" or name == "dstq") and value != "") {
+            ok = true;
+            kind = name.substring(3, 4);
+        }
+        if ((i == 2 and name == "key") or (i == 3 and name == "args")) { ok = true; }
+        var more = "-._~%";
+        if (i == 3) { more = "-_"; }
+        if (not ok or not isPlain(value, more)) { throw badRequest10(bad); }
+        values.push(value);
+        if (i == 0) { values.push(""); }
+    }
+    return [decodedPart(values[0], segment), kind, decodedPart(values[2], segment), decodedPart(values[3], segment), values[4]];
+}
+
+func countOnly(n: int): Value10 { return map10([utf810("message_count"), number10(V_ULONG, n)]); }
+func nodeOfItDown(q: AmqQueue): string {
+    let e = nodeDown(q);
+    return e.explanation;
+}
+func statusOf(e: AmqpError): string {
+    if (e.name == "precondition_failed") { return "409"; }
+    return "400";
+}
+func checkLine(name: string): void {
+    if (name.contains("\n") or name.contains("\r")) {
+        throw badRequest10("Bad name '" + name + "': line feed and carriage return characters not allowed");
+    }
+}
+func checkNotDefault(name: string): void {
+    if (name == "") { throw RequestError("403", "operation not permitted on the default exchange"); }
+}
+func queueMap(leader: string, messages: int, consumers: int, name: string, vhost: string, durable: bool, autoDelete: bool, exclusive: bool,
+        type_: string, args: list[TableEntry], nodes: list[string]): Value10 {
+    let replicas = noValues();
+    for (n in nodes) { replicas.push(utf810(n)); }
+    return map10([utf810("leader"), utf810(leader), utf810("message_count"), number10(V_ULONG, messages), utf810("consumer_count"),
+        number10(V_UINT, consumers), utf810("name"), utf810(name), utf810("vhost"), utf810(vhost), utf810("durable"), bool10(durable),
+        utf810("auto_delete"), bool10(autoDelete), utf810("exclusive"), bool10(exclusive), utf810("type"), utf810(type_), utf810("arguments"),
+        argumentsTo(args), utf810("replicas"), array10(V_UTF8, replicas)]);
+}
+
+pub class Management10 {
+    let session: ManagementSession;
+    let home: ProtocolHome;
+    let host: BrokerHost;
+    let settings: Settings;
+    let vhost: VHost;
+    let user: User;
+    let key: string;
+    # The request.
+    var id: Value10;
+    var method: string;
+    var to: string;
+    var body: Value10;
+    var segments: list[string];
+    var query: dict[string, string];
+    # What it waits for, and what is said if that takes too long.
+    var asked: int;
+    var lateStatus: string;
+    var late: string;
+    var queue: AmqQueue?;
+    var isNew: bool;
+    var count: int;
+
+    pub func constructor(session: ManagementSession, home: ProtocolHome, host: BrokerHost, vhost: VHost, user: User, key: string) {
+        self.session = session;
+        self.home = home;
+        self.host = host;
+        self.settings = home.brokerSettings();
+        self.vhost = vhost;
+        self.user = user;
+        self.key = key;
+        self.id = null10();
+        self.method = "";
+        self.to = "";
+        self.body = null10();
+        self.segments = [];
+        self.query = {};
+        self.asked = TO_NOTHING;
+        self.lateStatus = "";
+        self.late = "";
+        self.queue = None;
+        self.isNew = false;
+        self.count = 0;
+    }
+
+    ## A request. Not being allowed something is an `Error10`, which ends the session, as is what is no request at all.
+    pub safe modifier func handle(message: BufferView): void {
+        self.id = null10();
+        self.body = null10();
+        self.isNew = false;
+        self.count = 0;
+        var isWhole = false;
+        for (s in sectionsOf(message, true)) {
+            if (s.code == SECTION_PROPERTIES) {
+                let p = readValue10(WireReader(message.slice(s.value, s.stop)));
+                if (p.items.length() > 4) {
+                    self.id = p.items[0];
+                    self.to = p.items[2].text;
+                    self.method = p.items[3].text;
+                    isWhole = p.items[2].kind == V_UTF8 and p.items[3].kind == V_UTF8 and p.items[4].kind == V_UTF8 and p.items[4].text == "$me";
+                }
+            } else if (s.code == SECTION_VALUE) {
+                self.body = readValue10(WireReader(message.slice(s.value, s.stop)));
+            }
+        }
+        if (not isWhole) { throw Error10(E_INTERNAL, "a management request needs the properties message-id, to, subject and reply-to $me"); }
+        self._try(TO_NOTHING);
+    }
+    ## What came of `change`.
+    pub safe modifier func changed(name: string, explanation: string): void {
+        let what = self.asked;
+        self.asked = TO_NOTHING;
+        if (name == "") {
+            if (what == TO_MAKE_QUEUE) {
+                let n = self.home.coreMetrics();
+                n.count(QUEUE_CREATED);
+                self.isNew = true;
+            }
+            self._try(what);
+            return;
+        }
+        var status = "400";
+        var why = explanation;
+        if (name == "timeout") {
+            status = self.lateStatus;
+            why = self.late;
+        } else if (what == TO_MAKE_QUEUE and why.contains("queue limit")) {
+            status = "403";
+        } else if (name == "precondition_failed" and (what == TO_MAKE_QUEUE or what == TO_MAKE_EXCHANGE)) {
+            status = "409";
+        }
+        self._refuse(status, why);
+    }
+    ## What a queue said.
+    pub safe modifier func counted(e: FifoEvent): void {
+        let what = self.asked;
+        self.asked = TO_NOTHING;
+        let q: AmqQueue = self.queue!;
+        self.queue = None;
+        if (e.kind == FAILED) {
+            if (e.tag == "ended") {
+                self._refuse("404", "no " + q.rs());
+                return;
+            }
+            if (q.kind == CLASSIC or what == TO_PURGE) {
+                self._refuse("400", nodeOfItDown(q));
+                return;
+            }
+        }
+        var messages = 0;
+        var consumers = 0;
+        if (e.kind != FAILED) {
+            messages = e.first;
+            consumers = e.second;
+        }
+        if (what == TO_TELL_QUEUE) {
+            self._respond("200", self._told(q, messages, consumers));
+        } else if (what == TO_PURGE) {
+            self._respond("200", countOnly(messages));
+        } else {
+            self.count = messages;
+            self._delete(q);
+        }
+    }
+
+    safe modifier func _try(what: int): void {
+        var status = "";
+        var why = "";
+        try {
+            if (what == TO_ANSWER_COUNT) {
+                self._respond("200", countOnly(self.count));
+            } else if (what == TO_ANSWER_NOTHING) {
+                self._respond("204", null10());
+            } else {
+                if (what == TO_NOTHING) { self._parse(); }
+                self._route();
+            }
+        } catch (RequestError as e) {
+            status = e.status;
+            why = e.why;
+        } catch (AmqpError as e) {
+            status = "400";
+            why = e.explanation;
+        }
+        if (status != "") { self._refuse(status, why); }
+        let v = self.vhost;
+        v.settle();
+    }
+    safe func _refuse(status: string, why: string): void {
+        self.host.log("warning", "request " + self.method + " " + self.to + " failed: " + why);
+        self._respond(status, utf810(why));
+    }
+    safe func _respond(status: string, body: Value10): void {
+        let w = WireWriter(256);
+        writeDescriptor10(edits: w, SECTION_PROPERTIES);
+        writeValue10(edits: w, list10([null10(), null10(), null10(), utf810(status), null10(), self.id]));
+        writeDescriptor10(edits: w, SECTION_APPLICATION_PROPERTIES);
+        writeValue10(edits: w, map10([utf810("http:response"), utf810("1.1")]));
+        writeDescriptor10(edits: w, SECTION_VALUE);
+        writeValue10(edits: w, body);
+        let s = self.session;
+        s.respond(w.view());
+    }
+    safe modifier func _change(op: BufferView, what: int, status: string, late: string): void {
+        self.asked = what;
+        self.lateStatus = status;
+        self.late = late;
+        let s = self.session;
+        s.change(op);
+    }
+
+    # ---- which request
+
+    modifier func _parse(): void {
+        var path = self.to;
+        self.query = {};
+        let at = path.indexOf("?");
+        if (at >= 0) {
+            let q = path.substring(at + 1, path.length());
+            path = path.substring(0, at);
+            for (p in q.split("&")) {
+                var name = p;
+                var value = "";
+                let i = p.indexOf("=");
+                if (i >= 0) {
+                    name = p.substring(0, i);
+                    value = p.substring(i + 1, p.length());
+                }
+                match percentDecoded(value, true) {
+                    Some(x) => { self.query[name] = x; }
+                    None => { throw badRequest10("failed to dissect query '" + short10(q) + "': invalid_percent_encoding \"" + value + "\""); }
+                }
+            }
+        }
+        if (not path.startsWith("/")) { throw badRequest10("failed to normalize URI '" + short10(self.to) + "': invalid_uri"); }
+        self.segments = path.substring(1, path.length()).split("/");
+    }
+    func _name(at: int): string { return decodedPart(self.segments[at], self.to); }
+    safe modifier func _route(): void {
+        let n = self.segments.length();
+        let kind = self.segments[0];
+        let m = self.method;
+        let isBare = self.body.isNull();
+        if (kind == "queues" and n == 2) {
+            if (m == "GET" and isBare) { self._getQueue(self._name(1)); return; }
+            if (m == "PUT") { self._putQueue(self._name(1)); return; }
+            if (m == "DELETE" and isBare) { self._deleteQueue(self._name(1)); return; }
+        } else if (kind == "queues" and n == 3 and self.segments[2] == "messages") {
+            if (m == "DELETE" and isBare) { self._purge(self._name(1)); return; }
+        } else if (kind == "exchanges" and n == 2) {
+            if (m == "PUT") { self._putExchange(self._name(1)); return; }
+            if (m == "DELETE" and isBare) { self._deleteExchange(self._name(1)); return; }
+        } else if (kind == "bindings" and n == 1) {
+            if (m == "POST") { self._postBinding(); return; }
+            if (m == "GET" and isBare and self.query.contains("src") and self.query.contains("key")) { self._getBindings(); return; }
+        } else if (kind == "bindings" and n == 2) {
+            if (m == "DELETE" and isBare) { self._deleteBinding(self.segments[1]); return; }
+        } else if (kind == "auth" and n == 2 and self.segments[1] == "tokens" and m == "PUT" and self.body.kind == V_BINARY) {
+            # (users whose permissions are the broker's own have no token that could take the place of another)
+            self._respond("204", null10());
+            return;
+        }
+        throw Error10(E_INTERNAL, "there is no management request " + m + " " + short10(self.to));
+    }
+
+    # ---- checks
+
+    func _allow(what: int, kind: string, name: string): void {
+        try {
+            checkResourceAccess(self.user, what, kind, self.vhost.name, name);
+        } catch (AmqpError as e) {
+            throw Error10(E_UNAUTHORIZED, e.explanation);
+        }
+    }
+    func _allowTopic(what: int, exchange: string, key: string): void {
+        match self.vhost.exchange(exchange) {
+            Some(x) => {
+                if (x.kind != "topic") { return; }
+                try {
+                    checkTopicAccess(self.user, what, self.vhost.name, exchange, key);
+                } catch (AmqpError as e) {
+                    throw Error10(E_UNAUTHORIZED, e.explanation);
+                }
+            }
+            None => {}
+        }
+    }
+    # An exchange that messages go on to: who names it needs to read the one and write to the other.
+    func _checkRouting(kind: string, name: string, args: list[TableEntry], argument: string): void {
+        match lookupField(args, argument) {
+            Some(f) => {
+                if (f.tag != TAG_LONGSTR) { throw badRequest10("invalid type '" + fieldTypeName(f.tag) + "' for arg '" + argument + "'"); }
+                self._allow(READ, kind, name);
+                self._allow(WRITE, "exchange", f.text);
+            }
+            None => {}
+        }
+    }
+
+    # ---- queues
+
+    safe func _told(q: AmqQueue, messages: int, consumers: int): Value10 {
+        let all = noValues();
+        let h = self.home;
+        var leader = q.nodes[0];
+        if (q.kind != CLASSIC) {
+            let l = h.fifoLeader(q);
+            if (l != "") { leader = l; }
+        }
+        # (an exclusive queue is kept as one that does not outlast the node, whatever it was declared as)
+        return queueMap(leader, messages, consumers, q.name, q.vhost, q.durable or q.owner != "", q.autoDelete, q.owner != "", kindName(q.kind),
+            q.args, q.nodes);
+    }
+    # Asks the queue how much there is in it.
+    safe modifier func _ask(q: AmqQueue, what: int): void {
+        self.asked = what;
+        self.queue = Some(q);
+        let s = self.session;
+        if (what == TO_PURGE) { s.askPurge(q); } else { s.askCounts(q); }
+    }
+    safe modifier func _tell(q: AmqQueue): void {
+        match q.classic {
+            Some(c) => { self._respond("200", self._told(q, c.messageCount(), c.consumerCount())); }
+            None => { self._ask(q, TO_TELL_QUEUE); }
+        }
+    }
+    safe modifier func _getQueue(name: string): void {
+        let v = self.vhost;
+        try {
+            checkAnyResourceAccess(self.user, "queue", v.name, name);
+        } catch (AmqpError as e) {
+            throw Error10(E_UNAUTHORIZED, e.explanation);
+        }
+        if (isReplyName(name)) {
+            if (not v.hasReplyClient(name)) { throw RequestError("404", rsQueue(v.name, name) + " not found"); }
+            let node = replyNode(name);
+            let none: list[TableEntry] = [];
+            self._respond("200", queueMap(node, 0, 1, name, v.name, false, true, false, "rabbit_volatile_queue", none, [node]));
+            return;
+        }
+        match v.queue(name) {
+            Some(q) => { self._tell(q); }
+            None => { throw RequestError("404", rsQueue(v.name, name) + " not found"); }
+        }
+    }
+    safe modifier func _putQueue(name: string): void {
+        let none: list[string] = [];
+        let x = Wanted10(self.body, "queue property", ["durable", "exclusive", "auto_delete"], none);
+        let v = self.vhost;
+        let isExclusive = x.isOn("exclusive", false);
+        let args = augmentDeclareArgs(x.args, self._defaultType(), x.isOn("durable", true) and not isExclusive and not x.isOn("auto_delete", false));
+        if (name == "") { throw badRequest10("declare queue with empty name not allowed"); }
+        checkLine(name);
+        if (name.startsWith("amq.")) { throw RequestError("403", rsQueue(v.name, name) + " starts with reserved prefix 'amq.'"); }
+        self._allow(CONFIGURE, "queue", name);
+        var owner = "";
+        if (isExclusive) { owner = self.key; }
+        if (not self.isNew) {
+            let n = self.home.coreMetrics();
+            n.count(QUEUE_DECLARED);
+        }
+        match v.queue(name) {
+            Some(q) => { self._again(q, x, owner, args); }
+            None => { self._makeQueue(name, x, owner, args); }
+        }
+    }
+    safe modifier func _again(q: AmqQueue, x: Wanted10, owner: string, args: list[TableEntry]): void {
+        self._matches(q, x, owner, args);
+        if (self.isNew) { self._respond("201", self._told(q, 0, 0)); } else { self._tell(q); }
+    }
+    func _matches(q: AmqQueue, x: Wanted10, owner: string, args: list[TableEntry]): void {
+        try {
+            q.assertEquivalence(x.isOn("durable", true) and owner == "", x.isOn("auto_delete", false), owner, args, self.settings.relaxedQuorum);
+        } catch (AmqpError as e) {
+            throw RequestError(statusOf(e), e.explanation);
+        }
+    }
+    safe modifier func _makeQueue(name: string, x: Wanted10, owner: string, args: list[TableEntry]): void {
+        let v = self.vhost;
+        let rs = rsQueue(v.name, name);
+        self._checkRouting("queue", name, args, "x-dead-letter-exchange");
+        match lookupField(args, "x-dead-letter-routing-key") {
+            Some(k) => {
+                let to = textArg(args, "x-dead-letter-exchange");
+                if (k.tag == TAG_LONGSTR and to != "") { self._allowTopic(WRITE, to, k.text); }
+            }
+            None => {}
+        }
+        self._checkNew(rs, x, args);
+        let most = self.settings.queueMax;
+        if (most >= 0 and v.queueCount() >= most) {
+            throw RequestError("403", "cannot declare queue '" + name + "': queue limit in cluster (" + most.to_string() + ") is reached");
+        }
+        let kind = kindFor(args);
+        let h = self.home;
+        var nodes = [h.homeNode()];
+        if (owner == "") {
+            let placed = h.placeQueue(kind, groupSizeIn(args), textArg(args, "x-queue-leader-locator"), PlacedQueues());
+            nodes = placed.all;
+        }
+        let q = AmqQueue(v.name, name, x.isOn("durable", true) and owner == "", x.isOn("auto_delete", false), owner, args, kind, 0, nodes);
+        q.by(self.user.name);
+        self._change(queueAddOp(v.name, name, q.value()), TO_MAKE_QUEUE, "400", "failed to perform operation on " + rs + " due to timeout");
+    }
+    func _checkNew(rs: string, x: Wanted10, args: list[TableEntry]): void {
+        try {
+            checkDeclareArguments(rs, args);
+        } catch (AmqpError as e) {
+            throw RequestError(statusOf(e), e.explanation);
+        }
+        let isDurable = x.isOn("durable", true);
+        let isExclusive = x.isOn("exclusive", false);
+        if (not isDurable and not isExclusive and not self.settings.transientQueues) { throw badRequest10(transientQueueWarning()); }
+        let kind = kindFor(args);
+        if (kind != CLASSIC) { checkQuorumFits(rs, isDurable, isExclusive, x.isOn("auto_delete", false)); }
+        if (kind == STREAM) { checkStreamFits(args); }
+    }
+    func _defaultType(): string {
+        let m = self.vhost.metadata;
+        if (m.queueType != "") { return m.queueType; }
+        return self.settings.defaultQueueType;
+    }
+    safe modifier func _deleteQueue(name: string): void {
+        checkLine(name);
+        self._allow(CONFIGURE, "queue", name);
+        match self.vhost.queue(name) {
+            Some(q) => {
+                q.checkExclusiveAccess(self.key, false);
+                if (q.kind == STREAM) {
+                    self._delete(q);
+                    return;
+                }
+                match q.classic {
+                    Some(c) => {
+                        c.dropExpired();
+                        self.count = c.messageCount();
+                        self._delete(q);
+                    }
+                    None => { self._ask(q, TO_COUNT_AND_DELETE); }
+                }
+            }
+            None => { self._respond("200", countOnly(0)); }
+        }
+    }
+    safe modifier func _delete(q: AmqQueue): void {
+        self._change(queueDeleteOp(q.vhost, q.name, q.id), TO_ANSWER_COUNT, "400",
+            "The operation to delete the queue from the metadata store timed out");
+    }
+    safe modifier func _purge(name: string): void {
+        self._allow(READ, "queue", name);
+        match self.vhost.queue(name) {
+            Some(q) => {
+                q.checkExclusiveAccess(self.key, false);
+                if (q.kind == STREAM) { throw badRequest10("purge not supported by " + q.rs()); }
+                match q.classic {
+                    Some(c) => { self._respond("200", countOnly(c.purge())); }
+                    None => { self._ask(q, TO_PURGE); }
+                }
+            }
+            None => { throw RequestError("404", "no " + rsQueue(self.vhost.name, name)); }
+        }
+    }
+
+    # ---- exchanges
+
+    safe modifier func _putExchange(name: string): void {
+        let v = self.vhost;
+        let x = Wanted10(self.body, "exchange property", ["durable", "auto_delete", "internal"], ["type"]);
+        let kind = x.word("type", "direct");
+        let isDurable = x.isOn("durable", true);
+        let isTransient = x.isOn("auto_delete", false);
+        let isInternal = x.isOn("internal", false);
+        if (not isExchangeType(kind)) { throw badRequest10("unknown exchange type '" + kind + "'"); }
+        checkNotDefault(name);
+        self._allow(CONFIGURE, "exchange", name);
+        match v.exchange(name) {
+            Some(there) => {
+                try {
+                    there.assertEquivalence(kind, isDurable, isTransient, isInternal, x.args);
+                } catch (AmqpError as e) {
+                    throw RequestError("409", e.explanation);
+                }
+                self._respond("204", null10());
+                return;
+            }
+            None => {}
+        }
+        checkLine(name);
+        let rs = rsExchange(v.name, name);
+        if (name.startsWith("amq.")) { throw RequestError("403", rs + " starts with reserved prefix 'amq.'"); }
+        self._checkRouting("exchange", name, x.args, "alternate-exchange");
+        let most = self.settings.exchangeMax;
+        if (most >= 0 and v.exchangeCount() >= most) {
+            throw badRequest10("cannot declare " + rs + ": exchange limit of " + most.to_string() + " is reached");
+        }
+        let made = Exchange(v.name, name, kind, isDurable, isTransient, isInternal, x.args, "");
+        self._change(exchangeAddOp(v.name, name, exchangeValue(made)), TO_MAKE_EXCHANGE, "503", "Could not create " + rs
+            + " because the operation timed out");
+    }
+    safe modifier func _deleteExchange(name: string): void {
+        let v = self.vhost;
+        checkLine(name);
+        checkNotDefault(name);
+        let rs = rsExchange(v.name, name);
+        if (name.startsWith("amq.")) { throw RequestError("403", rs + " starts with reserved prefix 'amq.'"); }
+        self._allow(CONFIGURE, "exchange", name);
+        if (not v.hasExchange(name)) {
+            self._respond("204", null10());
+            return;
+        }
+        self._change(exchangeDeleteOp(v.name, name, false), TO_ANSWER_NOTHING, "503", "failed to delete " + rs + " due to a timeout");
+    }
+
+    # ---- bindings
+
+    func _checkEnds(source: string, toQueue: bool, destination: string, key: string): void {
+        checkNotDefault(source);
+        checkLine(source);
+        if (not toQueue) { checkNotDefault(destination); }
+        checkLine(destination);
+        var kind = "exchange";
+        if (toQueue) { kind = "queue"; }
+        self._allow(WRITE, kind, destination);
+        self._allow(READ, "exchange", source);
+        self._allowTopic(READ, source, key);
+    }
+    safe modifier func _bind(add: bool, b: Binding): void {
+        if (b.toQueue and isReplyName(b.destination)) { throw badRequest10("cannot bind or unbind to a volatile (direct reply-to) queue"); }
+        let v = self.vhost;
+        var what = "remove";
+        if (add) {
+            what = "add";
+            v.checkBinding(b, self.key);
+        }
+        if (v.hasBinding(b) == add) {
+            self._respond("204", null10());
+            return;
+        }
+        self._change(bindOp(add, v.name, b, self.key), TO_ANSWER_NOTHING, "400", "Could not " + what + " binding due to timeout");
+    }
+    safe modifier func _postBinding(): void {
+        let none: list[string] = [];
+        let x = Wanted10(self.body, "binding field", none, ["source", "destination_queue", "destination_exchange", "binding_key"]);
+        let toQueue = x.has("destination_queue");
+        if (not x.has("source") or not x.has("binding_key") or (not toQueue and not x.has("destination_exchange"))) {
+            throw Error10(E_INTERNAL, "a binding needs a source, a destination and a binding_key");
+        }
+        let source = x.word("source", "");
+        let destination = x.word("destination_queue", x.word("destination_exchange", ""));
+        let key = x.word("binding_key", "");
+        self._checkEnds(source, toQueue, destination, key);
+        self._bind(true, Binding(source, toQueue, destination, key, sortFields(x.args)));
+    }
+    safe func _between(source: string, toQueue: bool, destination: string, key: string): list[Binding] {
+        let out: list[Binding] = [];
+        match self.vhost.exchange(source) {
+            Some(x) => {
+                for (b in x.allBindings()) {
+                    if (b.toQueue == toQueue and b.destination == destination and b.key == key) { out.push(b); }
+                }
+            }
+            None => {}
+        }
+        return out;
+    }
+    safe modifier func _deleteBinding(segment: string): void {
+        let p = locationParts(segment);
+        let toQueue = p[1] == "q";
+        self._checkEnds(p[0], toQueue, p[2], p[3]);
+        for (b in self._between(p[0], toQueue, p[2], p[3])) {
+            if (argumentsHash(b.args) == p[4]) {
+                self._bind(false, b);
+                return;
+            }
+        }
+        self._respond("204", null10());
+    }
+    safe modifier func _getBindings(): void {
+        var toQueue = false;
+        var destination = "";
+        match self.query.get("dste") {
+            Some(d) => { destination = d; }
+            None => {
+                match self.query.get("dstq") {
+                    Some(d) => {
+                        toQueue = true;
+                        destination = d;
+                    }
+                    None => {
+                        let parts: list[string] = [];
+                        for (k in ["key", "src"]) { parts.push("<<\"" + k + "\">> => <<\"" + self._asked(k) + "\">>"); }
+                        throw badRequest10("missing 'dste' or 'dstq' in query: \#{" + parts.join(",") + "}");
+                    }
+                }
+            }
+        }
+        let source = self._asked("src");
+        let key = self._asked("key");
+        self._checkEnds(source, toQueue, destination, key);
+        let out = noValues();
+        var to = "destination_exchange";
+        if (toQueue) { to = "destination_queue"; }
+        for (b in self._between(source, toQueue, destination, key)) {
+            out.push(map10([utf810("source"), utf810(b.source), utf810(to), utf810(b.destination), utf810("binding_key"), utf810(b.key),
+                utf810("arguments"), argumentsTo(b.args), utf810("location"), utf810(bindingLocation(b))]));
+        }
+        self._respond("200", list10(out));
+    }
+    func _asked(name: string): string {
+        match self.query.get(name) {
+            Some(v) => { return v; }
+            None => { return ""; }
+        }
+    }
+}
