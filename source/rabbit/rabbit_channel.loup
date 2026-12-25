@@ -42,7 +42,7 @@ from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_store import (sortedInts);
 from rabbit.rabbit_fifo_notes import (letterOf);
 from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, isReplyName, newReplyName, shardName);
-from rabbit.rabbit_writer import (ConnOutput);
+from rabbit.rabbit_writer import (ChannelOutput);
 from rabbit_common.rabbit_core_metrics import (ACK, ChannelCounts, CoreMetrics, DELIVER, DELIVER_NO_ACK, GET, GET_EMPTY,
     GET_NO_ACK, QUEUE_CREATED, QUEUE_DECLARED);
 
@@ -130,7 +130,7 @@ class PendingAcks {
             None => { return None; }
         }
     }
-    func has(tag: int): bool {
+    pub func has(tag: int): bool {
         var at = self.head;
         while (true) {
             match at {
@@ -353,6 +353,9 @@ const CANCEL_OK_TIMEOUT_MS: int = 10000;
 pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, StreamUser {
     # It was told that it is there.
     var isKnown: bool;
+    # It is a channel to the client too, and not only a part of a connection that speaks another protocol. What only clients
+    # of AMQP 0-9-1 have, such as direct reply-to and shards, is not there otherwise.
+    let isAmqp: bool;
     pub let number: int;
     # The connection's number, and its name in the definitions.
     let connection: int;
@@ -362,7 +365,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     let vhost: VHost;
     let user: User;
     let settings: Settings;
-    let out: ConnOutput;
+    let out: ChannelOutput;
     let cancelNotify: bool;
     let metrics: CoreMetrics;
     let counts: ChannelCounts;
@@ -417,15 +420,18 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     var replyTag: string;
     var replyName: string;
 
+    ## `protocol`: what its messages count for.
     pub safe func constructor(number: int, connection: int, key: string, home: ChannelHome, host: BrokerHost, vhost: VHost,
-            user: User, settings: Settings, out: ConnOutput, cancelNotify: bool, metrics: CoreMetrics) {
+            user: User, settings: Settings, out: ChannelOutput, cancelNotify: bool, metrics: CoreMetrics,
+            protocol: string = "amqp091") {
+        self.isAmqp = protocol == "amqp091";
         self.key = key;
         self.metrics = metrics;
         self.isKnown = false;
         let m = metrics;
-        self.counts = m.channelOpened(pidOfKey(key, number), vhost.name);
+        self.counts = m.channelOpened(pidOfKey(key, number), vhost.name, protocol == "amqp091");
         let g = m.counters;
-        self.all = g.of("amqp091", true, 0);
+        self.all = g.of(protocol, true, 0);
         self.home = home;
         self.waitsFor = 0;
         self.then = THEN_REPLY;
@@ -443,7 +449,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.user = user;
         self.out = out;
         self.cancelNotify = cancelNotify;
-        self.state = CHANNEL_STARTING;
+        if (protocol == "amqp091") { self.state = CHANNEL_STARTING; } else { self.state = CHANNEL_RUNNING; }
         self.nextTag = 1;
         self.unacked = PendingAcks();
         self.prefetch = 0;
@@ -501,6 +507,11 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     }
     pub func consumerCount(): int { return self.consumers.length(); }
     pub func hasPublished(): bool { return self.counts.exchanges.length() > 0; }
+    pub func hasUnacked(tag: int): bool { return self.unacked.has(tag); }
+    ## The queue that was declared last.
+    pub func lastDeclared(): string { return self.lastQueue; }
+    ## Whether what is published next is to be confirmed.
+    pub modifier func confirmNext(on: bool): void { self.confirming = on; }
     pub func unackedCount(): int { return self.unacked.length(); }
     pub func pid(): string { return pidOfKey(self.key, self.number); }
     pub func tagOf(tag: string): string { return tag; }
@@ -600,7 +611,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             Some(s) => { self._consumesNoMore(s); }
             None => {}
         }
-        if (self.cancelNotify and self.state == CHANNEL_RUNNING) { self._send(BasicCancel(tag, true)); }
+        if (self.cancelNotify and self.state == CHANNEL_RUNNING) {
+            let o = self.out;
+            o.cancelled(self.number, tag);
+        }
     }
 
     ## The connection has sent what it had: consumers that waited for that go on.
@@ -743,7 +757,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
 
     pub safe modifier func fifoReleased(c: FifoClient, to: FifoSubscription, e: FifoEvent): void {
         if (self.state != CHANNEL_RUNNING) { return; }
-        if (self.settings.timeoutCancels and self.cancelNotify) {
+        if (self.isAmqp and self.settings.timeoutCancels and self.cancelNotify) {
             match self.consumers.get(to.tag) {
                 Some(s) => {
                     if (s.deadline < 0) {
@@ -1114,7 +1128,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         if (self.state == CHANNEL_CLOSING or self.state == CHANNEL_GONE) { return; }
         self.state = CHANNEL_CLOSING;
         let counted = self.metrics;
-        counted.channelClosed(self.counts);
+        counted.channelClosed(self.counts, self.isAmqp);
         let had = self.consumers.length();
         self.waitsFor = 0;
         self._dropReply();
@@ -1178,7 +1192,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         if (e.internal) { throw AmqpError("access_refused", "cannot publish to internal " + e.rs()); }
         var props = props0;
         var parsed = decodeProperties(props);
-        if (parsed.replyTo == REPLY_TO) {
+        if (parsed.replyTo == REPLY_TO and self.isAmqp) {
             if (self.replyName == "") { throw refused("fast reply consumer does not exist"); }
             let headers_ = parsed.headers;
             props = rebuildProperties(props, parsed.hasHeaders, headers_, self.replyName, false);
@@ -1473,7 +1487,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             throw AmqpError("not_allowed", "reached maximum (" + self.settings.consumerMaxPerChannel.to_string()
                 + ") of consumers per channel");
         }
-        if (x.queue == REPLY_TO) {
+        if (x.queue == REPLY_TO and self.isAmqp) {
             self._consumeReplies(x);
             return;
         }
@@ -1658,9 +1672,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let v = self.vhost;
         var asked = x.queue;
         # (the answer has to name a queue: upstream has the first shard for that)
-        if (v.isSharded(asked)) { asked = shardName(asked, self.home.homeNode(), 0); }
+        if (self._isSharded(asked)) { asked = shardName(asked, self.home.homeNode(), 0); }
         var name = stripCrLf(asked);
-        if (isReplyName(name)) {
+        if (self.isAmqp and isReplyName(name)) {
             if (not v.hasReplyClient(name)) { throw AmqpError("not_found", "no " + rsQueue(v.name, name)); }
             self._queueStands(name, x.nowait, 0, 1);
             return;
@@ -1803,15 +1817,16 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     }
 
     # The queue to consume from for a sharded exchange's name.
+    func _isSharded(queue: string): bool { return self.isAmqp and self.vhost.isSharded(queue); }
     func _shardOf(queue: string): string {
         let v = self.vhost;
-        if (not v.isSharded(queue)) { return queue; }
+        if (not self._isSharded(queue)) { return queue; }
         let best = v.leastConsumed(queue);
         if (best == "") { throw refused("Error finding sharded queue for: <<\"" + queue + "\">>"); }
         return best;
     }
     func _refuseShards(queue: string, what: string): void {
-        if (self.vhost.isSharded(queue)) { throw refused("Can't " + what + " sharded queue: <<\"" + queue + "\">>"); }
+        if (self._isSharded(queue)) { throw refused("Can't " + what + " sharded queue: <<\"" + queue + "\">>"); }
     }
 
     safe modifier func _deleteQueue(x: QueueDelete): void {

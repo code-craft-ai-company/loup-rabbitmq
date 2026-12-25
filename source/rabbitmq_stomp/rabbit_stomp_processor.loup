@@ -1,0 +1,1274 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_stomp/src/rabbit_stomp_processor.erl
+# Ports: deps/rabbitmq_stomp/src/rabbit_stomp_reader.erl
+# Ports: deps/rabbitmq_stomp/src/rabbit_stomp_client_sup.erl
+
+# A client's connection that speaks STOMP. As rabbit_reader.loup does for AMQP 0-9-1, it does no I/O itself.
+#
+# It has a channel (rabbit_channel.loup) that does what its frames ask for: a SUBSCRIBE may declare a queue, bind it and
+# consume from it. When a step of that has to wait (for the metadata store, say), the frames that come meanwhile wait too.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireError);
+from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, BasicAck, BasicCancel, BasicConsume, BasicNack, BasicPublish,
+    BasicQos, MethodRecord, QueueBind, QueueDeclare, QueueDelete, QueueUnbind);
+from rabbit_common.rabbit_misc import (AmqpError, SERVER_VERSION, guidName, rsQueue);
+from rabbit_common.terms import (ListOf, MapOf, intOf);
+from rabbit.amqqueue import (AmqQueue, NodeNames, PlacedQueues);
+from rabbit.mc import (Message, parseExpiration);
+from rabbit.pid import (pidOfKey);
+from rabbit.protocol_connection import (ProtocolConnection, ProtocolHome);
+from rabbit.rabbit_access_control import (READ, User, checkTopicAccess, checkVhostAccess);
+from rabbit.rabbit_channel import (Channel, ChannelHome);
+from rabbit.rabbit_fifo_client import (FifoClient, FifoUser);
+from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
+from rabbit.rabbit_reader import (hostOf, portOf);
+from rabbit.rabbit_stream_queue import (StreamMember);
+from rabbit.rabbit_stream_sac_coordinator import (SacNews);
+from rabbit.rabbit_vhost import (BrokerHost, VHost);
+from rabbit.rabbit_writer import (ChannelOutput, ConnOutput);
+from rabbitmq_stomp.rabbit_stomp_frame import (FrameError, FrameParser, StompFrame, frameHead, integerIn, isInteger, noiseAt);
+from rabbitmq_stomp.rabbit_stomp_util import (QueueWish, StompPlace, StompProblem, SUPPORTED, TO_AMQ_QUEUE, TO_EXCHANGE, TO_QUEUE,
+    TO_REPLY_QUEUE, TO_TEMP_QUEUE, TO_TOPIC, ackHeader, binaryText, commonVersion, describe, hasReservedId, isDurable, messageHeaders,
+    messageId, parsedMessageId, placeOf, placeText, processingError, queueWish, replyTag, subscribeArguments, subscriptionQueue,
+    tagFor, writeProperties);
+from rabbitmq_stomp.stomp_settings import (StompSettings);
+
+const MAX_TRANSACTIONS: int = 16;
+const MAX_ACTIONS: int = 1024;
+const MAX_TRANSACTION_BYTES: int = 134217728;
+# With so much waiting for its turn, the client is not listened to.
+const MOST_HELD: int = 1048576;
+
+class StompSubscription {
+    pub let tag: string;
+    ## Whether the client acknowledges, and whether that is for all before it too.
+    pub let acks: bool;
+    pub let multiple: bool;
+    pub let description: string;
+    pub let queue: string;
+    pub let place: StompPlace;
+    pub func constructor(tag: string, acks: bool, multiple: bool, description: string, queue: string, place: StompPlace) {
+        self.tag = tag;
+        self.acks = acks;
+        self.multiple = multiple;
+        self.description = description;
+        self.queue = queue;
+        self.place = place;
+    }
+}
+
+class StompTransaction {
+    pub let frames: list[StompFrame];
+    pub var bytes: int;
+    pub func constructor() {
+        self.frames = [];
+        self.bytes = 0;
+    }
+    pub modifier func add(f: StompFrame): void {
+        self.frames.push(f);
+        self.bytes = self.bytes + f.body.length();
+    }
+}
+
+# The receipts that were asked for with messages, by the numbers of their confirms.
+class Receipts {
+    let ids: list[string];
+    let waits: list[bool];
+    # The first one's number.
+    var first: int;
+    var done: int;
+    pub func constructor() {
+        self.ids = [];
+        self.waits = [];
+        self.first = 1;
+        self.done = 0;
+    }
+    pub modifier func add(id: string): void {
+        self.ids.push(id);
+        self.waits.push(true);
+    }
+    pub modifier func dropLast(): void {
+        let id = self.ids.pop();
+        let w = self.waits.pop();
+        if (self.done > self.ids.length()) { self.done = self.ids.length(); }
+    }
+    ## Those that a confirm is for.
+    pub modifier func take(seq: int, multiple: bool): list[string] {
+        var out: list[string] = [];
+        var from_ = seq - self.first;
+        if (multiple) { from_ = self.done; }
+        for (var i = from_; i <= seq - self.first and i < self.ids.length(); i = i + 1) {
+            if (i >= 0 and self.waits[i]) {
+                out.push(self.ids[i]);
+                self.waits[i] = false;
+            }
+        }
+        while (self.done < self.waits.length() and not self.waits[self.done]) { self.done = self.done + 1; }
+        self._shorten();
+        return out;
+    }
+    modifier func _shorten(): void {
+        let n = self.ids.length();
+        if (self.done < 256 or self.done * 2 < n) { return; }
+        for (var i = self.done; i < n; i = i + 1) {
+            self.ids[i - self.done] = self.ids[i];
+            self.waits[i - self.done] = self.waits[i];
+        }
+        for (i in 0..self.done) {
+            let id = self.ids.pop();
+            let w = self.waits.pop();
+        }
+        self.first = self.first + self.done;
+        self.done = 0;
+    }
+}
+
+# The steps of what a frame asks for.
+const NOTHING: int = 0;
+const DECLARED: int = 1;
+const BOUND: int = 2;
+const CONSUMES: int = 3;
+const SENDS: int = 4;
+const REPLY_DECLARED: int = 5;
+const REPLY_CONSUMES: int = 6;
+const PUBLISHES: int = 7;
+const CANCELLED: int = 8;
+const FINISHED: int = 9;
+
+pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOutput, OpWaiter {
+    pub let id: int;
+    let key: string;
+    pub let name: string;
+    let loopback: bool;
+    let home: ProtocolHome;
+    let host: BrokerHost;
+    pub let out: ConnOutput;
+    let settings: StompSettings;
+    let parser: FrameParser;
+    let connectedAt: int;
+    pub var done: bool;
+    var user: User?;
+    var tried: string;
+    var vhost: VHost?;
+    var vhostName: string;
+    var version: string;
+    var session: string;
+    # Whom a client is that does not say so, whether that holds whatever it says, and whether it need not connect.
+    var guest: string;
+    var hasGuest: bool;
+    var guestPassword: string;
+    var hasGuestPassword: bool;
+    var isForced: bool;
+    var mechanism: string;
+    # Its only channel, by the number 0.
+    let channels: dict[int, Channel];
+    var isCounted: bool;
+    var hasSent: bool;
+    var blocked: bool;
+    var sendMs: int;
+    var receiveMs: int;
+    var sentAt: int;
+    var receivedAt: int;
+    var bytesIn: int;
+    var receives: int;
+    let subscriptions: dict[string, StompSubscription];
+    # Those that a message may still be acknowledged for, though they are over: whether that was for several.
+    let formerly: dict[string, bool];
+    # Queues that destinations named, which are there by now.
+    let declared: dict[string, bool];
+    # The queues for replies, by the names that the client has for them.
+    let replies: dict[string, string];
+    let transactions: dict[string, StompTransaction];
+    let receipts: Receipts;
+    # Frames that wait for their turn.
+    let held: list[StompFrame];
+    var nextHeld: int;
+    var heldBytes: int;
+    # What is being done: its next step, and what it is about.
+    var step: int;
+    var frame: StompFrame;
+    var place: StompPlace;
+    var queue: string;
+    var isNew: bool;
+    var isBound: bool;
+    var prefetch: int;
+    var arguments: list[TableEntry];
+    var replyQueue: string;
+    var replyId: string;
+    # Consumers wait until the client has its receipt.
+    var isQuiet: bool;
+    var wasQuiet: bool;
+    # The transaction that is being carried out, how far that is, and what its messages were acknowledged by.
+    var committing: string;
+    var commit: StompFrame;
+    var nextAction: int;
+    let settledOnes: list[int];
+
+    pub safe func constructor(id: int, key: string, name: string, loopback: bool, home: ProtocolHome, host: BrokerHost, out: ConnOutput,
+            settings: StompSettings) {
+        self.id = id;
+        self.key = key;
+        self.name = name;
+        self.loopback = loopback;
+        self.home = home;
+        self.host = host;
+        self.out = out;
+        self.settings = settings;
+        self.parser = FrameParser(settings.limits(home.brokerSettings().maxMessageSize));
+        self.connectedAt = host.wallMs();
+        self.done = false;
+        self.user = None;
+        self.tried = "";
+        self.vhost = None;
+        self.vhostName = "";
+        self.version = "";
+        self.session = "";
+        self.guest = settings.user;
+        self.hasGuest = settings.hasUser;
+        self.guestPassword = settings.password;
+        self.hasGuestPassword = settings.hasPassword;
+        self.isForced = false;
+        self.mechanism = "";
+        self.channels = {};
+        self.isCounted = false;
+        self.hasSent = false;
+        self.blocked = false;
+        self.sendMs = 0;
+        self.receiveMs = 0;
+        self.sentAt = host.nowMs();
+        self.receivedAt = host.nowMs();
+        self.bytesIn = 0;
+        self.receives = 0;
+        self.subscriptions = {};
+        self.formerly = {};
+        self.declared = {};
+        self.replies = {};
+        self.transactions = {};
+        self.receipts = Receipts();
+        self.held = [];
+        self.nextHeld = 0;
+        self.heldBytes = 0;
+        self.step = NOTHING;
+        self.frame = StompFrame("");
+        self.place = StompPlace(TO_QUEUE, "", "");
+        self.queue = "";
+        self.isNew = false;
+        self.isBound = false;
+        self.prefetch = 0;
+        self.arguments = [];
+        self.replyQueue = "";
+        self.replyId = "";
+        self.isQuiet = false;
+        self.wasQuiet = false;
+        self.committing = "";
+        self.commit = StompFrame("");
+        self.nextAction = -1;
+        self.settledOnes = [];
+    }
+    ## Whom the client is, whatever its CONNECT says.
+    pub modifier func isUser(name: string, password: string): void {
+        self.guest = name;
+        self.hasGuest = true;
+        self.guestPassword = password;
+        self.hasGuestPassword = true;
+        self.isForced = true;
+    }
+    func _log(level: string, text: string): void { self.host.log(level, text); }
+    func _userName(): string {
+        match self.user {
+            Some(u) => { return u.name; }
+            None => { return ""; }
+        }
+    }
+    func _isIn(): bool { return self.user != None; }
+
+    # ---- what goes on around it
+
+    pub func protocolName(): string { return "stomp"; }
+    pub func countedAs(): string { return "STOMP " + self.version; }
+    pub func isOf(user: string, vhost: string): bool {
+        return self.isCounted and (user == "" or self._userName() == user) and (vhost == "" or self.vhostName == vhost);
+    }
+    pub func openVhost(): string {
+        if (self.done or not self.isCounted) { return ""; }
+        return self.vhostName;
+    }
+    pub func isDone(): bool { return self.done; }
+    pub safe modifier func terminate(why: string): void {
+        self._log("info", "closing STOMP connection " + pidOfKey(self.key, 0) + " (" + self.name + "), reason: " + why);
+        self._end();
+    }
+    safe modifier func _end(): void {
+        self.done = true;
+        let o = self.out;
+        o.nudge();
+    }
+    pub func bytesReceived(): int { return self.bytesIn; }
+    pub func bytesSent(): int { return self.out.bytesOut; }
+    pub func isBlocked(): bool { return self.blocked and not self.done; }
+    pub func isHeld(): bool {
+        if (self.done) { return false; }
+        if (self.heldBytes > MOST_HELD) { return true; }
+        for (c in self.channels.values()) { return c.isCrowded(); }
+        return false;
+    }
+    pub safe modifier func alarmsChanged(): void {
+        if (not self.blocked or self.home.alarmed() != 0) { return; }
+        self.blocked = false;
+        # (heartbeats were not read either)
+        self.receivedAt = self.host.nowMs();
+    }
+    pub func groupTells(n: SacNews): void {}
+    pub func displaced(): void {}
+    pub func goOn(): void {}
+    pub safe modifier func drained(): void {
+        let o = self.out;
+        if (not o.stalled) { return; }
+        o.clearStalled();
+        self._resume();
+    }
+    safe modifier func _resume(): void {
+        for (c in self.channels.values()) { c.resume(); }
+        self._settle();
+    }
+    safe func _settle(): void {
+        match self.vhost {
+            Some(v) => { v.settle(); }
+            None => {}
+        }
+    }
+
+    ## The socket is closed.
+    pub safe modifier func lost(): void {
+        self.done = true;
+        self.step = NOTHING;
+        for (c in self.channels.values()) { c.release(); }
+        self.channels.clear();
+        self.held.clear();
+        self.transactions.clear();
+        self.subscriptions.clear();
+        let h = self.home;
+        match self.vhost {
+            Some(v) => {
+                if (v.hasExclusive(self.key)) { let n = h.submit(ownerGoneOp(self.key, v.name), self); }
+                v.settle();
+            }
+            None => {}
+        }
+        if (self.isCounted) {
+            let row = self.info();
+            self.isCounted = false;
+            let n = h.coreMetrics();
+            n.connectionClosed(self.id, self.vhostName, self.bytesIn, self.out.bytesOut);
+            let e = n.events;
+            if (e.isOn) { e.closed(row, h.homeNode()); }
+        }
+        self.vhost = None;
+        self._log("info", "closing STOMP connection " + pidOfKey(self.key, 0) + " (" + self.name + ")");
+    }
+
+    pub safe modifier func tick(): void {
+        if (self.done) { return; }
+        let now = self.host.nowMs();
+        if (not self._isIn()) {
+            if (now - self.connectedMs() >= self.settings.loginMs) {
+                self._log("warning", "STOMP connection " + self.name + " terminated with reason {shutdown,login_timeout}, closing it");
+                self._end();
+            }
+            return;
+        }
+        for (c in self.channels.values()) { c.tick(); }
+        let o = self.out;
+        if (o.active) {
+            o.clearActive();
+            self.sentAt = now;
+        }
+        if (self.sendMs > 0 and now - self.sentAt >= self.sendMs / 2) { o.lineFeed(); }
+        if (self.receiveMs > 0 and not self.blocked and not self.isHeld() and now - self.receivedAt >= self.receiveMs * 2) {
+            self._log("warning", "STOMP detected missed client heartbeat(s) on connection " + self.name + ", closing it");
+            self._end();
+        }
+    }
+    # (as `nowMs` has it)
+    func connectedMs(): int { return self.host.nowMs() - (self.host.wallMs() - self.connectedAt); }
+
+    # ---- what the channel needs
+
+    pub safe modifier func submit(op: BufferView, waiter: OpWaiter): int {
+        let h = self.home;
+        return h.submit(op, waiter);
+    }
+    pub safe modifier func deleteQueue(q: AmqQueue): void {
+        let h = self.home;
+        h.deleteQueue(q);
+    }
+    pub func homeNode(): string { return self.home.homeNode(); }
+    pub safe modifier func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient {
+        let h = self.home;
+        return h.fifoOpen(q, user);
+    }
+    pub func isNodeUp(node: string): bool { return self.home.isNodeUp(node); }
+    pub func streamMember(queue: int): StreamMember? { return self.home.streamMember(queue); }
+    pub safe func placeQueue(kind: int, size: int, locator: string): NodeNames {
+        let h = self.home;
+        return h.placeQueue(kind, size, locator, PlacedQueues());
+    }
+    pub safe modifier func channelHasNews(number: int): void { self._flush(); }
+    pub safe modifier func channelReady(number: int): void {
+        if (self._isPaused()) { self._try(GO_ON); }
+        self._goOn();
+        self._flush();
+        self._settle();
+    }
+    ## A consumer took too long.
+    pub safe modifier func channelFails(number: int, e: AmqpError): void {
+        self._log("info", "Terminating STOMP connection because consumer timed out");
+        self._end();
+    }
+    pub func actor(): string { return self._userName(); }
+    pub func opDone(number: int, name: string, explanation: string): void {}
+
+    # Sends the receipts and acknowledgements that gathered.
+    safe modifier func _flush(): void {
+        for (c in self.channels.values()) {
+            c.flushConfirms();
+            c.flushAcks();
+        }
+    }
+
+    # ---- what the channel says
+
+    pub safe modifier func isFull(): bool {
+        if (self.isQuiet) {
+            self.wasQuiet = true;
+            return true;
+        }
+        let o = self.out;
+        return o.isFull();
+    }
+    pub safe modifier func hold(lsn: int): void {
+        let o = self.out;
+        o.hold(lsn);
+    }
+    pub safe modifier func method(channel: int, m: MethodRecord): void {
+        let id = m.methodNumber();
+        if (id != BASIC_ACK and id != BASIC_NACK) { return; }
+        let w = WireWriter(16);
+        m.encodeFields(edits: w);
+        let v = w.view();
+        var seq = 0;
+        for (i in 0..8) { seq = seq * 256 + v.byteAt(i); }
+        let r = self.receipts;
+        for (id_ in r.take(seq, (v.byteAt(8) & 1) != 0)) {
+            # (Of a message that was refused, the client hears nothing.)
+            if (id == BASIC_ACK) { self._receipt(id_); }
+        }
+    }
+    pub func content(channel: int, m: MethodRecord, message: Message): void {}
+    pub safe modifier func deliver(channel: int, consumer: string, tag: int, redelivered: bool, message: Message): void {
+        match self.subscriptions.get(consumer) {
+            Some(s) => {
+                # (upstream counts from 0)
+                let id = messageId(consumer, self.session, tag - 1);
+                let f = StompFrame("MESSAGE");
+                messageHeaders(f, message);
+                if (consumer.startsWith("T_")) { f.set("subscription", consumer.substring(2, consumer.length())); }
+                f.set("destination", placeText(message.exchange, message.routingKey()));
+                f.set("message-id", id);
+                if (redelivered) { f.set("redelivered", "true"); } else { f.set("redelivered", "false"); }
+                if (s.acks and self.version == "1.2") { f.set("ack", id); }
+                let o = self.out;
+                o.stompFrame(frameHead("MESSAGE", f.names, f.values, message.body.length()), message.body);
+            }
+            None => {
+                self._problem("Subscription not found", "There is no current subscription with tag '" + consumer + "'.");
+            }
+        }
+    }
+    pub safe modifier func cancelled(channel: int, consumer: string): void {
+        match self.subscriptions.remove(consumer) {
+            Some(s) => {
+                self.formerly[consumer] = s.multiple;
+                var names = ["subscription"];
+                var values = [consumer.substring(2, consumer.length())];
+                self._errorFrame("Server cancelled subscription", names, values, "The server has canceled a subscription.\n"
+                    + "No more messages will be delivered for " + binaryText(s.description) + ".\n");
+            }
+            None => {}
+        }
+    }
+
+    # ---- what goes out
+
+    safe func _send(command: string, names: list[string], values: list[string], body: string): void {
+        let o = self.out;
+        let w = WireWriter(body.byteLength() + 1);
+        w.text(body);
+        o.stompFrame(frameHead(command, names, values, body.byteLength()), w.view());
+    }
+    safe func _receipt(id: string): void {
+        let names = ["receipt-id"];
+        let values = [id];
+        self._send("RECEIPT", names, values, "");
+    }
+    safe func _errorFrame(title: string, moreNames: list[string], moreValues: list[string], detail: string): void {
+        var names = ["message", "content-type", "version"];
+        var values = [title, "text/plain", SUPPORTED];
+        for (x in moreNames) { names.push(x); }
+        for (x in moreValues) { values.push(x); }
+        self._send("ERROR", names, values, detail);
+    }
+    safe func _problem(title: string, detail: string): void {
+        self._log("error", "STOMP error frame sent:\nMessage: \"" + title + "\"\nDetail: \"" + detail + "\"");
+        let none: list[string] = [];
+        self._errorFrame(title, none, none, detail);
+    }
+    # An error after which the connection ends.
+    safe modifier func _dies(title: string, detail: string): void {
+        self._flush();
+        self._problem(title, detail);
+        self._end();
+    }
+
+    # ---- what comes in
+
+    pub safe modifier func feed(data: BufferView): int {
+        self.receivedAt = self.host.nowMs();
+        self.receives = self.receives + 1;
+        var at = 0;
+        let n = data.length();
+        let p = self.parser;
+        try {
+            var on = true;
+            while (on and at < n and not self.done and not self.blocked and not self.isHeld()) {
+                if (data.byteAt(at) == 22) {
+                    self._log("error", "STOMP detected TLS ClientHello from " + self.name
+                        + ": TLS-enabled client is connecting to a non-TLS STOMP listener");
+                    self._end();
+                    return n;
+                }
+                at = at + noiseAt(data, at);
+                if (at < n) {
+                    let f = p.parse(data, at);
+                    var size = f.used;
+                    if (size == 0) { size = n - at; }
+                    var most = self.settings.frameMax;
+                    if (not self._isIn() and most > self.settings.frameMaxBefore) { most = self.settings.frameMaxBefore; }
+                    if (size > most) {
+                        throw FrameError("{frame_too_big,{" + size.to_string() + "," + most.to_string() + "}}");
+                    }
+                    on = f.used > 0;
+                    at = at + f.used;
+                    if (on) { self._take(f); }
+                }
+            }
+        } catch (FrameError as e) {
+            self._log("error", "STOMP detected network error: " + e.message);
+            self._flush();
+            self._end();
+            at = n;
+        }
+        self._flush();
+        self._settle();
+        self.bytesIn = self.bytesIn + at;
+        if (self.done) { return n; }
+        return at;
+    }
+
+    safe modifier func _take(f: StompFrame): void {
+        let x = f;
+        if (self._isBusy()) {
+            x.keep();
+            self.held.push(x);
+            self.heldBytes = self.heldBytes + x.size();
+        } else {
+            self._begin(x);
+            self._goOn();
+            # (what it was read from changes before it is done)
+            if (self._isBusy()) {
+                let y = self.frame;
+                y.keep();
+            }
+        }
+        if (x.command == "SEND" and self.home.alarmed() != 0) { self.blocked = true; }
+    }
+    func _isBusy(): bool { return not self.done and (self.step != NOTHING or self.nextAction >= 0 or self.nextHeld < self.held.length()); }
+    func _isPaused(): bool {
+        for (c in self.channels.values()) { return c.isPaused(); }
+        return false;
+    }
+
+    # Goes on with what is to be done, until something has to be waited for.
+    safe modifier func _goOn(): void {
+        while (not self.done and not self._isPaused() and self._isBusy()) {
+            if (self.step != NOTHING) {
+                self._try(ONE_STEP);
+            } else if (self.nextAction >= 0) {
+                self._nextAction();
+            } else {
+                let f = self.held[self.nextHeld];
+                self.nextHeld = self.nextHeld + 1;
+                self.heldBytes = self.heldBytes - f.size();
+                if (self.nextHeld == self.held.length()) {
+                    self.held.clear();
+                    self.nextHeld = 0;
+                }
+                self._begin(f);
+            }
+        }
+    }
+    safe modifier func _begin(f: StompFrame): void {
+        self.frame = f;
+        self._try(TO_BEGIN);
+    }
+
+    # Does something; what goes wrong with it is told to the client.
+    safe modifier func _try(what: int): void {
+        try {
+            if (what == TO_BEGIN) {
+                self._command(self.frame);
+            } else if (what == GO_ON) {
+                for (c in self.channels.values()) { c.goOn(); }
+            } else if (what == AN_ACTION) {
+                self._handle(self.frame, false);
+            } else {
+                self._oneStep();
+            }
+        } catch (StompProblem as e) {
+            self._undo();
+            self._flush();
+            self._problem(e.title, e.detail);
+        } catch (AmqpError as e) {
+            self._undo();
+            self._dies(e.name, e.explanation);
+        } catch (ValueError as e) {
+            self._undo();
+            self._problem("Processing error", "Processing error");
+        } catch (WireError as e) {
+            self._undo();
+            self._problem("Processing error", "Processing error");
+        }
+    }
+    # What a subscription that failed has done already.
+    safe modifier func _undo(): void {
+        let was = self.step;
+        self.step = NOTHING;
+        self.isQuiet = false;
+        if (was == NOTHING or self.frame.command != "SUBSCRIBE") { return; }
+        let v: VHost = self.vhost!;
+        let gone = self.subscriptions.remove(tagFor(self.frame));
+        if (self.isBound and was == FINISHED and not self.isNew) {
+            let none: list[TableEntry] = [];
+            for (c in self.channels.values()) {
+                try {
+                    c.handle(AmqpMethod.QueueUnbind(QueueUnbind(0, self.queue, self.place.exchange(self.settings.topicExchange),
+                        self.place.key(), none)), emptyView(), emptyView());
+                } catch (AmqpError as e) {}
+            }
+        }
+        if (not self.isNew) { return; }
+        match v.queue(self.queue) {
+            Some(q) => { self.deleteQueue(q); }
+            None => {}
+        }
+    }
+    safe modifier func _finish(): void {
+        self.step = NOTHING;
+        if (self.nextAction >= 0) { return; }
+        let f = self.frame;
+        if (f.command != "SEND" and f.has("receipt")) { self._receipt(f.header("receipt")); }
+    }
+
+    safe modifier func _command(f0: StompFrame): void {
+        let f = f0;
+        if (f.command == "STOMP" or f.command == "CONNECT") {
+            if (self._isIn()) {
+                self._log("error", "STOMP frame processing failed on connection " + self.name + ": it is connected already");
+                self._end();
+                return;
+            }
+            self._connect(f, true);
+            return;
+        }
+        if (not self._isIn()) {
+            if (not self.settings.isImplicit) {
+                let none: list[string] = [];
+                self._errorFrame("Illegal command", none, none, "You must log in using CONNECT first");
+                return;
+            }
+            try {
+                self._connect(StompFrame("CONNECT"), false);
+            } catch (StompProblem as e) {
+                self._dies(e.title, e.detail);
+                return;
+            }
+        }
+        if (self.version == "1.0") { f.trimHeaders(); }
+        # Receipts of messages come before those of what was asked for after them.
+        if (f.command != "SEND") { self._flush(); }
+        self._handle(f, true);
+        if (self.step == NOTHING and not self.done and f.command != "COMMIT") { self._finish(); }
+    }
+
+    # ---- who it is
+
+    safe modifier func _attempted(isIn: bool): void {
+        let metrics = self.home.coreMetrics();
+        let a = metrics.attempts;
+        a.add(hostOf(self.name.split(" -> ")[0]), self.tried, "stomp", isIn);
+        let e = metrics.events;
+        if (e.isOn) { e.login(self.info(), self.tried, isIn); }
+    }
+    safe modifier func _badConnect(why: string, detail: string): StompProblem {
+        self._log("warning", "STOMP login failed" + why);
+        return StompProblem("Bad CONNECT", detail);
+    }
+    safe modifier func _connect(f0: StompFrame, isAsked: bool): void {
+        let f = f0;
+        let h = self.home;
+        let most = self.settings.maxConnections;
+        if (most >= 0 and h.connectionsOf("stomp") > most) {
+            throw self._badConnect(": node connection limit " + most.to_string() + " is reached",
+                "Connection refused: node connection limit reached");
+        }
+        let version = commonVersion(f.headerOr("accept-version", "1.0"));
+        if (version == "") { throw StompProblem("Version mismatch", "Supported versions are " + SUPPORTED + "\n"); }
+        if (version == "1.0") { f.trimHeaders(); }
+        var name = self.guest;
+        var password = self.guestPassword;
+        var hasName = self.hasGuest;
+        var hasPassword = self.hasGuestPassword;
+        var mechanism = "config";
+        if (not self.isForced) {
+            if (f.has("login")) {
+                name = f.header("login");
+                hasName = true;
+                mechanism = "stomp_headers";
+            }
+            if (f.has("passcode")) {
+                password = f.header("passcode");
+                hasPassword = true;
+            }
+        }
+        self.tried = name;
+        if (not hasName or not hasPassword) {
+            self._attempted(false);
+            throw self._badConnect(": no login or passcode provided", "No login or passcode provided");
+        }
+        let vhostName = f.headerOr("host", self.settings.vhost);
+        let access = h.accessControl();
+        let outcome = access.checkLogin(name, password);
+        match outcome.user {
+            Some(u) => { self._enter(f, u, vhostName, version, mechanism); }
+            None => {
+                self._attempted(false);
+                throw self._badConnect(" for user '" + name + "': authentication failed", "Access refused for user '" + name + "'");
+            }
+        }
+        if (isAsked) { self._welcome(); }
+    }
+    safe modifier func _enter(f: StompFrame, u: User, vhostName: string, version: string, mechanism: string): void {
+        let h = self.home;
+        let v = h.vhostNamed(vhostName);
+        try {
+            checkVhostAccess(u, vhostName, v != None);
+        } catch (AmqpError as e) {
+            self._attempted(false);
+            throw self._badConnect(" for user '" + u.name + "': virtual host '" + vhostName + "' access not allowed",
+                "Virtual host '" + vhostName + "' access denied");
+        }
+        try {
+            h.checkUserLimits(u, vhostName);
+        } catch (AmqpError as e) {
+            var whose = "user";
+            if (e.explanation.startsWith("access to vhost")) { whose = "vhost"; }
+            throw self._badConnect(": " + e.explanation, "Connection refused: " + whose + " connection limit reached");
+        }
+        if (not h.accessControl().mayComeFrom(u.name, self.loopback)) {
+            self._attempted(false);
+            throw self._badConnect(" for user '" + u.name + "': this user's access is restricted to localhost",
+                "non-loopback access denied");
+        }
+        let beats = f.headerOr("heart-beat", "0,0");
+        let comma = beats.indexOf(",");
+        if (comma < 0 or not isInteger(beats.substring(0, comma)) or not isInteger(beats.substring(comma + 1, beats.length()))) {
+            throw processingError();
+        }
+        self.receiveMs = wholeSeconds(integerIn(beats.substring(0, comma), 0));
+        self.sendMs = wholeSeconds(integerIn(beats.substring(comma + 1, beats.length()), 0));
+        self.version = version;
+        self.mechanism = mechanism;
+        self.vhost = v;
+        self.vhostName = vhostName;
+        self.session = guidName("session", self.host.randomBytes(16));
+        self.user = Some(u);
+        self._attempted(true);
+        let n = h.coreMetrics();
+        self.channels[0] = Channel(0, self.id, self.key, self, self.host, v!, u, h.brokerSettings(), self, true, n, "STOMP " + version);
+        self.isCounted = true;
+        n.count(CONNECTION_CREATED);
+        let e = n.events;
+        if (e.isOn) { e.opened(self.info(), h.homeNode(), u.name); }
+        self._log("info", "STOMP connection " + self.name + ": user '" + u.name + "' authenticated and granted access to vhost '"
+            + vhostName + "'");
+    }
+    safe func _welcome(): void {
+        var names = ["session", "heart-beat", "version"];
+        var values = [self.session, self.sendMs.to_string() + "," + self.receiveMs.to_string(), self.version];
+        if (not self.settings.hidesServer) {
+            names.push("server");
+            values.push("RabbitMQ/" + SERVER_VERSION);
+        }
+        self._send("CONNECTED", names, values, "");
+    }
+
+    # ---- what it asks for
+
+    # (`isNow`: it is not an action of a transaction that is being carried out)
+    safe modifier func _handle(f: StompFrame, isNow: bool): void {
+        let c = f.command;
+        if (c == "DISCONNECT") {
+            self._finish();
+            self._end();
+        } else if (c == "SUBSCRIBE") {
+            self._subscribe(f);
+        } else if (c == "UNSUBSCRIBE") {
+            self._unsubscribe(f);
+        } else if (c == "SEND" or c == "ACK" or c == "NACK") {
+            if (c == "SEND" and f.has("expiration")) { let ms = parseExpiration(f.header("expiration")); }
+            if (isNow and f.has("transaction")) { self._keepAction(f); } else if (c == "SEND") { self._toSend(f); } else { self._acknowledge(f); }
+        } else if (c == "BEGIN" or c == "COMMIT" or c == "ABORT") {
+            if (not f.has("transaction")) {
+                throw StompProblem("Missing transaction", "'" + c + "' must include a 'transaction' header\n");
+            }
+            self._transact(c, f.header("transaction"));
+        } else {
+            throw StompProblem("Bad command", "Could not interpret command \"" + c + "\"\n");
+        }
+    }
+
+    # ---- transactions
+
+    func _transaction(name: string): StompTransaction {
+        match self.transactions.get(name) {
+            Some(t) => { return t; }
+            None => { throw StompProblem("Bad transaction", "Invalid transaction identifier: " + binaryText(name) + "\n"); }
+        }
+    }
+    safe modifier func _transact(command: string, name: string): void {
+        if (command == "BEGIN") {
+            if (self.transactions.length() >= MAX_TRANSACTIONS) {
+                throw StompProblem("Transaction limit exceeded", "Too many concurrent transactions (limit " + MAX_TRANSACTIONS.to_string()
+                    + ")");
+            }
+            self.transactions[name] = StompTransaction();
+            return;
+        }
+        let t = self._transaction(name);
+        if (command == "ABORT") {
+            let gone = self.transactions.remove(name);
+            return;
+        }
+        self.committing = name;
+        self.commit = self.frame;
+        self.settledOnes.clear();
+        for (c in self.channels.values()) {
+            for (f in t.frames) {
+                let d = self._deliveryOf(f);
+                if (d > 0 and c.hasUnacked(d) and not self.settledOnes.contains(d)) { self.settledOnes.push(d); }
+            }
+        }
+        self.nextAction = 0;
+    }
+    safe modifier func _keepAction(f0: StompFrame): void {
+        let f = f0;
+        let t = self._transaction(f.header("transaction"));
+        if (t.frames.length() >= MAX_ACTIONS) {
+            throw StompProblem("Transaction too large", "Too many actions in transaction (limit " + MAX_ACTIONS.to_string() + ")");
+        }
+        var bytes = f.body.length();
+        for (x in self.transactions.values()) { bytes = bytes + x.bytes; }
+        if (bytes > MAX_TRANSACTION_BYTES) {
+            self._dies("Transaction too large", "Too many message body bytes in transactions (limit " + MAX_TRANSACTION_BYTES.to_string()
+                + ")");
+            return;
+        }
+        f.keep();
+        t.add(f);
+    }
+    safe modifier func _nextAction(): void {
+        let t = self._transaction(self.committing);
+        if (self.nextAction < t.frames.length()) {
+            let f = t.frames[self.nextAction];
+            self.nextAction = self.nextAction + 1;
+            self.frame = f;
+            self._try(AN_ACTION);
+            return;
+        }
+        let gone = self.transactions.remove(self.committing);
+        self.nextAction = -1;
+        self.frame = self.commit;
+        self._flush();
+        self._finish();
+    }
+
+    # ---- acknowledgements
+
+    # The number of the delivery that an ACK or a NACK is about, 0 if there is none.
+    func _deliveryOf(f: StompFrame): int {
+        if (f.command == "SEND") { return 0; }
+        let parts = f.header(ackHeader(self.version)).split("@@");
+        if (parts.length() != 3) { return 0; }
+        return integerIn(parts[2], -1) + 1;
+    }
+    safe modifier func _acknowledge(f: StompFrame): void {
+        let header = ackHeader(self.version);
+        if (not f.has(header)) {
+            throw StompProblem("Missing header", "'" + f.command + "' must include the " + binaryText(header) + " header\n");
+        }
+        let id = parsedMessageId(f.header(header), self.session);
+        if (id.tag == "" and id.delivery < 0) {
+            throw StompProblem("Invalid header", "'" + f.command + "' must include a valid " + binaryText(header) + " header\n");
+        }
+        let tag = id.delivery + 1;
+        var multiple = false;
+        var isKnown = false;
+        match self.subscriptions.get(id.tag) {
+            Some(s) => {
+                multiple = s.multiple;
+                isKnown = true;
+            }
+            None => {}
+        }
+        match self.formerly.get(id.tag) {
+            Some(m) => {
+                multiple = m;
+                isKnown = true;
+            }
+            None => {}
+        }
+        for (c in self.channels.values()) {
+            if (not isKnown or not c.hasUnacked(tag)) {
+                # An acknowledgement in the same transaction may have been for this one as well.
+                if (self.nextAction >= 0 and self.settledOnes.contains(tag)) {
+                    self._forgetSettled(tag);
+                    return;
+                }
+                throw StompProblem("Message not found", "unknown delivery tag " + id.delivery.to_string() + "\n");
+            }
+            self._forgetSettled(tag);
+            if (f.command == "ACK") {
+                c.handle(AmqpMethod.BasicAck(BasicAck(tag, multiple)), emptyView(), emptyView());
+            } else {
+                c.handle(AmqpMethod.BasicNack(BasicNack(tag, multiple, f.flag("requeue", self.settings.nackRequeues))), emptyView(), emptyView());
+            }
+        }
+    }
+    # (named a second time, it is unknown)
+    modifier func _forgetSettled(tag: int): void {
+        for (var i = 0; i < self.settledOnes.length(); i = i + 1) { if (self.settledOnes[i] == tag) { self.settledOnes[i] = -1; } }
+    }
+
+    # ---- messages
+
+    func _placeOf(f: StompFrame): StompPlace {
+        if (not f.has("destination")) {
+            throw StompProblem("Missing destination", "'" + f.command + "' must include a 'destination' header\n");
+        }
+        let to = placeOf(f.header("destination"));
+        return to;
+    }
+    func _checkPlace(f: StompFrame, to: StompPlace): void {
+        if (to.kind == TO_TEMP_QUEUE) {
+            throw StompProblem("Invalid destination", "'" + f.header("destination") + "' is not a valid destination for '" + f.command
+                + "'\n");
+        }
+        if (to.kind == TO_QUEUE and to.name == "") { throw StompProblem("Invalid destination", "Destination cannot be blank"); }
+    }
+    safe modifier func _toSend(f: StompFrame): void {
+        if (f.has("message-id")) { throw StompProblem("Invalid header", "'message-id' is not allowed on 'SEND'.\n"); }
+        let to = self._placeOf(f);
+        self._checkPlace(f, to);
+        self.place = to;
+        self.replyQueue = "";
+        self.step = SENDS;
+        if (to.kind == TO_QUEUE) { self._declareNamed(f, to.name); }
+        self._oneStepFrom(SENDS);
+    }
+    # (Most messages need no step before.)
+    safe modifier func _oneStepFrom(step: int): void { if (not self._isPaused()) { self._oneStep(); } }
+
+    # A queue that a destination names is there after this.
+    safe modifier func _declareNamed(f: StompFrame, name: string): void {
+        if (self.declared.contains(name)) { return; }
+        if (name.startsWith("amq.")) { throw reservedName(name); }
+        self._declare(name, queueWish(TO_QUEUE, f, rsQueue(self.vhostName, name)));
+        self.declared[name] = true;
+    }
+    safe modifier func _declare(name: string, w: QueueWish): void {
+        let v: VHost = self.vhost!;
+        self.isNew = v.queue(name) == None;
+        for (c in self.channels.values()) {
+            c.handle(AmqpMethod.QueueDeclare(QueueDeclare(0, name, false, w.durable, w.exclusive, w.autoDelete, false, w.arguments)),
+                emptyView(), emptyView());
+        }
+    }
+
+    safe modifier func _publish(f: StompFrame): void {
+        let w = WireWriter(256 + f.body.length());
+        writeProperties(edits: w, f, self.replyQueue);
+        let n = w.length();
+        w.bytesOf(f.body);
+        let all = w.view();
+        let asks = f.has("receipt");
+        let r = self.receipts;
+        for (c in self.channels.values()) {
+            c.confirmNext(asks);
+            if (asks) { r.add(f.header("receipt")); }
+            try {
+                c.handle(AmqpMethod.BasicPublish(BasicPublish(0, self.place.exchange(self.settings.topicExchange), self.place.key(), false,
+                    false)), all.slice(0, n), all.slice(n, all.length()));
+            } catch (AmqpError as e) {
+                if (asks) { r.dropLast(); }
+                throw e;
+            }
+        }
+        self.hasSent = true;
+    }
+
+    # ---- subscriptions
+
+    safe modifier func _subscribe(f: StompFrame): void {
+        if (hasReservedId(f)) { throw StompProblem("Invalid id", "SUBSCRIBE 'id' may not start with /temp-queue/\n"); }
+        if (isDurable(f) and f.has("x-queue-name") and f.header("x-queue-name").trim() == "") {
+            throw StompProblem("Invalid x-queue-name", "Header 'x-queue-name' may not be empty for durable subscriptions");
+        }
+        checkDurableId(f);
+        let to = self._placeOf(f);
+        let topics = self.settings.topicExchange;
+        if (to.kind == TO_TOPIC) { checkTopicAccess(self.user!, READ, self.vhostName, topics, to.name); }
+        self.prefetch = f.number("prefetch-count", 0);
+        if (self.prefetch > self.settings.prefetchMax) {
+            throw StompProblem("Invalid header", "prefetch-count must not exceed " + self.settings.prefetchMax.to_string() + ", got "
+                + self.prefetch.to_string());
+        }
+        if (self.prefetch < 0) { self.prefetch = 0; }
+        let mode = f.headerOr("ack", "auto");
+        if (mode != "auto" and mode != "client" and mode != "client-individual") { throw processingError(); }
+        self.arguments = subscribeArguments(f);
+        let tag = tagFor(f);
+        if (self.subscriptions.contains(tag)) {
+            self._dies("Duplicated subscription identifier", "A subscription identified by '" + tag + "' already exists.");
+            return;
+        }
+        self._checkPlace(f, to);
+        self.place = to;
+        self.isNew = false;
+        self.isBound = false;
+        self.queue = to.name;
+        self.step = DECLARED;
+        if (to.kind == TO_QUEUE) {
+            self._declareNamed(f, to.name);
+        } else if (to.kind == TO_TOPIC or to.kind == TO_EXCHANGE) {
+            let name = subscriptionQueue(f, to.key(), self.host.randomBytes(16));
+            if (name.startsWith("amq.")) { throw reservedName(name); }
+            self.queue = name;
+            self._declare(name, queueWish(to.kind, f, rsQueue(self.vhostName, name)));
+        }
+    }
+    safe modifier func _oneStep(): void {
+        let was = self.step;
+        let f = self.frame;
+        let topics = self.settings.topicExchange;
+        if (was == DECLARED) {
+            self.step = BOUND;
+            let exchange = self.place.exchange(topics);
+            if (exchange != "" or self.place.key() != self.queue) {
+                let none: list[TableEntry] = [];
+                self.isBound = true;
+                for (c in self.channels.values()) {
+                    c.handle(AmqpMethod.QueueBind(QueueBind(0, self.queue, exchange, self.place.key(), false, none)), emptyView(), emptyView());
+                }
+            }
+        } else if (was == BOUND) {
+            self.step = FINISHED;
+            let mode = f.headerOr("ack", "auto");
+            let tag = tagFor(f);
+            self._consume(StompSubscription(tag, mode != "auto", mode == "client", describe(f), self.queue, self.place), self.arguments,
+                self.prefetch);
+        } else if (was == SENDS) {
+            self.step = PUBLISHES;
+            if (f.has("reply-to")) { self._prepareReplies(f); }
+            if (self.step == PUBLISHES and not self._isPaused()) { self._oneStep(); }
+        } else if (was == REPLY_DECLARED) {
+            self.step = PUBLISHES;
+            for (c in self.channels.values()) { self.replyQueue = c.lastDeclared(); }
+            self.replies[self.replyId] = self.replyQueue;
+            let none: list[TableEntry] = [];
+            self._consume(StompSubscription(replyTag(self.replyId), false, false, "", self.replyQueue, self.place), none, 0);
+        } else if (was == PUBLISHES) {
+            self.step = NOTHING;
+            self._publish(f);
+            self._hush();
+        } else if (was == CANCELLED) {
+            self.step = FINISHED;
+            if (self.place.kind == TO_TOPIC and isDurable(f)) {
+                for (c in self.channels.values()) {
+                    c.handle(AmqpMethod.QueueDelete(QueueDelete(0, self.queue, false, false, false)), emptyView(), emptyView());
+                }
+            }
+        } else {
+            self._finish();
+            self._hush();
+        }
+    }
+    # The consumers may go on.
+    safe modifier func _hush(): void {
+        self.isQuiet = false;
+        if (not self.wasQuiet) { return; }
+        self.wasQuiet = false;
+        self._resume();
+    }
+    safe modifier func _consume(s: StompSubscription, args: list[TableEntry], prefetch: int): void {
+        self.isQuiet = true;
+        self.subscriptions[s.tag] = s;
+        if (self.formerly.contains(s.tag)) { let gone = self.formerly.remove(s.tag); }
+        for (c in self.channels.values()) {
+            c.handle(AmqpMethod.BasicQos(BasicQos(0, prefetch, false)), emptyView(), emptyView());
+            c.handle(AmqpMethod.BasicConsume(BasicConsume(0, s.queue, s.tag, false, not s.acks, false, false, args)), emptyView(), emptyView());
+        }
+    }
+    # A `reply-to` of `/temp-queue/x` stands for a queue that the client gets the replies of.
+    safe modifier func _prepareReplies(f: StompFrame): void {
+        var isTemporary = false;
+        try {
+            let to = placeOf(f.header("reply-to"));
+            isTemporary = to.kind == TO_TEMP_QUEUE;
+            self.replyId = to.name;
+        } catch (StompProblem as e) {
+            throw processingError();
+        }
+        if (not isTemporary) { return; }
+        match self.replies.get(self.replyId) {
+            Some(q) => {
+                self.replyQueue = q;
+                return;
+            }
+            None => {}
+        }
+        self.step = REPLY_DECLARED;
+        let none: list[TableEntry] = [];
+        for (c in self.channels.values()) {
+            c.handle(AmqpMethod.QueueDeclare(QueueDeclare(0, "", false, false, true, true, false, none)), emptyView(), emptyView());
+        }
+    }
+
+    safe modifier func _unsubscribe(f: StompFrame): void {
+        checkDurableId(f);
+        if (hasReservedId(f)) { throw StompProblem("Invalid id", "UNSUBSCRIBE 'id' may not start with /temp-queue/\n"); }
+        let tag = tagFor(f);
+        if (tag == "") {
+            throw StompProblem("Missing destination or id", "UNSUBSCRIBE must include a 'destination' or 'id' header");
+        }
+        match self.subscriptions.remove(tag) {
+            Some(s) => {
+                self.formerly[tag] = s.multiple;
+                self.place = s.place;
+                self.queue = s.queue;
+                self.step = CANCELLED;
+                for (c in self.channels.values()) {
+                    c.handle(AmqpMethod.BasicCancel(BasicCancel(tag, false)), emptyView(), emptyView());
+                }
+            }
+            None => {
+                throw StompProblem("No subscription found", "UNSUBSCRIBE must refer to an existing subscription.\nSubscription to "
+                    + binaryText(describe(f)) + " not found.\n");
+            }
+        }
+    }
+
+    # ---- what is said about it
+
+    pub safe func info(): FieldValue {
+        let m = MapOf();
+        m.atom("pid", pidOfKey(self.key, 0));
+        m.text("name", self.name);
+        m.text("conn_name", self.name);
+        let ends = self.name.split(" -> ");
+        if (ends.length() == 2) {
+            m.text("host", hostOf(ends[1]));
+            m.number("port", portOf(ends[1]));
+            m.text("peer_host", hostOf(ends[0]));
+            m.number("peer_port", portOf(ends[0]));
+            m.text("peer_addr", hostOf(ends[0]));
+        }
+        m.flag("ssl", false);
+        var state = "running";
+        if (self.blocked) { state = "blocked"; } else if (self.home.alarmed() != 0) { state = "blocking"; }
+        m.atom("state", state);
+        m.atom("connection_state", state);
+        m.atom("connection", pidOfKey(self.key, 0));
+        m.number("channels", 1);
+        if (self.version == "") {
+            m.atom("protocol", "none");
+            m.atom("session_id", "none");
+            m.atom("version", "none");
+        } else {
+            m.text("protocol", "STOMP " + self.version);
+            m.text("session_id", self.session);
+            m.text("version", self.version);
+        }
+        m.flag("implicit_connect", self.settings.isImplicit);
+        if (self.mechanism == "") { m.atom("auth_mechanism", "undefined"); } else { m.atom("auth_mechanism", self.mechanism); }
+        if (self._isIn()) { m.text("auth_login", self.tried); } else { m.atom("auth_login", "undefined"); }
+        m.text("user", self._userName());
+        m.text("vhost", self.vhostName);
+        m.number("timeout", self.receiveMs / 1000);
+        m.number("frame_max", 0);
+        m.number("channel_max", 1);
+        var product: list[TableEntry] = [];
+        product.push(TableEntry("product", FieldValue.longstr("STOMP client")));
+        m.add("client_properties", FieldValue.table(product));
+        m.number("recv_oct", self.bytesIn);
+        m.number("recv_cnt", self.receives);
+        m.number("send_oct", self.out.bytesOut);
+        m.number("send_cnt", self.out.sends);
+        m.number("send_pend", self.out.length());
+        m.number("connected_at", self.connectedAt);
+        return m.value();
+    }
+    pub func publisherCount(): int {
+        if (self.hasSent) { return 1; }
+        return 0;
+    }
+    pub func consumerCount(): int { return self.subscriptions.length(); }
+    pub func rows(what: string, to: ListOf): void {}
+}
+
+const TO_BEGIN: int = 0;
+const ONE_STEP: int = 1;
+const GO_ON: int = 2;
+const AN_ACTION: int = 3;
+const BASIC_ACK: int = 3932240;
+const BASIC_NACK: int = 3932280;
+
+func reservedName(name: string): AmqpError {
+    return AmqpError("access_refused", "queue name '" + name + "' contains reserved prefix 'amq.*'");
+}
+func checkDurableId(f: StompFrame): void {
+    if (isDurable(f) and not f.has("id")) {
+        throw StompProblem("Missing Header", "Header 'id' is required for durable subscriptions");
+    }
+}
+## Heartbeats are in whole seconds, and one at least.
+func wholeSeconds(ms: int): int {
+    if (ms <= 0) { return 0; }
+    if (ms < 1000) { return 1000; }
+    return (ms / 1000) * 1000;
+}

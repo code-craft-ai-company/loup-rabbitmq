@@ -1,0 +1,391 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_stomp/src/rabbit_stomp_util.erl
+
+# What STOMP's headers mean to the broker, and what a message's properties are as headers.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, viewOf);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_BOOL, TAG_BYTE, TAG_LONG, TAG_LONGSTR, TAG_SIGNEDINT, TAG_TIMESTAMP,
+    TableEntry, WireReader);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (basicPropertyKind);
+from rabbit_common.rabbit_misc import (AmqpError, codesOf, guidName, stripCrLf, textOfCodes);
+from rabbit.mc import (Message);
+from rabbit.rabbit_password_hashing_md5 import (md5Of);
+from rabbitmq_stomp.rabbit_stomp_frame import (StompFrame, integerIn, isInteger);
+
+pub const VERSIONS: list[string] = ["1.0", "1.1", "1.2"];
+pub const SUPPORTED: string = "1.0,1.1,1.2";
+const ID_SEPARATOR: string = "@@";
+const TEMP_PREFIX: string = "/temp-queue/";
+const REPLY_PREFIX: string = "/reply-queue/";
+const DESTINATIONS: list[string] = ["/exchange", "/topic", "/queue", "/amq/queue", "/reply-queue/"];
+
+## What a client is told in an ERROR frame, after which it may go on.
+pub class StompProblem : Exception {
+    pub let title: string;
+    pub let detail: string;
+    pub func constructor(title: string, detail: string) {
+        super(title);
+        self.title = title;
+        self.detail = detail;
+    }
+}
+## The same as when upstream's connection meets something that it did not think of.
+pub func processingError(): StompProblem { return StompProblem("Processing error", "Processing error"); }
+
+# ---- versions
+
+## The highest version that both know, "" if there is none.
+pub func commonVersion(accepted: string): string {
+    var best = "";
+    let asked = accepted.split(",");
+    for (v in VERSIONS) { if (asked.contains(v)) { best = v; } }
+    return best;
+}
+
+# ---- destinations
+
+pub const TO_EXCHANGE: int = 0;
+pub const TO_QUEUE: int = 1;
+pub const TO_TOPIC: int = 2;
+pub const TO_TEMP_QUEUE: int = 3;
+pub const TO_AMQ_QUEUE: int = 4;
+pub const TO_REPLY_QUEUE: int = 5;
+const KIND_NAMES: list[string] = ["exchange", "queue", "topic", "temp_queue", "amqqueue", "reply_queue"];
+
+pub class StompPlace {
+    pub let kind: int;
+    pub let name: string;
+    ## Of an exchange: the routing key.
+    pub let pattern: string;
+    pub func constructor(kind: int, name: string, pattern: string) {
+        self.kind = kind;
+        self.name = name;
+        self.pattern = pattern;
+    }
+    pub func exchange(defaultTopic: string): string {
+        if (self.kind == TO_TOPIC or (self.kind == TO_EXCHANGE and self.name == "amq.topic")) { return defaultTopic; }
+        if (self.kind == TO_EXCHANGE) { return self.name; }
+        return "";
+    }
+    pub func key(): string {
+        if (self.kind == TO_EXCHANGE) { return self.pattern; }
+        return self.name;
+    }
+}
+
+func unslashed(text: string): string { return text.replace("%2F", "/"); }
+func badPlace(kind: int, rest: list[string]): StompProblem {
+    var url = "";
+    if (rest.length() > 0) { url = "/" + rest.join("/"); }
+    return StompProblem("Invalid destination", "'" + url + "' is not a valid " + KIND_NAMES[kind] + " destination\n");
+}
+
+pub func placeOf(destination: string): StompPlace {
+    let parts = destination.split("/");
+    if (parts.length() == 1) { return StompPlace(TO_QUEUE, stripCrLf(unslashed(destination)), ""); }
+    var kind = -1;
+    var skipped = 2;
+    if (parts[0] == "") {
+        for (k in 0..4) { if (parts[1] == KIND_NAMES[k].replace("_", "-")) { kind = k; } }
+        if (parts[1] == "amq" and parts.length() > 2 and parts[2] == "queue") {
+            kind = TO_AMQ_QUEUE;
+            skipped = 3;
+        }
+        if (parts[1] == "reply-queue" and parts.length() > 2) { kind = TO_REPLY_QUEUE; }
+    }
+    if (kind < 0) {
+        throw StompProblem("Unknown destination", "'" + destination + "' is not a valid destination.\nValid destination types are: "
+            + "/temp-queue, " + DESTINATIONS.join(", ") + ".\n");
+    }
+    var rest: list[string] = [];
+    if (kind == TO_REPLY_QUEUE) {
+        rest.push(destination.substring(REPLY_PREFIX.length(), destination.length()));
+    } else {
+        for (var i = skipped; i < parts.length(); i = i + 1) { rest.push(parts[i]); }
+    }
+    if (rest.length() == 0 or rest[0] == "") { throw badPlace(kind, rest); }
+    if (rest.length() == 1) {
+        let name = unslashed(rest[0]);
+        if (kind == TO_QUEUE) { return StompPlace(kind, stripCrLf(name), ""); }
+        return StompPlace(kind, name, "");
+    }
+    if (kind != TO_EXCHANGE or rest.length() > 2) { throw badPlace(kind, rest); }
+    return StompPlace(kind, unslashed(rest[0]), unslashed(rest[1]));
+}
+
+const HEX: string = "0123456789ABCDEF";
+func escapedPart(text: string): string {
+    let codes = codesOf(text);
+    var isPlain = true;
+    for (c in codes) { if (c < 32 or c > 127 or c == 47 or c == 37) { isPlain = false; } }
+    if (isPlain) { return text; }
+    var out: list[int] = [];
+    for (c in codes) {
+        if (c < 32 or c > 127 or c == 47 or c == 37) {
+            out.push(37);
+            out.push(HEX.byteAt(c >> 4));
+            out.push(HEX.byteAt(c & 15));
+        } else {
+            out.push(c);
+        }
+    }
+    return textOfCodes(out);
+}
+pub func placeText(exchange: string, key: string): string {
+    if (exchange == "") { return "/queue/" + escapedPart(key); }
+    if (exchange == "amq.topic") { return "/topic/" + escapedPart(key); }
+    if (key == "") { return "/exchange/" + escapedPart(exchange); }
+    return "/exchange/" + escapedPart(exchange) + "/" + escapedPart(key);
+}
+
+# ---- subscriptions
+
+## A binary as Erlang prints it.
+pub func binaryText(text: string): string {
+    # (`~0tP` with a depth of 10)
+    if (text.byteLength() > 36) { return "<<\"" + text.substring(0, 36) + "\"...>>"; }
+    return "<<\"" + text + "\">>";
+}
+
+pub func replyTag(id: string): string { return "T_" + TEMP_PREFIX + id; }
+## The consumer's tag of a subscription, "" if the frame names none.
+pub func tagFor(f: StompFrame): string {
+    if (f.has("id")) { return "T_" + f.header("id"); }
+    if (f.has("destination")) { return "Q_" + f.header("destination"); }
+    return "";
+}
+pub func hasReservedId(f: StompFrame): bool { return f.header("id").startsWith(TEMP_PREFIX); }
+pub func describe(f: StompFrame): string {
+    if (f.has("id")) { return "id='" + f.header("id") + "'"; }
+    return "destination='" + f.header("destination") + "'";
+}
+pub func isDurable(f: StompFrame): bool { return f.flag("durable", false) or f.flag("persistent", false); }
+
+# As `term_to_binary` has a list of bytes.
+func byteListTerm(edits to: list[int], text: string): void {
+    let codes = codesOf(text);
+    if (codes.length() == 0) {
+        to.push(106);
+        return;
+    }
+    if (codes.length() > 65535) { throw processingError(); }
+    to.push(107);
+    to.push(codes.length() >> 8);
+    to.push(codes.length() & 255);
+    for (c in codes) { to.push(c); }
+}
+## The queue of a durable subscription has the same name each time; `random` is for the others.
+pub func subscriptionQueue(f: StompFrame, key: string, random: bytes): string {
+    let given = stripCrLf(f.header("x-queue-name")).trim();
+    if (given != "") { return given; }
+    if (not isDurable(f)) { return guidName("stomp-subscription", random); }
+    var term = [131, 104, 2];
+    byteListTerm(edits: term, key);
+    byteListTerm(edits: term, f.header("id"));
+    let digest = md5Of(term);
+    return guidName("stomp-subscription", bytesFromInts(digest));
+}
+
+## What a queue is declared with.
+pub class QueueWish {
+    pub let durable: bool;
+    pub let exclusive: bool;
+    pub let autoDelete: bool;
+    pub let arguments: list[TableEntry];
+    pub func constructor(durable: bool, exclusive: bool, autoDelete: bool, arguments: list[TableEntry]) {
+        self.durable = durable;
+        self.exclusive = exclusive;
+        self.autoDelete = autoDelete;
+        self.arguments = arguments;
+    }
+}
+const UNDEFINED: int = 2;
+func triOf(f: StompFrame, name: string, other: int): int {
+    if (not f.has(name)) { return other; }
+    if (f.flag(name, false)) { return 1; }
+    if (not f.flag(name, true)) { return 0; }
+    return UNDEFINED;
+}
+## For a queue that is named by a destination, or the queue of a subscription to an exchange.
+pub func queueWish(kind: int, f: StompFrame, rs: string): QueueWish {
+    var durable = 0;
+    var exclusive = 0;
+    var autoDelete = 0;
+    if (kind == TO_QUEUE) { durable = 1; }
+    if (kind == TO_EXCHANGE) { exclusive = 1; }
+    if (kind == TO_EXCHANGE or kind == TO_TOPIC) { autoDelete = 1; }
+    let isAutoDelete = triOf(f, "auto-delete", autoDelete);
+    durable = triOf(f, "durable", triOf(f, "persistent", durable));
+    if (durable == UNDEFINED) { throw AmqpError("precondition_failed", "invalid value for 'durable' for " + rs); }
+    let args = stompArguments(f);
+    let type_ = f.header("x-queue-type").trim();
+    var goes = isAutoDelete == 1;
+    if (durable == 0) {
+        # (one that is not durable goes unless it was said otherwise)
+        goes = isAutoDelete != 0 or (kind == TO_QUEUE and not f.has("auto-delete"));
+    }
+    if (type_ == "quorum" or type_ == "stream") { return QueueWish(true, false, goes, args); }
+    if (durable == 0) { return QueueWish(false, true, goes, args); }
+    let isExclusive = triOf(f, "exclusive", exclusive) == 1;
+    return QueueWish(not isExclusive, isExclusive, goes, args);
+}
+
+const TEXT_ARGUMENTS: list[string] = ["x-dead-letter-exchange", "x-dead-letter-routing-key", "x-max-age", "x-queue-type"];
+const NUMBER_ARGUMENTS: list[string] = ["x-expires", "x-max-length", "x-max-length-bytes", "x-max-priority", "x-message-ttl",
+    "x-stream-max-segment-size-bytes", "x-stream-filter-size-bytes"];
+
+func numberArgument(f: StompFrame, name: string): int {
+    if (not f.isNumber(name)) { throw invalidHeader(name); }
+    return f.number(name, 0);
+}
+func invalidHeader(name: string): AmqpError { return AmqpError("precondition_failed", "invalid value for header '" + name + "'"); }
+func stompArguments(f: StompFrame): list[TableEntry] {
+    var out: list[TableEntry] = [];
+    for (name in f.names) {
+        if (TEXT_ARGUMENTS.contains(name)) {
+            out.push(TableEntry(name, FieldValue.longstr(f.header(name).trim())));
+        } else if (NUMBER_ARGUMENTS.contains(name)) {
+            out.push(TableEntry(name, FieldValue.number(TAG_LONG, numberArgument(f, name))));
+        }
+    }
+    return out;
+}
+pub func subscribeArguments(f: StompFrame): list[TableEntry] {
+    var out: list[TableEntry] = [];
+    if (f.has("x-stream-offset")) {
+        let v = f.header("x-stream-offset");
+        if (v == "first" or v == "last" or v == "next") {
+            out.push(TableEntry("x-stream-offset", FieldValue.longstr(v)));
+        } else if (v.startsWith("offset=") or v.startsWith("timestamp=")) {
+            var tag = TAG_LONG;
+            if (v.startsWith("timestamp=")) { tag = TAG_TIMESTAMP; }
+            let text = v.substring(v.indexOf("=") + 1, v.length());
+            if (not isInteger(text)) { throw invalidHeader("x-stream-offset"); }
+            out.push(TableEntry("x-stream-offset", FieldValue.number(tag, integerIn(text, 0))));
+        }
+    }
+    if (f.has("x-stream-filter")) {
+        var all: list[TableEntry] = [];
+        for (p in f.header("x-stream-filter").split(",")) { all.push(TableEntry("", FieldValue.longstr(p))); }
+        out.push(TableEntry("x-stream-filter", FieldValue.array(all)));
+    }
+    if (f.flag("x-stream-match-unfiltered", false) or not f.flag("x-stream-match-unfiltered", true)) {
+        out.push(TableEntry("x-stream-match-unfiltered", FieldValue.bool(f.flag("x-stream-match-unfiltered", false))));
+    }
+    if (f.has("x-priority")) { out.push(TableEntry("x-priority", FieldValue.number(TAG_BYTE, numberArgument(f, "x-priority")))); }
+    return out;
+}
+
+# ---- acknowledgements
+
+pub func messageId(tag: string, session: string, delivery: int): string {
+    return tag + ID_SEPARATOR + session + ID_SEPARATOR + delivery.to_string();
+}
+pub class MessageId {
+    pub let tag: string;
+    ## -1 if it is none of this session's.
+    pub let delivery: int;
+    pub func constructor(tag: string, delivery: int) {
+        self.tag = tag;
+        self.delivery = delivery;
+    }
+}
+pub func parsedMessageId(text: string, session: string): MessageId {
+    let parts = text.split(ID_SEPARATOR);
+    if (parts.length() != 3 or parts[1] != session) { return MessageId("", -1); }
+    if (not isInteger(parts[2])) { throw processingError(); }
+    return MessageId(parts[0], integerIn(parts[2], -1));
+}
+pub func ackHeader(version: string): string {
+    if (version == "1.2") { return "id"; }
+    return "message-id";
+}
+
+# ---- properties
+
+# By the order of the protocol's properties; the third is the table of headers, and the last (`cluster_id`) is left out.
+const PROPERTY_HEADERS: list[string] = ["content-type", "content-encoding", "", "persistent", "priority", "correlation-id", "reply-to",
+    "expiration", "amqp-message-id", "timestamp", "type", "user-id", "app-id"];
+const NOT_USERS: list[string] = ["destination", "message-id", "ack", "subscription", "redelivered"];
+const HEADERS: int = 2;
+const PERSISTENT: int = 3;
+const PRIORITY: int = 4;
+const TIMESTAMP: int = 9;
+
+func isSet(flags: int, i: int): bool { return (flags & (1 << (15 - i))) != 0; }
+func isUserHeader(name: string): bool { return not PROPERTY_HEADERS.contains(name) and not NOT_USERS.contains(name); }
+
+## Writes the properties of a message that was sent with a frame.
+pub safe func writeProperties(edits w: WireWriter, f: StompFrame, replyTo: string): void {
+    var flags = 1 << (15 - HEADERS);
+    for ((i, name) in PROPERTY_HEADERS.enumerate()) {
+        var isThere = i != HEADERS and f.has(name);
+        if (i == PERSISTENT) { isThere = f.flag(name, false); }
+        if (i == PRIORITY or i == TIMESTAMP) { isThere = f.isNumber(name); }
+        if (isThere) { flags = flags | (1 << (15 - i)); }
+    }
+    w.u16(flags);
+    for ((i, name) in PROPERTY_HEADERS.enumerate()) {
+        if (i == HEADERS) {
+            var all: list[TableEntry] = [];
+            for ((j, x) in f.names.enumerate()) { if (isUserHeader(x)) { all.push(TableEntry(x, FieldValue.longstr(f.values[j]))); } }
+            w.table(all);
+        } else if (isSet(flags, i)) {
+            if (i == PERSISTENT) {
+                w.u8(2);
+            } else if (i == PRIORITY) {
+                var p = f.number(name, 0);
+                if (p < 0) { p = 0; }
+                if (p > 255) { p = 255; }
+                w.u8(p);
+            } else if (i == TIMESTAMP) {
+                w.u64(f.number(name, 0));
+            } else if (name == "reply-to" and replyTo != "") {
+                w.shortstr(replyTo);
+            } else {
+                w.shortstr(f.header(name));
+            }
+        }
+    }
+}
+
+## The headers of the MESSAGE frame that a message is sent to a client with.
+pub safe func messageHeaders(f: StompFrame, m: Message): void {
+    let to = f;
+    let r = WireReader(m.props);
+    let flags = r.u16();
+    var i = 0;
+    while (i < PROPERTY_HEADERS.length()) {
+        if (isSet(flags, i)) {
+            let kind = basicPropertyKind(i);
+            if (kind == 1) {
+                for (e in r.table()) {
+                    let v = e.value;
+                    # (Text that is no UTF-8 cannot be a header.)
+                    if (v.tag == TAG_LONGSTR and not v.isRaw) {
+                        to.set(e.key, v.text);
+                    } else if (v.tag == TAG_SIGNEDINT or v.tag == TAG_LONG) {
+                        to.set(e.key, v.num.to_string());
+                    }
+                }
+            } else if (kind == 2) {
+                let n = r.u8();
+                if (i != PERSISTENT) { to.set(PROPERTY_HEADERS[i], n.to_string()); } else if (n == 2) { to.set("persistent", "true"); }
+            } else if (kind == 3) {
+                to.set(PROPERTY_HEADERS[i], r.u64().to_string());
+            } else {
+                let text = r.shortstr();
+                if (PROPERTY_HEADERS[i] == "reply-to") { to.set("reply-to", replyPlace(text)); } else { to.set(PROPERTY_HEADERS[i], text); }
+            }
+        }
+        i = i + 1;
+    }
+}
+func replyPlace(text: string): string {
+    for (p in DESTINATIONS) { if (text.startsWith(p)) { return text; } }
+    return REPLY_PREFIX + text;
+}

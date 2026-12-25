@@ -1,0 +1,226 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# After upstream's frame_SUITE, unit_frame_SUITE, unit_content_length_SUITE and util_SUITE.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY, TAG_LONG, TAG_LONGSTR, TAG_SIGNEDINT, TAG_TIMESTAMP, TableEntry);
+from rabbit.mc import (Message, decodeProperties, newMessage);
+from rabbitmq_stomp.rabbit_stomp_frame import (FrameError, FrameLimits, FrameParser, StompFrame, frameHead, noiseAt);
+from rabbitmq_stomp.rabbit_stomp_util import (StompProblem, commonVersion, messageHeaders, messageId, parsedMessageId, placeOf, placeText,
+    queueWish, subscribeArguments, subscriptionQueue, tagFor, writeProperties, TO_EXCHANGE, TO_QUEUE, TO_TOPIC);
+
+safe func viewText(t: string): BufferView {
+    let w = WireWriter(t.byteLength() + 1);
+    w.text(t);
+    return w.view();
+}
+safe func parsedWith(t: string, headerLength: int, body: int): StompFrame {
+    let data = viewText(t);
+    let p = FrameParser(FrameLimits(100, headerLength, body));
+    return p.parse(data, noiseAt(data, 0));
+}
+safe func parsed(t: string): StompFrame { return parsedWith(t, 102400, 1000); }
+safe func refusal(t: string, headerLength: int = 102400): string {
+    try {
+        let f = parsedWith(t, headerLength, 1000);
+        return "none";
+    } catch (FrameError as e) {
+        return e.message;
+    }
+}
+
+safe func test_frames(): void {
+    for (end in ["\n", "\r\n"]) {
+        let f = parsed("CONNECT" + end + "header1:value1" + end + "header2:value2" + end + end + "Body Content\u{0}\n");
+        expectEq(f.command, "CONNECT", "command");
+        expectEq(f.header("header1"), "value1", "first header");
+        expectEq(f.header("header2"), "value2", "second header");
+        expectEq(f.body.toText(), "Body Content", "body");
+    }
+    for (t in ["CONNECT\n\n\u{0}", "\nCONNECT\n\n\u{0}", "\u{0}\u{0}CONNECT\n\n\u{0}", "\r\nCONNECT\n\n\u{0}"]) {
+        let f = parsed(t);
+        expectEq(f.command, "CONNECT", "after noise");
+        expectEq(f.used, 10, "length");
+    }
+    expectEq(parsed("CONNE\n\n\u{0}").command, "CONNE", "unknown commands are frames too");
+    expectEq(parsed("CONNECT\nheader: foo \n\n\u{0}").header("header"), " foo ", "headers are not trimmed");
+    expectEq(parsed("CONNECT\nheader:correct\nheader:incorrect\n\n\u{0}").header("header"), "correct", "the first counts");
+    expectEq(parsed("CONNECT\nhdr\\\\rname:hdr\\\\rval\n\n\u{0}").header("hdr\\rname"), "hdr\\rval", "escapes do not nest");
+    expectEq(parsed("CONNECT\nheader:val:ue\n\n\u{0}").header("header"), "val:ue", "a colon in a value");
+}
+
+safe func test_what_is_no_frame(): void {
+    expectEq(refusal("\rCONNECT\n\n\u{0}"), "{unexpected_chars_between_frames,[13,67]}", "between");
+    expectEq(refusal("COMM\rAND\n\n\u{0}"), "{unexpected_chars_in_command,[13,65]}", "in the command");
+    expectEq(refusal("CONNECT\r\r\n\n\u{0}"), "{unexpected_chars_in_command,[13,13]}", "at its end");
+    expectEq(refusal("CONNECT\nhdr1:val1\nhdrerror\nhdr2:val2\n\n\u{0}"), "{header_no_value,<<\"hdrerror\">>}", "no colon");
+    expectEq(refusal("CONNECT\nhead\rer:val\n\n\u{0}"), "{unexpected_chars_in_header,[13,101]}", "in a name");
+    expectEq(refusal("CONNECT\nheader:val\rue\n\n\u{0}"), "{unexpected_chars_in_header,[13,117]}", "in a value");
+    expectEq(refusal("CONNECT\nh:a\\tb\n\n\u{0}"), "{bad_escape,[92,116]}", "an unknown escape");
+    expectEq(refusal("A".repeat(40)), "{command_too_long,32}", "a long command");
+    expectEq(refusal("SEND\ncontent-length:-1\n\n\u{0}"), "{invalid_content_length,-1}", "a negative length");
+    expectEq(refusal("SEND\ncontent-length:1001\n\n"), "{max_body_length,1001}", "a body beyond the limit");
+    expectEq(refusal("SEND\ncontent-length:2\n\nabc\u{0}"), "missing_body_terminator", "a wrong length");
+    expectEq(refusal("SEND\n\n" + "a".repeat(1001)), "{max_body_length,unknown}", "a body without end");
+}
+
+safe func test_lengths(): void {
+    let f = parsed("SEND\ncontent-length:3\n\na\u{0}b\u{0}");
+    expectEq(f.body.length(), 3, "a zero byte in the body");
+    expectEq(parsed("MESSAGE\ncontent-length:3\n\na\u{0}").body.length(), 1, "only SEND has a length");
+    expectEq(parsed("SEND\ncontent-length:x\n\nab\u{0}").body.length(), 2, "what is no number does not count");
+    expectEq(parsed("SEND\ncontent-length: 2 \n\nab\u{0}").body.length(), 2, "blanks around it");
+}
+
+safe func framesOf(n: int): string {
+    var lines: list[string] = [];
+    for (i in 1..n + 1) { lines.push("h" + i.to_string() + ":v\n"); }
+    return lines.join("");
+}
+safe func test_limits(): void {
+    expect(parsed("CONNECT\n" + framesOf(100) + "\n\u{0}").used > 0, "as many as allowed");
+    expectEq(refusal("CONNECT\n" + framesOf(101) + "\n\u{0}"), "{max_headers,100}", "one more");
+    expectEq(parsed("CONNECT\n" + framesOf(100) + "h1:dup\n\n\u{0}").header("h1"), "v", "one that was there does not count");
+    expectEq(refusal("SEND\n" + "a".repeat(11) + "\n\n\u{0}", 10), "{max_header_length,10}", "no colon");
+    expectEq(refusal("SEND\n" + "\\c".repeat(11) + ":v\n\n\u{0}", 10), "{max_header_length,10}", "a name");
+    expectEq(refusal("SEND\nk:" + "\\c".repeat(11) + "\n\n\u{0}", 10), "{max_header_length,10}", "a value");
+    expectEq(refusal("SEND\nk:" + "\\c".repeat(10) + "\n\n\u{0}", 10), "none", "escapes count once");
+}
+
+safe func test_in_pieces(): void {
+    for (t in ["CONNECT\nheadꙕr1:value1\n\nABCDEF\u{0}", "SEND\r\ncontent-length:4\r\n\r\na\u{0}bc\u{0}"]) {
+        let all = viewText(t);
+        let p = FrameParser(FrameLimits(100, 100, 100));
+        for (n in 1..all.length()) { expectEq(p.parse(all.slice(0, n), 0).used, 0, "not whole yet"); }
+        expectEq(p.parse(all, 0).used, all.length(), "whole");
+    }
+}
+
+safe func test_heads(): void {
+    let t = "CONNECT\nhead\\r\\c\\ner:\\c\\n\\r\\\\\n\n";
+    let f = parsed(t + "\u{0}");
+    expectEq(f.header("head\r:\ner"), ":\n\r\\", "escapes");
+    expectEq(frameHead(f.command, f.names, f.values, 0), t, "and back");
+    let names = ["content-length", "a"];
+    let values = ["7", "b"];
+    expectEq(frameHead("MESSAGE", names, values, 3), "MESSAGE\na:b\ncontent-length:3\n\n", "the length is that of the body");
+}
+
+safe func argument(header: string): string {
+    let args = subscribeArguments(parsed("SUBSCRIBE\n" + header + "\n\n\u{0}"));
+    if (args.length() == 0) { return ""; }
+    let v = args[0].value;
+    if (v.tag == TAG_ARRAY) {
+        var out: list[string] = [];
+        for (e in v.items) { out.push(e.value.text); }
+        return out.join("|");
+    }
+    if (v.tag == TAG_LONGSTR) { return v.text; }
+    if (v.tag == TAG_LONG) { return "long " + v.num.to_string(); }
+    if (v.tag == TAG_TIMESTAMP) { return "time " + v.num.to_string(); }
+    return "?";
+}
+safe func test_stream_headers(): void {
+    expectEq(argument("x-stream-offset:first"), "first", "first");
+    expectEq(argument("x-stream-offset:offset=5000"), "long 5000", "an offset");
+    expectEq(argument("x-stream-offset:timestamp=1000"), "time 1000", "a time");
+    expectEq(argument("x-stream-offset:foo"), "", "unknown words do not count");
+    expectEq(argument("x-stream-filter:banana,apple,orange"), "banana|apple|orange", "a filter");
+    expectEq(argument("some-header:some value"), "", "no argument");
+}
+
+safe func test_properties(): void {
+    let f = parsed("SEND\ncontent-type:text/plain\ncontent-encoding:UTF-8\npersistent:true\npriority:300\ncorrelation-id:123\n"
+        + "reply-to:something\nexpiration:1000\namqp-message-id:M123\ntimestamp:123456\ntype:freshly-squeezed\nuser-id:joe\n"
+        + "app-id:joe's app\nstr:foo\nint:123\nmessage-id:forged\nack:forged\nsubscription:forged\nredelivered:forged\n"
+        + "destination:/queue/q\n\n\u{0}");
+    let w = WireWriter(400);
+    writeProperties(edits: w, f, "");
+    let v = w.view();
+    let m = newMessage("", "q", v, emptyView(), decodeProperties(v));
+    let out = StompFrame("MESSAGE");
+    messageHeaders(out, m);
+    for (name in ["content-type", "content-encoding", "persistent", "correlation-id", "expiration", "amqp-message-id",
+            "timestamp", "type", "user-id", "app-id", "str", "int"]) {
+        expectEq(out.header(name), f.header(name), name);
+    }
+    expectEq(out.header("priority"), "255", "a priority within bounds");
+    expectEq(out.header("reply-to"), "/reply-queue/something", "where replies go");
+    expectEq(out.names.length(), 14, "nothing that the client may not set");
+}
+
+safe func test_queue_names(): void {
+    let cases = [["ascii", "d1", "XDrH2Y3c7_jz3DjSx7MIBA"], ["a/b", "d4", "V_WQzD3fcIsVt-6i0_pvfw"],
+        ["a%2Fb", "d5", "wRP4G7QVZ0L4lqC6dAjMkw"], ["a.b.*", "d6", "3HrQwKYlwVPxfE4gu0RS6Q"], ["", "d7", "6E6ZEnCmC9A3B-aApBYEJA"],
+        ["日本", "идентификатор", "FhsDeJnFyW6rGZ3dHA4aQA"]];
+    for (c in cases) {
+        let f = parsed("SUBSCRIBE\ndurable:true\nid:" + c[1] + "\n\n\u{0}");
+        expectEq(subscriptionQueue(f, c[0], b"0123456789abcdef"), "stomp-subscription-" + c[2], c[0]);
+    }
+    let named = parsed("SUBSCRIBE\nx-queue-name:queue-\\r\\nname\n\n\u{0}");
+    expectEq(subscriptionQueue(named, "dest", b"0123456789abcdef"), "queue-name", "a name of the client's");
+    let blank = parsed("SUBSCRIBE\nx-queue-name: \n\n\u{0}");
+    expect(subscriptionQueue(blank, "dest", b"0123456789abcdef").startsWith("stomp-subscription-"), "a blank name is none");
+}
+
+safe func place(text: string): string {
+    try {
+        let p = placeOf(text);
+        return p.kind.to_string() + " " + p.name + " " + p.pattern;
+    } catch (StompProblem as e) {
+        return e.title;
+    }
+}
+safe func test_destinations(): void {
+    expectEq(place("/queue/a%2Fb"), "1 a/b ", "a queue");
+    expectEq(place("/topic/a.b"), "2 a.b ", "a topic");
+    expectEq(place("/exchange/x/key"), "0 x key", "an exchange and a key");
+    expectEq(place("/exchange/x"), "0 x ", "an exchange");
+    expectEq(place("/amq/queue/q"), "4 q ", "a queue that is there");
+    expectEq(place("/temp-queue/r"), "3 r ", "a queue for replies");
+    expectEq(place("/reply-queue/amq.gen-a/b"), "5 amq.gen-a/b ", "a reply");
+    expectEq(place("plain"), "1 plain ", "no slash");
+    expectEq(place("/somewhere/x"), "Unknown destination", "an unknown kind");
+    expectEq(place("/queue/a/b"), "Invalid destination", "too much");
+    expectEq(place("/exchange"), "Invalid destination", "too little");
+    expectEq(placeText("", "a/b"), "/queue/a%2Fb", "from the default exchange");
+    expectEq(placeText("amq.topic", "a.b"), "/topic/a.b", "from the topics");
+    expectEq(placeText("x", "k%"), "/exchange/x/k%25", "from an exchange");
+}
+
+safe func wish(kind: int, headers: string): string {
+    let w = queueWish(kind, parsed("SUBSCRIBE\n" + headers + "\n\u{0}"), "queue 'q' in vhost '/'");
+    var out: list[string] = [];
+    if (w.durable) { out.push("durable"); }
+    if (w.exclusive) { out.push("exclusive"); }
+    if (w.autoDelete) { out.push("auto-delete"); }
+    return out.join(" ");
+}
+safe func test_what_queues_are_like(): void {
+    expectEq(wish(TO_QUEUE, ""), "durable", "a queue");
+    expectEq(wish(TO_TOPIC, ""), "exclusive auto-delete", "a topic's");
+    expectEq(wish(TO_EXCHANGE, ""), "exclusive auto-delete", "an exchange's");
+    expectEq(wish(TO_TOPIC, "durable:true\nauto-delete:false\n"), "durable", "a durable topic's");
+    expectEq(wish(TO_TOPIC, "x-queue-type:quorum\n"), "durable auto-delete", "a quorum queue");
+}
+
+safe func test_small_things(): void {
+    expectEq(commonVersion("1.0,1.1,1.2"), "1.2", "the highest version");
+    expectEq(commonVersion("1.1,9.9"), "1.1", "the one that both know");
+    expectEq(commonVersion("2.0"), "", "none");
+    expectEq(tagFor(parsed("ACK\nid:foo\n\n\u{0}")), "T_foo", "a tag by id");
+    expectEq(tagFor(parsed("ACK\ndestination:foo\n\n\u{0}")), "Q_foo", "a tag by destination");
+    expectEq(tagFor(parsed("ACK\n\n\u{0}")), "", "no tag");
+    let id = parsedMessageId("bar@@abc@@123", "abc");
+    expectEq(id.tag, "bar", "of a message id");
+    expectEq(id.delivery, 123, "of a message id");
+    expectEq(parsedMessageId("blah", "abc").delivery, -1, "no message id");
+    let f = parsed("SEND\none:  foo\ntwo: baz \n\n\u{0}");
+    f.trimHeaders();
+    expectEq(f.header("one") + "|" + f.header("two"), "foo|baz ", "blanks at the front go");
+}

@@ -1,0 +1,343 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_stomp/src/rabbit_stomp_frame.erl
+
+# The frames of STOMP: read out of what a client sent, and written.
+#
+# Upstream goes on where it was when more bytes come. Here what is not whole yet is looked at again, but not its body.
+
+from io.buffer import (BufferView);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+
+const MAX_COMMAND_LENGTH: int = 32;
+const LF: int = 10;
+const CR: int = 13;
+const COLON: int = 58;
+const BACKSLASH: int = 92;
+
+## What cannot be a frame: nothing that comes after it can be understood.
+pub class FrameError : Exception {
+    pub func constructor(text: string) { super(text); }
+}
+
+## What a frame may be.
+pub class FrameLimits {
+    pub let headers: int;
+    pub let headerLength: int;
+    pub let bodyLength: int;
+    pub func constructor(headers: int, headerLength: int, bodyLength: int) {
+        self.headers = headers;
+        self.headerLength = headerLength;
+        self.bodyLength = bodyLength;
+    }
+}
+
+pub class StompFrame {
+    pub let command: string;
+    pub let names: list[string];
+    pub let values: list[string];
+    pub var body: BufferView;
+    ## How many bytes it took, 0 if it is not all there.
+    pub var used: int;
+    var isOwn: bool;
+    pub func constructor(command: string) {
+        self.command = command;
+        self.names = [];
+        self.values = [];
+        self.body = emptyView();
+        self.used = 0;
+        self.isOwn = false;
+    }
+    func _at(name: string): int {
+        for ((i, x) in self.names.enumerate()) { if (x == name) { return i; } }
+        return -1;
+    }
+    pub func has(name: string): bool { return self._at(name) >= 0; }
+    ## "" if there is none.
+    pub func header(name: string): string {
+        let i = self._at(name);
+        if (i < 0) { return ""; }
+        return self.values[i];
+    }
+    pub func headerOr(name: string, other: string): string {
+        let i = self._at(name);
+        if (i < 0) { return other; }
+        return self.values[i];
+    }
+    ## Whether the header says yes; `other` if it says neither yes nor no.
+    pub func flag(name: string, other: bool): bool {
+        let v = self.header(name);
+        if (v == "true" or v == "True") { return true; }
+        if (v == "false" or v == "False") { return false; }
+        return other;
+    }
+    ## Whether the header is a number.
+    pub func isNumber(name: string): bool { return self.has(name) and isInteger(self.header(name)); }
+    pub func number(name: string, other: int): int {
+        if (not self.has(name)) { return other; }
+        return integerIn(self.header(name), other);
+    }
+    ## The first of several headers with one name counts.
+    pub modifier func add(name: string, value: string): void {
+        if (self._at(name) >= 0) { return; }
+        self.names.push(name);
+        self.values.push(value);
+    }
+    pub modifier func set(name: string, value: string): void {
+        let i = self._at(name);
+        if (i >= 0) {
+            self.values[i] = value;
+            return;
+        }
+        self.names.push(name);
+        self.values.push(value);
+    }
+    pub modifier func setBody(v: BufferView): void { self.body = v; }
+    pub modifier func took(n: int): void { self.used = n; }
+    ## Version 1.0 has blanks after the colon, which do not count.
+    pub modifier func trimHeaders(): void {
+        for (var i = 0; i < self.values.length(); i = i + 1) {
+            let v = self.values[i];
+            var n = 0;
+            while (n < v.byteLength() and (v.byteAt(n) == 32 or (v.byteAt(n) >= 9 and v.byteAt(n) <= 13))) { n = n + 1; }
+            if (n > 0) { self.values[i] = v.substring(n, v.length()); }
+        }
+    }
+    ## Its body is copied: what it was read from is about to change.
+    pub safe modifier func keep(): void {
+        if (self.isOwn) { return; }
+        self.isOwn = true;
+        if (self.body.length() == 0) { return; }
+        let w = WireWriter(self.body.length());
+        w.bytesOf(self.body);
+        self.body = w.view();
+    }
+    pub func size(): int {
+        var n = 200 + self.body.length();
+        for (x in self.names) { n = n + 50 + x.byteLength(); }
+        for (x in self.values) { n = n + 50 + x.byteLength(); }
+        return n;
+    }
+}
+
+pub func isInteger(text: string): bool {
+    match parseInt(text.trim()) {
+        Ok(n) => { return true; }
+        Err(e) => { return false; }
+    }
+}
+pub func integerIn(text: string, other: int): int {
+    match parseInt(text.trim()) {
+        Ok(n) => { return n; }
+        Err(e) => { return other; }
+    }
+}
+
+func unexpected(where_: string, next: int): FrameError {
+    return FrameError("{unexpected_chars_" + where_ + ",[13," + next.to_string() + "]}");
+}
+
+## How many bytes at `at` are between frames: ends of lines, and zero bytes.
+pub func noiseAt(data: BufferView, at: int): int {
+    let n = data.length();
+    var i = at;
+    while (i < n) {
+        let b = data.byteAt(i);
+        if (b == 0 or b == LF) {
+            i = i + 1;
+        } else if (b == CR) {
+            if (i + 1 == n) { return i - at; }
+            if (data.byteAt(i + 1) != LF) { throw unexpected("between_frames", data.byteAt(i + 1)); }
+            i = i + 2;
+        } else {
+            return i - at;
+        }
+    }
+    return i - at;
+}
+
+# Reads one frame after the other.
+pub class FrameParser {
+    let limits: FrameLimits;
+    # Of the frame that is not whole yet: its length if that is known, and how much of it has been searched for its end.
+    var need: int;
+    var searched: int;
+    pub func constructor(limits: FrameLimits) {
+        self.limits = limits;
+        self.need = 0;
+        self.searched = 0;
+    }
+
+    ## The frame at `at`, whose `used` is 0 if more has to come first.
+    pub modifier func parse(data: BufferView, at: int): StompFrame {
+        let n = data.length();
+        if (n - at < self.need) { return StompFrame(""); }
+        var pos = at;
+        var command = "";
+        var isWhole = false;
+        while (not isWhole) {
+            if (pos - at > MAX_COMMAND_LENGTH) { throw FrameError("{command_too_long,32}"); }
+            if (pos >= n) { return StompFrame(""); }
+            let b = data.byteAt(pos);
+            if (b == LF) {
+                command = textAtOf(data, at, pos);
+                pos = pos + 1;
+                isWhole = true;
+            } else if (b == CR) {
+                if (pos + 1 == n) { return StompFrame(""); }
+                if (data.byteAt(pos + 1) != LF) { throw unexpected("in_command", data.byteAt(pos + 1)); }
+                command = textAtOf(data, at, pos);
+                pos = pos + 2;
+                isWhole = true;
+            } else {
+                pos = pos + 1;
+            }
+        }
+        let f = StompFrame(command);
+        var isOver = false;
+        while (not isOver) {
+            let end = data.indexOf(LF, pos);
+            if (end < 0) {
+                self._checkPart(data, pos);
+                return f;
+            }
+            var stop = end;
+            if (stop > pos and data.byteAt(stop - 1) == CR) { stop = stop - 1; }
+            if (stop == pos) { isOver = true; } else { self._header(f, data, pos, stop); }
+            pos = end + 1;
+        }
+        return self._body(f, data, at, pos);
+    }
+
+    # A header that has not come to its end.
+    func _checkPart(data: BufferView, start: int): void {
+        let most = self.limits.headerLength;
+        var from_ = start;
+        let colon = data.indexOf(COLON, start);
+        if (colon >= 0) {
+            if (colon - start > 2 * most) { throw self._tooLong(); }
+            from_ = colon + 1;
+        }
+        # (escaped, a character takes two bytes)
+        if (data.length() - from_ > 2 * most) { throw self._tooLong(); }
+    }
+    func _tooLong(): FrameError { return FrameError("{max_header_length," + self.limits.headerLength.to_string() + "}"); }
+
+    func _header(to: StompFrame, data: BufferView, start: int, stop: int): void {
+        let most = self.limits.headerLength;
+        let cr = indexBefore(data, CR, start, stop);
+        if (cr >= 0) { throw unexpected("in_header", data.byteAt(cr + 1)); }
+        let colon = indexBefore(data, COLON, start, stop);
+        if (colon < 0) {
+            if (stop - start > most) { throw self._tooLong(); }
+            throw FrameError("{header_no_value,<<\"" + textAtOf(data, start, stop) + "\">>}");
+        }
+        let name = unescaped(data, start, colon);
+        let value = unescaped(data, colon + 1, stop);
+        if (name.byteLength() > most or value.byteLength() > most) { throw self._tooLong(); }
+        let f = to;
+        if (f.has(name)) { return; }
+        if (f.names.length() >= self.limits.headers) { throw FrameError("{max_headers," + self.limits.headers.to_string() + "}"); }
+        safe { f.add(name, value); }
+    }
+
+    modifier func _body(of: StompFrame, data: BufferView, at: int, start: int): StompFrame {
+        let f = of;
+        let n = data.length();
+        let most = self.limits.bodyLength;
+        if (f.command == "SEND" and f.isNumber("content-length")) {
+            let size = f.number("content-length", 0);
+            if (size < 0) { throw FrameError("{invalid_content_length," + size.to_string() + "}"); }
+            if (size > most) { throw FrameError("{max_body_length," + size.to_string() + "}"); }
+            if (n - start <= size) {
+                self.need = start - at + size + 1;
+                return f;
+            }
+            if (data.byteAt(start + size) != 0) { throw FrameError("missing_body_terminator"); }
+            safe { self._whole(f, data, at, start, start + size); }
+            return f;
+        }
+        var from_ = start;
+        if (at + self.searched > from_) { from_ = at + self.searched; }
+        let end = data.indexOf(0, from_);
+        if (end < 0) {
+            if (n - start > most) { throw FrameError("{max_body_length,unknown}"); }
+            self.searched = n - at;
+            return f;
+        }
+        if (end - start > most) { throw FrameError("{max_body_length,unknown}"); }
+        safe { self._whole(f, data, at, start, end); }
+        return f;
+    }
+    safe modifier func _whole(of: StompFrame, data: BufferView, at: int, start: int, end: int): void {
+        let f = of;
+        f.setBody(data.slice(start, end));
+        f.took(end + 1 - at);
+        self.need = 0;
+        self.searched = 0;
+    }
+}
+
+func textAtOf(data: BufferView, start: int, stop: int): string {
+    try {
+        return data.sliceText(start, stop);
+    } catch (ValueError as e) {
+        throw FrameError("{not_utf8," + (stop - start).to_string() + "}");
+    }
+}
+
+# (`indexOf` would look through all that was read, and that for each header.)
+func indexBefore(data: BufferView, byte: int, start: int, stop: int): int {
+    for (i in start..stop) { if (data.byteAt(i) == byte) { return i; } }
+    return -1;
+}
+
+func unescaped(data: BufferView, start: int, stop: int): string {
+    if (indexBefore(data, BACKSLASH, start, stop) < 0) { return textAtOf(data, start, stop); }
+    let w = WireWriter(stop - start + 1);
+    var i = start;
+    while (i < stop) {
+        var b = data.byteAt(i);
+        if (b == BACKSLASH) {
+            i = i + 1;
+            var c = LF;
+            if (i < stop) { c = data.byteAt(i); }
+            if (c == 110) {
+                b = LF;
+            } else if (c == 92) {
+                b = BACKSLASH;
+            } else if (c == 99) {
+                b = COLON;
+            } else if (c == 114) {
+                b = CR;
+            } else {
+                throw FrameError("{bad_escape,[92," + c.to_string() + "]}");
+            }
+        }
+        safe { w.u8(b); }
+        i = i + 1;
+    }
+    let v = w.view();
+    return textAtOf(v, 0, v.length());
+}
+
+func headerEscaped(text: string): string {
+    if (not (text.contains(":") or text.contains("\\") or text.contains("\n") or text.contains("\r"))) { return text; }
+    return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace(":", "\\c");
+}
+
+## A frame up to its body, which has that length.
+pub func frameHead(command: string, names: list[string], values: list[string], length: int): string {
+    var out: list[string] = [];
+    out.push(command);
+    for ((i, name) in names.enumerate()) {
+        if (name != "content-length") { out.push(headerEscaped(name) + ":" + headerEscaped(values[i])); }
+    }
+    if (length > 0) { out.push("content-length:" + length.to_string()); }
+    out.push("");
+    out.push("");
+    return out.join("\n");
+}

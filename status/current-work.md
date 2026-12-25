@@ -2,7 +2,7 @@
 
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
-streams, AMQP 1.0, the exchange types and the endpoint for Prometheus are done, but for what belongs to later parts. Next come
+streams, AMQP 1.0, the exchange types, the endpoint for Prometheus and STOMP are done, but for what belongs to later parts. Next come
 the other plugins.
 
 ## Works
@@ -101,7 +101,7 @@ missing, always with an error where something is asked for that is not there:
 
 All plugins are in the program; `enabled_plugins` (`RABBITMQ_ENABLED_PLUGINS_FILE`, by default `/etc/rabbitmq/enabled_plugins`) or
 `RABBITMQ_ENABLED_PLUGINS` says which of them run. There are `rabbitmq_management`, `rabbitmq_management_agent`,
-`rabbitmq_web_dispatch`, `rabbitmq_stream`, `rabbitmq_stream_common`, `rabbitmq_stream_management`, `rabbitmq_prometheus`,
+`rabbitmq_web_dispatch`, `rabbitmq_stream`, `rabbitmq_stream_common`, `rabbitmq_stream_management`, `rabbitmq_prometheus`, `rabbitmq_stomp`,
 `rabbitmq_consistent_hash_exchange`, `rabbitmq_random_exchange`, `rabbitmq_recent_history_exchange`,
 `rabbitmq_jms_topic_exchange`, `rabbitmq_event_exchange`, `rabbitmq_amqp1_0` (which does nothing, as there) and `rabbitmq_sharding`; one that is not ported yet is refused, a name
 that upstream does not know is ignored with a warning, as there.
@@ -134,6 +134,13 @@ Different or missing, each refused if it is configured or asked for:
 - Answers are not compressed (`prometheus.tcp.compress` is taken and does nothing), and there is no TLS.
 - A bad `queue` filter is told in the words of our library for regular expressions.
 
+## STOMP
+
+`rabbitmq-plugins enable rabbitmq_stomp`: port 61613, STOMP 1.0, 1.1 and 1.2, with upstream's destinations, headers, errors, `stomp.*`
+settings and `list_stomp_connections`. Upstream's own Python suite passes (`tests/harness/stomp_python.py`), and the cases of its
+`system_SUITE` were written again (`tests/harness/stomp_suite.py`). There is no TLS (so no `stomp.ssl_cert_login`) and no proxy
+protocol; both are refused if they are configured.
+
 ## Does not work yet
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
@@ -141,7 +148,7 @@ Different or missing, each refused if it is configured or asked for:
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
-- MQTT and STOMP do not exist. Upstream's own test suites cannot run here yet: they need Erlang.
+- MQTT does not exist. Upstream's own test suites cannot run here yet: they need Erlang.
 - Deleting a queue or an exchange looks through all bindings of the exchanges it is bound to.
 
 ## AMQP 1.0
