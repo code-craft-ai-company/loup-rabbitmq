@@ -2,8 +2,9 @@
 
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
-streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP and Web STOMP are done, but for what belongs to later parts. Next come
-the other plugins.
+streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP, Web STOMP,
+MQTT and Web MQTT are done, but for what belongs to later parts. Next come shovels and federation, then authentication backends and
+TLS, then the rest.
 
 ## Works
 
@@ -102,7 +103,7 @@ missing, always with an error where something is asked for that is not there:
 All plugins are in the program; `enabled_plugins` (`RABBITMQ_ENABLED_PLUGINS_FILE`, by default `/etc/rabbitmq/enabled_plugins`) or
 `RABBITMQ_ENABLED_PLUGINS` says which of them run. There are `rabbitmq_management`, `rabbitmq_management_agent`,
 `rabbitmq_web_dispatch`, `rabbitmq_stream`, `rabbitmq_stream_common`, `rabbitmq_stream_management`, `rabbitmq_prometheus`, `rabbitmq_stomp`,
-`rabbitmq_web_stomp`, `rabbitmq_web_stomp_examples`,
+`rabbitmq_web_stomp`, `rabbitmq_web_stomp_examples`, `rabbitmq_mqtt`, `rabbitmq_web_mqtt`, `rabbitmq_web_mqtt_examples`,
 `rabbitmq_consistent_hash_exchange`, `rabbitmq_random_exchange`, `rabbitmq_recent_history_exchange`,
 `rabbitmq_jms_topic_exchange`, `rabbitmq_event_exchange`, `rabbitmq_amqp1_0` (which does nothing, as there) and `rabbitmq_sharding`; one that is not ported yet is refused, a name
 that upstream does not know is ignored with a warning, as there.
@@ -147,6 +148,18 @@ limits and close codes as upstream has them (`tests/harness/web_stomp.py`). A co
 (`no_context_takeover`), HTTP/2 comes with TLS, and settings for the number of acceptors, the backlog and the lengths of headers are
 taken with a warning and do nothing. `rabbitmq_web_stomp_examples` serves upstream's pages on port 15670.
 
+## MQTT
+
+`rabbitmq-plugins enable rabbitmq_mqtt`: port 1883, MQTT 3.1, 3.1.1 and 5.0, with `mqtt.*` settings and `list_mqtt_connections`. Sessions
+are queues (`mqtt-subscription-<client ID>qos0` and `qos1`, classic or, with `mqtt.durable_queue_type`, quorum ones), QoS 0 without a session
+has a queue that keeps nothing, a client ID has one connection in the whole cluster, and messages go to and come from the other protocols
+as upstream converts them. Of 5.0 there are session and message expiry, topic aliases, subscription identifiers and options, user
+properties, flow control, delayed wills and reason codes; as with upstream, no shared subscriptions, and QoS 2 is taken as QoS 1. Retained
+messages are, as upstream has it, only known to the node they were published at and only found by a filter without wildcards.
+`rabbitmq_web_mqtt` has the same by WebSockets, on port 15675 at `/ws`. The cases of upstream's suites were written again
+(`tests/harness/mqtt_suite.py`, also by WebSockets, and `mqtt_cluster.py`). There is no TLS (so no `mqtt.ssl_cert_login`), no proxy protocol, no
+message interceptor, and no tracing yet.
+
 ## Does not work yet
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
@@ -154,7 +167,7 @@ taken with a warning and do nothing. `rabbitmq_web_stomp_examples` serves upstre
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
-- MQTT does not exist. Upstream's own test suites cannot run here yet: they need Erlang.
+- Upstream's own test suites cannot run here yet: they need Erlang.
 - Deleting a queue or an exchange looks through all bindings of the exchanges it is bound to.
 
 ## AMQP 1.0
@@ -181,6 +194,9 @@ Each of these leaks memory; the code works around them.
 - A list or dict that crosses an interface, as argument or result; wrap it in an object, and bind that before use.
 - A list that an early return leaves behind.
 - Two objects that refer to each other; break the circle.
+- `let v = self.vhost!; match v.queue(name) { Some(q) => ... }`, where `vhost` is an optional field: what is found keeps a
+  reference for good. Give `v` to a function of its own. (For something that lives long, the count of references, 32 bits,
+  would run over in the end.)
 - `io.fs.readText` (about 150 bytes each time).
 - A list literal, or a list that a call returns, given straight to a call whose result is an object, a list or a text
   (`map10([a, b])`, about 1 KB each time); bind it first.

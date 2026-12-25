@@ -86,6 +86,53 @@ const LEAVE: int = 19;
 # (after the connection is gone)
 const SEND_LATER: int = 20;
 
+# Functions of their own: compiled by Loup 1.36.1, `match v.queue(…)` or `v.exchange(…)` never lets go of what is found where
+# `v` comes out of an optional field.
+safe func bindingsBetween(v: VHost, exchange: string, queue: string): list[Binding] {
+    var out: list[Binding] = [];
+    if (hasSource(v, queue, exchange)) {
+        match v.exchange(exchange) {
+            Some(x) => {
+                let all = x.allBindings();
+                for (b in all) { if (b.goesTo(true, queue)) { out.push(b); } }
+            }
+            None => {}
+        }
+    }
+    return out;
+}
+func hasSource(v: VHost, queue: string, exchange: string): bool {
+    var has = false;
+    match v.queue(queue) {
+        Some(q) => { has = q.sources.contains(exchange); }
+        None => {}
+    }
+    return has;
+}
+# Sets the time after which an unused queue goes, none if below 0; empty if there is nothing to change.
+safe func expiryOp(v: VHost, queue: string, ms: int): BufferView {
+    var op = emptyView();
+    match v.queue(queue) {
+        Some(q) => {
+            if (numberIn(q.args, "x-expires", -1) != ms) {
+                var args: list[TableEntry] = [];
+                for (a in q.args) { if (a.key != "x-expires") { args.push(a); } }
+                if (ms >= 0) { args.push(TableEntry("x-expires", FieldValue.number(TAG_LONG, ms))); }
+                op = queueArgsOp(q, args);
+            }
+        }
+        None => {}
+    }
+    return op;
+}
+safe func routeTo(v: VHost, queue: string): Route {
+    let to = Route();
+    match v.queue(queue) {
+        Some(q) => { to.addQueue(q); }
+        None => {}
+    }
+    return to;
+}
 class MqttStep {
     pub let what: int;
     pub let qos: int;
@@ -1226,14 +1273,9 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         self.awaited = h.submit(op, self);
     }
     # Its queue, if no other connection has it.
-    func _ownQueue(qos: int): AmqQueue? {
-        match self.vhost!.queue(mqttQueueName(self.clientId, qos)) {
-            Some(q) => {
-                if (q.owner == "" or q.owner == self.key) { return Some(q); }
-                return None;
-            }
-            None => { return None; }
-        }
+    func _hasQueue(qos: int): bool {
+        let v = self.vhost!;
+        return v.queueIdFor(mqttQueueName(self.clientId, qos), self.key) > 0;
     }
     safe modifier func _do(s: MqttStep): void {
         let what = s.what;
@@ -1255,10 +1297,11 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         } else if (what == NEXT_WANTED) {
             self._nextWanted();
         } else if (what == HAVE_QUEUE) {
-            if (self._ownQueue(s.qos) != None) { return; }
+            if (self._hasQueue(s.qos)) { return; }
             self.steps.push(step(MAKE_QUEUE, s.qos, ""));
             let name = mqttQueueName(self.clientId, s.qos);
-            if (self.vhost!.queue(name) != None) { self.steps.push(step(DROP_QUEUE, 0, name)); }
+            let v = self.vhost!;
+            if (v.queueIdFor(name, "") != 0) { self.steps.push(step(DROP_QUEUE, 0, name)); }
         } else if (what == MAKE_QUEUE) {
             self._makeQueue(s.qos);
         } else if (what == LOOK_AT_QUEUE) {
@@ -1291,32 +1334,17 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         }
     }
     safe modifier func _dropQueue(name: string): void {
-        match self.vhost!.queue(name) {
-            Some(q) => {
-                self._mayQueue(CONFIGURE, name);
-                self._await(queueDeleteOp(self.vhostName, name, q.id));
-            }
-            None => {}
-        }
+        let v = self.vhost!;
+        var id = v.queueIdFor(name, self.key);
+        if (id == 0) { return; }
+        # (that of another connection goes, too)
+        if (id < 0) { id = 0 - id; }
+        self._mayQueue(CONFIGURE, name);
+        self._await(queueDeleteOp(self.vhostName, name, id));
     }
     # The bindings of its queue to the exchange of the settings.
     safe func _bindingsOf(qos: int): list[Binding] {
-        var out: list[Binding] = [];
-        let v = self.vhost!;
-        let name = mqttQueueName(self.clientId, qos);
-        let from_ = self.settings.exchange;
-        match v.queue(name) {
-            Some(q) => { if (not q.sources.contains(from_)) { return out; } }
-            None => { return out; }
-        }
-        match v.exchange(from_) {
-            Some(x) => {
-                let all = x.allBindings();
-                for (b in all) { if (b.goesTo(true, name)) { out.push(b); } }
-            }
-            None => {}
-        }
-        return out;
+        return bindingsBetween(self.vhost!, self.settings.exchange, mqttQueueName(self.clientId, qos));
     }
     safe modifier func _checkTopics(): void {
         if (self.isClean) { return; }
@@ -1326,32 +1354,21 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         }
     }
     safe modifier func _startSession(qos: int): void {
-        match self._ownQueue(qos) {
-            Some(q) => {
-                if (self.isClean) {
-                    self.steps.push(step(DROP_QUEUE, 0, q.name));
-                    return;
-                }
-                self.isPresent = true;
-                self.steps.push(step(SET_EXPIRY, qos, ""));
-                self._consume(qos);
-            }
-            None => {}
+        if (not self._hasQueue(qos)) { return; }
+        if (self.isClean) {
+            self.steps.push(step(DROP_QUEUE, 0, mqttQueueName(self.clientId, qos)));
+            return;
         }
+        self.isPresent = true;
+        self.steps.push(step(SET_EXPIRY, qos, ""));
+        self._consume(qos);
     }
     safe modifier func _setExpiry(qos: int): void {
-        match self.vhost!.queue(mqttQueueName(self.clientId, qos)) {
-            Some(q) => {
-                var ms = -1;
-                if (self.expiry >= 0) { ms = self.expiry * 1000; }
-                if (numberIn(q.args, "x-expires", -1) == ms) { return; }
-                var args: list[TableEntry] = [];
-                for (a in q.args) { if (a.key != "x-expires") { args.push(a); } }
-                if (ms >= 0) { args.push(TableEntry("x-expires", FieldValue.number(TAG_LONG, ms))); }
-                self._await(queueArgsOp(q, args));
-            }
-            None => {}
-        }
+        let v = self.vhost!;
+        var ms = -1;
+        if (self.expiry >= 0) { ms = self.expiry * 1000; }
+        let op = expiryOp(v, mqttQueueName(self.clientId, qos), ms);
+        if (op.length() > 0) { self._await(op); }
     }
     # What an earlier connection subscribed to. Its bindings are made anew where another version of MQTT has other ones.
     safe modifier func _findSubscriptions(qos: int): void {
@@ -1517,23 +1534,16 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
     }
     # Whether the queue that is there now is its own.
     safe modifier func _lookAtQueue(qos: int): void {
-        match self._ownQueue(qos) {
-            Some(q) => {
-                let n = self.home.coreMetrics();
-                n.count(QUEUE_CREATED);
-                if (q.isQos0) {
-                    match q.classic {
-                        Some(c) => { c.asQos0(self.settings.mailboxLimit); }
-                        None => {}
-                    }
-                }
-            }
-            None => {
-                self._log("warning", "MQTT could not declare " + rsQueue(self.vhostName, mqttQueueName(self.clientId, qos))
-                    + " due to a concurrent declaration by another connection");
-                throw AmqpError("queue_declare", "");
-            }
+        let name = mqttQueueName(self.clientId, qos);
+        if (not self._hasQueue(qos)) {
+            self._log("warning", "MQTT could not declare " + rsQueue(self.vhostName, name)
+                + " due to a concurrent declaration by another connection");
+            throw AmqpError("queue_declare", "");
         }
+        let n = self.home.coreMetrics();
+        n.count(QUEUE_CREATED);
+        let v = self.vhost!;
+        v.holdAtMost(name, self.settings.mailboxLimit);
     }
     safe modifier func _consume(qos: int): void {
         let name = mqttQueueName(self.clientId, qos);
@@ -1585,10 +1595,8 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         for (c in self.channels.values()) { self._publish(c, MqttMessage(isRetained, qos, topic, payload, p), id); }
     }
     # `id` 0 for one that is not answered: with QoS 0, or a will.
-    safe modifier func _publish(c0: Channel, m: MqttMessage, id: int): void {
-        let c = c0;
+    safe modifier func _publish(c: Channel, m: MqttMessage, id: int): void {
         let s = self.settings;
-        let v = self.vhost!;
         try {
             self._mayExchange(WRITE, s.exchange);
             self._mayTopic(WRITE, m.topic);
@@ -1597,6 +1605,16 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
             if (id > 0) { self._answerPublish(id, RC_NOT_AUTHORIZED); }
             return;
         }
+        self._publishTo(self.vhost!, c, m, id);
+        if (m.isRetained) {
+            let h = self.home;
+            retain(h.keptFor(self.vhostName), s, self.host, m);
+        }
+    }
+    safe modifier func _publishTo(v0: VHost, c0: Channel, m: MqttMessage, id: int): void {
+        let v = v0;
+        let c = c0;
+        let s = self.settings;
         match v.exchange(s.exchange) {
             Some(x) => {
                 let message = fromMqtt(m, s.exchange, s.sparkplug, self.host.wallMs());
@@ -1613,10 +1631,6 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
                 self._log("error", rsExchange(self.vhostName, s.exchange) + " not found");
                 throw AmqpError("exchange_not_found", "");
             }
-        }
-        if (m.isRetained) {
-            let h = self.home;
-            retain(h.keptFor(self.vhostName), s, self.host, m);
         }
     }
     # Without its own queues, if it does not want what it publishes itself.
@@ -1716,19 +1730,16 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
             self._willFailed(w.topic, e.name);
             return;
         }
-        match v.queue(name) {
-            Some(q) => {
-                let s = self.settings;
-                let to = Route();
-                to.addQueue(q);
-                let c = self._lastChannel();
-                let seq = c.publishMessage(waitingWill(w, s.exchange, name, s.sparkplug, self.host.wallMs(), delay), to, false,
-                    false);
-                c.flushAcks();
-                c.release();
-            }
-            None => { self._willFailed(w.topic, "not_found"); }
+        let to = routeTo(v, name);
+        if (to.isEmpty()) {
+            self._willFailed(w.topic, "not_found");
+            return;
         }
+        let s = self.settings;
+        let c = self._lastChannel();
+        let seq = c.publishMessage(waitingWill(w, s.exchange, name, s.sparkplug, self.host.wallMs(), delay), to, false, false);
+        c.flushAcks();
+        c.release();
     }
 
     # ---- what it is
