@@ -46,6 +46,8 @@ from rabbitmq_stream.rabbit_stream import (StreamProtocol);
 from rabbitmq_management.http_streams import (AccessLogFile, letBrowsersIn, readUserInterface);
 from rabbitmq_management.rabbit_mgmt_dispatcher import (ManagementSite, WebFiles);
 from rabbitmq_management.rabbit_mgmt_util import (Backstage);
+from rabbitmq_prometheus.rabbit_prometheus_handler import (PrometheusSite);
+from rabbitmq_web_dispatch.http_listener import (HttpService);
 from rabbitmq_management_agent.rabbit_mgmt_data import (MgmtData);
 from rabbitmq_management_agent.rabbit_mgmt_metrics_collector import (Collector);
 
@@ -350,6 +352,14 @@ pub class Application {
     }
     pub modifier func stopFor(o: Order): void { self.stopper = Some(o); }
     pub modifier func started(): void { self.starter = None; }
+    ## The start that was ordered is done.
+    pub safe modifier func tellStarter(): void {
+        match self.starter {
+            Some(o) => { o.over(""); }
+            None => {}
+        }
+        self.starter = None;
+    }
     pub modifier func stopped(): void { self.stopper = None; }
     pub modifier func joined(): void {
         self.target = None;
@@ -393,10 +403,15 @@ class Pages {
         self.broker = broker;
         self.settings = settings;
         self.collector = Collector(broker, facts, settings.management);
+        safe {
+            let metrics = broker.coreMetrics();
+            metrics.remember(settings.management.isOn("rabbitmq_prometheus"));
+        }
         self.stage = Backstage(broker, front, facts, desk.directs);
     }
     pub safe func tick(): void {
         let metrics = self.broker.coreMetrics();
+        metrics.remember(self.settings.management.isOn("rabbitmq_prometheus"));
         let isOn = self.settings.collectsMetrics();
         if (metrics.isLookedAt != isOn) { metrics.look(isOn); }
         let c = self.collector;
@@ -423,7 +438,10 @@ async func showPages(of: Application, pages: Pages, life: Life, settings: Settin
     if (app.pages.all.length() == 0) { await readUserInterface(app.pages, machine); }
     let log = AccessLogFile(settings.management.logDirectory, machine);
     let site = ManagementSite(pages.stage, app.pages, log);
-    let why = await letBrowsersIn(door, site, settings.management, machine, app.facts);
+    let m = settings.management;
+    let wanted = m.listeners();
+    let service = HttpService("http", "Management plugin", wanted, m.bodyMax, m.hidesAllow);
+    let why = await letBrowsersIn(door, site, service, machine, app.facts);
     if (why != "") { safe { l.fail(why); } }
 }
 
@@ -439,6 +457,16 @@ class PluginDoor implements Door {
     }
     pub func isOpen(): bool { return self.life.isOpen() and self.settings.management.isOn(self.plugin); }
     pub func isOver(): bool { return self.life.isOver(); }
+}
+async func showMetrics(of: Application, broker: Broker, life: Life, settings: Settings, machine: Machine): Task[void] {
+    let app = of;
+    let l = life;
+    let door = PluginDoor(life, settings, "rabbitmq_prometheus");
+    let site = PrometheusSite(broker, app.facts, settings.prometheus);
+    let wanted = settings.prometheus.listeners();
+    let service = HttpService("http/prometheus", "Prometheus metrics", wanted, 65536, false);
+    let why = await letBrowsersIn(door, site, service, machine, app.facts);
+    if (why != "") { safe { l.fail(why); } }
 }
 async func speakStream(app: Application, broker: Broker, life: Life, settings: Settings, machine: Machine, sockets: Sockets): Task[void] {
     let l = life;
@@ -486,6 +514,16 @@ async func tickAll(broker: Broker, sockets: Sockets, facts: Machinery, life: Lif
     }
 }
 
+# Whoever ordered the start hears of it once clients can connect; if it fails, from `runApplication`.
+async func answerStarter(of: Application, life: Life): Task[void] {
+    let app = of;
+    let l = life;
+    while (not l.isOver() and l.why == "" and not (l.isOpen() and app.facts.listensFor("amqp"))) {
+        await sleep(Duration.milliseconds(1));
+    }
+    if (l.why == "") { safe { app.tellStarter(); } }
+}
+
 # When the broker is ready, clients may come.
 async func startUp(of: Application, broker: Broker, life: Life, settings: Settings, machine: Machine, sockets: Sockets): Task[void] {
     let app = of;
@@ -515,15 +553,17 @@ async func startUp(of: Application, broker: Broker, life: Life, settings: Settin
         } else {
             l.finish();
         }
-        match app.starter {
-            Some(o) => { o.over(""); }
-            None => {}
-        }
-        app.started();
     }
-    if (l.isDone) { return; }
+    if (l.isDone) {
+        safe { app.tellStarter(); }
+        return;
+    }
     # (plugins listen before the broker lets clients in, so that all is there once a client can connect)
     while (settings.management.isOn("rabbitmq_management") and not app.facts.listensFor("http") and not l.isOver() and l.why == "") {
+        await sleep(Duration.milliseconds(1));
+    }
+    while (settings.management.isOn("rabbitmq_prometheus") and not app.facts.listensFor("http/prometheus") and not l.isOver()
+            and l.why == "") {
         await sleep(Duration.milliseconds(1));
     }
     while (settings.management.isOn("rabbitmq_stream") and streamPlaces(settings).length() > 0 and not app.facts.listensFor("stream")
@@ -674,7 +714,9 @@ async func runOnce(of: Application): Task[string] {
         spawn runAll(broker, machine);
         spawn tickAll(broker, sockets, app.facts, life, pages);
         spawn showPages(app, pages, life, settings, machine);
+        spawn showMetrics(app, broker, life, settings, machine);
         spawn speakStream(app, broker, life, settings, machine, sockets);
+        spawn answerStarter(app, life);
         spawn startUp(app, broker, life, settings, machine, sockets);
         spawn watch(app, broker, life, machine, sockets, written, diskCalls);
     }

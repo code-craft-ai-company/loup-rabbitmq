@@ -8,6 +8,7 @@
 # go. Who wants rates (the management agent) looks at the counts from time to time and has the difference to the last time.
 
 from rabbit_common.rabbit_event import (EventLog);
+from rabbit_common.rabbit_global_counters import (GlobalCounters);
 from rabbit_common.rabbit_binary_parser import (FieldValue);
 from rabbit_common.terms import (ListOf, MapOf);
 
@@ -70,6 +71,7 @@ pub class RouteCount {
         self.before = 0;
     }
     pub modifier func add(): void { self.count = self.count + 1; }
+    pub func all(): int { return self.count; }
     pub modifier func difference(): int {
         let n = self.count - self.before;
         self.before = self.count;
@@ -90,7 +92,7 @@ pub const GET_EMPTY: int = 7;
 pub class QueueCounts {
     pub let id: int;
     pub let queue: string;
-    var counts: list[int];
+    pub var counts: list[int];
     var before: list[int];
     var changed: bool;
     pub func constructor(id: int, queue: string) {
@@ -259,7 +261,95 @@ pub class AuthAttempts {
     }
 }
 
+# What channels that are closed did with one exchange or one queue.
+class PastCounts {
+    pub var counts: list[int];
+    ## From this queue's exchanges, by name.
+    pub var routes: dict[string, int];
+    pub func constructor(n: int) {
+        self.counts = [];
+        for (i in 0..n) { self.counts.push(0); }
+        self.routes = {};
+    }
+    pub modifier func add(i: int, n: int): void { self.counts[i] = self.counts[i] + n; }
+    pub func isUsed(): bool {
+        for (n in self.counts) { if (n > 0) { return true; } }
+        return false;
+    }
+    pub modifier func route(exchange: string, n: int): void {
+        var had = 0;
+        match self.routes.get(exchange) {
+            Some(k) => { had = k; }
+            None => {}
+        }
+        self.routes[exchange] = had + n;
+    }
+}
+## By exchange (`<virtual host>\n<name>`) and by the queues' numbers, what all channels did together.
+pub class Totals {
+    pub var exchanges: dict[string, PastCounts];
+    pub var queues: dict[int, PastCounts];
+    pub func constructor() {
+        self.exchanges = {};
+        self.queues = {};
+    }
+    safe modifier func _exchange(key: string): PastCounts {
+        match self.exchanges.get(key) {
+            Some(x) => { return x; }
+            None => {}
+        }
+        let x = PastCounts(4);
+        self.exchanges[key] = x;
+        return x;
+    }
+    safe modifier func _queue(id: int): PastCounts {
+        match self.queues.get(id) {
+            Some(q) => { return q; }
+            None => {}
+        }
+        let q = PastCounts(8);
+        self.queues[id] = q;
+        return q;
+    }
+    pub safe modifier func take(c: ChannelCounts): void {
+        for (x in c.exchanges.values()) {
+            let to = self._exchange(c.vhost + "\n" + x.exchange);
+            to.add(0, x.publish);
+            to.add(1, x.confirm);
+            to.add(2, x.returned);
+            to.add(3, x.dropped);
+            for (id in x.routes.keys()) {
+                let r = x.routes[id];
+                let q = self._queue(id);
+                q.route(x.exchange, r.all());
+            }
+        }
+        for (q in c.queues.values()) {
+            let to = self._queue(q.id);
+            for (i in 0..8) { to.add(i, q.at(i)); }
+        }
+    }
+    pub safe modifier func addAll(o: Totals): void {
+        for (k in o.exchanges.keys()) {
+            let of = o.exchanges[k];
+            let to = self._exchange(k);
+            for ((i, n) in of.counts.enumerate()) { to.add(i, n); }
+        }
+        for (k in o.queues.keys()) {
+            let of = o.queues[k];
+            let to = self._queue(k);
+            for ((i, n) in of.counts.enumerate()) { to.add(i, n); }
+            for (x in of.routes.keys()) { to.route(x, of.routes[x]); }
+        }
+    }
+    pub modifier func dropQueue(id: int): void { let gone = self.queues.remove(id); }
+    pub modifier func dropExchange(key: string): void { let gone = self.exchanges.remove(key); }
+}
+
 pub class CoreMetrics {
+    pub let counters: GlobalCounters;
+    ## What closed channels did; None if nobody will ask.
+    pub var past: Totals?;
     pub let attempts: AuthAttempts;
     ## By the channels' names (`pid`).
     pub var channels: dict[string, ChannelCounts];
@@ -270,6 +360,8 @@ pub class CoreMetrics {
     ## What happens, for whoever wants to know.
     pub var events: EventLog;
     pub func constructor(isLookedAt: bool, tracksSources: bool) {
+        self.counters = GlobalCounters();
+        self.past = None;
         self.attempts = AuthAttempts(tracksSources);
         self.events = EventLog();
         self.isLookedAt = isLookedAt;
@@ -281,6 +373,27 @@ pub class CoreMetrics {
     pub modifier func look(on: bool): void {
         self.isLookedAt = on;
         if (not on) { self.gone = []; }
+    }
+    ## Whether somebody wants to know what all channels ever did.
+    pub safe modifier func remember(on: bool): void {
+        if (on and self.past == None) { self.past = Some(Totals()); }
+        if (not on) { self.past = None; }
+    }
+    ## What all channels did, those that are closed too as far as somebody wanted to know.
+    pub safe func totals(): Totals {
+        let out = Totals();
+        match self.past {
+            Some(p) => { out.addAll(p); }
+            None => {}
+        }
+        for (c in self.channels.values()) { if (not c.isClosed) { out.take(c); } }
+        return out;
+    }
+    pub safe modifier func queueGone(id: int): void {
+        match self.past {
+            Some(p) => { p.dropQueue(id); }
+            None => {}
+        }
     }
     pub modifier func tellIn(events: EventLog): void { self.events = events; }
     pub modifier func count(what: int): void { self.churn[what] = self.churn[what] + 1; }
@@ -294,6 +407,10 @@ pub class CoreMetrics {
         let c = c0;
         if (c.isClosed) { return; }
         c.close();
+        match self.past {
+            Some(p) => { p.take(c); }
+            None => {}
+        }
         self.count(CHANNEL_CLOSED);
         if (not self.isLookedAt) { self.channelForgotten(c.pid); }
     }

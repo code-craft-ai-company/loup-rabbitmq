@@ -2,7 +2,8 @@
 
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
-streams and AMQP 1.0 are done, but for what belongs to later parts. Next come the other plugins.
+streams, AMQP 1.0, the exchange types and the endpoint for Prometheus are done, but for what belongs to later parts. Next come
+the other plugins.
 
 ## Works
 
@@ -100,7 +101,10 @@ missing, always with an error where something is asked for that is not there:
 
 All plugins are in the program; `enabled_plugins` (`RABBITMQ_ENABLED_PLUGINS_FILE`, by default `/etc/rabbitmq/enabled_plugins`) or
 `RABBITMQ_ENABLED_PLUGINS` says which of them run. There are `rabbitmq_management`, `rabbitmq_management_agent`,
-`rabbitmq_web_dispatch`, `rabbitmq_stream`, `rabbitmq_stream_common` and `rabbitmq_stream_management`; one that is not ported yet is refused, a name that upstream does not know is ignored with a warning, as there.
+`rabbitmq_web_dispatch`, `rabbitmq_stream`, `rabbitmq_stream_common`, `rabbitmq_stream_management`, `rabbitmq_prometheus`,
+`rabbitmq_consistent_hash_exchange`, `rabbitmq_random_exchange`, `rabbitmq_recent_history_exchange`,
+`rabbitmq_jms_topic_exchange`, `rabbitmq_event_exchange`, `rabbitmq_amqp1_0` (which does nothing, as there) and `rabbitmq_sharding`; one that is not ported yet is refused, a name
+that upstream does not know is ignored with a warning, as there.
 
 The API listens on port 15672 with upstream's paths, status codes, columns, paging, sorting and rates (`tests/harness/management.py`
 has most cases of upstream's own suite), and serves upstream's web pages; `tests/harness/web_ui.py` walks through them in a browser.
@@ -110,6 +114,25 @@ Different or missing, each refused if it is configured or asked for:
 - The pages for shovels and federation, which come with their plugins; moving messages needs the shovel plugin.
 - `rabbitmqadmin` for download. The version of Erlang is shown as `none`, the threads of the program as its processes.
 - The memory of a quorum queue is not known and shows as `?`.
+
+## Exchange types, events and sharding
+
+- The consistent hash exchange picks buckets with a generator (`exs1024`) that was written without an Erlang to compare it with: that
+  messages spread evenly and that a key keeps its queue is tested, that it is the same queue as upstream's is not.
+- Selectors of the JMS topic exchange work; the clients' other JMS parts do not (see AMQP 1.0).
+- `amq.rabbitmq.event` and `rabbitmq-diagnostics consume_event_stream` have the events of the broker. Queues that AMQP 1.0 and
+  stream clients have for themselves (`rabbit_volatile_queue`) give none.
+
+## The endpoint for Prometheus
+
+`rabbitmq-plugins enable rabbitmq_prometheus`: port 15692, with `/metrics`, `/metrics/per-object`, `/metrics/detailed` and
+`/metrics/memory-breakdown`, and upstream's names, labels and filters (`tests/harness/prometheus.py`). Different or missing:
+
+- Metrics of the Erlang machine (`erlang_vm_...`, `erlang_mnesia_...`), and of Ra's files (segments, mem tables, `rabbitmq_raft_wal_...`):
+  there is nothing of the kind. In `rabbitmq_build_info` the version of Erlang and of the client library are `none`.
+- What only an Erlang node counts is 0: reductions, garbage collections, reads and writes of files.
+- Answers are not compressed (`prometheus.tcp.compress` is taken and does nothing), and there is no TLS.
+- A bad `queue` filter is told in the words of our library for regular expressions.
 
 ## Does not work yet
 
@@ -172,8 +195,13 @@ One crashes:
 - A list field of an object that the function made, given straight to a call that throws (`check(made.items)`): the list is
   freed twice. Bind the field first; `tools/check_borrowed_lists.py` finds such calls.
 
+One does not compile: a program with these modules that also imports `system.text`, `system.env`, `system.collections` or
+`system.json` calls the wrong functions. `rabbit_common/numbers.loup` has what is needed of them, and `tools/check_names.py` refuses the
+imports.
+
 Also:
 
+- `Regex.compile` leaks about 1 KB each time (for each request with a `queue` filter to the endpoint for Prometheus).
 - `net.tcp` cannot set `TCP_NODELAY`; `source/rabbit/socket_options.loup` does.
 - There is no name lookup and no UDP; `source/rabbit/node_names.loup` asks over TCP.
 - `dict.remove` takes time proportional to the size of the dict.

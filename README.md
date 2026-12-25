@@ -3,8 +3,9 @@
 A port of [RabbitMQ](https://github.com/rabbitmq/rabbitmq-server) 4.4.2 to Loup: the broker, its plugins, its command
 line tools and the libraries under it (Ra, Khepri, Osiris, and the parts of Erlang/OTP they rely on).
 
-**The port is at its beginning:** an AMQP 0-9-1 broker with quorum queues, clusters, the management interface and the command line tools, not fit
-for production. [`status/current-work.md`](status/current-work.md) says what works today and
+**The port is not finished:** an AMQP 0-9-1 and AMQP 1.0 broker with classic queues, quorum queues, streams, clusters, the management
+interface, the command line tools, the exchange types and the endpoint for Prometheus. MQTT, STOMP, shovels, federation, TLS and other
+authentication backends are missing, and it is not fit for production. [`status/current-work.md`](status/current-work.md) says what works today and
 [`specs/module-map.tsv`](specs/module-map.tsv) lists every upstream module with its state.
 
 ## Goal
@@ -35,6 +36,12 @@ python3 tests/harness/in_cluster.py interop_pika.py   # a suite for one node, in
 python3 tests/harness/members.py      # nodes and members of queues that come and go
 python3 tests/harness/cli.py          # the command line tools
 python3 tests/harness/management.py   # the management API
+python3 tests/harness/streams.py all /tmp/logs          # streams over AMQP; stream_cluster.py: in a cluster
+python3 tests/harness/stream_protocol.py all /tmp/logs  # the stream protocol; stream_cli.py, stream_management.py, stream_protocol_cluster.py
+python3 tests/harness/interop_rstream.py /tmp/logs      # with a real client: pip install rstream
+python3 tests/harness/amqp10.py all /tmp/logs           # AMQP 1.0; amqp10_cluster.py: in a cluster
+python3 tests/harness/exchange_types.py all /tmp/logs   # also event_exchange.py, sharding.py
+python3 tests/harness/prometheus.py all /tmp/logs       # the endpoint for Prometheus
 python3 tests/harness/web_ui.py       # its web pages, in a browser: needs Node.js with Playwright
 ```
 

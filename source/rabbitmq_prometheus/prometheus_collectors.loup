@@ -1,0 +1,789 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_prometheus/src/collectors/prometheus_rabbitmq_core_metrics_collector.erl
+# Ports: deps/rabbitmq_prometheus/src/collectors/prometheus_rabbitmq_global_metrics_collector.erl
+# Ports: deps/rabbitmq_prometheus/src/collectors/prometheus_rabbitmq_message_size_metrics_collector.erl
+# Ports: deps/rabbitmq_prometheus/src/collectors/prometheus_rabbitmq_raft_metrics_collector.erl (partial)
+# Ports: deps/rabbitmq_prometheus/src/collectors/prometheus_rabbitmq_alarm_metrics_collector.erl
+# Ports: deps/rabbitmq_prometheus/src/collectors/prometheus_rabbitmq_dynamic_collector.erl
+# Ports: deps/rabbitmq_prometheus/src/collectors/prometheus_process_collector.erl (partial)
+
+# From what the broker knows to the metrics of the endpoint. What there is only in Erlang is left out (its virtual machine, the
+# files of Ra's log) or, where dashboards count on it, 0 (reductions, garbage collections).
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_DOUBLE);
+from rabbit_common.rabbit_core_metrics import (ChannelCounts, QueueCounts, Totals);
+from rabbit_common.rabbit_global_counters import (DEATHS, GlobalCounters, ProtocolCounts, SIZES);
+from rabbit_common.rabbit_json import (floatFromBits);
+from rabbit_common.rabbit_misc import (SERVER_VERSION, isIntField);
+from rabbit_common.terms import (ListOf, fieldNamed, numberAt, textAt);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM, STREAM);
+from rabbit.desk import (NodeFacts);
+from rabbit.info import (localChannels, localQueue);
+from rabbit.rabbit_stream_queue import (STREAM_LEADS);
+from rabbit.pid import (pidText);
+from rabbit.protocol_connection import (ProtocolEntry);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_exchange import (Exchange);
+from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_vhost import (VHost);
+from ra.ra_server import (RaServer);
+from rabbitmq_prometheus.prometheus_tables import (AUTH_ATTEMPT_DETAILED_METRICS, AUTH_ATTEMPT_METRICS, CHANNEL_EXCHANGE_METRICS,
+    CHANNEL_METRICS, CHANNEL_PROCESS_METRICS, CHANNEL_QUEUE_EXCHANGE_METRICS, CHANNEL_QUEUE_METRICS, CONNECTION_CHURN_METRICS,
+    CONNECTION_COARSE_METRICS, CONNECTION_METRICS, EXCHANGE_BINDINGS, EXCHANGE_METRICS, EXCHANGE_NAMES, NODE_COARSE_METRICS,
+    NODE_MEMORY, NODE_METRICS, NODE_PERSISTER_METRICS, QUEUE_COARSE_METRICS, QUEUE_CONSUMER_COUNT, QUEUE_DELIVERY_METRICS,
+    QUEUE_EXCHANGE_METRICS, QUEUE_METRICS, STREAM_CONSUMER_METRICS, VHOST_STATUS);
+from rabbitmq_prometheus.prometheus_text_format import (MetricsText, labelled, metricText);
+from system.regex import (Regex);
+
+pub const PLUGIN_VERSION: string = "4.4.2";
+const PREFIX: string = "rabbitmq_";
+const DETAILED: string = "rabbitmq_detailed_";
+const QUEUE_TYPES: list[string] = ["rabbit_classic_queue", "rabbit_quorum_queue", "rabbit_stream_queue", "rabbit_volatile_queue"];
+
+# A value that there is not.
+const NOTHING: float = -1.0e300;
+
+const QUEUE_KEYS: list[string] = ["consumers", "consumer_capacity", "consumer_utilisation", "memory", "messages_ram",
+    "message_bytes_ram", "messages_ready_ram", "messages_unacknowledged_ram", "messages_persistent", "message_bytes_persistent",
+    "message_bytes", "message_bytes_ready", "message_bytes_unacknowledged", "head_message_timestamp", "disk_reads", "disk_writes",
+    "segments"];
+# (upstream's sums have nothing for these; the last one by mistake)
+const NOT_SUMMED: list[string] = ["queue_consumer_capacity", "queue_head_message_timestamp", "queue_messages_persistent_bytes"];
+const CHANNEL_KEYS: list[string] = ["consumer_count", "messages_unacknowledged", "messages_unconfirmed", "messages_uncommitted",
+    "acks_uncommitted", "prefetch_count", "global_prefetch_count"];
+const CONNECTION_KEYS: list[string] = ["recv_cnt", "send_cnt", "send_pend", "channels"];
+
+const GLOBAL_OF_PROTOCOL: list[list[string]] = [
+    ["messages_received_total", "Total number of messages received from publishers"],
+    ["messages_received_confirm_total", "Total number of messages received from publishers expecting confirmations"],
+    ["messages_routed_total", "Total number of messages routed to queues or streams"],
+    ["messages_unroutable_dropped_total",
+        "Total number of messages published as non-mandatory into an exchange and dropped as unroutable"],
+    ["messages_unroutable_returned_total",
+        "Total number of messages published as mandatory into an exchange and returned to the publisher as unroutable"],
+    ["messages_confirmed_total", "Total number of messages confirmed to publishers"]];
+const GLOBAL_OF_TYPE: list[list[string]] = [
+    ["messages_delivered_total", "Total number of messages delivered to consumers"],
+    ["messages_delivered_consume_manual_ack_total",
+        "Total number of messages delivered to consumers using basic.consume with manual acknowledgment"],
+    ["messages_delivered_consume_auto_ack_total",
+        "Total number of messages delivered to consumers using basic.consume with automatic acknowledgment"],
+    ["messages_delivered_get_manual_ack_total",
+        "Total number of messages delivered to consumers using basic.get with manual acknowledgment"],
+    ["messages_delivered_get_auto_ack_total",
+        "Total number of messages delivered to consumers using basic.get with automatic acknowledgment"],
+    ["messages_get_empty_total", "Total number of times basic.get operations fetched no message"],
+    ["messages_redelivered_total", "Total number of messages redelivered to consumers"],
+    ["messages_acknowledged_total", "Total number of messages acknowledged by consumers"]];
+# (of the stream protocol, by the codes of its errors)
+const GLOBAL_ERRORS: list[list[string]] = [
+    ["stream_error_stream_does_not_exist_total", "Total number of commands rejected with stream does not exist error"],
+    ["stream_error_subscription_id_already_exists_total", "Total number of commands failed with subscription id already exists"],
+    ["stream_error_subscription_id_does_not_exist_total", "Total number of commands failed with subscription id does not exist"],
+    ["stream_error_stream_already_exists_total", "Total number of commands failed with stream already exists"],
+    ["stream_error_stream_not_available_total", "Total number of commands failed with stream not available"],
+    ["stream_error_sasl_mechanism_not_supported_total", "Total number of commands failed with sasl mechanism not supported"],
+    ["stream_error_authentication_failure_total", "Total number of commands failed with authentication failure"],
+    ["stream_error_sasl_error_total", "Total number of commands failed with sasl error"],
+    ["stream_error_sasl_challenge_total", "Total number of commands failed with sasl challenge"],
+    ["stream_error_sasl_authentication_failure_loopback_total",
+        "Total number of commands failed with sasl authentication failure loopback"],
+    ["stream_error_vhost_access_failure_total", "Total number of commands failed with vhost access failure"],
+    ["stream_error_unknown_frame_total", "Total number of commands failed with unknown frame"],
+    ["stream_error_frame_too_large_total", "Total number of commands failed with frame too large"],
+    ["stream_error_internal_error_total", "Total number of commands failed with internal error"],
+    ["stream_error_access_refused_total", "Total number of commands failed with access refused"],
+    ["stream_error_precondition_failed_total", "Total number of commands failed with precondition failed"],
+    ["stream_error_publisher_does_not_exist_total", "Total number of commands failed with publisher does not exist"]];
+const STRATEGIES: list[string] = ["disabled", "at_most_once", "at_least_once"];
+# By the reasons of `DEATHS`.
+const DEATH_HELPS: list[string] = [
+    "Total number of messages dead-lettered and confirmed by target queues",
+    "Total number of messages dead-lettered due to delivery-limit exceeded",
+    "Total number of messages dead-lettered due to message TTL exceeded",
+    "Total number of messages dead-lettered due to overflow drop-head or reject-publish-dlx",
+    "Total number of messages dead-lettered due to basic.reject or basic.nack"];
+# Which of them there are: the type of the queue, the strategy and the reason, in the order of upstream.
+const DEATHS_THAT_ARE: list[list[int]] = [[3, 0, 3], [0, 0, 3], [0, 0, 2], [0, 0, 4], [0, 1, 3], [0, 1, 2], [0, 1, 4],
+    [1, 0, 3], [1, 0, 2], [1, 0, 4], [1, 0, 1], [1, 1, 3], [1, 1, 2], [1, 1, 4], [1, 1, 1], [1, 2, 0], [1, 2, 2], [1, 2, 4], [1, 2, 1]];
+const RAFT_METRICS: list[list[string]] = [
+    ["term", "counter", "The current term."],
+    ["snapshot_index", "counter", "The current snapshot index."],
+    ["last_applied", "gauge", "The last applied index. Can go backwards if a ra server is restarted."],
+    ["commit_index", "counter", "The current commit index."],
+    ["last_written_index", "counter", "The last fully written and fsynced index of the log."],
+    ["commit_latency_seconds", "gauge", "Approximate time taken from an entry being written to the log until it is committed."]];
+
+## What the client wants to see of `/metrics/detailed`.
+pub class Wanted {
+    pub var families: list[string];
+    ## None for all.
+    pub var vhosts: dict[string, bool]?;
+    pub var queue: Regex?;
+    pub func constructor() {
+        self.families = [];
+        self.vhosts = None;
+        self.queue = None;
+    }
+    pub modifier func wants(family: string): void { self.families.push(family); }
+    pub modifier func onlyIn(vhosts: dict[string, bool]): void { self.vhosts = Some(vhosts); }
+    pub modifier func onlyLike(r: Regex): void { self.queue = Some(r); }
+    pub func hasVhost(name: string): bool {
+        match self.vhosts {
+            Some(v) => { return v.contains(name); }
+            None => { return true; }
+        }
+    }
+    pub func hasQueue(name: string): bool {
+        match self.queue {
+            Some(r) => { return r.isMatch(name); }
+            None => { return true; }
+        }
+    }
+}
+
+# One row of a table: whose it is, and a value for each column.
+class MetricsRow {
+    pub let labels: string;
+    pub let values: list[float];
+    pub func constructor(labels: string, values: list[float]) {
+        self.labels = labels;
+        self.values = values;
+    }
+}
+class MetricsRows {
+    pub var all: list[MetricsRow];
+    pub func constructor() { self.all = []; }
+    pub modifier func add(labels: string, values: list[float]): void { self.all.push(MetricsRow(labels, values)); }
+}
+
+func metricOf(row: FieldValue, key: string): float {
+    match fieldNamed(row, key) {
+        Some(v) => {
+            if (v.tag == TAG_DOUBLE) { return floatFromBits(v.num, 11, 52); }
+            if (isIntField(v.tag)) { return v.num as float; }
+        }
+        None => {}
+    }
+    return NOTHING;
+}
+safe func valuesOf(row: FieldValue, keys: list[string]): list[float] {
+    var out: list[float] = [];
+    for (k in keys) { out.push(metricOf(row, k)); }
+    return out;
+}
+safe func floatsOf(ns: list[int]): list[float] {
+    var out: list[float] = [];
+    for (n in ns) { out.push(n as float); }
+    return out;
+}
+func objectLabels(vhost: string, kind: string, name: string): string { return labelled("vhost", vhost) + "," + labelled(kind, name); }
+# What a channel did with a queue, in upstream's order.
+safe func queueValues(all: list[int]): list[float] {
+    let some = [all[0], all[1], all[2], all[3], all[4], all[5], all[7]];
+    return floatsOf(some);
+}
+
+pub class MetricsCollector {
+    let broker: Broker;
+    let facts: NodeFacts;
+    let text: MetricsText;
+    let wanted: Wanted;
+    ## Each object apart, not their sums.
+    let apart: bool;
+    let prefix: string;
+    pub func constructor(broker: Broker, facts: NodeFacts, text: MetricsText, wanted: Wanted, apart: bool, isDetailed: bool) {
+        self.broker = broker;
+        self.facts = facts;
+        self.text = text;
+        self.wanted = wanted;
+        self.apart = apart;
+        if (isDetailed) { self.prefix = DETAILED; } else { self.prefix = PREFIX; }
+    }
+
+    # `sums`: only the sums of the rows.
+    safe func _show(prefix: string, table: list[list[string]], rows: MetricsRows, sums: bool): void {
+        let t = self.text;
+        for ((i, column) in table.enumerate()) {
+            t.family(prefix + column[0], column[1], column[2]);
+            if (sums) {
+                var sum = 0.0;
+                for (r in rows.all) { if (r.values[i] != NOTHING) { sum = sum + r.values[i]; } }
+                if (not NOT_SUMMED.contains(column[0])) { t.said("", metricText(sum)); }
+            } else {
+                for (r in rows.all) { if (r.values[i] != NOTHING) { t.said(r.labels, metricText(r.values[i])); } }
+            }
+        }
+    }
+    safe func _table(table: list[list[string]], rows: MetricsRows): void { self._show(self.prefix, table, rows, not self.apart); }
+    safe func _plain(table: list[list[string]], values: list[int]): void {
+        let rows = MetricsRows();
+        rows.add("", floatsOf(values));
+        self._show(self.prefix, table, rows, false);
+    }
+
+    ## All, or those that are wanted.
+    pub safe func core(isAll: bool): void {
+        let f = self.wanted.families;
+        let b = self.broker;
+        let metrics = b.coreMetrics();
+        if (isAll or f.contains("connection_churn_metrics")) { self._plain(CONNECTION_CHURN_METRICS, metrics.churn); }
+        self._node(isAll);
+        if (isAll or f.contains("auth_attempt_metrics")) { self._attempts(false); }
+        if ((isAll and self.apart) or f.contains("auth_attempt_detailed_metrics")) { self._attempts(true); }
+        self._queues(isAll);
+        self._channels(isAll);
+        self._connections(isAll);
+        self._totals(isAll);
+        if (not isAll) { self._clusterWide(); }
+    }
+
+    safe func _node(isAll: bool): void {
+        let f = self.wanted.families;
+        let b = self.broker;
+        let here = self.facts;
+        if (isAll or f.contains("node_coarse_metrics")) {
+            var processes = 1 + b.allConnections().length() + b.otherConnections().length();
+            for (c in b.allConnections()) { processes = processes + c.channelCount(); }
+            for (v in b.realm.allVhosts()) { processes = processes + v.allQueues().length(); }
+            let values = [here.openFiles(), here.memory(), here.diskFree(), processes, 0, 0, 0];
+            self._plain(NODE_COARSE_METRICS, values);
+        }
+        if (isAll or f.contains("node_metrics")) {
+            let all = here.facts();
+            let values = [here.fileLimit(), b.monitor.memoryWatermark(), b.monitor.diskWatermark(), 1048576, 0, 60, numberAt(all, "uptime", 0)];
+            self._plain(NODE_METRICS, values);
+        }
+        if (isAll or f.contains("node_persister_metrics")) {
+            var none: list[int] = [];
+            for (c in NODE_PERSISTER_METRICS) { none.push(0); }
+            self._plain(NODE_PERSISTER_METRICS, none);
+        }
+    }
+    safe func _attempts(ofSources: bool): void {
+        let metrics = self.broker.coreMetrics();
+        let all = metrics.attempts.rows(ofSources);
+        let rows = MetricsRows();
+        for (e in all.items) {
+            let r = e.value;
+            let protocol = textAt(r, "protocol");
+            var labels: list[string] = [];
+            if (ofSources) {
+                if (textAt(r, "remote_address") != "") { labels.push(labelled("remote_address", textAt(r, "remote_address"))); }
+                if (textAt(r, "username") != "") { labels.push(labelled("username", textAt(r, "username"))); }
+            }
+            labels.push(labelled("protocol", protocol));
+            let values = valuesOf(r, ["auth_attempts", "auth_attempts_succeeded", "auth_attempts_failed"]);
+            rows.add(labels.join(","), values);
+        }
+        if (ofSources) { self._show(self.prefix, AUTH_ATTEMPT_DETAILED_METRICS, rows, false); } else {
+            self._show(self.prefix, AUTH_ATTEMPT_METRICS, rows, false);
+        }
+    }
+
+    # ---- queues, and what went through them
+
+    safe func _queues(isAll: bool): void {
+        let f = self.wanted.families;
+        let withCoarse = isAll or f.contains("queue_coarse_metrics");
+        let withAll = isAll or f.contains("queue_metrics");
+        let withCount = not withAll and f.contains("queue_consumer_count");
+        if (withCoarse or withAll or withCount) {
+            let coarse = MetricsRows();
+            let all = MetricsRows();
+            let count = MetricsRows();
+            for (v in self.broker.realm.allVhosts()) {
+                if (self.wanted.hasVhost(v.name)) {
+                    for (q in v.allQueues()) {
+                        if (self.wanted.hasQueue(q.name)) {
+                            match localQueue(self.broker, q) {
+                                Some(x) => {
+                                    # (of a stream that is led from elsewhere there is only a little)
+                                    if (textAt(x, "node") != "") {
+                                        let labels = objectLabels(v.name, "queue", q.name);
+                                        if (withCoarse) {
+                                            let some = valuesOf(x, ["messages_ready", "messages_unacknowledged", "messages"]);
+                                            some.push(0.0);
+                                            coarse.add(labels, some);
+                                        }
+                                        if (withAll) {
+                                            let some = valuesOf(x, QUEUE_KEYS);
+                                            all.add(labels, some);
+                                        }
+                                        if (withCount) {
+                                            let some = valuesOf(x, ["consumers"]);
+                                            count.add(labels, some);
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if (withCoarse) { self._table(QUEUE_COARSE_METRICS, coarse); }
+            if (withAll) { self._table(QUEUE_METRICS, all); }
+            if (withCount) { self._table(QUEUE_CONSUMER_COUNT, count); }
+            if (self.apart) { self._queueInfo(); }
+        }
+        if (isAll or f.contains("stream_consumer_metrics")) { self._streamLags(); }
+    }
+    # The queues of which this node has a member.
+    safe func _queueInfo(): void {
+        let t = self.text;
+        t.family(self.prefix + "queue_info", "gauge", "A metric with a constant '1' value and labels that provide some queue details");
+        for (v in self.broker.realm.allVhosts()) {
+            if (self.wanted.hasVhost(v.name)) {
+                for (q in v.allQueues()) {
+                    let standing = self._standing(q);
+                    if (standing != "" and self.wanted.hasQueue(q.name)) {
+                        t.sample(objectLabels(v.name, "queue", q.name) + "," + labelled("queue_type", QUEUE_TYPES[q.kind]) + ","
+                            + labelled("membership", standing), 1);
+                    }
+                }
+            }
+        }
+    }
+    func _standing(q: AmqQueue): string {
+        if (q.kind == CLASSIC) {
+            if (q.classic != None) { return "leader"; }
+            return "";
+        }
+        if (q.kind == QUORUM) {
+            match self.broker.member(q.id) {
+                Some(m) => { if (m.leading_) { return "leader"; } else { return "follower"; } }
+                None => { return ""; }
+            }
+        }
+        match self.broker.streamMember(q.id) {
+            Some(m) => { if (m.role == STREAM_LEADS) { return "leader"; } else { return "follower"; } }
+            None => { return ""; }
+        }
+    }
+    # How far the consumer of a stream that is the furthest behind has to go.
+    safe func _streamLags(): void {
+        let l = ListOf();
+        for (x in self.broker.otherConnections()) { x.connection.rows("consumers", l); }
+        var lags: dict[string, int] = {};
+        var most = 0;
+        let all = l.value();
+        for (e in all.items) {
+            let name = textAt(e.value, "stream");
+            if (self.wanted.hasQueue(name)) {
+                let labels = objectLabels(textAt(e.value, "vhost"), "queue", name);
+                let lag = numberAt(e.value, "offset_lag", 0);
+                var had = 0;
+                match lags.get(labels) {
+                    Some(n) => { had = n; }
+                    None => {}
+                }
+                if (lag > had) { had = lag; }
+                lags[labels] = had;
+                if (lag > most) { most = lag; }
+            }
+        }
+        let rows = MetricsRows();
+        if (self.apart) {
+            for (k in lags.keys()) { rows.add(k, floatsOf([lags[k]])); }
+        } else { rows.add("", floatsOf([most])); }
+        self._show(self.prefix, STREAM_CONSUMER_METRICS, rows, false);
+    }
+
+    # ---- channels, and what all channels ever did
+
+    safe func _channels(isAll: bool): void {
+        let f = self.wanted.families;
+        let b = self.broker;
+        if (isAll or f.contains("channel_metrics") or f.contains("channel_process_metrics")) {
+            let state = MetricsRows();
+            let process = MetricsRows();
+            let said = localChannels(b);
+            for (e in said.items) {
+                let pid = labelled("channel", textAt(e.value, "pid"));
+                let values = valuesOf(e.value, CHANNEL_KEYS);
+                if (values[6] == NOTHING) { values[6] = 0.0; }
+                state.add(pid, values);
+                process.add(pid, floatsOf([0]));
+            }
+            if (isAll or f.contains("channel_metrics")) { self._table(CHANNEL_METRICS, state); }
+            if (isAll or f.contains("channel_process_metrics")) { self._table(CHANNEL_PROCESS_METRICS, process); }
+        }
+        if (isAll or f.contains("channel_exchange_metrics") or f.contains("channel_queue_metrics")
+                or f.contains("channel_queue_exchange_metrics")) { self._ofChannels(isAll); }
+        if (isAll or f.contains("exchange_metrics") or f.contains("queue_delivery_metrics") or f.contains("queue_exchange_metrics")) {
+            self._ofAllChannels(isAll);
+        }
+    }
+    safe func _ofChannels(isAll: bool): void {
+        let f = self.wanted.families;
+        let metrics = self.broker.coreMetrics();
+        let exchanges = MetricsRows();
+        let queues = MetricsRows();
+        let routes = MetricsRows();
+        for (c in metrics.channels.values()) {
+            if (not c.isClosed) {
+                let pid = labelled("channel", c.pid);
+                for (x in c.exchanges.values()) {
+                    let values = floatsOf([x.publish, x.confirm, x.returned, x.dropped]);
+                    exchanges.add(pid + "," + objectLabels(c.vhost, "exchange", x.exchange), values);
+                    for (r in x.routes.values()) {
+                        let labels = pid + "," + labelled("queue_vhost", c.vhost) + "," + labelled("queue", r.queue) + ","
+                            + labelled("exchange_vhost", c.vhost) + "," + labelled("exchange", x.exchange);
+                        routes.add(labels, floatsOf([r.all()]));
+                    }
+                }
+                for (q in c.queues.values()) {
+                    let values = queueValues(q.counts);
+                    queues.add(pid + "," + objectLabels(c.vhost, "queue", q.queue), values);
+                }
+            }
+        }
+        if (isAll or f.contains("channel_exchange_metrics")) { self._table(CHANNEL_EXCHANGE_METRICS, exchanges); }
+        if (isAll or f.contains("channel_queue_metrics")) { self._table(CHANNEL_QUEUE_METRICS, queues); }
+        if (isAll or f.contains("channel_queue_exchange_metrics")) { self._table(CHANNEL_QUEUE_EXCHANGE_METRICS, routes); }
+    }
+    safe func _ofAllChannels(isAll: bool): void {
+        let f = self.wanted.families;
+        let metrics = self.broker.coreMetrics();
+        let all = metrics.totals();
+        let exchanges = MetricsRows();
+        let queues = MetricsRows();
+        let routes = MetricsRows();
+        for (v in self.broker.realm.allVhosts()) {
+            if (self.wanted.hasVhost(v.name)) {
+                for (x in v.allExchanges()) {
+                    match all.exchanges.get(v.name + "\n" + x.name) {
+                        Some(n) => {
+                            let values = floatsOf(n.counts);
+                            exchanges.add(objectLabels(v.name, "exchange", x.name), values);
+                        }
+                        None => {}
+                    }
+                }
+                for (q in v.allQueues()) {
+                    if (self.wanted.hasQueue(q.name)) {
+                        match all.queues.get(q.id) {
+                            Some(n) => {
+                                if (n.isUsed()) {
+                                    let values = queueValues(n.counts);
+                                    queues.add(objectLabels(v.name, "queue", q.name), values);
+                                }
+                                for (x in n.routes.keys()) {
+                                    let labels = objectLabels(v.name, "exchange", x) + "," + labelled("queue", q.name);
+                                    routes.add(labels, floatsOf([n.routes[x]]));
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        if (isAll or f.contains("exchange_metrics")) { self._table(EXCHANGE_METRICS, exchanges); }
+        if (isAll or f.contains("queue_delivery_metrics")) { self._table(QUEUE_DELIVERY_METRICS, queues); }
+        if (isAll or f.contains("queue_exchange_metrics")) { self._table(QUEUE_EXCHANGE_METRICS, routes); }
+    }
+
+    # ---- connections
+
+    safe func _connections(isAll: bool): void {
+        let f = self.wanted.families;
+        if (not isAll and not f.contains("connection_coarse_metrics") and not f.contains("connection_metrics")) { return; }
+        let b = self.broker;
+        let coarse = MetricsRows();
+        let fine = MetricsRows();
+        for (c in b.allConnections()) { self._connection(c.info(), coarse, fine); }
+        for (x in b.otherConnections()) { self._connection(x.connection.info(), coarse, fine); }
+        if (isAll or f.contains("connection_coarse_metrics")) { self._table(CONNECTION_COARSE_METRICS, coarse); }
+        if (isAll or f.contains("connection_metrics")) { self._table(CONNECTION_METRICS, fine); }
+    }
+    # (the pid of a connection is called `channel` by upstream too)
+    safe func _connection(info: FieldValue, coarse: MetricsRows, fine: MetricsRows): void {
+        let pid = labelled("channel", textAt(info, "pid"));
+        let bytes_ = valuesOf(info, ["recv_oct", "send_oct"]);
+        bytes_.push(0.0);
+        let a = coarse;
+        a.add(pid, bytes_);
+        let more = valuesOf(info, CONNECTION_KEYS);
+        let o = fine;
+        o.add(pid, more);
+    }
+
+    # ---- how many there are
+
+    safe func _totals(isAll: bool): void {
+        if (not isAll) { return; }
+        let b = self.broker;
+        var channels = 0;
+        for (c in b.allConnections()) { channels = channels + c.channelCount(); }
+        var consumers = 0;
+        for (n in self._publishersAndConsumers().values()) { consumers = consumers + n.consumers; }
+        var queues = 0;
+        for (v in b.realm.allVhosts()) { for (q in v.allQueues()) { if (self._standing(q) == "leader") { queues = queues + 1; } } }
+        let t = self.text;
+        t.family(PREFIX + "connections", "gauge", "Connections currently open");
+        t.sample("", b.allConnections().length() + b.otherConnections().length());
+        t.family(PREFIX + "channels", "gauge", "Channels currently open");
+        t.sample("", channels);
+        t.family(PREFIX + "consumers", "gauge", "Consumers currently connected");
+        t.sample("", consumers);
+        t.family(PREFIX + "queues", "gauge", "Queues available");
+        t.sample("", queues);
+    }
+    # By protocol.
+    safe func _publishersAndConsumers(): dict[string, Users] {
+        var out: dict[string, Users] = {};
+        let b = self.broker;
+        let old = Users();
+        out["amqp091"] = old;
+        for (c in b.allConnections()) { old.add(c.publisherCount(), c.consumerCount()); }
+        for (x in b.otherConnections()) {
+            let name = x.connection.protocolName();
+            if (not out.contains(name)) { out[name] = Users(); }
+            let u = out[name];
+            u.add(x.connection.publisherCount(), x.connection.consumerCount());
+        }
+        return out;
+    }
+
+    # ---- of the whole cluster
+
+    safe func _clusterWide(): void {
+        let f = self.wanted.families;
+        let b = self.broker;
+        if (f.contains("vhost_status")) {
+            let rows = MetricsRows();
+            for (v in b.realm.allVhosts()) { rows.add(labelled("vhost", v.name), floatsOf([1])); }
+            self._show("rabbitmq_cluster_", VHOST_STATUS, rows, false);
+        }
+        for (what in ["exchange_bindings", "exchange_names"]) {
+            if (f.contains(what)) {
+                let rows = MetricsRows();
+                for (v in b.realm.allVhosts()) {
+                    for (x in v.allExchanges()) {
+                        if (not x.internal and x.name != "") {
+                            var n = 1;
+                            if (what == "exchange_bindings") {
+                                let its = x.allBindings();
+                                n = its.length();
+                            }
+                            rows.add(objectLabels(v.name, "exchange", x.name) + "," + labelled("type", x.kind), floatsOf([n]));
+                        }
+                    }
+                }
+                if (what == "exchange_bindings") { self._show("rabbitmq_cluster_", EXCHANGE_BINDINGS, rows, false); } else {
+                    self._show("rabbitmq_cluster_", EXCHANGE_NAMES, rows, false);
+                }
+            }
+        }
+    }
+
+    # ---- what is not in tables
+
+    pub safe func memory(): void {
+        let used = self.facts.memory();
+        let q = self.broker.queueMemory();
+        var values: list[int] = [];
+        for (c in NODE_MEMORY) {
+            var n = 0;
+            if (c[0] == "memory_classic_queue_erlang_process_bytes") { n = q[0]; }
+            if (c[0] == "memory_quorum_queue_erlang_process_bytes") { n = q[1]; }
+            if (c[0] == "memory_stream_erlang_process_bytes") { n = q[2]; }
+            if (c[0] == "memory_other_system_bytes") { n = used - q[0] - q[1] - q[2]; }
+            values.push(n);
+        }
+        self._plain(NODE_MEMORY, values);
+    }
+
+    ## `endpoint`: `aggregated`, `per-object`, `detailed` or `memory-breakdown`.
+    pub safe func identity(endpoint: string): void {
+        let t = self.text;
+        let b = self.broker;
+        t.family(PREFIX + "build_info", "gauge", "RabbitMQ & Erlang/OTP version info");
+        let info = [labelled("rabbitmq_version", SERVER_VERSION), labelled("prometheus_plugin_version", PLUGIN_VERSION),
+            labelled("prometheus_client_version", "none"), labelled("erlang_version", "none")];
+        t.sample(info.join(","), 1);
+        t.family(PREFIX + "identity_info", "gauge", "RabbitMQ node & cluster identity info");
+        var id = "";
+        match b.realm.globalParameter("internal_cluster_id") {
+            Some(v) => { id = v.text; }
+            None => {}
+        }
+        let who = [labelled("rabbitmq_node", b.nodeName), labelled("rabbitmq_cluster", b.clusterName()),
+            labelled("rabbitmq_cluster_permanent_id", id), labelled("rabbitmq_endpoint", endpoint)];
+        t.sample(who.join(","), 1);
+    }
+
+    pub safe func global_(): void {
+        let metrics = self.broker.coreMetrics();
+        let g = metrics.counters;
+        # (these two there always are)
+        let old = g.of("amqp091", true, 0);
+        let ten = g.of("amqp10", true, 0);
+        let users = self._publishersAndConsumers();
+        let t = self.text;
+        for ((i, m) in GLOBAL_OF_PROTOCOL.enumerate()) {
+            t.family("rabbitmq_global_" + m[0], "counter", m[1]);
+            for (p in g.all) { t.said(labelled("protocol", p.protocol), wholeText(p.counts[i])); }
+        }
+        for (what in ["publishers", "consumers"]) {
+            t.family("rabbitmq_global_" + what, "gauge", "Current number of " + what);
+            for (p in g.all) {
+                var n = 0;
+                match users.get(p.protocol) {
+                    Some(u) => { if (what == "publishers") { n = u.publishers; } else { n = u.consumers; } }
+                    None => {}
+                }
+                t.said(labelled("protocol", p.protocol), wholeText(n));
+            }
+        }
+        for ((i, m) in GLOBAL_OF_TYPE.enumerate()) {
+            t.family("rabbitmq_global_" + m[0], "counter", m[1]);
+            for (p in g.all) {
+                for ((k, kind) in QUEUE_TYPES.enumerate()) {
+                    if (p.hasType(k)) {
+                        t.said(labelled("protocol", p.protocol) + "," + labelled("queue_type", kind), wholeText(p.at(k, i)));
+                    }
+                }
+            }
+        }
+        for ((i, m) in GLOBAL_ERRORS.enumerate()) {
+            var isFirst = true;
+            for (p in g.all) {
+                if (p.errors.length() > 0) {
+                    if (isFirst) { t.family("rabbitmq_global_" + m[0], "counter", m[1]); }
+                    isFirst = false;
+                    t.said(labelled("protocol", p.protocol) + "," + labelled("queue_type", QUEUE_TYPES[STREAM]), wholeText(p.errors[i]));
+                }
+            }
+        }
+        let deaths = self.broker.realm.definitions.deaths;
+        for ((i, reason) in DEATHS.enumerate()) {
+            t.family("rabbitmq_global_messages_dead_lettered_" + reason + "_total", "counter", DEATH_HELPS[i]);
+            for (d in DEATHS_THAT_ARE) {
+                if (d[2] == i) {
+                    t.said(labelled("queue_type", QUEUE_TYPES[d[0]]) + "," + labelled("dead_letter_strategy", STRATEGIES[d[1]]),
+                        wholeText(deaths.at(d[0], d[1], i)));
+                }
+            }
+        }
+    }
+
+    pub safe func messageSizes(): void {
+        let metrics = self.broker.coreMetrics();
+        let t = self.text;
+        t.family(PREFIX + "message_size_bytes", "histogram", "Size of messages received from publishers");
+        for (p in metrics.counters.all) {
+            if (p.hasSizes) {
+                let whose = labelled("protocol", p.protocol);
+                var n = 0;
+                for ((i, k) in p.sizes.enumerate()) {
+                    n = n + k;
+                    var upTo = "+Inf";
+                    if (i < SIZES.length()) { upTo = SIZES[i].to_string(); }
+                    t.part("_bucket", whose + "," + labelled("le", upTo), n.to_string());
+                }
+                t.part("_count", whose, n.to_string());
+                t.part("_sum", whose, p.bytes_.to_string());
+            }
+        }
+    }
+
+    ## Of the members of quorum queues and of the metadata store.
+    pub safe func raft(isDetailed: bool): void {
+        let prefix = self.prefix + "raft_";
+        let b = self.broker;
+        let rows = MetricsRows();
+        if (not isDetailed) {
+            match b.meta.server {
+                Some(s) => { rows.add(labelled("ra_system", "coordination") + "," + labelled("module", "rabbit_khepri"), raftValues(s)); }
+                None => {}
+            }
+        }
+        var most = 0.0;
+        for (v in b.realm.allVhosts()) {
+            if (self.wanted.hasVhost(v.name)) {
+                for (q in v.allQueues()) {
+                    if (q.kind == QUORUM and self.wanted.hasQueue(q.name)) {
+                        match b.member(q.id) {
+                            Some(m) => {
+                                match m.raft() {
+                                    Some(s) => {
+                                        let values = raftValues(s);
+                                        if (values[5] > most) { most = values[5]; }
+                                        if (self.apart) { rows.add(objectLabels(v.name, "queue", q.name), values); }
+                                    }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        self._show(prefix, RAFT_METRICS, rows, false);
+        if (not self.apart) {
+            let t = self.text;
+            t.family(prefix + "max_commit_latency_seconds", "gauge", RAFT_METRICS[5][2]);
+            t.said(labelled("ra_system", "quorum_queues"), metricText(most));
+        }
+    }
+
+    pub safe func alarms(): void {
+        let b = self.broker;
+        var disk = 0;
+        var memory = 0;
+        let all = b.alarmRows(b.nodeName);
+        for (e in all.items) {
+            if (textAt(e.value, "resource") == "disk") { disk = 1; }
+            if (textAt(e.value, "resource") == "memory") { memory = 1; }
+        }
+        let t = self.text;
+        t.family("rabbitmq_alarms_free_disk_space_watermark", "gauge", "is 1 if free disk space watermark alarm is in effect");
+        t.sample("", disk);
+        t.family("rabbitmq_alarms_memory_used_watermark", "gauge", "is 1 if VM memory watermark alarm is in effect");
+        t.sample("", memory);
+    }
+
+    pub safe func others(): void {
+        let b = self.broker;
+        let up = b.links.upNodes();
+        var away = 0;
+        match b.meta.server {
+            Some(s) => { for (m in s.members) { if (m.node != b.nodeName and not up.contains(m.node)) { away = away + 1; } } }
+            None => {}
+        }
+        let t = self.text;
+        t.family(PREFIX + "unreachable_cluster_peers_count", "gauge", "Number of peers in the cluster the current node cannot reach.");
+        t.sample("", away);
+        let facts = self.facts.facts();
+        t.family("process_start_time_seconds", "gauge", "Start time of the process since unix epoch in seconds.");
+        t.sample("", b.wallMs() / 1000 - numberAt(facts, "uptime", 0));
+    }
+}
+
+class Users {
+    pub var publishers: int;
+    pub var consumers: int;
+    pub func constructor() {
+        self.publishers = 0;
+        self.consumers = 0;
+    }
+    pub modifier func add(publishers: int, consumers: int): void {
+        self.publishers = self.publishers + publishers;
+        self.consumers = self.consumers + consumers;
+    }
+}
+
+# (upstream keeps these as floats)
+func wholeText(n: int): string { return n.to_string() + ".0"; }
+safe func raftValues(s: RaServer): list[float] {
+    let out = floatsOf([s.term, s.snapshotIndex(), s.applied, s.commit, s.lastIndex()]);
+    out.push((s.latency as float) / 1000.0);
+    return out;
+}

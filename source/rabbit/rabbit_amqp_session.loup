@@ -29,6 +29,8 @@ from amqp10_common.amqp10_framing import (ACCEPTED, ATTACH, ATTACH_DESIRED, ATTA
 from amqp10_common.serial_number import (linkCredit, serialAdd, serialRanges, serialSize);
 from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireError);
+from rabbit_common.rabbit_global_counters import (ACKNOWLEDGED, CONFIRMED, DELIVERED, ProtocolCounts, ROUTED, UNROUTABLE_DROPPED,
+    UNROUTABLE_RETURNED, VOLATILE);
 from rabbit_common.rabbit_misc import (AmqpError, lookupField, rsExchange, rsQueue);
 from rabbit_common.terms import (ListOf, MapOf);
 from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM, STREAM);
@@ -222,7 +224,9 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     var held: list[HeldFrame];
     var over: bool;
 
-    pub func constructor(number: int, connectionId: int, key: string, connectionName: string, owner: SessionOwner, home: ProtocolHome,
+    # Of all sessions.
+    let all: ProtocolCounts;
+    pub safe func constructor(number: int, connectionId: int, key: string, connectionName: string, owner: SessionOwner, home: ProtocolHome,
             host: BrokerHost, vhost: VHost, user: User, out: ConnOutput, frameMax: int, container: string, isJms: bool) {
         self.number = number;
         self.connectionId = connectionId;
@@ -232,6 +236,8 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         self.home = home;
         self.host = host;
         let settings = home.brokerSettings();
+        let g = home.coreMetrics().counters;
+        self.all = g.of("amqp10", true, 0);
         self.settings = settings;
         self.vhost = vhost;
         self.user = user;
@@ -1205,7 +1211,9 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     pub func tagOf(tag: string): string { return tag; }
     pub func fifoHasNews(): void {}
 
-    safe modifier func _queue(l: SourceLink, payload: BufferView, number: int, item: QueuedMessage?): void {
+    safe modifier func _queue(l: SourceLink, payload: BufferView, number: int, item: QueuedMessage?, kind: int, isAgain: bool): void {
+        let counted = self.all;
+        counted.delivered(kind, DELIVERED, isAgain);
         let all = self.pending;
         all.push(messageOut(l, self.nextDeliveryId, payload, number, item));
         self.nextDeliveryId = serialAdd(self.nextDeliveryId, 1);
@@ -1213,7 +1221,7 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     }
     pub safe modifier func deliver(c: Consumer, q: ClassicQueue, m: QueuedMessage): void {
         match self.byTag.get(c.tag) {
-            Some(l) => { self._queue(l, emptyView(), m.seq, Some(m)); }
+            Some(l) => { self._queue(l, emptyView(), m.seq, Some(m), CLASSIC, m.redelivered); }
             None => {}
         }
     }
@@ -1233,14 +1241,14 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
                 }
                 let m = letterOf(d);
                 let isFirst = d.acquired == 0 and d.failed == 0 and m.deaths.length() == 0;
-                self._queue(l, message10(m, isFirst, d.failed, more), d.id, None);
+                self._queue(l, message10(m, isFirst, d.failed, more), d.id, None, c.queue.kind, d.acquired > 0);
             }
             None => {}
         }
     }
     pub safe modifier func streamDelivers(c: StreamConsumer, offset: int, m: Message): void {
         match self.byTag.get(c.tag) {
-            Some(l) => { self._queue(l, message10(m, true, 0, noValues()), offset, None); }
+            Some(l) => { self._queue(l, message10(m, true, 0, noValues()), offset, None, STREAM, false); }
             None => {}
         }
     }
@@ -1251,7 +1259,7 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
                 let l = found;
                 if (l.ownCredit > 0) {
                     l.ownIsAt(serialAdd(l.ownCount, 1), l.ownCredit - 1);
-                    self._queue(l, message10(m, true, 0, noValues()), -1, None);
+                    self._queue(l, message10(m, true, 0, noValues()), -1, None, VOLATILE, false);
                 }
             }
         }
@@ -1422,6 +1430,13 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         return Outcome10(c.code, Modification(c.flag(MODIFIED_FAILED), c.flag(MODIFIED_NOT_HERE), notes, due, token));
     }
     safe modifier func _settleOf(l: SourceLink, items: list[Outgoing], how: Outcome10): void {
+        if (how.code == ACCEPTED) {
+            var kind = STREAM;
+            if (l.from_ == FROM_CLASSIC) { kind = CLASSIC; }
+            if (l.from_ == FROM_FIFO) { kind = l.fifo!.queue.kind; }
+            let counted = self.all;
+            counted.ofQueue(kind, ACKNOWLEDGED, items.length());
+        }
         if (l.from_ == FROM_FIFO) {
             let f: FifoClient = l.fifo!;
             let tag = l.to!.wireTag;
@@ -1542,6 +1557,8 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         }
         if (p.number(TRANSFER_RCV_SETTLE_MODE) == 1 and not isSettled) { throw unsupported10("rcv-settle-mode second not supported"); }
         checkSize(payload.length(), l.maxMessageSize);
+        let counted = self.all;
+        counted.received(payload.length(), not isSettled);
         l.gathered();
         var m: Message10? = None;
         try {
@@ -1628,7 +1645,10 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         self._allowTopics(m.exchange, m.routingKeys);
         let v = self.vhost;
         let to = v.route(v.exchangeOrFail(m.exchange), m);
+        let counted = self.all;
+        counted.add(ROUTED, to.queues.length() + to.replies.length());
         if (to.isEmpty()) {
+            if (isSettled) { counted.add(UNROUTABLE_DROPPED, 1); } else { counted.add(UNROUTABLE_RETURNED, 1); }
             v.deliveredNowhere();
             if (not isSettled) { self._disposition(RECEIVER, id, id, true, composite10(RELEASED, noValues())); }
             return;
@@ -1666,9 +1686,11 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         self.fifos[q.id] = f;
         return f;
     }
-    modifier func _accept(id: int, at: int): void {
+    safe modifier func _accept(id: int, at: int): void {
         if (at > self.acceptedAt) { self.acceptedAt = at; }
         self.accepted.push(id);
+        let counted = self.all;
+        counted.add(CONFIRMED, 1);
     }
     safe modifier func _refusedBy(one: Unconfirmed, queue: string, why: int): void {
         let u = one;
@@ -1863,6 +1885,8 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
 
     # ---- what is told about it
 
+    pub func publisherCount(): int { return self.targets.length(); }
+    pub func consumerCount(): int { return self.sources.length(); }
     pub safe func info(): FieldValue {
         let m = MapOf();
         m.number("channel_number", self.number);

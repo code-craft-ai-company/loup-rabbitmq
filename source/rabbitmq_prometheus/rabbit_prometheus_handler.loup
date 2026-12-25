@@ -1,0 +1,212 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_prometheus/src/rabbit_prometheus_handler.erl
+# Ports: deps/rabbitmq_prometheus/src/rabbit_prometheus_dispatcher.erl
+
+# The endpoint for Prometheus: `/metrics` and, below it, `per-object`, `detailed` and `memory-breakdown`.
+
+from rabbit_common.rabbit_global_counters import (GlobalCounters);
+from rabbit.desk import (NodeFacts);
+from rabbit.rabbit import (Broker);
+from rabbitmq_management.rabbit_mgmt_util import (hasTagOf);
+from rabbitmq_prometheus.prometheus_collectors import (MetricsCollector, Wanted);
+from rabbitmq_prometheus.prometheus_settings import (PrometheusSettings);
+from rabbitmq_prometheus.prometheus_text_format import (MetricsText, TEXT_FORMAT, labelled, metricText);
+from rabbitmq_web_dispatch.http import (HttpReply, HttpRequest, acceptsType, basicCredentials, percentDecoded);
+from rabbitmq_web_dispatch.http_connection import (HttpAnswer, HttpSite);
+from system.regex import (Regex);
+
+const REALM: string = "Basic realm=\"RabbitMQ Prometheus\"";
+const REGISTRIES: list[string] = ["default", "per-object", "detailed", "memory-breakdown"];
+const LONGEST_FILTER: int = 2000;
+const MONITORS: list[string] = ["administrator", "monitoring"];
+
+# How long the answers took, and how long they were.
+class Scrapes {
+    pub var count: int;
+    pub var ms: int;
+    pub var size: int;
+    pub func constructor() {
+        self.count = 0;
+        self.ms = 0;
+        self.size = 0;
+    }
+    pub modifier func add(ms: int, size: int): void {
+        self.count = self.count + 1;
+        self.ms = self.ms + ms;
+        self.size = self.size + size;
+    }
+}
+
+class BadFilter : Exception {
+    pub func constructor(text: string) { super(text); }
+}
+
+pub class PrometheusSite implements HttpSite {
+    let broker: Broker;
+    let facts: NodeFacts;
+    let settings: PrometheusSettings;
+    let scrapes: list[Scrapes];
+    pub func constructor(broker: Broker, facts: NodeFacts, settings: PrometheusSettings) {
+        self.broker = broker;
+        self.facts = facts;
+        self.settings = settings;
+        self.scrapes = [];
+        for (r in REGISTRIES) { self.scrapes.push(Scrapes()); }
+    }
+    pub func nowMs(): int { return self.broker.nowMs(); }
+    pub func wallMs(): int { return self.broker.wallMs(); }
+    pub func served(line: string): void {}
+
+    pub safe func serve(request: HttpRequest, by: HttpAnswer): void {
+        let to = by;
+        try {
+            to.reply(self._answer(request));
+        } catch (Exception as e) {
+            self.broker.log("error", "HTTP request " + request.method + " " + request.path + " failed: " + e.message);
+            to.reply(HttpReply(500, "", ""));
+        }
+    }
+
+    # Which of the pages, -1 for one that there is not, -2 for a path that is not the endpoint's.
+    func _pageOf(path: string): int {
+        var said = "";
+        match percentDecoded(path, false) {
+            Some(p) => { said = p; }
+            None => { return -2; }
+        }
+        while (said.endsWith("/") and said != "/") { said = said.substring(0, said.length() - 1); }
+        var base = self.settings.path;
+        while (base.endsWith("/")) { base = base.substring(0, base.length() - 1); }
+        if (said == base or (base == "" and said == "/")) { return 0; }
+        if (not said.startsWith(base + "/")) { return -2; }
+        let name = said.substring(base.length() + 1, said.length());
+        if (name.contains("/")) { return -2; }
+        for ((i, r) in REGISTRIES.enumerate()) { if (r == name) { return i; } }
+        return -1;
+    }
+    safe func _answer(request: HttpRequest): HttpReply {
+        let page = self._pageOf(request.path);
+        if (page == -2) { return HttpReply(404, "", ""); }
+        if (request.method != "GET" and request.method != "HEAD" and request.method != "OPTIONS") {
+            let r = HttpReply(405, "", "");
+            r.setHeader("allow", "HEAD, GET, OPTIONS");
+            return r;
+        }
+        if (self.settings.needsLogin and not self._mayLook(request)) {
+            let r = HttpReply(401, "", "");
+            r.setHeader("www-authenticate", REALM);
+            return r;
+        }
+        if (request.method == "OPTIONS") {
+            let r = HttpReply(200, "", "");
+            r.setHeader("allow", "HEAD, GET, OPTIONS");
+            return r;
+        }
+        if (not acceptsType(request, "text/plain")) { return HttpReply(406, "", ""); }
+        # (upstream answers nothing but GET)
+        if (request.method == "HEAD") { return HttpReply(204, "", ""); }
+        if (page < 0) { return HttpReply(404, "", "Unknown Registry"); }
+        try {
+            let wanted = self._wanted(request);
+            return self._page(page, wanted);
+        } catch (BadFilter as e) {
+            return HttpReply(400, "", e.message);
+        }
+    }
+    safe func _mayLook(request: HttpRequest): bool {
+        let who = basicCredentials(request);
+        if (who.length() != 2) { return false; }
+        let access = self.broker.accessControl();
+        let o = access.checkLogin(who[0], who[1]);
+        match o.user {
+            Some(u) => {
+                if (not access.mayComeFrom(u.name, request.isLoopback)) {
+                    self.broker.log("warning", "HTTP access denied: user '" + u.name + "' - User can only log in via localhost");
+                    return false;
+                }
+                if (hasTagOf(u, MONITORS)) { return true; }
+                self.broker.log("warning", "HTTP access denied: user '" + u.name + "' - Not monitor user");
+                return false;
+            }
+            None => {
+                self.broker.log("warning", "HTTP access denied: " + o.refusal);
+                return false;
+            }
+        }
+    }
+
+    safe func _wanted(request: HttpRequest): Wanted {
+        let w = Wanted();
+        var vhosts: dict[string, bool] = {};
+        var some = false;
+        var queues: list[string] = [];
+        for (f in request.queryFields) {
+            if (f.name == "vhost") {
+                some = true;
+                if (self.broker.realm.vhostNamed(f.value) != None) { vhosts[f.value] = true; }
+            }
+            if (f.name == "family") { w.wants(f.value); }
+            if (f.name == "queue") { queues.push(f.value); }
+        }
+        if (some) { w.onlyIn(vhosts); }
+        if (queues.length() > 1) { throw BadFilter("Only one 'queue' query parameter is allowed"); }
+        if (queues.length() == 1 and queues[0] != "") {
+            if (queues[0].byteLength() > LONGEST_FILTER) { throw BadFilter("'queue' regex too long"); }
+            match Regex.compile(queues[0]) {
+                Ok(r) => { w.onlyLike(r); }
+                Err(e) => { throw BadFilter("Invalid 'queue' regex: " + e); }
+            }
+        }
+        return w;
+    }
+
+    safe func _page(page: int, wanted: Wanted): HttpReply {
+        let begun = self.nowMs();
+        let metrics = self.broker.coreMetrics();
+        if (self.broker.settings.management.isOn("rabbitmq_stream")) {
+            let g = metrics.counters;
+            let its = g.of("stream", false, 17);
+        }
+        let text = MetricsText();
+        # (`vhost` and `queue` only count for the detailed page)
+        var only = Wanted();
+        if (page == 2) { only = wanted; }
+        let apart = page == 1 or page == 2 or (page == 0 and self.settings.perObject);
+        let c = MetricsCollector(self.broker, self.facts, text, only, apart, page == 2);
+        if (page == 3) {
+            c.memory();
+        } else {
+            c.core(page != 2);
+        }
+        if (page < 2) {
+            c.global_();
+            c.messageSizes();
+            c.raft(false);
+            c.alarms();
+            c.others();
+        } else if (page == 2 and only.families.contains("ra_metrics")) { c.raft(true); }
+        var endpoint = REGISTRIES[page];
+        if (page == 0) { if (apart) { endpoint = "per-object"; } else { endpoint = "aggregated"; } }
+        c.identity(endpoint);
+        let s = self.scrapes[page];
+        let labels = labelled("registry", REGISTRIES[page]) + "," + labelled("content_type", TEXT_FORMAT);
+        text.family("telemetry_scrape_duration_seconds", "summary", "Scrape duration");
+        if (s.count > 0) {
+            text.part("_count", labels, s.count.to_string());
+            text.part("_sum", labels, metricText((s.ms as float) / 1000.0));
+        }
+        text.family("telemetry_scrape_size_bytes", "summary", "Scrape size, not encoded");
+        if (s.count > 0) {
+            text.part("_count", labels, s.count.to_string());
+            text.part("_sum", labels, s.size.to_string());
+        }
+        let r = HttpReply(200, TEXT_FORMAT, "");
+        let size = text.length() + 1;
+        r.sends(text.finish());
+        s.add(self.nowMs() - begun, size);
+        return r;
+    }
+}

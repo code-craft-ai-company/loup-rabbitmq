@@ -16,9 +16,10 @@ from osiris.osiris_log import (CHUNK_USER, Chunk);
 from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_LONGSTR, TableEntry, WireError);
 from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED);
+from rabbit_common.rabbit_global_counters import (CONFIRMED, DELIVERED, ProtocolCounts, RECEIVED, RECEIVED_CONFIRM);
 from rabbit_common.rabbit_misc import (AmqpError, SERVER_VERSION, fieldIsTrue, sortedTexts);
 from rabbit_common.terms import (ListOf, MapOf);
-from rabbit.amqqueue import (AmqQueue);
+from rabbit.amqqueue import (AmqQueue, STREAM);
 from rabbit.pid import (pidOfKey);
 from rabbit.protocol_connection import (ProtocolConnection, ProtocolHome, StreamClient);
 from rabbit.rabbit_access_control import (CONFIGURE, READ, User, WRITE, checkVhostAccess);
@@ -303,8 +304,10 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     var lastUpdate: int;
     var lastSerial: int;
     let awaited: Awaited;
+    # Of all connections of the plugin.
+    let all: ProtocolCounts;
 
-    pub func constructor(id: int, key: string, name: string, loopback: bool, home: ProtocolHome, host: BrokerHost, out: ConnOutput,
+    pub safe func constructor(id: int, key: string, name: string, loopback: bool, home: ProtocolHome, host: BrokerHost, out: ConnOutput,
             settings: StreamSettings) {
         self.id = id;
         self.key = key;
@@ -347,6 +350,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         self.lastUpdate = -1;
         self.lastSerial = 0;
         self.awaited = Awaited();
+        let g = home.coreMetrics().counters;
+        self.all = g.of("stream", false, 17);
     }
 
     func _log(level: string, text: string): void { self.host.log(level, text); }
@@ -500,13 +505,20 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let o = self.out;
         o.streamFrame(self.frame.view());
     }
+    # Errors are counted by their codes, from STREAM_DOES_NOT_EXIST to PUBLISHER_DOES_NOT_EXIST.
+    safe func _failed(code: int): void {
+        let all = self.all;
+        if (code != STREAM_OK) { all.failed(code - 2); }
+    }
     safe func _respond(kind: int, correlation: int, code: int): void {
+        self._failed(code);
         let f = self.frame;
         f.response(kind, correlation, code);
         self._send();
     }
     # A response with a number behind its code.
     safe func _respondNumber(kind: int, correlation: int, code: int, n: int): void {
+        self._failed(code);
         let f = self.frame;
         f.response(kind, correlation, code);
         if (kind == RESOLVE_OFFSET_SPEC) { f.u16(OFFSET_OFFSET); }
@@ -514,6 +526,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         self._send();
     }
     safe func _respondTexts(kind: int, correlation: int, code: int, all: list[string]): void {
+        self._failed(code);
         let f = self.frame;
         f.response(kind, correlation, code);
         f.texts(all);
@@ -527,6 +540,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         self._send();
     }
     safe modifier func _refuseFrames(code: int, why: string): void {
+        self._failed(code);
         let f = self.frame;
         f.request(CLOSE, 1);
         f.u16(code);
@@ -545,6 +559,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         if (c.kind != CHUNK_USER) { parts.push(c.trailer()); }
         let o = self.out;
         o.streamChunk(f.view(), parts);
+        let counted = self.all;
+        counted.ofQueue(STREAM, DELIVERED, c.entries);
     }
 
     # ---- what comes in
@@ -671,6 +687,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     }
     # The answer comes only after a while, and then the connection closes.
     safe modifier func _closeSilently(kind: int, correlation: int, code: int): void {
+        self._failed(code);
         let f = self.frame;
         f.response(kind, correlation, code);
         let kept = WireWriter(32);
@@ -983,6 +1000,9 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             Some(p) => {
                 let l = p.link;
                 let n = scan.ids.length();
+                let counted = self.all;
+                counted.add(RECEIVED, n + scan.rejected.length());
+                counted.add(RECEIVED_CONFIRM, n + scan.rejected.length());
                 if (n > 0) {
                     let number = l.add(p, scan.ids);
                     let h = self.home;
@@ -1006,6 +1026,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         }
     }
     safe func _publishError(publisher: int, code: int, ids: list[int]): void {
+        self._failed(code);
         let f = self.frame;
         f.command(PUBLISH_ERROR, 1);
         f.u8(publisher);
@@ -1033,6 +1054,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         var n = 0;
         for (var i = 0; i < size; i = i + 4 + l.at(i + 3)) { n = n + l.at(i + 3); }
         self.credits = self.credits + n;
+        let counted = self.all;
+        counted.add(CONFIRMED, n);
         let serial = l.at(2);
         let name = l.nameOf(serial);
         var id = l.at(1);
@@ -1668,6 +1691,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         m.atom("node", self.home.homeNode());
         return m;
     }
+    pub func publisherCount(): int { return self.publishers.length(); }
+    pub func consumerCount(): int { return self.subscriptions.length(); }
     ## `consumers` or `publishers`.
     pub safe func rows(what: string, to: ListOf): void {
         let out = to;

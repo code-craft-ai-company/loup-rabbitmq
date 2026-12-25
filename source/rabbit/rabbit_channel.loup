@@ -17,6 +17,8 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, MethodRecord, a
     ConfirmSelectOk, ExchangeBindOk, ExchangeDeclare, ExchangeDeclareOk, ExchangeDelete, ExchangeDeleteOk,
     ExchangeUnbindOk, QueueBindOk, QueueDeclare, QueueDeclareOk, QueueDelete, QueueDeleteOk, QueuePurgeOk, QueueUnbindOk,
     TxCommitOk, TxRollbackOk, TxSelectOk);
+from rabbit_common.rabbit_global_counters import (ACKNOWLEDGED, CONFIRMED, CONSUMED_ACK, CONSUMED_NO_ACK, GOT_ACK, GOT_NOTHING,
+    GOT_NO_ACK, ProtocolCounts, ROUTED, UNROUTABLE_DROPPED, UNROUTABLE_RETURNED, VOLATILE);
 from rabbit_common.rabbit_misc import (AmqpError, fieldTypeName, guidName, lookupField, rsExchange, rsQueue,
     setField, sortFields, stripCrLf, withoutField);
 from rabbit_common.terms import (MapOf);
@@ -364,6 +366,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     let cancelNotify: bool;
     let metrics: CoreMetrics;
     let counts: ChannelCounts;
+    # Of all channels.
+    let all: ProtocolCounts;
     # The number of the change this channel waits for, 0 for none: nothing else happens on it meanwhile.
     var waitsFor: int;
     var then: int;
@@ -420,6 +424,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.isKnown = false;
         let m = metrics;
         self.counts = m.channelOpened(pidOfKey(key, number), vhost.name);
+        let g = m.counters;
+        self.all = g.of("amqp091", true, 0);
         self.home = home;
         self.waitsFor = 0;
         self.then = THEN_REPLY;
@@ -494,6 +500,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         if (e.isOn) { e.consumesNoMore(s.tag, self.pid(), self.vhost.name, s.queueName(), self.user.name); }
     }
     pub func consumerCount(): int { return self.consumers.length(); }
+    pub func hasPublished(): bool { return self.counts.exchanges.length() > 0; }
     pub func unackedCount(): int { return self.unacked.length(); }
     pub func pid(): string { return pidOfKey(self.key, self.number); }
     pub func tagOf(tag: string): string { return tag; }
@@ -538,20 +545,39 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             let u = self.unacked;
             u.push(classicAck(tag, q, m));
         }
-        self._delivered(q.id, q.name, c.ackRequired, m.redelivered);
+        self._delivered(q.id, q.name, CLASSIC, c.ackRequired, m.redelivered);
         let o = self.out;
         o.deliver(self.number, c.tag, tag, m.redelivered, m.message);
     }
 
-    safe modifier func _delivered(queue: int, name: string, ack: bool, isAgain: bool): void {
+    safe modifier func _delivered(queue: int, name: string, kind: int, ack: bool, isAgain: bool): void {
         let c = self.counts;
         let n = c.queue(queue, name);
-        if (ack) { n.delivered(DELIVER, isAgain); } else { n.delivered(DELIVER_NO_ACK, isAgain); }
+        let all = self.all;
+        if (ack) {
+            n.delivered(DELIVER, isAgain);
+            all.delivered(kind, CONSUMED_ACK, isAgain);
+        } else {
+            n.delivered(DELIVER_NO_ACK, isAgain);
+            all.delivered(kind, CONSUMED_NO_ACK, isAgain);
+        }
     }
-    safe modifier func _got(queue: int, name: string, noAck: bool, isAgain: bool): void {
+    safe modifier func _got(queue: int, name: string, kind: int, noAck: bool, isAgain: bool): void {
         let c = self.counts;
         let n = c.queue(queue, name);
-        if (noAck) { n.delivered(GET_NO_ACK, isAgain); } else { n.delivered(GET, isAgain); }
+        let all = self.all;
+        if (noAck) {
+            n.delivered(GET_NO_ACK, isAgain);
+            all.delivered(kind, GOT_NO_ACK, isAgain);
+        } else {
+            n.delivered(GET, isAgain);
+            all.delivered(kind, GOT_ACK, isAgain);
+        }
+    }
+    safe modifier func _nothing(queue: int, name: string, kind: int): void {
+        self._count(queue, name, GET_EMPTY, 1);
+        let all = self.all;
+        all.ofQueue(kind, GOT_NOTHING, 1);
     }
     safe modifier func _count(queue: int, name: string, what: int, n: int): void {
         let c = self.counts;
@@ -565,6 +591,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.nextTag = tag + 1;
         let o = self.out;
         o.deliver(self.number, self.replyTag, tag, false, m);
+        let all = self.all;
+        all.delivered(VOLATILE, CONSUMED_NO_ACK, false);
     }
 
     pub safe modifier func consumerCancelled(tag: string): void {
@@ -638,9 +666,11 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         if (not taken) { self.txRefused = true; }
         if (self.txLeft == 0 and self.waitsFor == FOR_QUEUES and self.then == THEN_COMMIT) { self._isReady(); }
     }
-    modifier func _confirmed(seq: int, at: int): void {
+    safe modifier func _confirmed(seq: int, at: int): void {
         if (at > self.confirmAt) { self.confirmAt = at; }
         self.confirmed.push(seq);
+        let all = self.all;
+        all.add(CONFIRMED, 1);
     }
 
     pub safe modifier func fifoDelivers(c: FifoClient, to: FifoSubscription, d: FifoDelivery): void {
@@ -651,7 +681,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             let u = self.unacked;
             u.push(quorumAck(tag, c, to.wireTag, d.id));
         }
-        self._delivered(c.queue.id, c.queue.name, to.ack, d.acquired > 0);
+        self._delivered(c.queue.id, c.queue.name, c.queue.kind, to.ack, d.acquired > 0);
         let o = self.out;
         o.deliver(self.number, to.tag, tag, d.acquired > 0, messageOf(c.queue, d));
     }
@@ -666,7 +696,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let u = self.unacked;
         u.push(streamAck(tag, c));
         let q = c.member.queue;
-        self._delivered(q.id, q.name, true, false);
+        self._delivered(q.id, q.name, STREAM, true, false);
         let o = self.out;
         o.deliver(self.number, c.tag, tag, false, m);
     }
@@ -849,7 +879,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         } else if (self.then == THEN_PURGE) {
             self._reply(self.noReply, QueuePurgeOk(a.first));
         } else if (a.messages.length() == 0) {
-            self._count(q.id, q.name, GET_EMPTY, 1);
+            self._nothing(q.id, q.name, q.kind);
             self._send(BasicGetEmpty(""));
         } else {
             let d = a.messages[0];
@@ -864,7 +894,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                     None => {}
                 }
             }
-            self._got(q.id, q.name, self.noAck, d.acquired > 0);
+            self._got(q.id, q.name, q.kind, self.noAck, d.acquired > 0);
             let msg = messageOf(q, d);
             let o = self.out;
             o.content(self.number, BasicGetOk(tag, d.acquired > 0, msg.exchange, msg.routingKey(), a.first), msg);
@@ -1163,6 +1193,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let cs = self.counts;
         let count = cs.exchange(x.exchange);
         count.published();
+        let all = self.all;
+        all.received(body.length(), self.inTx or self.confirming);
         if (self.inTx) {
             self.txPublishes.push(TxPublish(m, to, x.mandatory));
             return;
@@ -1222,8 +1254,11 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let cs = self.counts;
         let count = cs.exchange(m.exchange);
         for (q in to.queues) { count.routed(q.id, q.name); }
+        let all = self.all;
+        all.add(ROUTED, to.queues.length() + to.replies.length());
         if (to.isEmpty()) {
             count.unroutable(mandatory);
+            if (mandatory) { all.add(UNROUTABLE_RETURNED, 1); } else { all.add(UNROUTABLE_DROPPED, 1); }
             if (mandatory) {
                 let o = self.out;
                 let r = BasicReturn(amqpErrorCode("no_route"), amqpErrorText("no_route"), m.exchange, m.routingKey());
@@ -1312,7 +1347,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         if (acks.length() == 1) {
             match acks[0].queue {
                 Some(q) => {
-                    self._ackedOne(op, q.id, q.name);
+                    self._ackedOne(op, q.id, q.name, CLASSIC);
                     self._performOn(q, op, [acks[0].item!]);
                     return;
                 }
@@ -1329,7 +1364,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                         queues[q.id] = q;
                         batches[q.id] = Batch();
                     }
-                    self._ackedOne(op, q.id, q.name);
+                    self._ackedOne(op, q.id, q.name, CLASSIC);
                     let b = batches[q.id];
                     b.add(a.item!);
                 }
@@ -1337,12 +1372,12 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                     if (a.stream != None) {
                         # (whatever it is that the client says of it, it may have another one)
                         let s: StreamConsumer = a.stream!;
-                        self._ackedOne(op, s.member.queue.id, s.member.queue.name);
+                        self._ackedOne(op, s.member.queue.id, s.member.queue.name, STREAM);
                         if (self.state == CHANNEL_RUNNING) { credits.add(s); }
                         continue;
                     }
                     let f: FifoClient = a.fifo!;
-                    self._ackedOne(op, f.queue.id, f.queue.name);
+                    self._ackedOne(op, f.queue.id, f.queue.name, f.queue.kind);
                     if (self.state == CHANNEL_RUNNING) {
                         if (op == OP_ACK) {
                             f.settle(a.wireTag, a.id);
@@ -1367,8 +1402,11 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         for ((i, s) in credits.whom.enumerate()) { s.give(credits.much[i]); }
     }
 
-    safe modifier func _ackedOne(op: int, queue: int, name: string): void {
-        if (op == OP_ACK) { self._count(queue, name, ACK, 1); }
+    safe modifier func _ackedOne(op: int, queue: int, name: string, kind: int): void {
+        if (op != OP_ACK) { return; }
+        self._count(queue, name, ACK, 1);
+        let all = self.all;
+        all.ofQueue(kind, ACKNOWLEDGED, 1);
     }
 
     safe modifier func _performOn(queue: ClassicQueue, op: int, items: list[QueuedMessage]): void {
@@ -1414,14 +1452,14 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                     let u = self.unacked;
                     u.push(classicAck(tag, q, m));
                 }
-                self._got(q.id, q.name, noAck, m.redelivered);
+                self._got(q.id, q.name, CLASSIC, noAck, m.redelivered);
                 let msg = m.message;
                 let o = self.out;
                 o.content(self.number, BasicGetOk(tag, m.redelivered, msg.exchange, msg.routingKey(), q.messageCount()),
                     msg);
             }
             None => {
-                self._count(q.id, q.name, GET_EMPTY, 1);
+                self._nothing(q.id, q.name, CLASSIC);
                 self._send(BasicGetEmpty(""));
             }
         }
