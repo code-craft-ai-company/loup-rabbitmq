@@ -1,0 +1,449 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_federation_common/src/rabbit_federation_link_sup.erl (partial)
+# Ports: deps/rabbitmq_exchange_federation/src/rabbit_federation_exchange.erl (partial)
+# Ports: deps/rabbitmq_exchange_federation/src/rabbit_federation_exchange_link_sup_sup.erl (partial)
+# Ports: deps/rabbitmq_queue_federation/src/rabbit_federation_queue_link_sup_sup.erl (partial)
+
+# Starts the links that policies ask for, and starts them again when they end. Those of an exchange run on one node, which
+# every node computes for itself (as for shovels); those of a queue run where the queue is led.
+
+from io.buffer import (BufferView);
+from amqp_client.amqp_connection import (ClientReply);
+from rabbit.amqqueue import (CLASSIC, QUORUM);
+from rabbit.outgoing import (OutgoingLines);
+from rabbit.rabbit import (Broker, BrokerPart);
+from rabbit.rabbit_amqqueue import (textArg);
+from rabbit.rabbit_ctl import (Request);
+from rabbit.rabbit_policies import (hasFederation);
+from rabbit.rabbit_realm import (Realm);
+from rabbit.rabbit_vhost import (VHost);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbit_common.rabbit_misc import (formatFieldTerm);
+from rabbit_common.terms import (ListOf);
+from rabbitmq_exchange_federation.rabbit_federation_exchange_link import (ExchangeLink);
+from rabbitmq_federation_common.rabbit_federation_link_util import (FederationLink, LinkEvents, LinkHome);
+from rabbitmq_federation_common.rabbit_federation_settings import (FederationSettings);
+from rabbitmq_federation_common.rabbit_federation_status import (LinkReport);
+from rabbitmq_federation_common.rabbit_federation_upstream import (Federated, NoPlace, Upstream, UpstreamPlace, upstreamPlace,
+    upstreamsOf);
+from rabbitmq_queue_federation.rabbit_federation_queue_link import (QueueLink);
+from rabbitmq_shovel.rabbit_shovel_dyn_worker_sup_sup import (chosenNode);
+
+pub const EXCHANGE_FEDERATION: string = "rabbitmq_exchange_federation";
+pub const QUEUE_FEDERATION: string = "rabbitmq_queue_federation";
+const LOOK_AGAIN_MS: int = 1000;
+# Something that was elsewhere starts here when that has been so for a while.
+const TAKE_OVER_MS: int = 1000;
+# How long taking things away upstream may take, beside what is set for closing.
+const SPARE_MS: int = 1000;
+
+class KeptLink {
+    pub let key: string;
+    pub let of: Federated;
+    pub let upstream: Upstream;
+    pub let report: LinkReport;
+    ## Of all that it was made of; another one has to start again.
+    pub let mark: string;
+    # 0 when none runs.
+    pub var link: int;
+    pub var restarts: int;
+    ## -1: not again.
+    pub var startAt: int;
+    ## The last look that wanted it.
+    pub var seen: int;
+    pub func constructor(key: string, of: Federated, upstream: Upstream, mark: string, startAt: int) {
+        self.key = key;
+        self.of = of;
+        self.upstream = upstream;
+        self.report = LinkReport(of, upstream);
+        self.mark = mark;
+        self.link = 0;
+        self.restarts = 0;
+        self.startAt = startAt;
+        self.seen = 0;
+    }
+    pub modifier func see(look: int): void { self.seen = look; }
+    pub modifier func started(n: int): void {
+        self.link = n;
+        self.startAt = -1;
+    }
+    ## The first time it starts again at once, and later after its delay.
+    pub modifier func ended(now: int): void {
+        self.link = 0;
+        self.startAt = now;
+        if (self.restarts > 0) { self.startAt = now + self.upstream.reconnectMs; }
+        self.restarts = self.restarts + 1;
+    }
+    pub modifier func never(): void { self.startAt = -1; }
+}
+# A link that nobody wants any more, and that is not done yet.
+class LeavingLink {
+    pub let key: string;
+    pub let until: int;
+    pub func constructor(key: string, until: int) {
+        self.key = key;
+        self.until = until;
+    }
+}
+
+pub class FederationSupervisor implements BrokerPart, LinkHome, LinkEvents {
+    let broker: Broker;
+    let lines: OutgoingLines;
+    var kept: dict[string, KeptLink];
+    var links: dict[int, FederationLink];
+    # By the numbers of the links.
+    var leaving: dict[int, LeavingLink];
+    var last: int;
+    var looks: int;
+    var parameters: int;
+    var objects: int;
+    var nodes: string;
+    var lookAt: int;
+    # When the broker began to stop, -1 before; and when more links may end.
+    var stoppedAt: int;
+    var nextBatchAt: int;
+    pub func constructor(broker: Broker, lines: OutgoingLines) {
+        self.broker = broker;
+        self.lines = lines;
+        self.kept = {};
+        self.links = {};
+        self.leaving = {};
+        self.last = 0;
+        self.looks = 0;
+        self.parameters = -1;
+        self.objects = -1;
+        self.nodes = "";
+        self.lookAt = 0;
+        self.stoppedAt = -1;
+        self.nextBatchAt = 0;
+    }
+
+    # ---- for the links
+
+    pub func log(level: string, text: string): void { self.broker.log(level, text); }
+    pub func wallMs(): int { return self.broker.wallMs(); }
+    pub func nowMs(): int { return self.broker.nowMs(); }
+    pub func clusterName(): string { return self.broker.clusterName(); }
+    pub func outgoing(): OutgoingLines { return self.lines; }
+    pub func realm(): Realm { return self.broker.realm; }
+    pub func isStarved(vhost: string, name: string): bool {
+        match self.broker.realm.vhostNamed(vhost) {
+            Some(v) => {
+                match v.queue(name) {
+                    Some(q) => { return self.broker.isStarved(q); }
+                    None => { return false; }
+                }
+            }
+            None => { return false; }
+        }
+    }
+    func _settings(isQueue: bool): FederationSettings {
+        if (isQueue) { return self.broker.realm.settings.queueFederation; }
+        return self.broker.realm.settings.exchangeFederation;
+    }
+    # In any order, so that not all links go to the same place.
+    func _shuffled(uris: list[string]): list[string] {
+        var out: list[string] = [];
+        for (u in uris) { out.push(u); }
+        let n = out.length();
+        if (n < 2) { return out; }
+        let random = self.broker.realm.randomBytes(n);
+        for (i in 0..n) {
+            let j = (random[i] as int) % n;
+            let u = out[i];
+            out[i] = out[j];
+            out[j] = u;
+        }
+        return out;
+    }
+
+    # ---- which there are to be
+
+    func _wants(): bool {
+        let b = self.broker;
+        if (not b.isReady or self.stoppedAt >= 0) { return false; }
+        if (not b.realm.hasPlugin(EXCHANGE_FEDERATION) and not b.realm.hasPlugin(QUEUE_FEDERATION)) { return false; }
+        return b.seesMost() and not b.realm.isDrained(b.nodeName);
+    }
+    pub safe modifier func tick(now: int): void {
+        self._sweep(now);
+        let nodes = self._nodes();
+        let there = nodes.join(" ");
+        let d = self.broker.realm.definitions;
+        if (now >= self.lookAt or self.parameters != self.broker.realm.parametersVersion or self.objects != d.objectChanges
+            or there != self.nodes) {
+            self.lookAt = now + LOOK_AGAIN_MS;
+            self.parameters = self.broker.realm.parametersVersion;
+            self.objects = d.objectChanges;
+            self.nodes = there;
+            self._look(nodes, now);
+        }
+        for (k in self.kept.values()) { if (k.startAt >= 0 and now >= k.startAt) { self._start(k); } }
+        let b = self.broker;
+        let e = b.coreMetrics().events;
+        for (k in self.kept.values()) {
+            let r = k.report;
+            for (m in r.takeNews()) { e.happened("federation_link_status", m); }
+        }
+    }
+    func _nodes(): list[string] {
+        var out: list[string] = [];
+        for (n in self.broker.nodesWith(EXCHANGE_FEDERATION)) { if (not self.broker.realm.isDrained(n)) { out.push(n); } }
+        return out;
+    }
+    safe modifier func _look(nodes: list[string], now: int): void {
+        self.looks = self.looks + 1;
+        if (self._wants()) {
+            for (v in self.broker.realm.allVhosts()) { if (v.asksForFederation()) { self._lookAt(v, nodes, now); } }
+        }
+        for (key in self.kept.keys()) {
+            let k = self.kept[key];
+            if (k.seen != self.looks) { self._drop(key, now); }
+        }
+    }
+    safe modifier func _lookAt(of: VHost, nodes: list[string], now: int): void {
+        let v = of;
+        if (self.broker.realm.hasPlugin(EXCHANGE_FEDERATION)) {
+            var at = now;
+            if (nodes.length() > 1) { at = now + TAKE_OVER_MS; }
+            for (x in v.allExchanges()) {
+                if (x.name != "" and not x.internal) {
+                    let settings = v.exchangeSettings(x);
+                    if (hasFederation(settings) and chosenNode(nodes, "exchange\n" + v.name + "\n" + x.name)
+                            == self.broker.nodeName) {
+                        let mark = [x.kind, x.durable.to_string(), x.autoDelete.to_string(), formatFieldTerm(
+                            FieldValue.table(x.args))].join("\n");
+                        self._want(v, Federated(v.name, false, x.name, v.exchangePolicyOf(x), settings, mark), at);
+                    }
+                }
+            }
+        }
+        if (self.broker.realm.hasPlugin(QUEUE_FEDERATION)) {
+            for (q in v.allQueues()) {
+                if (hasFederation(q.policy) and textArg(q.args, "x-internal-purpose") == "" and (q.kind == CLASSIC
+                    or q.kind == QUORUM)
+                        and self.broker.leadsQueue(q)) {
+                    self._want(v, Federated(v.name, true, q.name, v.policyOf(q), q.policy, q.id.to_string()), now);
+                }
+            }
+        }
+    }
+    safe modifier func _want(v: VHost, of: Federated, at: int): void {
+        let cluster = self.broker.clusterName();
+        let ups = upstreamsOf(v, of);
+        for (u in ups.all) {
+            let key = u.key(of);
+            let mark = [cluster, of.policy, jsonOf(FieldValue.table(of.settings)), of.mark, u.mark].join("\n");
+            self._wantOne(key, of, u, mark, at);
+        }
+    }
+    safe modifier func _wantOne(key: string, of: Federated, u: Upstream, mark: string, at: int): void {
+        var start = at;
+        match self.kept.get(key) {
+            Some(k) => {
+                if (k.mark == mark or k.seen == self.looks) { k.see(self.looks); return; }
+                start = self.broker.nowMs();
+                self._drop(key, start);
+            }
+            None => {}
+        }
+        let n = KeptLink(key, of, u, mark, start);
+        n.see(self.looks);
+        self.kept[key] = n;
+    }
+    safe modifier func _drop(key: string, now: int): void {
+        match self.kept.remove(key) {
+            Some(k) => {
+                match self.links.get(k.link) {
+                    Some(l) => {
+                        l.stop();
+                        if (l.isOver()) { let gone = self.links.remove(k.link); } else {
+                            self.leaving[k.link] = LeavingLink(key, now + SPARE_MS + self._settings(k.of.isQueue).closeMs);
+                        }
+                    }
+                    None => {}
+                }
+                let b = self.broker;
+                let e = b.coreMetrics().events;
+                let r = k.report;
+                e.happened("federation_link_removed", r.gone());
+            }
+            None => {}
+        }
+    }
+    func _isLeaving(key: string): bool {
+        for (x in self.leaving.values()) { if (x.key == key) { return true; } }
+        return false;
+    }
+    safe modifier func _start(of: KeptLink): void {
+        let k = of;
+        # (the new one would lose what the old one is about to take away)
+        if (self._isLeaving(k.key)) { return; }
+        let r = k.report;
+        var place: UpstreamPlace? = None;
+        let uris = self._shuffled(k.upstream.uris);
+        try { place = Some(upstreamPlace(uris, k.of.vhost)); } catch (NoPlace as e) {
+            let parts = e.message.split("\n");
+            let error = "{" + parts[0] + ",<<\"" + parts[parts.length() - 1] + "\">>}";
+            self.log("error", "Skipping federation link for " + k.of.rs() + ", upstream " + k.upstream.name + ": " + error);
+            r.starting(parts[parts.length() - 1], self.wallMs());
+            r.failed("invalid_upstream_uri", error, self.wallMs());
+            k.never();
+            return;
+        }
+        let there: UpstreamPlace = place!;
+        self.last = self.last + 1;
+        let n = self.last;
+        k.started(n);
+        r.starting(there.uri, self.wallMs());
+        if (k.of.isQueue) { self._run(FederationLink(n, k.of, k.upstream, there, self, self, r, QueueLink())); } else {
+            self._run(FederationLink(n, k.of, k.upstream, there, self, self, r, ExchangeLink()));
+        }
+    }
+    safe modifier func _run(of: FederationLink): void {
+        let l = of;
+        self.links[l.number] = l;
+        l.start();
+    }
+    # Those that ended.
+    safe modifier func _sweep(now: int): void {
+        for (k in self.kept.values()) {
+            match self.links.get(k.link) {
+                Some(l) => {
+                    if (l.isOver()) {
+                        let gone = self.links.remove(k.link);
+                        k.ended(now);
+                    }
+                }
+                None => {}
+            }
+        }
+        for (n in self.leaving.keys()) {
+            let x = self.leaving[n];
+            match self.links.get(n) {
+                Some(l) => {
+                    if (now >= x.until) { l.left(); }
+                    if (l.isOver()) { self._left(n); }
+                }
+                None => { self._left(n); }
+            }
+        }
+    }
+    safe modifier func _left(n: int): void {
+        let link = self.links.remove(n);
+        let gone = self.leaving.remove(n);
+    }
+
+    # ---- what is asked of it
+
+    pub safe modifier func answerTo(command: string, request: FieldValue, to: ListOf): void {
+        let l = to;
+        if (command == "local_federation_status") {
+            for (k in self.kept.values()) {
+                let r = k.report;
+                # (one that waits for the node it was on is not there yet)
+                if (k.link != 0 or k.restarts > 0 or r.state != "starting") {
+                    let row = r.row(self.broker.nodeName);
+                    l.add(row);
+                }
+            }
+        } else if (command == "local_restart_federation_link") {
+            let id = Request(request).arg(0);
+            for (key in self.kept.keys()) {
+                let k = self.kept[key];
+                if (k.report.id == id) {
+                    let now = self.broker.nowMs();
+                    self._drop(key, now);
+                    let n = KeptLink(key, k.of, k.upstream, k.mark, now);
+                    n.see(self.looks);
+                    self.kept[key] = n;
+                    l.atom("restarted");
+                    return;
+                }
+            }
+        }
+    }
+
+    # ---- as a part of the broker
+
+    pub safe modifier func work(): void { for (l in self.links.values()) { l.look(); } }
+    pub func hasWork(): bool { return false; }
+    pub func forced(user: string, vhost: string, why: string): void {}
+    ## The links of exchanges take away what they have upstream.
+    pub safe modifier func goodbye(now: int): bool {
+        let s = self._settings(false);
+        if (self.stoppedAt < 0) {
+            self.stoppedAt = now;
+            self.nextBatchAt = now;
+            if (self.kept.length() > 0) {
+                self.log("info", "Federation: disconnecting " + self.kept.length().to_string() + " local link(s) for shutdown");
+            }
+        }
+        if (now >= self.nextBatchAt) {
+            self.nextBatchAt = now + s.throttleMs;
+            var left = s.batch;
+            for (key in self.kept.keys()) {
+                if (left > 0) { self._drop(key, now); }
+                left = left - 1;
+            }
+        }
+        self._sweep(now);
+        return self.kept.length() == 0 and self.leaving.length() == 0 or now >= self.stoppedAt + s.stopMs;
+    }
+    pub safe modifier func letGo(): void {
+        for (l in self.links.values()) { l.left(); }
+        self.links.clear();
+        self.leaving.clear();
+        self.kept.clear();
+    }
+
+    # ---- what the connections say
+
+    pub safe func lineOpened(n: int, which: int): void {
+        match self.links.get(n) {
+            Some(l) => { l.opened(which); }
+            None => {}
+        }
+    }
+    pub safe func lineReplied(n: int, which: int, channel: int, what: ClientReply): void {
+        match self.links.get(n) {
+            Some(l) => { l.replied(which, channel, what); }
+            None => {}
+        }
+    }
+    pub safe func lineDelivered(n: int, tag: int, exchange: string, key: string, isRedelivered: bool, props: BufferView,
+        body: BufferView): void {
+        match self.links.get(n) {
+            Some(l) => { l.delivered(tag, exchange, key, isRedelivered, props, body); }
+            None => {}
+        }
+    }
+    pub safe func lineConfirmed(n: int, seq: int, multiple: bool, isTaken: bool): void {
+        match self.links.get(n) {
+            Some(l) => { l.confirmed(seq, multiple, isTaken); }
+            None => {}
+        }
+    }
+    pub safe func lineCancelled(n: int): void {
+        match self.links.get(n) {
+            Some(l) => { l.cancelled(); }
+            None => {}
+        }
+    }
+    pub safe func lineChannelClosed(n: int, which: int, channel: int, code: int, text: string): void {
+        match self.links.get(n) {
+            Some(l) => { l.channelClosed(which, channel, code, text); }
+            None => {}
+        }
+    }
+    pub safe func lineEnded(n: int, which: int, why: string): void {
+        match self.links.get(n) {
+            Some(l) => { l.ended(which, why); }
+            None => {}
+        }
+    }
+}

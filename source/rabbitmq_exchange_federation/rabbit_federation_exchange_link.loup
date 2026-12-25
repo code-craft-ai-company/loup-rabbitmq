@@ -1,0 +1,381 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_exchange_federation/src/rabbit_federation_exchange_link.erl (partial)
+
+# A link of an exchange: a queue upstream gets what the exchange there gets, as far as the bindings here want it. They lead to
+# an exchange of the link's own first, which knows how far messages may go. Each time the link starts it makes that one anew,
+# and takes the one before away after, so that no message is lost meanwhile.
+
+from io.buffer import (BufferView);
+from amqp_client.amqp_connection import (ClientReply);
+from rabbit.mc import (propertyList);
+from rabbit.rabbit_basic import (FieldSet);
+from rabbit.rabbit_exchange import (Exchange);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_ARRAY, TAG_LONG, TAG_SHORT, TAG_TABLE);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicConsume, BasicQos, ExchangeBind, ExchangeDeclare, ExchangeDelete,
+    ExchangeUnbind, QueueBind, QueueDeclare, QueueDelete);
+from rabbit_common.rabbit_misc import (formatFieldTerm, isIntField, lookupField);
+from rabbit_common.terms import (MapOf);
+from rabbitmq_exchange_federation.rabbit_federation_upstream_exchange import (DOWNSTREAM_NAME, DOWNSTREAM_VHOST, MAX_HOPS_ARG,
+    UPSTREAM_EXCHANGE);
+from rabbitmq_federation_common.rabbit_federation_link_util import (ASIDE, FAREWELL, FederationLink, LinkKind, MAIN, THERE);
+from rabbitmq_federation_common.rabbit_federation_upstream import (Federated);
+from rabbitmq_federation_common.rabbit_federation_util import (BINDING_HEADER, ROUTING_HEADER, alreadySeen, shouldForward);
+
+# Which exchanges and bindings there are to be.
+const COMMANDS: int = 3;
+# From here on: for what may fail, each used once.
+const FIRST_ONCE: int = 4;
+const LAST_ONCE: int = 60;
+const CHECK_MS: int = 90000;
+
+const OPENING: int = 0;
+const CONSUMING: int = 1;
+const LOOKING: int = 2;
+const MAKING: int = 3;
+const LOOKING_FOR_A: int = 4;
+const LOOKING_FOR_B: int = 5;
+const CLEARING: int = 6;
+const ASIDE_OPENS: int = 7;
+const DECLARING: int = 8;
+const JOINING: int = 9;
+const BINDING: int = 10;
+const AT_WORK: int = 11;
+const CHECKING: int = 12;
+
+const PASSIVE_ON: list[int] = [2, 4, 5, 12];
+
+## What the link's queue upstream is called.
+pub func upstreamQueueName(remote: string, remoteVhost: string, of: Federated, cluster: string): string {
+    var down = "";
+    if (of.vhost != remoteVhost) { down = ":" + of.vhost + ":" + of.name; } else if (of.name != remote) { down = ":" + of.name; }
+    return "federation: " + remote + " -> " + cluster + down;
+}
+
+func hopsBefore(been: FieldValue): int {
+    if (been.items.length() == 0 or been.items[0].value.tag != TAG_TABLE) { return 0; }
+    match lookupField(been.items[0].value.items, "hops") {
+        Some(h) => { if (isIntField(h.tag) and h.num > 0) { return h.num; } }
+        None => {}
+    }
+    return 0;
+}
+## How much further messages may come that a binding with these arguments asks for; 0: it is not for this upstream.
+pub func bindingHops(args: list[TableEntry], maxHops: int, cluster: string, vhost: string): int {
+    match lookupField(args, BINDING_HEADER) {
+        Some(been) => {
+            if (been.tag != TAG_ARRAY or alreadySeen(cluster, vhost, been)) { return 0; }
+            let n = hopsBefore(been) - 1;
+            if (n < 0) { return 0; }
+            if (n < maxHops) { return n; }
+        }
+        None => {}
+    }
+    return maxHops;
+}
+
+class LinkedBinding {
+    pub let key: string;
+    pub let args: list[TableEntry];
+    ## The last look that found it.
+    pub var seen: int;
+    pub func constructor(key: string, args: list[TableEntry]) {
+        self.key = key;
+        self.args = args;
+        self.seen = 0;
+    }
+    pub modifier func see(look: int): void { self.seen = look; }
+}
+
+pub class ExchangeLink implements LinkKind {
+    var step: int;
+    var commands: int;
+    var once: int;
+    var queue: string;
+    # How the exchange of its own ends, and the one before.
+    var suffix: string;
+    var before: string;
+    var bound: dict[string, LinkedBinding];
+    var version: int;
+    var looks: int;
+    var checkAt: int;
+    pub func constructor() {
+        self.step = OPENING;
+        self.commands = MAIN;
+        self.once = 0;
+        self.queue = "";
+        self.suffix = "B";
+        self.before = "A";
+        self.bound = {};
+        self.version = -1;
+        self.looks = 0;
+        self.checkAt = 0;
+    }
+    func _internal(suffix: string): string { return self.queue + " " + suffix; }
+    func _local(l: FederationLink): Exchange? {
+        match l.home.realm().vhostNamed(l.of.vhost) {
+            Some(v) => { return v.exchange(l.of.name); }
+            None => { return None; }
+        }
+    }
+
+    pub safe modifier func begin(l: FederationLink): void {
+        self.queue = upstreamQueueName(l.upstream.remote, l.place.params.vhost, l.of, l.home.clusterName());
+        if (l.upstream.hasOneChannel) { self._consume(l); return; }
+        self.commands = COMMANDS;
+        l.openChannel(THERE, COMMANDS);
+    }
+    safe modifier func _consume(l: FederationLink): void {
+        self.step = CONSUMING;
+        let u = l.upstream;
+        let args = MapOf();
+        if (u.expires >= 0) { args.add("x-expires", FieldValue.number(TAG_LONG, u.expires)); }
+        if (u.messageTtl >= 0) { args.add("x-message-ttl", FieldValue.number(TAG_LONG, u.messageTtl)); }
+        args.text("x-internal-purpose", "federation");
+        args.text("x-queue-type", u.queueType);
+        l.cast(THERE, MAIN, QueueDeclare(0, self.queue, false, true, false, false, false, args.items));
+        let isFree = u.ackMode == "no-ack";
+        if (not isFree) { l.cast(THERE, MAIN, BasicQos(0, u.prefetch, false)); }
+        let none: list[TableEntry] = [];
+        l.cast(THERE, MAIN, BasicConsume(0, self.queue, "", false, isFree, false, false, none));
+    }
+    # What is asked now may close the channel.
+    safe modifier func _tryOut(l: FederationLink, step: int): void {
+        self.step = step;
+        self.once = self.once + 1;
+        if (self.once < FIRST_ONCE or self.once > LAST_ONCE) { self.once = FIRST_ONCE; }
+        l.openChannel(THERE, self.once);
+    }
+    # Whether the exchange that the step is about is there.
+    safe func _ask(l: FederationLink): void {
+        let none: list[TableEntry] = [];
+        var name = self._internal(self.suffix);
+        if (self.step == LOOKING) { name = l.upstream.remote; }
+        if (self.step == LOOKING_FOR_A) { name = self._internal("A"); }
+        if (self.step == LOOKING_FOR_B) { name = self._internal("B"); }
+        l.cast(THERE, self.once, ExchangeDeclare(0, name, "direct", true, true, false, false, false, none));
+    }
+    safe modifier func _found(link: FederationLink, isThere: bool): void {
+        let l = link;
+        if (self.step == LOOKING) {
+            if (isThere) { self._tryOut(l, LOOKING_FOR_A); return; }
+            match self._local(l) {
+                Some(x) => {
+                    self.step = MAKING;
+                    let args = x.args;
+                    l.cast(THERE, MAIN, ExchangeDeclare(0, l.upstream.remote, x.kind, false, x.durable, x.autoDelete, x.internal,
+                        false, args));
+                }
+                None => {}
+            }
+        } else if (self.step == LOOKING_FOR_A) {
+            if (isThere) { self._use("B", "A", l); } else { self._tryOut(l, LOOKING_FOR_B); }
+        } else if (self.step == LOOKING_FOR_B) {
+            if (isThere) { self._use("A", "B", l); } else { self._use("B", "A", l); }
+        } else if (self.step == CHECKING) {
+            self.step = AT_WORK;
+            if (not isThere) {
+                l.again("Federation link could not find upstream exchange '" + self._internal(self.suffix) + "' and will restart");
+            }
+        }
+    }
+    safe modifier func _use(suffix: string, before: string, l: FederationLink): void {
+        self.suffix = suffix;
+        self.before = before;
+        self.step = CLEARING;
+        l.cast(THERE, self.commands, ExchangeDelete(0, self._internal(suffix), false, false));
+    }
+    safe modifier func _declare(l: FederationLink, isSimple: bool): void {
+        self.step = DECLARING;
+        let args = MapOf();
+        var kind = "fanout";
+        if (not isSimple) {
+            kind = UPSTREAM_EXCHANGE;
+            args.add(MAX_HOPS_ARG, FieldValue.number(TAG_LONG, l.upstream.maxHops));
+            args.text(DOWNSTREAM_NAME, l.home.clusterName());
+            args.text(DOWNSTREAM_VHOST, l.of.vhost);
+        }
+        args.text("x-internal-purpose", "federation");
+        let m = ExchangeDeclare(0, self._internal(self.suffix), kind, false, true, true, true, false, args.items);
+        if (isSimple) { l.cast(THERE, MAIN, m); } else { l.cast(ASIDE, MAIN, m); }
+    }
+    safe modifier func _join(l: FederationLink): void {
+        self.step = JOINING;
+        let none: list[TableEntry] = [];
+        l.cast(THERE, MAIN, QueueBind(0, self.queue, self._internal(self.suffix), "", false, none));
+    }
+
+    pub safe modifier func replied(link: FederationLink, which: int, channel: int, what: ClientReply): void {
+        let l = link;
+        let name = what.name;
+        if (channel == FAREWELL) {
+            if (name == "channel.open_ok") {
+                l.cast(THERE, FAREWELL, QueueDelete(0, self.queue, false, false, false));
+                l.cast(THERE, FAREWELL, ExchangeDelete(0, self._internal(self.suffix), false, false));
+            } else if (name == "exchange.delete_ok") { l.left(); }
+            return;
+        }
+        if (which == ASIDE) {
+            if (name == "channel.open_ok") { self._declare(l, false); } else if (name == "exchange.declare_ok") {
+                l.closeAside();
+                self._join(l);
+            }
+            return;
+        }
+        if (channel == self.once) {
+            if (name == "channel.open_ok") { self._ask(l); } else if (name == "exchange.declare_ok") {
+                l.closeChannel(THERE, channel);
+                self._found(l, true);
+            }
+            return;
+        }
+        if (self.step == OPENING and name == "channel.open_ok") { self._consume(l); } else if (self.step == CONSUMING
+                and name == "basic.consume_ok") {
+            self._tryOut(l, LOOKING);
+        } else if (self.step == MAKING and name == "exchange.declare_ok") { self._tryOut(l, LOOKING_FOR_A); } else if (
+                self.step == CLEARING and name == "exchange.delete_ok") {
+            self.step = ASIDE_OPENS;
+            l.openAside();
+        } else if (self.step == DECLARING and name == "exchange.declare_ok") { self._join(l); } else if (self.step == JOINING
+                and name == "queue.bind_ok") {
+            self.step = BINDING;
+            self._follow(l);
+            l.cast(THERE, self.commands, ExchangeDelete(0, self._internal(self.before), false, false));
+        } else if (self.step == BINDING and name == "exchange.delete_ok") {
+            self.step = AT_WORK;
+            self.checkAt = l.home.nowMs() + CHECK_MS;
+            l.home.log("info", "Federation link for " + l.of.rs() + " (upstream: " + l.upstream.name
+                + ") will perform internal exchange checks every " + (CHECK_MS / 1000).to_string() + " seconds");
+            l.isRunning();
+        }
+    }
+    pub safe modifier func channelClosed(link: FederationLink, which: int, channel: int, code: int, text: string): bool {
+        let l = link;
+        if (which == ASIDE) {
+            # (a broker without this type of exchanges)
+            if (self.step == DECLARING) {
+                l.closeAside();
+                self._declare(l, true);
+            }
+            return true;
+        }
+        if (channel != self.once) { return false; }
+        if (code == 404) { self._found(l, false); return true; }
+        if (self.step == CHECKING) {
+            self.step = AT_WORK;
+            l.home.log("warning", "Federation " + l.of.rs() + " internal upstream exchange check failed: " + code.to_string() + " "
+                + text);
+            return true;
+        }
+        # (the exchange is there, and not for this user to ask about)
+        return false;
+    }
+    pub safe modifier func asideEnded(l: FederationLink, why: string): void {
+        if (self.step != ASIDE_OPENS and self.step != DECLARING) { return; }
+        if (why.startsWith("{server_initiated_close,503,")) { self._declare(l, true); return; }
+        l.home.log("error", "Federation link could not create a disposable (one-off) connection due to an error " + why);
+        self._join(l);
+    }
+
+    # ---- bindings
+
+    safe func _bind(l: FederationLink, of: LinkedBinding, isOn: bool): void {
+        let cluster = l.home.clusterName();
+        var upstreamName = "";
+        match l.client(THERE) {
+            Some(c) => { upstreamName = c.clusterName; }
+            None => {}
+        }
+        let hops = bindingHops(of.args, l.upstream.maxHops, upstreamName, l.place.params.vhost);
+        if (hops == 0) { return; }
+        let info = MapOf();
+        info.text("cluster-name", cluster);
+        info.text("vhost", l.of.vhost);
+        info.text("exchange", l.of.vhost + ":" + l.of.name + " " + self.suffix);
+        info.add("hops", FieldValue.number(TAG_SHORT, hops));
+        let args = FieldSet();
+        args.addAll(of.args);
+        args.prepend(BINDING_HEADER, info.value());
+        let nowait = l.upstream.bindsNowait;
+        if (isOn) {
+            l.cast(THERE, self.commands, ExchangeBind(0, self._internal(self.suffix), l.upstream.remote, of.key, nowait,
+                args.items));
+        } else {
+            l.cast(THERE, self.commands, ExchangeUnbind(0, self._internal(self.suffix), l.upstream.remote, of.key, nowait,
+                args.items));
+        }
+    }
+    # Has the bindings there that there are here.
+    safe modifier func _follow(l: FederationLink): void {
+        self.version = l.home.realm().definitions.bindingChanges;
+        match self._local(l) {
+            Some(x) => { self._followThat(l, x); }
+            None => {}
+        }
+    }
+    safe modifier func _followThat(l: FederationLink, local: Exchange): void {
+        let x = local;
+        self.looks = self.looks + 1;
+        let look = self.looks;
+        for (b in x.allBindings()) {
+            let id = b.key + "\n" + formatFieldTerm(FieldValue.table(b.args));
+            match self.bound.get(id) {
+                Some(known) => { known.see(look); }
+                None => {
+                    let n = LinkedBinding(b.key, b.args);
+                    n.see(look);
+                    self.bound[id] = n;
+                    self._bind(l, n, true);
+                }
+            }
+        }
+        for (id in self.bound.keys()) {
+            let known = self.bound[id];
+            if (known.seen != look) {
+                self._bind(l, known, false);
+                let gone = self.bound.remove(id);
+            }
+        }
+    }
+    pub safe modifier func look(l: FederationLink): void {
+        if (l.home.realm().definitions.bindingChanges != self.version) { self._follow(l); }
+        if (self.step == AT_WORK and l.home.nowMs() >= self.checkAt) {
+            self.checkAt = l.home.nowMs() + CHECK_MS;
+            self._tryOut(l, CHECKING);
+        }
+    }
+    pub safe modifier func farewell(l: FederationLink): bool {
+        l.openChannel(THERE, FAREWELL);
+        return true;
+    }
+
+    # ---- messages
+
+    pub safe modifier func delivered(link: FederationLink, tag: int, exchange: string, key: string, isRedelivered: bool,
+        props: BufferView, body: BufferView): void {
+        let l = link;
+        let all = propertyList(props);
+        let headers = FieldSet();
+        match lookupField(all, "headers") {
+            Some(h) => { headers.addAll(h.items); }
+            None => {}
+        }
+        if (not shouldForward(headers.items, l.upstream.maxHops, l.home.clusterName(), l.of.vhost)) {
+            l.drop(tag);
+            return;
+        }
+        let info = MapOf();
+        info.text("uri", l.place.uri);
+        info.text("exchange", l.upstream.remote);
+        info.flag("redelivered", isRedelivered);
+        match l.client(THERE) {
+            Some(c) => { if (c.clusterName != "") { info.text("cluster-name", c.clusterName); } }
+            None => {}
+        }
+        info.text("vhost", l.place.params.vhost);
+        headers.prepend(ROUTING_HEADER, info.value());
+        l.forward(tag, l.of.name, key, all, headers, body);
+    }
+}

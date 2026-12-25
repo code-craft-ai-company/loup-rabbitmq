@@ -1,0 +1,149 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_queue_federation/src/rabbit_federation_queue_link.erl (partial)
+# Ports: deps/rabbitmq_queue_federation/src/rabbit_federation_queue.erl (partial)
+
+# A link of a queue: consumes from the queue upstream for as long as the one here is empty and has consumers that wait.
+
+from io.buffer import (BufferView);
+from amqp_client.amqp_connection import (ClientReply);
+from rabbit.mc import (propertyList);
+from rabbit.rabbit_basic import (FieldSet);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_ARRAY, TAG_LONG, TAG_TABLE);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicCancel, BasicConsume, BasicQos, QueueDeclare);
+from rabbit_common.rabbit_misc import (isIntField, lookupField, sameField);
+from rabbit_common.terms import (ListOf, MapOf, textOf);
+from rabbitmq_federation_common.rabbit_federation_link_util import (FederationLink, LinkKind, MAIN, THERE);
+from rabbitmq_federation_common.rabbit_federation_util import (ROUTING_HEADER);
+
+# For the question whether the queue is there.
+const ONCE: int = 3;
+const PRIORITY: int = -1;
+
+func fieldOf(v: FieldValue, key: string): FieldValue {
+    if (v.tag == TAG_TABLE) {
+        match lookupField(v.items, key) {
+            Some(x) => { return x; }
+            None => {}
+        }
+    }
+    return FieldValue.array([]);
+}
+func isSameVisit(v: FieldValue, info: FieldValue): bool {
+    if (v.tag != TAG_TABLE) { return false; }
+    for (k in ["uri", "virtual_host", "queue"]) { if (not sameField(fieldOf(v, k), fieldOf(info, k))) { return false; } }
+    return true;
+}
+## Says in the headers that the message was in that queue, and how often.
+pub safe func visited(to: FieldSet, uri: string, queue: string, isRedelivered: bool, exchange: string, key: string): void {
+    let headers = to;
+    let info = MapOf();
+    info.text("uri", uri);
+    info.text("queue", queue);
+    let place = info.value();
+    var count = 0;
+    var isFirst = true;
+    match lookupField(headers.items, ROUTING_HEADER) {
+        Some(been) => {
+            if (been.tag == TAG_ARRAY) {
+                isFirst = false;
+                var isFound = false;
+                let others = ListOf();
+                for (e in been.items) {
+                    if (isSameVisit(e.value, place)) {
+                        let n = fieldOf(e.value, "visit-count");
+                        if (not isFound and isIntField(n.tag)) { count = n.num; }
+                        isFound = true;
+                    } else { others.add(e.value); }
+                }
+                headers.set(ROUTING_HEADER, others.value());
+            }
+        }
+        None => {}
+    }
+    if (isFirst) {
+        headers.set("x-original-exchange", textOf(exchange));
+        headers.set("x-original-routing-key", textOf(key));
+    }
+    headers.rename("CC", "x-original-cc");
+    info.flag("redelivered", isRedelivered);
+    info.add("visit-count", FieldValue.number(TAG_LONG, count + 1));
+    headers.prepend(ROUTING_HEADER, info.value());
+}
+
+pub class QueueLink implements LinkKind {
+    var consumes: bool;
+    pub func constructor() { self.consumes = false; }
+    pub safe modifier func begin(link: FederationLink): void {
+        let l = link;
+        var isSuitable = false;
+        match l.client(THERE) {
+            Some(c) => { isSuitable = c.hasPriorities; }
+            None => {}
+        }
+        if (not isSuitable) {
+            l.fail("error", "{error,upstream_lacks_consumer_priorities}", false);
+            return;
+        }
+        l.openChannel(THERE, ONCE);
+    }
+    safe func _declare(l: FederationLink, channel: int, passive: bool): void {
+        match l.home.realm().vhostNamed(l.of.vhost) {
+            Some(v) => {
+                match v.queue(l.of.name) {
+                    Some(q) => {
+                        let args = q.args;
+                        l.cast(THERE, channel, QueueDeclare(0, l.upstream.remote, passive, q.durable, false, q.autoDelete, false,
+                            args));
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    safe modifier func _ready(link: FederationLink): void {
+        let l = link;
+        if (l.upstream.ackMode != "no-ack") { l.cast(THERE, MAIN, BasicQos(0, l.upstream.prefetch, false)); }
+        l.isRunning();
+        self.look(l);
+    }
+    pub safe modifier func replied(l: FederationLink, which: int, channel: int, what: ClientReply): void {
+        if (what.name == "channel.open_ok") { self._declare(l, channel, true); } else if (what.name == "queue.declare_ok") {
+            if (channel != MAIN) { l.closeChannel(THERE, channel); }
+            self._ready(l);
+        }
+    }
+    pub safe modifier func channelClosed(l: FederationLink, which: int, channel: int, code: int, text: string): bool {
+        if (channel != ONCE or code != 404) { return false; }
+        self._declare(l, MAIN, false);
+        return true;
+    }
+    pub func asideEnded(l: FederationLink, why: string): void {}
+    pub safe modifier func look(l: FederationLink): void {
+        let on = l.home.isStarved(l.of.vhost, l.of.name);
+        if (on == self.consumes) { return; }
+        self.consumes = on;
+        let u = l.upstream;
+        if (not on) { l.cast(THERE, MAIN, BasicCancel(u.consumerTag, true)); return; }
+        let args = MapOf();
+        args.add("x-priority", FieldValue.number(TAG_LONG, PRIORITY));
+        l.cast(THERE, MAIN, BasicConsume(0, u.remote, u.consumerTag, false, u.ackMode == "no-ack", false, true, args.items));
+    }
+    pub func farewell(l: FederationLink): bool { return false; }
+
+    pub safe modifier func delivered(link: FederationLink, tag: int, exchange: string, key: string, isRedelivered: bool,
+        props: BufferView, body: BufferView): void {
+        let l = link;
+        let all = propertyList(props);
+        let headers = FieldSet();
+        match lookupField(all, "headers") {
+            Some(h) => { headers.addAll(h.items); }
+            None => {}
+        }
+        visited(headers, l.place.uri, l.upstream.remote, isRedelivered, exchange, key);
+        l.forward(tag, "", l.of.name, all, headers, body);
+    }
+}

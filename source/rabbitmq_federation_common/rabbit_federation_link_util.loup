@@ -1,0 +1,403 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_federation_common/src/rabbit_federation_link_util.erl (partial)
+
+# What links of exchanges and of queues have in common: two connections, one within the broker and one to the upstream, and
+# messages that go from there to here. The rest is up to a `LinkKind`.
+
+from io.buffer import (BufferView);
+from amqp_client.amqp_connection import (AmqpClient, ClientReply, ClientUser);
+from amqp_client.amqp_uri import (AmqpParams);
+from rabbit.outgoing import (OutgoingLines);
+from rabbit.rabbit_basic import (FieldSet, encodeProperties);
+from rabbit.rabbit_realm import (Realm);
+from rabbit_common.rabbit_binary_parser import (TableEntry);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicAck, BasicNack, BasicPublish, ConfirmSelect, MethodRecord);
+from rabbit_common.rabbit_misc import (formatFieldTerm);
+from rabbit_common.terms import (textOf);
+from rabbitmq_federation_common.rabbit_federation_status import (LinkReport);
+from rabbitmq_federation_common.rabbit_federation_upstream import (Federated, Upstream, UpstreamPlace);
+
+## The connections of a link: within the broker, to the upstream, and one more there for something that may go wrong.
+pub const HERE: int = 0;
+pub const THERE: int = 1;
+pub const ASIDE: int = 2;
+## The channel that each connection has, and that messages go by.
+pub const MAIN: int = 1;
+## The one that what a link made is taken away by.
+pub const FAREWELL: int = 2;
+
+const CONNECTING: int = 0;
+const SETTING_UP: int = 1;
+const RUNNING: int = 2;
+const LEAVING: int = 3;
+const GONE: int = 4;
+
+func closeTerm(code: int, text: string): string {
+    return "{server_initiated_close," + code.to_string() + "," + formatFieldTerm(textOf(text)) + "}";
+}
+
+## What the connections of link `n` say; `which` is one of HERE, THERE and ASIDE.
+pub interface LinkEvents {
+    func lineOpened(n: int, which: int): void;
+    func lineReplied(n: int, which: int, channel: int, what: ClientReply): void;
+    func lineDelivered(n: int, tag: int, exchange: string, key: string, isRedelivered: bool, props: BufferView,
+        body: BufferView): void;
+    func lineConfirmed(n: int, seq: int, multiple: bool, isTaken: bool): void;
+    func lineCancelled(n: int): void;
+    func lineChannelClosed(n: int, which: int, channel: int, code: int, text: string): void;
+    func lineEnded(n: int, which: int, why: string): void;
+}
+class LinkEnd implements ClientUser {
+    let number: int;
+    let which: int;
+    let events: LinkEvents;
+    pub func constructor(number: int, which: int, events: LinkEvents) {
+        self.number = number;
+        self.which = which;
+        self.events = events;
+    }
+    pub safe func connectionOpened(): void {
+        let e = self.events;
+        e.lineOpened(self.number, self.which);
+    }
+    pub safe func replied(channel: int, what: ClientReply): void {
+        let e = self.events;
+        e.lineReplied(self.number, self.which, channel, what);
+    }
+    pub safe func delivered(channel: int, tag: int, exchange: string, key: string, isRedelivered: bool, props: BufferView,
+        body: BufferView): void {
+        let e = self.events;
+        e.lineDelivered(self.number, tag, exchange, key, isRedelivered, props, body);
+    }
+    pub safe func confirmed(channel: int, seq: int, multiple: bool, isTaken: bool): void {
+        let e = self.events;
+        e.lineConfirmed(self.number, seq, multiple, isTaken);
+    }
+    pub safe func consumerCancelled(channel: int, tag: string): void {
+        let e = self.events;
+        e.lineCancelled(self.number);
+    }
+    pub safe func channelClosed(channel: int, code: int, text: string): void {
+        let e = self.events;
+        e.lineChannelClosed(self.number, self.which, channel, code, text);
+    }
+    pub func connectionBlocked(on: bool): void {}
+    pub safe func connectionEnded(why: string): void {
+        let e = self.events;
+        e.lineEnded(self.number, self.which, why);
+    }
+}
+
+## What links know of the broker.
+pub interface LinkHome {
+    func log(level: string, text: string): void;
+    func wallMs(): int;
+    func nowMs(): int;
+    func clusterName(): string;
+    func outgoing(): OutgoingLines;
+    func realm(): Realm;
+    ## The queue here has no messages for a consumer that could take one, and that is none of federation's.
+    func isStarved(vhost: string, name: string): bool;
+}
+
+## What is different between the links of exchanges and queues.
+pub interface LinkKind {
+    ## Both connections are there. The kind says `isRunning` when it is done.
+    func begin(l: FederationLink): void;
+    func replied(l: FederationLink, which: int, channel: int, what: ClientReply): void;
+    ## False if that is the end of the link.
+    func channelClosed(l: FederationLink, which: int, channel: int, code: int, text: string): bool;
+    ## The connection ASIDE is gone.
+    func asideEnded(l: FederationLink, why: string): void;
+    func delivered(l: FederationLink, tag: int, exchange: string, key: string, isRedelivered: bool, props: BufferView,
+        body: BufferView): void;
+    ## Called often while the link runs.
+    func look(l: FederationLink): void;
+    ## Takes away what it made upstream, and says `left` when that is done. False if there is nothing.
+    func farewell(l: FederationLink): bool;
+}
+class KindOf {
+    pub let of: LinkKind;
+    pub func constructor(of: LinkKind) { self.of = of; }
+}
+
+pub class FederationLink {
+    pub let number: int;
+    pub let of: Federated;
+    pub let upstream: Upstream;
+    pub let place: UpstreamPlace;
+    pub let home: LinkHome;
+    let events: LinkEvents;
+    let report: LinkReport;
+    let kind: KindOf;
+    var here: int;
+    var there: int;
+    var aside: int;
+    var state: int;
+    pub var needsRestart: bool;
+    # What was published and is not confirmed: the upstream's tag of each number.
+    var unconfirmed: dict[int, int];
+    var oldest: int;
+    pub func constructor(number: int, of: Federated, upstream: Upstream, place: UpstreamPlace, home: LinkHome, events: LinkEvents,
+            report: LinkReport, kind: LinkKind) {
+        self.number = number;
+        self.of = of;
+        self.upstream = upstream;
+        self.place = place;
+        self.home = home;
+        self.events = events;
+        self.report = report;
+        self.kind = KindOf(kind);
+        self.here = 0;
+        self.there = 0;
+        self.aside = 0;
+        self.state = CONNECTING;
+        self.needsRestart = false;
+        self.unconfirmed = {};
+        self.oldest = 1;
+    }
+    pub func isOver(): bool { return self.state == GONE; }
+    pub func isAtWork(): bool { return self.state == RUNNING; }
+    func _target(): string {
+        var kind = "exchange";
+        if (self.of.isQueue) { kind = "queue"; }
+        return kind + " '" + self.upstream.remote + "' in vhost '" + self.place.params.vhost + "' on " + self.place.uri;
+    }
+    func _name(): string {
+        return "Federation link (upstream: " + self.upstream.name + ", policy: " + self.of.policy + ")";
+    }
+
+    # ---- connections
+
+    safe modifier func _open(which: int, params: AmqpParams, name: string): int {
+        let o = self.home.outgoing();
+        return o.open(params, name, LinkEnd(self.number, which, self.events), false);
+    }
+    pub safe modifier func start(): void {
+        let ways = ["PLAIN"];
+        let p = AmqpParams(true, false, "", 0, false, "none", false, "", self.of.vhost, ways, 0, 0, 0, -1);
+        self.here = self._open(HERE, p, self._name());
+    }
+    ## Another connection to the upstream; there is one at a time.
+    pub safe modifier func openAside(): void {
+        self.closeAside();
+        self.aside = self._open(ASIDE, self.place.params, "Disposable exchange federation link connection");
+    }
+    pub safe modifier func closeAside(): void {
+        let o = self.home.outgoing();
+        if (self.aside != 0) { o.close(self.aside); }
+        self.aside = 0;
+    }
+    pub func client(which: int): AmqpClient? {
+        var n = self.here;
+        if (which == THERE) { n = self.there; }
+        if (which == ASIDE) { n = self.aside; }
+        return self.home.outgoing().client(n);
+    }
+    pub safe func cast(which: int, channel: int, m: MethodRecord): void {
+        match self.client(which) {
+            Some(c) => { c.cast(channel, m); }
+            None => {}
+        }
+    }
+    pub safe func openChannel(which: int, channel: int): void {
+        match self.client(which) {
+            Some(c) => { c.openChannel(channel); }
+            None => {}
+        }
+    }
+    pub safe func closeChannel(which: int, channel: int): void {
+        match self.client(which) {
+            Some(c) => { c.closeChannel(channel); }
+            None => {}
+        }
+    }
+    pub safe modifier func opened(which: int): void { self.openChannel(which, MAIN); }
+    pub safe modifier func replied(which: int, channel: int, what: ClientReply): void {
+        if (what.name == "channel.open_ok" and channel == MAIN and self.state == CONNECTING) {
+            if (which == HERE) {
+                self.there = self._open(THERE, self.place.params, self._name());
+                return;
+            }
+            self.state = SETTING_UP;
+            let o = self.home.outgoing();
+            o.lead(self.there, self.here);
+            if (self.upstream.ackMode == "on-confirm") { self.cast(HERE, MAIN, ConfirmSelect(false)); } else { self._begin(); }
+            return;
+        }
+        if (which == HERE) {
+            if (what.name == "confirm.select_ok") {
+                match self.client(HERE) {
+                    Some(c) => { c.confirms(MAIN); }
+                    None => {}
+                }
+                self._begin();
+            }
+            return;
+        }
+        if (self.state == GONE or self.state == LEAVING and channel != FAREWELL) { return; }
+        let k = self.kind;
+        k.of.replied(self, which, channel, what);
+    }
+    safe modifier func _begin(): void {
+        let k = self.kind;
+        k.of.begin(self);
+    }
+    ## Everything is as it is to be.
+    pub safe modifier func isRunning(): void {
+        self.state = RUNNING;
+        self.home.log("info", "Federation " + self.of.rs() + " connected to " + self._target());
+        var name = "";
+        match self.home.outgoing().line(self.here) {
+            Some(l) => { name = l.nameWithin(); }
+            None => {}
+        }
+        let r = self.report;
+        r.running(name, self.home.wallMs());
+    }
+
+    # ---- the end
+
+    ## Something went wrong: it starts again later.
+    pub safe modifier func fail(state: string, error: string, isPolite: bool): void {
+        if (self.state >= LEAVING) { return; }
+        let r = self.report;
+        r.failed(state, error, self.home.wallMs());
+        var why = error;
+        if (why == "") { why = state; }
+        if (self.state == RUNNING) {
+            self.home.log("info", "Federation " + self.of.rs() + " disconnected from " + self._target() + "\n" + why);
+        } else {
+            self.home.log("warning", "Federation " + self.of.rs() + " did not connect to " + self._target() + ". Reason: " + why);
+        }
+        self.needsRestart = true;
+        self._leave(isPolite);
+    }
+    ## Nobody wants it any more.
+    pub safe modifier func stop(): void {
+        if (self.state >= LEAVING) {
+            self.needsRestart = false;
+            return;
+        }
+        self.home.log("info", "disconnecting from " + self._target());
+        self._leave(true);
+    }
+    ## Its exchange or queue is another one now, or the upstream's is: it starts again.
+    pub safe modifier func again(why: string): void {
+        if (self.state >= LEAVING) { return; }
+        self.home.log("warning", why);
+        self.needsRestart = true;
+        self._leave(true);
+    }
+    safe modifier func _leave(isPolite: bool): void {
+        let was = self.state;
+        self.state = LEAVING;
+        let o = self.home.outgoing();
+        if (self.here != 0) { o.close(self.here); }
+        self.here = 0;
+        self.closeAside();
+        var isBusy = false;
+        if (isPolite and was == RUNNING and self.there != 0 and self.upstream.cleansUp) {
+            let k = self.kind;
+            isBusy = k.of.farewell(self);
+        }
+        if (not isBusy) { self.left(); }
+    }
+    ## The upstream has nothing of this link any more; or that took too long.
+    pub safe modifier func left(): void {
+        self.state = GONE;
+        let o = self.home.outgoing();
+        if (self.here != 0) { o.close(self.here); }
+        if (self.there != 0) { o.close(self.there); }
+        self.closeAside();
+        self.here = 0;
+        self.there = 0;
+    }
+    pub safe modifier func ended(which: int, why: string): void {
+        if (which == ASIDE) {
+            self.aside = 0;
+            if (self.state >= LEAVING) { return; }
+            let k = self.kind;
+            k.of.asideEnded(self, why);
+            return;
+        }
+        if (which == HERE) { self.here = 0; } else { self.there = 0; }
+        if (self.state == GONE) { return; }
+        if (self.state == LEAVING) { if (which == THERE) { self.left(); } return; }
+        if (self.state != RUNNING) { self.fail("error", why, false); return; }
+        let isClose = why.startsWith("{server_initiated_close,");
+        if (which == HERE) { self.fail("downstream_channel_down", "{shutdown,{connection_closing," + why + "}}", false); } else if (
+                isClose) {
+            self.fail("upstream_channel_down", "{connection_closing," + why + "}", false);
+        } else if (why.startsWith("{socket_error,")) {
+            self.fail("socket_error", why.substring(14, why.length() - 1), false);
+        } else { self.fail(why, "", false); }
+    }
+    pub safe modifier func channelClosed(which: int, channel: int, code: int, text: string): void {
+        if (self.state == LEAVING and channel == FAREWELL) { self.left(); }
+        if (self.state >= LEAVING) { return; }
+        let term = closeTerm(code, text);
+        if (which == HERE) {
+            if (self.state == RUNNING) { self.fail("downstream_channel_down", "{shutdown," + term + "}", false); } else { self.fail(
+                "shutdown", term, false); }
+            return;
+        }
+        let k = self.kind;
+        if (k.of.channelClosed(self, which, channel, code, text)) { return; }
+        if (self.state == RUNNING) { self.fail("upstream_channel_down", term, true); } else { self.fail("shutdown", term, false); }
+    }
+    pub safe modifier func cancelled(): void { self.fail("error", "basic_cancel", true); }
+    pub safe modifier func look(): void {
+        if (self.state != RUNNING) { return; }
+        let k = self.kind;
+        k.of.look(self);
+    }
+
+    # ---- messages
+
+    pub safe modifier func delivered(tag: int, exchange: string, key: string, isRedelivered: bool, props: BufferView,
+        body: BufferView): void {
+        if (self.state != SETTING_UP and self.state != RUNNING) { return; }
+        let k = self.kind;
+        k.of.delivered(self, tag, exchange, key, isRedelivered, props, body);
+    }
+    ## It does not go any further.
+    pub safe modifier func drop(tag: int): void {
+        if (self.upstream.ackMode != "no-ack") { self.cast(THERE, MAIN, BasicAck(tag, false)); }
+    }
+    pub safe modifier func forward(tag: int, exchange: string, key: string, props: list[TableEntry], headers: FieldSet,
+        body: BufferView): void {
+        let u = self.upstream;
+        let all = FieldSet();
+        for (e in props) { if (e.key != "headers" and (u.trustsUserId or e.key != "user_id")) { all.set(e.key, e.value); } }
+        all.set("headers", headers.table());
+        let whole = encodeProperties(all.items);
+        var seq = 0;
+        match self.client(HERE) {
+            Some(c) => { seq = c.publish(MAIN, BasicPublish(0, exchange, key, false, false), whole, body); }
+            None => { return; }
+        }
+        if (u.ackMode == "on-confirm") { if (seq > 0) { self.unconfirmed[seq] = tag; } } else { self.drop(tag); }
+    }
+    pub safe modifier func confirmed(seq: int, multiple: bool, isTaken: bool): void {
+        var tag = -1;
+        match self.unconfirmed.get(seq) {
+            Some(t) => { tag = t; }
+            None => {
+                self.home.log("warning", "Federation link received a confirm for an unknown delivery tag: " + seq.to_string());
+                return;
+            }
+        }
+        if (multiple) {
+            while (self.oldest <= seq) {
+                let gone = self.unconfirmed.remove(self.oldest);
+                self.oldest = self.oldest + 1;
+            }
+        } else { let gone = self.unconfirmed.remove(seq); }
+        if (isTaken) { self.cast(THERE, MAIN, BasicAck(tag, multiple)); } else { self.cast(THERE, MAIN, BasicNack(tag, multiple,
+            true)); }
+    }
+}

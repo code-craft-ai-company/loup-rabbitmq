@@ -1,0 +1,226 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_federation_common/src/rabbit_federation_upstream.erl (partial)
+
+# Which upstreams an exchange or a queue has, by the policies that are for it, and how it is to be linked to each.
+
+from system.regex import (Regex);
+from amqp_client.amqp_uri import (AmqpParams, AmqpUriError, parseAmqpUri, withoutCredentials);
+from rabbit.rabbit_policies import (UPSTREAM_PATTERN);
+from rabbit.rabbit_vhost import (VHost);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_DOUBLE, TAG_LONG);
+from rabbit_common.rabbit_json import (floatFromBits, jsonOf);
+from rabbit_common.rabbit_misc import (lookupField, sortedTexts);
+from rabbit_common.terms import (fieldNamed, isOn, isText, textAt);
+from rabbitmq_federation_common.rabbit_federation_parameters import (MAX_HOPS, UPSTREAM, UPSTREAM_SET);
+
+## The exchange or queue that is linked.
+pub class Federated {
+    pub let vhost: string;
+    pub let isQueue: bool;
+    pub let name: string;
+    pub let policy: string;
+    ## What policies say of it.
+    pub let settings: list[TableEntry];
+    ## Changes when it is another one of the same name.
+    pub let mark: string;
+    pub func constructor(vhost: string, isQueue: bool, name: string, policy: string, settings: list[TableEntry], mark: string) {
+        self.vhost = vhost;
+        self.isQueue = isQueue;
+        self.name = name;
+        self.policy = policy;
+        self.settings = settings;
+        self.mark = mark;
+    }
+    pub func rs(): string {
+        if (self.isQueue) { return "queue '" + self.name + "' in vhost '" + self.vhost + "'"; }
+        return "exchange '" + self.name + "' in vhost '" + self.vhost + "'";
+    }
+}
+
+func wholeNumber(v: FieldValue): bool { return v.tag == TAG_LONG; }
+# Parameters may come from a time when nobody checked them.
+func hopsOf(v: FieldValue?): int {
+    match v {
+        Some(x) => {
+            var n = 0;
+            if (x.tag == TAG_LONG) { n = x.num; }
+            if (x.tag == TAG_DOUBLE) {
+                let f = floatFromBits(x.num, 11, 52);
+                if (f > (MAX_HOPS as float)) { n = MAX_HOPS; } else if (f > 0.0) { n = f as int; }
+            }
+            if (n < 0) { return 0; }
+            if (n > MAX_HOPS) { return MAX_HOPS; }
+            return n;
+        }
+        None => { return 1; }
+    }
+}
+func ofEither(key: string, first: FieldValue, then: FieldValue): FieldValue? {
+    match fieldNamed(first, key) {
+        Some(v) => { return Some(v); }
+        None => { return fieldNamed(then, key); }
+    }
+}
+func wordIn(v: FieldValue?, otherwise: string): string {
+    match v {
+        Some(x) => { if (isText(x)) { return x.text; } }
+        None => {}
+    }
+    return otherwise;
+}
+func numberOf(v: FieldValue?, otherwise: int): int {
+    match v {
+        Some(x) => { if (wholeNumber(x)) { return x.num; } }
+        None => {}
+    }
+    return otherwise;
+}
+# In milliseconds: a number of seconds that need not be whole.
+func delayOf(v: FieldValue?): int {
+    var ms = 5000;
+    match v {
+        Some(x) => {
+            if (x.tag == TAG_LONG) { ms = x.num * 1000; }
+            if (x.tag == TAG_DOUBLE) { ms = (floatFromBits(x.num, 11, 52) * 1000.0) as int; }
+        }
+        None => {}
+    }
+    if (ms < 0) { return 0; }
+    return ms;
+}
+
+pub class Upstream {
+    pub let name: string;
+    pub let uris: list[string];
+    ## The name of the exchange or queue there.
+    pub let remote: string;
+    pub let consumerTag: string;
+    pub let prefetch: int;
+    pub let reconnectMs: int;
+    pub let maxHops: int;
+    ## -1 for none.
+    pub let expires: int;
+    pub let messageTtl: int;
+    pub let trustsUserId: bool;
+    ## no-ack, on-publish or on-confirm.
+    pub let ackMode: string;
+    pub let queueType: string;
+    pub let bindsNowait: bool;
+    pub let cleansUp: bool;
+    pub let hasOneChannel: bool;
+    ## All that it was made of.
+    pub let mark: string;
+    pub func constructor(name: string, of: Federated, first: FieldValue, then: FieldValue) {
+        self.name = name;
+        var uris: list[string] = [];
+        match ofEither("uri", first, then) {
+            Some(u) => { if (isText(u)) { uris.push(u.text); } else { for (e in u.items) { uris.push(e.value.text); } } }
+            None => {}
+        }
+        self.uris = uris;
+        if (of.isQueue) { self.remote = wordIn(ofEither("queue", first, then), of.name); } else {
+            self.remote = wordIn(ofEither("exchange", first, then), of.name);
+        }
+        self.consumerTag = wordIn(ofEither("consumer-tag", first, then), "federation-link-" + name);
+        self.prefetch = numberOf(ofEither("prefetch-count", first, then), 1000);
+        self.reconnectMs = delayOf(ofEither("reconnect-delay", first, then));
+        self.maxHops = hopsOf(ofEither("max-hops", first, then));
+        self.expires = numberOf(ofEither("expires", first, then), -1);
+        self.messageTtl = numberOf(ofEither("message-ttl", first, then), -1);
+        var trusts = isOn(first, "trust-user-id");
+        if (fieldNamed(first, "trust-user-id") == None) { trusts = isOn(then, "trust-user-id"); }
+        self.trustsUserId = trusts;
+        self.ackMode = wordIn(ofEither("ack-mode", first, then), "on-confirm");
+        self.queueType = wordIn(ofEither("queue-type", first, then), "classic");
+        var nowait = isOn(first, "bind-nowait");
+        if (fieldNamed(first, "bind-nowait") == None) { nowait = isOn(then, "bind-nowait"); }
+        self.bindsNowait = nowait;
+        self.cleansUp = wordIn(ofEither("resource-cleanup-mode", first, then), "default") != "never";
+        self.hasOneChannel = wordIn(ofEither("channel-use-mode", first, then), "multiple") == "single";
+        self.mark = jsonOf(first) + jsonOf(then);
+    }
+    ## What the link is known by among those of all.
+    pub func key(of: Federated): string {
+        var kind = "exchange";
+        if (of.isQueue) { kind = "queue"; }
+        return [of.vhost, kind, of.name, self.name, self.remote].join("\n");
+    }
+}
+pub class UpstreamList {
+    pub var all: list[Upstream];
+    pub func constructor() { self.all = []; }
+    pub modifier func add(u: Upstream): void { self.all.push(u); }
+}
+
+func settingOf(settings: list[TableEntry], key: string): string? {
+    match lookupField(settings, key) {
+        Some(v) => { return Some(v.text); }
+        None => { return None; }
+    }
+}
+func namesLike(v: VHost, pattern: string): list[string] {
+    var out: list[string] = [];
+    match Regex.compile(pattern) {
+        Ok(r) => { for (p in v.parametersOfPlugins()) { if (p.component == UPSTREAM and r.isMatch(p.name)) { out.push(p.name); } } }
+        Err(e) => {}
+    }
+    return sortedTexts(out);
+}
+safe func addNamed(to: UpstreamList, v: VHost, name: string, of: Federated, first: FieldValue): void {
+    let l = to;
+    for (p in v.parametersOfPlugins()) {
+        if (p.component == UPSTREAM and p.name == name) {
+            let u = Upstream(name, of, first, p.value);
+            l.add(u);
+        }
+    }
+}
+pub safe func upstreamsOf(v: VHost, of: Federated): UpstreamList {
+    let out = UpstreamList();
+    let nothing = FieldValue.table([]);
+    let one = settingOf(of.settings, UPSTREAM);
+    let set = settingOf(of.settings, UPSTREAM_SET);
+    let pattern = settingOf(of.settings, UPSTREAM_PATTERN);
+    if (one != None) { addNamed(out, v, one!, of, nothing); } else if (set != None and set! != "all") {
+        for (p in v.parametersOfPlugins()) {
+            if (p.component == UPSTREAM_SET and p.name == set!) {
+                for (e in p.value.items) { addNamed(out, v, textAt(e.value, "upstream"), of, e.value); }
+            }
+        }
+    } else {
+        var like = "";
+        if (set == None and pattern != None) { like = pattern!; }
+        for (n in namesLike(v, like)) { addNamed(out, v, n, of, nothing); }
+    }
+    return out;
+}
+
+## Where a link goes, once one of its URIs is chosen.
+pub class UpstreamPlace {
+    pub let params: AmqpParams;
+    ## Without credentials.
+    pub let uri: string;
+    pub func constructor(params: AmqpParams, uri: string) {
+        self.params = params;
+        self.uri = uri;
+    }
+}
+## The message is the reason, and after a line feed the URI without credentials.
+pub class NoPlace : Exception {
+    pub func constructor(message: string) { super(message); }
+}
+## The first that can be understood of these; `vhost` is meant where a URI has none.
+pub func upstreamPlace(uris: list[string], vhost: string): UpstreamPlace {
+    var why = "";
+    for (u in uris) {
+        try {
+            let p = parseAmqpUri(u, vhost);
+            if (p.isTls) { throw AmqpUriError("tls_not_supported"); }
+            return UpstreamPlace(p, withoutCredentials(u));
+        } catch (AmqpUriError as e) { why = e.message + "\n" + withoutCredentials(u); }
+    }
+    throw NoPlace(why);
+}
