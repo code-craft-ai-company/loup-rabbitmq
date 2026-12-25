@@ -2,7 +2,7 @@
 
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
-streams are done, but for what belongs to later parts. Next come AMQP 1.0 and then the other plugins.
+streams and AMQP 1.0 are done, but for what belongs to later parts. Next come the other plugins.
 
 ## Works
 
@@ -25,6 +25,10 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
   policy keys is not ported is refused.
 - Streams (`source/osiris/`): replicated logs with retention by size and age, bloom filters, offsets and single active consumers,
   used as queues over AMQP or with the stream protocol (`rabbitmq-plugins enable rabbitmq_stream`), super streams included.
+- AMQP 1.0 on the same port: sessions, links and flow control, all queue types, settlement modes and outcomes, anonymous terminus,
+  dynamic queues, direct reply-to, property and SQL filters of streams, the management node (`/management`) for queues, exchanges
+  and bindings, and one connection for each container id (`sole-connection-for-container`). Messages go from one protocol to the
+  other and back.
 - Clusters: definitions are kept by a Raft group of all nodes. Any queue can be used from any node, direct reply-to
   included. Quorum queues go on while more than half of their members are there. New queues are placed as
   `queue_leader_locator` and `x-queue-leader-locator` say.
@@ -114,8 +118,17 @@ Different or missing, each refused if it is configured or asked for:
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
-- AMQP 1.0, MQTT and STOMP do not exist. Upstream's own test suites cannot run here yet: they need Erlang.
+- MQTT and STOMP do not exist. Upstream's own test suites cannot run here yet: they need Erlang.
 - Deleting a queue or an exchange looks through all bindings of the exchanges it is bound to.
+
+## AMQP 1.0
+
+- Refused or missing: addresses of version 1 (upstream refuses them too, unless a deprecated feature is allowed), what is only
+  for JMS clients (selectors, shared subscriptions), and message interceptors.
+- A new token (`PUT /auth/tokens`) is taken and changes nothing, as with upstream's users of the internal kind; OAuth 2 comes with its
+  plugin.
+- `rabbitmqctl sole_connection_status` shows the state of the definitions' Raft group: the container ids are kept there.
+- The cases in `tests/native/rabbit/amqp_filter_sql_test.lpscr` come from upstream's suite by `tools/gen_sql_cases.py`.
 
 ## Streams
 
@@ -133,7 +146,10 @@ Each of these leaks memory; the code works around them.
 - A list that an early return leaves behind.
 - Two objects that refer to each other; break the circle.
 - `io.fs.readText` (about 150 bytes each time).
-- A list literal of new objects given straight to a call; bind it first.
+- A list literal, or a list that a call returns, given straight to a call whose result is an object, a list or a text
+  (`map10([a, b])`, about 1 KB each time); bind it first.
+- A list variable that is given another list in a branch (`var x = f(); if (...) { x = g(); }`), in some functions; fill the
+  first list instead.
 - A list from `split` returned as it is; copy it.
 - An object assigned to an outer variable inside a `safe` block of an async function; use a function of its own.
 - The result of a function, given straight to another call, if another module has a function of the same name, even one that
@@ -151,6 +167,11 @@ Each of these leaks memory; the code works around them.
 - An object made inside a closure and put into a list of an object that the closure captured (268 bytes each time).
 - Not worked around: a `bytes` value that passes through two returns (about 170 bytes for each connection of a client, 330 for each run of a tool).
 
+One crashes:
+
+- A list field of an object that the function made, given straight to a call that throws (`check(made.items)`): the list is
+  freed twice. Bind the field first; `tools/check_borrowed_lists.py` finds such calls.
+
 Also:
 
 - `net.tcp` cannot set `TCP_NODELAY`; `source/rabbit/socket_options.loup` does.
@@ -166,4 +187,4 @@ Also:
 
 ## Next
 
-Stage 4 goes on with streams, then AMQP 1.0, then the other plugins.
+Stage 4 goes on with the other plugins.

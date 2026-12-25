@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AMQP 1.0 on one node, frame by frame, after upstream's amqp_client_SUITE and amqp_address_SUITE. Run tools/build.sh first; needs
 `pip install pika`."""
-import os, struct, sys, time, traceback, urllib.parse
+import base64, json, os, struct, sys, time, traceback, urllib.error, urllib.parse, urllib.request
 import pika
 from broker import Broker
 from amqp10_client import *
@@ -1203,12 +1203,63 @@ def told_by_tools():
     delete("a")
 
 
+def http(path, method="GET"):
+    r = urllib.request.Request("http://127.0.0.1:%d/api%s" % (B.management_port, path), method=method,
+                               headers={"Authorization": "Basic " + base64.b64encode(b"guest:guest").decode()})
+    try:
+        with urllib.request.urlopen(r, timeout=5) as a: return a.status, json.loads(a.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+@test
+def told_by_http():
+    declare("a")
+    c = client(container="page-test")
+    s = c.session(3, window=77)
+    l = s.sender("/queues/a", name="in")
+    r = s.receiver("/queues/a", 5, name="out")
+    m = Management(c.session(1))
+    l.put("1")
+    l.settled(1)
+    r.get()
+    deadline = time.time() + 15
+    while True:
+        them = [x for x in http("/connections")[1] if x.get("container_id") == "page-test"]
+        if them or time.time() > deadline: break
+        time.sleep(0.2)
+    assert len(them) == 1 and them[0]["protocol"] == "AMQP 1-0", them
+    path = "/connections/" + urllib.parse.quote(them[0]["name"], safe="")
+    code, all = http(path + "/sessions")
+    assert code == 200 and [x["channel_number"] for x in all] == [1, 3], all
+    a, x = all
+    assert set(x) == {"channel_number", "handle_max", "next_incoming_id", "incoming_window", "next_outgoing_id", "remote_incoming_window",
+                      "remote_outgoing_window", "outgoing_unsettled_deliveries", "incoming_links", "outgoing_links"}, x
+    assert x["next_incoming_id"] == 1 and x["remote_incoming_window"] == 76 and x["outgoing_unsettled_deliveries"] == 1, x
+    i, o = x["incoming_links"][0], x["outgoing_links"][0]
+    assert i["link_name"] == "in" and i["target_address"] == "/queues/a" and i["delivery_count"] == 1 and i["unconfirmed_messages"] == 0, i
+    assert o["link_name"] == "out" and o["source_address"] == "/queues/a" and o["credit"] == 4 and o["queue_name"] == "a", o
+    assert a["incoming_links"][0]["target_address"] == "/management" and a["outgoing_links"][0]["source_address"] == "/management", a
+    k, ch = amqp()
+    deadline = time.time() + 15
+    while True:
+        old = [x for x in http("/connections")[1] if x["protocol"] == "AMQP 0-9-1"]
+        if old or time.time() > deadline: break
+        time.sleep(0.2)
+    code, why = http("/connections/" + urllib.parse.quote(old[0]["name"], safe="") + "/sessions")
+    assert code == 400 and why["reason"] == "connection does not use AMQP 1.0", why
+    k.close()
+    assert http(path, "DELETE")[0] == 204
+    c.expect(CLOSE)
+    delete("a")
+
+
 def main():
     global B
     names = sys.argv[1:-1]
     logs = sys.argv[-1]
     os.makedirs(logs, exist_ok=True)
-    B = Broker(os.path.join(logs, "amqp10.log"))
+    B = Broker(os.path.join(logs, "amqp10.log"), plugins=["rabbitmq_management", "rabbitmq_amqp1_0"])
     failed = 0
     try:
         for t in TESTS:

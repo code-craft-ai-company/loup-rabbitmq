@@ -3,6 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh
+# (two functions or classes of one name in different modules leak memory natively)
+python3 tools/check_names.py
 mkdir -p build
 loup build . --runtime libos -o build/loup-rabbitmq "$@"
 # the web pages of the management interface

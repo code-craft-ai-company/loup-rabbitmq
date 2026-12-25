@@ -245,7 +245,8 @@ def the_rest_of_the_management():
     assert "stream" in names, names
     apps = {a["name"] for a in B.get("/nodes/rabbit@localhost")["applications"]}
     assert {"rabbitmq_stream", "rabbitmq_stream_management"} <= apps, apps
-    code, out, err = B.tool("disable", "rabbitmq_stream_management", script="rabbitmq-plugins")
+    # (else the management would go as well, with the last plugin that needs it)
+    code, out, err = B.tool("set", "rabbitmq_management", "rabbitmq_stream", script="rabbitmq-plugins")
     assert code == 0, err
     eventually(lambda: B.raw("GET", "/stream/connections")[0] == 404)
     assert "stream.js" not in str(B.get("/extensions"))

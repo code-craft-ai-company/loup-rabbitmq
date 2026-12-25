@@ -389,8 +389,9 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     # What had to wait is over.
     safe modifier func _goOn(): void {
         while (self.held.length() > 0 and self.waitsFor == WAITS_FOR_NOTHING and not self.over) {
-            let all = self.held;
-            self.held = [];
+            let all: list[HeldFrame] = [];
+            for (h in self.held) { all.push(h); }
+            self.held.clear();
             for ((i, h) in all.enumerate()) {
                 if (self.over) { break; }
                 if (self.waitsFor != WAITS_FOR_NOTHING) {
@@ -1492,10 +1493,9 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     # A frame of a message. What it gives back is why the link has to end, null if it has not.
     safe modifier func _received(who: TargetLink, p: Performative): Value10 {
         let l = who;
-        var id = p.number(TRANSFER_DELIVERY_ID);
-        var isSettled = p.flag(TRANSFER_SETTLED);
+        let id = p.number(TRANSFER_DELIVERY_ID);
+        let isSettled = p.flag(TRANSFER_SETTLED);
         let more = p.flag(TRANSFER_MORE);
-        var payload = p.payload;
         match l.parts {
             Some(parts) => {
                 if (id >= 0 and id != l.partsId) {
@@ -1506,23 +1506,27 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
                     throw Error10(E_INVALID_FIELD, "field 'settled' of continuation transfer (" + flagText(isSettled)
                         + ") differs from (interpreted) field 'settled' on first transfer (" + flagText(l.partsSettled) + ")");
                 }
-                checkSize(parts.length() + payload.length(), l.maxMessageSize);
-                parts.bytesOf(payload);
+                checkSize(parts.length() + p.payload.length(), l.maxMessageSize);
+                parts.bytesOf(p.payload);
                 if (more) { return null10(); }
-                id = l.partsId;
-                isSettled = l.partsSettled;
-                payload = parts.view();
+                let all = parts.view();
+                return self._message(l, p, all, l.partsId, l.partsSettled);
             }
             None => {
                 if (id < 0) { throw Error10(E_DECODE, "transfer without delivery-id"); }
                 if (more) {
-                    let parts = WireWriter(payload.length() * 2 + 64);
-                    parts.bytesOf(payload);
+                    let parts = WireWriter(p.payload.length() * 2 + 64);
+                    parts.bytesOf(p.payload);
                     l.gather(parts, id, isSettled);
                     return null10();
                 }
             }
         }
+        return self._message(l, p, p.payload, id, isSettled);
+    }
+    # All of a message is here. (Natively a variable for the payload in `_received` would leak.)
+    safe modifier func _message(who: TargetLink, p: Performative, payload: BufferView, id: int, isSettled: bool): Value10 {
+        let l = who;
         if (l.credit <= 0) { return error10(E_TRANSFER_LIMIT, ""); }
         if (l.settleMode != MIXED and (l.settleMode == SETTLED) != isSettled) {
             throw Error10(E_INVALID_FIELD, "sender settle mode is '" + MODES[l.settleMode] + "' but transfer settled flag is interpreted as being '"
@@ -1781,19 +1785,18 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
 
     # ---- sending
 
-    # What became of the client's messages, of its links, and of its credit.
+    # What became of the client's messages, of its links, and of its credit. (The lists are emptied, not replaced: natively a list
+    # field that is given another list leaks.)
     safe modifier func _sendChanges(): void {
         for (f in self.fifos.values()) { f.flush(); }
         if (self.refused.length() > 0) {
-            let all = self.refused;
-            self.refused = [];
             let groups: dict[string, list[int]] = {};
-            for (r in all) {
+            for (r in self.refused) {
                 let k = r.why.to_string() + r.queue;
                 if (not groups.contains(k)) { groups[k] = []; }
                 groups[k].push(r.id);
             }
-            for (r in all) {
+            for (r in self.refused) {
                 let k = r.why.to_string() + r.queue;
                 match groups.get(k) {
                     Some(ids) => {
@@ -1803,30 +1806,25 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
                     None => {}
                 }
             }
+            self.refused.clear();
         }
         if (self.released.length() > 0) {
-            let ids = self.released;
-            self.released = [];
-            self._dispositions(ids, RECEIVER, true, composite10(RELEASED, noValues()));
+            self._dispositions(self.released, RECEIVER, true, composite10(RELEASED, noValues()));
+            self.released.clear();
         }
         if (self.accepted.length() > 0) {
-            let ids = self.accepted;
-            self.accepted = [];
             let o = self.out;
             o.hold(self.acceptedAt);
-            self._dispositions(ids, RECEIVER, true, composite10(ACCEPTED, noValues()));
+            self._dispositions(self.accepted, RECEIVER, true, composite10(ACCEPTED, noValues()));
+            self.accepted.clear();
         }
         if (self.timedOut.length() > 0) {
-            let ids = self.timedOut;
-            self.timedOut = [];
-            self._dispositions(ids, SENDER, false, composite10(RELEASED, noValues()));
+            self._dispositions(self.timedOut, SENDER, false, composite10(RELEASED, noValues()));
+            self.timedOut.clear();
         }
-        let ends = self.endings;
-        self.endings = [];
-        for (e in ends) { self._detach(e.handle, e.error); }
-        let grants = self.toGrant;
-        self.toGrant = [];
-        for (h in grants) {
+        for (e in self.endings) { self._detach(e.handle, e.error); }
+        self.endings.clear();
+        for (h in self.toGrant) {
             match self.targets.get(h) {
                 Some(l) => {
                     if (l.credit <= LINK_CREDIT / 2 and l.unconfirmed < LINK_CREDIT) {
@@ -1837,6 +1835,7 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
                 None => {}
             }
         }
+        self.toGrant.clear();
     }
     ## Sends all that it can.
     pub safe modifier func flush(): void {
