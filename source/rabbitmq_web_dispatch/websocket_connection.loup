@@ -1,0 +1,468 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_web_stomp/src/rabbit_web_stomp_handler.erl
+# Ports: deps/rabbitmq_web_stomp/src/rabbit_web_stomp_stream_handler.erl
+# Ports: deps/rabbitmq_web_mqtt/src/rabbit_web_mqtt_stream_handler.erl
+
+# A client that comes by a WebSocket: first it speaks HTTP, and then the plugin's protocol, for which `inner` stands.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (base64, codesOf);
+from rabbit_common.terms import (ListOf, MapOf);
+from rabbit.protocol_connection import (ProtocolConnection, ProtocolEntry);
+from rabbit.rabbit_stream_sac_coordinator import (SacNews);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.rabbit_writer import (ConnOutput, Waker);
+from rabbitmq_web_dispatch.http import (HttpReply, HttpRequest, basicCredentials, httpDate);
+from rabbitmq_web_dispatch.http_connection import (HttpAnswer, HttpConnection, HttpLimits, HttpSite);
+from rabbitmq_web_dispatch.permessage_deflate import (Deflater, Inflater);
+from rabbitmq_web_dispatch.sha1 import (sha1Of);
+from rabbitmq_web_dispatch.web_settings import (WebSettings);
+from rabbitmq_web_dispatch.websocket import (CAME_END, CAME_MESSAGE, CAME_PING, WS_BINARY, WS_NORMAL, WS_TEXT, WS_WRONG_KIND, WebSocketReader,
+    WebSocketWriter, deflateAnswer, deflateWindow, upgradeProblem);
+
+const KEY_END: string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+## The credentials of an HTTP request.
+pub class WebCredentials {
+    pub let isGiven: bool;
+    pub let name: string;
+    pub let password: string;
+    pub func constructor(isGiven: bool, name: string, password: string) {
+        self.isGiven = isGiven;
+        self.name = name;
+        self.password = password;
+    }
+}
+
+## The plugin.
+pub interface WebSpeaker {
+    ## As listeners have it: `http/web-stomp`.
+    func listenerName(): string;
+    ## `Web STOMP`.
+    func title(): string;
+    ## Which of the protocols that a client offers ("" if it says nothing) is spoken, "" for none; and whether that is a reason
+    ## to refuse it.
+    func subProtocol(offered: string): string;
+    func needsSubProtocol(): bool;
+    ## Whether messages of text are taken too.
+    func takesText(): bool;
+    ## How long a message may be, before its user is known and after.
+    func messageMax(isIn: bool): int;
+    func meetWeb(id: int, key: string, name: string, loopback: bool, out: ConnOutput, who: WebCredentials): ProtocolEntry;
+}
+
+# What came by HTTP waits here until it is looked at.
+class WebSite implements HttpSite {
+    let host: BrokerHost;
+    var asked: HttpRequest?;
+    pub func constructor(host: BrokerHost) {
+        self.host = host;
+        self.asked = None;
+    }
+    pub safe modifier func serve(request: HttpRequest, by: HttpAnswer): void { self.asked = Some(request); }
+    pub modifier func takeRequest(): HttpRequest? {
+        let r = self.asked;
+        self.asked = None;
+        return r;
+    }
+    pub func served(line: string): void {}
+    pub func nowMs(): int { return self.host.nowMs(); }
+    pub func wallMs(): int { return self.host.wallMs(); }
+}
+class OutWaker implements Waker {
+    let out: ConnOutput;
+    pub func constructor(out: ConnOutput) { self.out = out; }
+    pub func wake(): void { safe { self.out.nudge(); } }
+}
+
+## What all connections of a plugin share.
+pub class WebShared {
+    pub let settings: WebSettings;
+    pub let inflater: Inflater;
+    pub let deflater: Deflater;
+    pub func constructor(settings: WebSettings) {
+        self.settings = settings;
+        self.inflater = Inflater();
+        self.deflater = Deflater();
+    }
+}
+
+pub class WebConnection implements ProtocolConnection {
+    let id: int;
+    let key: string;
+    let name: string;
+    let loopback: bool;
+    let host: BrokerHost;
+    let out: ConnOutput;
+    let speaker: WebSpeaker;
+    let common: WebShared;
+    let settings: WebSettings;
+    let site: WebSite;
+    let http: HttpConnection;
+    var spare: Buffer;
+    var reader: WebSocketReader?;
+    var inner: ProtocolEntry?;
+    # What it said that `inner` has not taken yet.
+    var inbox: Buffer;
+    var done: bool;
+    var receivedAt: int;
+    pub safe func constructor(id: int, key: string, name: string, loopback: bool, host: BrokerHost, out: ConnOutput, speaker: WebSpeaker,
+            common: WebShared) {
+        self.id = id;
+        self.key = key;
+        self.name = name;
+        self.loopback = loopback;
+        self.host = host;
+        self.out = out;
+        self.speaker = speaker;
+        self.common = common;
+        self.settings = common.settings;
+        self.site = WebSite(host);
+        let limits = HttpLimits();
+        limits.idle = common.settings.httpIdleMs;
+        limits.requests = common.settings.maxKeepalive;
+        self.http = HttpConnection(self.site, limits, OutWaker(out), name.split(" -> ")[0], loopback);
+        self.spare = Buffer.allocate(4096);
+        self.reader = None;
+        self.inner = None;
+        self.inbox = Buffer.allocate(1);
+        self.done = false;
+        self.receivedAt = host.nowMs();
+    }
+
+    # ---- HTTP
+
+    safe modifier func _sendPages(): void {
+        let h = self.http;
+        if (h.unsent() == 0) { return; }
+        let full = h.take(self.spare);
+        let o = self.out;
+        o.plain(full.filled());
+        full.clear();
+        self.spare = full;
+    }
+    safe modifier func _answer(status: int, r: HttpRequest): void {
+        let h = self.http;
+        let a = HttpReply(status, "", "");
+        if (status == 403) { h.ended(); }
+        if (status == 426) {
+            a.addHeader("connection", "upgrade");
+            a.addHeader("upgrade", "websocket");
+        }
+        if (self.settings.hsts != "") { a.addHeader("strict-transport-security", self.settings.hsts); }
+        h.reply(a);
+        self._sendPages();
+    }
+    safe modifier func _asked(r: HttpRequest): void {
+        let its = self.settings;
+        if (r.path != its.path and r.path != its.path + "/") {
+            self._answer(404, r);
+            return;
+        }
+        let origin = r.header("origin");
+        if (r.hasHeader("origin") and its.origins.length() > 0 and not its.origins.contains(origin)) {
+            self.host.log("warning", self.speaker.title() + ": WebSocket connection rejected, origin not in allow_origins: " + origin);
+            self._answer(403, r);
+            return;
+        }
+        let protocol = self.speaker.subProtocol(r.header("sec-websocket-protocol"));
+        if (protocol == "" and self.speaker.needsSubProtocol()) {
+            self.host.log("error", self.speaker.title() + ": 'mqtt' not included in client offered subprotocols: "
+                + r.header("sec-websocket-protocol"));
+            self._answer(400, r);
+            return;
+        }
+        let problem = upgradeProblem(r);
+        if (problem != 0) {
+            self._answer(problem, r);
+            return;
+        }
+        self._upgrade(r, protocol);
+    }
+    safe modifier func _upgrade(r: HttpRequest, protocol: string): void {
+        let its = self.settings;
+        let s = self.common;
+        var window = 0;
+        if (its.isDeflated) { window = deflateWindow(r.headers); }
+        let digest = sha1Of(codesOf(r.header("sec-websocket-key") + KEY_END));
+        let lines = ["HTTP/1.1 101 Switching Protocols", "connection: Upgrade", "date: " + httpDate(self.host.wallMs()),
+            "sec-websocket-accept: " + base64(bytesFromInts(digest)), "server: Cowboy", "upgrade: websocket"];
+        if (window > 0) { lines.push("sec-websocket-extensions: " + deflateAnswer(window)); }
+        if (protocol != "") { lines.push("sec-websocket-protocol: " + protocol); }
+        if (its.hsts != "") { lines.push("strict-transport-security: " + its.hsts); }
+        let o = self.out;
+        o.raw(lines.join("\r\n") + "\r\n\r\n", []);
+        var kind = WS_TEXT;
+        if (its.isBinary) { kind = WS_BINARY; }
+        o.speaksWeb(WebSocketWriter(kind, s.deflater, window));
+        self.reader = Some(WebSocketReader(s.inflater, window > 0));
+        var who = WebCredentials(false, "", "");
+        if (its.usesHttpAuth and r.hasHeader("authorization")) {
+            let c = basicCredentials(r);
+            if (c.length() != 2) {
+                o.closeWeb(1011, "");
+                self._end();
+                return;
+            }
+            who = WebCredentials(true, c[0], c[1]);
+        }
+        self.inner = Some(self.speaker.meetWeb(self.id, self.key, self.name, self.loopback, o, who));
+        self.receivedAt = self.host.nowMs();
+    }
+    safe modifier func _end(): void {
+        self.done = true;
+        let o = self.out;
+        o.nudge();
+    }
+
+    # ---- WebSocket
+
+    func _most(isIn: bool): int {
+        if (not isIn and self.settings.frameMax > 0) { return self.settings.frameMax; }
+        return self.speaker.messageMax(isIn);
+    }
+    # Gives `c` what waits for it.
+    safe modifier func _pass(c0: ProtocolConnection): void {
+        let c = c0;
+        let used = c.feed(self.inbox.filled());
+        self.inbox.discard(used);
+    }
+    safe modifier func _keep(v: BufferView): void {
+        if (self.inbox._freeLength() < v.length()) {
+            let larger = Buffer.allocate((self.inbox.length() + v.length()) * 2);
+            larger.append(self.inbox.filled());
+            self.inbox = larger;
+        }
+        self.inbox.append(v);
+    }
+    safe modifier func _messages(data: BufferView, start: int, r0: WebSocketReader, e: ProtocolEntry): int {
+        let r = r0;
+        let c = e.connection;
+        let o = self.out;
+        var at = start;
+        let n = data.length();
+        if (self.inbox.length() > 0) { self._pass(c); }
+        var on = true;
+        while (on and at < n and not c.isDone() and not c.isBlocked() and not c.isHeld()) {
+            let used = r.read(data, at, self._most(c.openVhost() != ""));
+            at = at + used;
+            if (r.came == CAME_MESSAGE) {
+                if (r.kind == WS_TEXT and not self.speaker.takesText()) {
+                    o.closeWeb(WS_WRONG_KIND, "");
+                    self._end();
+                    return n;
+                }
+                let whole = r.content;
+                self._keep(whole.view());
+                self._pass(c);
+            } else if (r.came == CAME_PING) {
+                let whole = r.pinged;
+                o.pong(whole.view());
+            } else if (r.came == CAME_END) {
+                o.closeWeb(r.closeCode, "");
+                self._end();
+                return n;
+            }
+            on = used > 0;
+        }
+        return at;
+    }
+    pub safe modifier func feed(data: BufferView): int {
+        if (self.done) { return data.length(); }
+        self.receivedAt = self.host.nowMs();
+        var at = 0;
+        let n = data.length();
+        let h = self.http;
+        while (self.inner == None and at < n and not self.done) {
+            let used = h.feed(data.slice(at, n));
+            at = at + used;
+            self._sendPages();
+            match self.site.takeRequest() {
+                Some(r) => { self._asked(r); }
+                None => { return at; }
+            }
+        }
+        if (self.done) { return n; }
+        match self.reader {
+            Some(r) => {
+                match self.inner {
+                    Some(e) => { at = self._messages(data, at, r, e); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return at;
+    }
+
+    # ---- what goes on around it
+
+    pub func protocolName(): string { return self.speaker.listenerName(); }
+    pub func countedAs(): string {
+        match self.inner {
+            Some(e) => { return e.connection.countedAs(); }
+            None => { return ""; }
+        }
+    }
+    pub func isOf(user: string, vhost: string): bool {
+        match self.inner {
+            Some(e) => { return e.connection.isOf(user, vhost); }
+            None => { return false; }
+        }
+    }
+    pub func openVhost(): string {
+        match self.inner {
+            Some(e) => { return e.connection.openVhost(); }
+            None => { return ""; }
+        }
+    }
+    pub func isDone(): bool {
+        if (self.done) { return true; }
+        match self.inner {
+            Some(e) => { return e.connection.isDone(); }
+            None => { return self.http.done and self.http.unsent() == 0; }
+        }
+    }
+    pub safe modifier func terminate(why: string): void {
+        match self.inner {
+            Some(e) => {
+                let c = e.connection;
+                c.terminate(why);
+            }
+            None => { self._end(); }
+        }
+    }
+    pub safe modifier func tick(): void {
+        if (self.isDone()) { return; }
+        match self.inner {
+            Some(e) => {
+                let c = e.connection;
+                c.tick();
+                if (not c.isDone() and not c.isBlocked() and not c.isHeld()
+                        and self.host.nowMs() - self.receivedAt >= self.settings.idleMs) {
+                    let o = self.out;
+                    o.closeWeb(WS_NORMAL, "");
+                    self._end();
+                }
+            }
+            None => {
+                let h = self.http;
+                h.tick();
+                self._sendPages();
+                if (h.done) { self._end(); }
+            }
+        }
+    }
+    pub safe modifier func alarmsChanged(): void {
+        match self.inner {
+            Some(e) => {
+                let c = e.connection;
+                c.alarmsChanged();
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func groupTells(n: SacNews): void {
+        match self.inner {
+            Some(e) => {
+                let c = e.connection;
+                c.groupTells(n);
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func displaced(): void {
+        match self.inner {
+            Some(e) => {
+                let c = e.connection;
+                c.displaced();
+            }
+            None => {}
+        }
+    }
+    pub func info(): FieldValue {
+        match self.inner {
+            Some(e) => { return e.connection.info(); }
+            None => {}
+        }
+        safe {
+            let m = MapOf();
+            m.text("name", self.name);
+            return m.value();
+        }
+    }
+    pub func publisherCount(): int {
+        match self.inner {
+            Some(e) => { return e.connection.publisherCount(); }
+            None => { return 0; }
+        }
+    }
+    pub func consumerCount(): int {
+        match self.inner {
+            Some(e) => { return e.connection.consumerCount(); }
+            None => { return 0; }
+        }
+    }
+    pub func rows(what: string, to: ListOf): void {
+        match self.inner {
+            Some(e) => { e.connection.rows(what, to); }
+            None => {}
+        }
+    }
+    pub func bytesReceived(): int {
+        match self.inner {
+            Some(e) => { return e.connection.bytesReceived(); }
+            None => { return 0; }
+        }
+    }
+    pub func bytesSent(): int { return self.out.bytesOut; }
+    pub safe modifier func lost(): void {
+        self.done = true;
+        let h = self.http;
+        h.lost();
+        match self.inner {
+            Some(e) => {
+                let c = e.connection;
+                c.lost();
+            }
+            None => {}
+        }
+        self.reader = None;
+    }
+    pub safe modifier func drained(): void {
+        match self.inner {
+            Some(e) => {
+                let c = e.connection;
+                c.drained();
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func goOn(): void {
+        match self.inner {
+            Some(e) => {
+                let c = e.connection;
+                c.goOn();
+            }
+            None => {}
+        }
+    }
+    pub func isBlocked(): bool {
+        if (self.done) { return false; }
+        match self.inner {
+            Some(e) => { return e.connection.isBlocked(); }
+            None => { return false; }
+        }
+    }
+    pub func isHeld(): bool {
+        if (self.done) { return false; }
+        match self.inner {
+            Some(e) => { return e.connection.isHeld(); }
+            None => { return false; }
+        }
+    }
+}

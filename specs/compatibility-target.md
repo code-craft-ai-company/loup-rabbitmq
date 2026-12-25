@@ -26,4 +26,4 @@ Ported by behaviour, as far as RabbitMQ uses it: Raft (Ra 3.2.0), the metadata s
 2. Durable storage, users and permissions, policies, configuration files. **Done.**
 3. Raft, the metadata store, quorum queues, clustering. **Done.**
 4. Streams, AMQP 1.0, the management interface, the command line tools, then the other plugins. All but the
-   other plugins are done; of these, the exchange types, the event exchange, sharding, Prometheus and STOMP are.
+   other plugins are done; of these, the exchange types, the event exchange, sharding, Prometheus, STOMP and Web STOMP are.

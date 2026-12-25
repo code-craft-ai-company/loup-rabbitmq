@@ -1,0 +1,82 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+from debug.assert import (expect, expectEq);
+from rabbit_common.rabbit_binary_generator import (WireWriter, viewOf);
+from rabbit_common.rabbit_misc import (codesOf);
+from rabbitmq_web_dispatch.http import (HttpField);
+from rabbitmq_web_dispatch.permessage_deflate import (Deflater, Inflater);
+from rabbitmq_web_dispatch.websocket import (CAME_END, CAME_MESSAGE, CAME_NOTHING, CAME_PING, WS_TEXT, WebSocketReader, WebSocketWriter,
+    deflateAnswer, deflateWindow);
+
+func masked(first: int, text: string): list[int] {
+    let codes = codesOf(text);
+    let mask = [55, 250, 33, 61];
+    var out = [first, 128 + codes.length(), 55, 250, 33, 61];
+    for ((i, c) in codes.enumerate()) { out.push(c ^ mask[i % 4]); }
+    return out;
+}
+
+# (RFC 6455, 5.7)
+safe func test_reads_messages_in_pieces_with_a_ping_between(): void {
+    let r = WebSocketReader(Inflater(), false);
+    var all = masked(1, "Hel");
+    for (c in masked(137, "Hello")) { all.push(c); }
+    for (c in masked(128, "lo")) { all.push(c); }
+    let b = bytesFromInts(all);
+    let v = viewOf(b);
+    var at = r.read(v, 0, 100);
+    expectEq(at, 9, "the first piece");
+    expectEq(r.came, CAME_NOTHING, "no message yet");
+    at = at + r.read(v, at, 100);
+    expectEq(r.came, CAME_PING, "a ping");
+    let p = r.pinged;
+    expectEq(p.view().toText(), "Hello", "what it had");
+    expectEq(r.read(v.slice(0, v.length() - 1), at, 100), 0, "not all there");
+    expectEq(r.came, CAME_NOTHING, "so nothing came");
+    at = at + r.read(v, at, 100);
+    expectEq(at, v.length(), "all of it");
+    expectEq(r.came, CAME_MESSAGE, "a message");
+    expectEq(r.kind, WS_TEXT, "of text");
+    let c = r.content;
+    expectEq(c.view().toText(), "Hello", "the whole message");
+}
+safe func test_refuses_what_is_wrong(): void {
+    for ((i, first) in [193, 131, 9, 128].enumerate()) {
+        let r = WebSocketReader(Inflater(), false);
+        let b = bytesFromInts(masked(first, "x"));
+        expectEq(r.read(viewOf(b), 0, 100), 0, "case " + i.to_string());
+        expectEq(r.came, CAME_END, "case " + i.to_string());
+        expectEq(r.closeCode, 1002, "case " + i.to_string());
+    }
+    let r = WebSocketReader(Inflater(), false);
+    let b = bytesFromInts(masked(129, "too long"));
+    expectEq(r.read(viewOf(b), 0, 7), 0, "longer than it may be");
+    expectEq(r.closeCode, 1009, "longer than it may be");
+}
+safe func test_writes_nothing_after_the_close_frame(): void {
+    let o = WebSocketWriter(WS_TEXT, Deflater(), 0);
+    let w = WireWriter(64);
+    let b = bytesFromInts(codesOf("Hello"));
+    o.message(edits: w, viewOf(b));
+    expectEq(w.length(), 7, "a small message");
+    expectEq(w.view().byteAt(0), 129, "text, and all of it");
+    expectEq(w.view().byteAt(1), 5, "no mask");
+    o.close(edits: w, 1000, "é".repeat(100));
+    let n = w.length();
+    expectEq(n, 7 + 4 + 122, "a reason is cut between characters");
+    o.message(edits: w, viewOf(b));
+    o.close(edits: w, 1000, "");
+    expectEq(w.length(), n, "nothing more");
+}
+func offers(text: string): list[HttpField] { return [HttpField("sec-websocket-extensions", text)]; }
+func test_which_compression_is_taken(): void {
+    expectEq(deflateWindow([]), 0, "none is offered");
+    expectEq(deflateWindow(offers("permessage-deflate; client_max_window_bits")), 32768, "as browsers do");
+    expectEq(deflateWindow(offers("x, permessage-deflate; server_max_window_bits=\"9\"")), 512, "a smaller window");
+    expectEq(deflateWindow(offers("permessage-deflate; server_max_window_bits")), 0, "it needs a number");
+    expectEq(deflateWindow(offers("permessage-deflate; server_no_context_takeover; server_no_context_takeover")), 0, "said twice");
+    expect(deflateAnswer(512).endsWith("; server_max_window_bits=9"), "says which window");
+    expect(not deflateAnswer(32768).contains("bits"), "the usual window");
+}

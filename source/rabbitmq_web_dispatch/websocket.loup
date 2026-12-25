@@ -1,0 +1,347 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# The frames of WebSockets (RFC 6455): reading a client's, which answers to what a client does wrong as Cowboy does, and
+# writing the server's. It does no I/O itself.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbitmq_web_dispatch.http import (HttpField, HttpRequest);
+from rabbitmq_web_dispatch.permessage_deflate import (Deflater, INFLATED, Inflater, TOO_MUCH);
+
+const CONTINUATION: int = 0;
+pub const WS_TEXT: int = 1;
+pub const WS_BINARY: int = 2;
+const CLOSE: int = 8;
+const PING: int = 9;
+const PONG: int = 10;
+const LONGEST_REASON: int = 123;
+# What a shorter message would not gain from.
+const WORTH_DEFLATING: int = 32;
+
+pub const WS_NORMAL: int = 1000;
+const WRONG_FRAME: int = 1002;
+pub const WS_WRONG_KIND: int = 1003;
+pub const WS_WRONG_CONTENT: int = 1007;
+const WRONG_SIZE: int = 1009;
+
+# What came.
+pub const CAME_NOTHING: int = 0;
+pub const CAME_MESSAGE: int = 1;
+pub const CAME_PING: int = 2;
+pub const CAME_PONG: int = 3;
+## The client closes, or has done something wrong: `closeCode` is what to close with, 0 without a code.
+pub const CAME_END: int = 4;
+
+func isCloseCode(c: int): bool {
+    return c >= 1000 and c != 1004 and c != 1005 and c != 1006 and (c <= 1011 or c >= 3000) and c <= 4999;
+}
+func isUtf8(v: BufferView): bool {
+    try { let s = v.toText(); } catch (ValueError as e) { return false; }
+    return true;
+}
+
+pub class WebSocketReader {
+    let inflater: Inflater;
+    let isDeflated: bool;
+    ## What the last frame was, and for a message its kind.
+    pub var came: int;
+    pub var kind: int;
+    ## The whole message.
+    pub let content: WireWriter;
+    ## What a ping had, which its pong has too.
+    pub let pinged: WireWriter;
+    pub var closeCode: int;
+    # A message in pieces: its kind, 0 without one, and whether it is compressed.
+    var piece: int;
+    var isPacked: bool;
+    let packed: WireWriter;
+    pub func constructor(inflater: Inflater, isDeflated: bool) {
+        self.inflater = inflater;
+        self.isDeflated = isDeflated;
+        self.came = CAME_NOTHING;
+        self.kind = 0;
+        self.content = WireWriter(256);
+        self.pinged = WireWriter(128);
+        self.closeCode = 0;
+        self.piece = 0;
+        self.isPacked = false;
+        self.packed = WireWriter(1);
+    }
+
+    modifier func _wrong(code: int): int {
+        self.came = CAME_END;
+        self.closeCode = code;
+        return 0;
+    }
+
+    ## Reads the frame at `at`, and how long it is; 0 if it is not all there, or if this is the end. No message may be longer
+    ## than `most`.
+    pub safe modifier func read(data: BufferView, at: int, most: int): int {
+        self.came = CAME_NOTHING;
+        let n = data.length() - at;
+        if (n < 1) { return 0; }
+        let first = data.byteAt(at);
+        let op = first & 15;
+        let isLast = first >= 128;
+        let isControl = op >= CLOSE;
+        let rsv = (first >> 4) & 7;
+        if (op > PONG or (op > WS_BINARY and not isControl) or (isControl and not isLast)) { return self._wrong(WRONG_FRAME); }
+        if (rsv != 0 and (rsv != 4 or not self.isDeflated or isControl or op == CONTINUATION)) { return self._wrong(WRONG_FRAME); }
+        if (not isControl and (op == CONTINUATION) != (self.piece != 0)) { return self._wrong(WRONG_FRAME); }
+        if (n < 2) { return 0; }
+        let second = data.byteAt(at + 1);
+        var size = second & 127;
+        if (second < 128 or (isControl and size > 125) or (op == CLOSE and size == 1)) { return self._wrong(WRONG_FRAME); }
+        var head = 6;
+        if (size == 126) {
+            head = 8;
+            if (n < head) { return 0; }
+            size = data.byteAt(at + 2) * 256 + data.byteAt(at + 3);
+            if (size < 126) { return self._wrong(WRONG_FRAME); }
+        } else if (size == 127) {
+            head = 14;
+            if (n < head) { return 0; }
+            if (data.byteAt(at + 2) >= 128) { return self._wrong(WRONG_FRAME); }
+            size = 0;
+            for (i in 2..10) { size = (size << 8) | data.byteAt(at + i); }
+            if (size < 65536) { return self._wrong(WRONG_FRAME); }
+        }
+        if (size > most) { return self._wrong(WRONG_SIZE); }
+        if (n < head + size) { return 0; }
+        let used = head + size;
+        if (isControl) {
+            self._control(data, at + head, size, op);
+        } else {
+            self._piece(data, at + head, size, op, isLast, rsv == 4, most);
+        }
+        if (self.came == CAME_END) { return 0; }
+        return used;
+    }
+
+    safe func _unmask(edits to: WireWriter, data: BufferView, at: int, size: int): void {
+        let a = data.byteAt(at - 4);
+        let b = data.byteAt(at - 3);
+        let c = data.byteAt(at - 2);
+        let d = data.byteAt(at - 1);
+        var i = at;
+        let end = at + size;
+        while (i + 4 <= end) {
+            to.u32(((data.byteAt(i) ^ a) << 24) | ((data.byteAt(i + 1) ^ b) << 16) | ((data.byteAt(i + 2) ^ c) << 8) | (data.byteAt(i + 3) ^ d));
+            i = i + 4;
+        }
+        if (i < end) { to.u8(data.byteAt(i) ^ a); }
+        if (i + 1 < end) { to.u8(data.byteAt(i + 1) ^ b); }
+        if (i + 2 < end) { to.u8(data.byteAt(i + 2) ^ c); }
+    }
+
+    # (One may come between the pieces of a message.)
+    safe modifier func _control(data: BufferView, at: int, size: int, op: int): void {
+        if (op == PONG) {
+            self.came = CAME_PONG;
+            return;
+        }
+        let w = self.pinged;
+        w.reset();
+        self._unmask(edits: w, data, at, size);
+        if (op == PING) {
+            self.came = CAME_PING;
+            return;
+        }
+        self.came = CAME_END;
+        self.closeCode = 0;
+        if (size == 0) { return; }
+        let v = w.view();
+        let code = v.byteAt(0) * 256 + v.byteAt(1);
+        if (not isCloseCode(code)) {
+            self.closeCode = WRONG_FRAME;
+        } else if (not isUtf8(v.slice(2, size))) {
+            self.closeCode = WS_WRONG_CONTENT;
+        } else {
+            self.closeCode = code;
+        }
+    }
+    safe modifier func _piece(data: BufferView, at: int, size: int, op: int, isLast: bool, isPacked: bool, most: int): void {
+        let c = self.content;
+        let p = self.packed;
+        if (op != CONTINUATION) {
+            self.piece = op;
+            self.isPacked = isPacked;
+            c.reset();
+            p.reset();
+        }
+        if (self.isPacked) {
+            if (p.length() + size > most) {
+                let code = self._wrong(WRONG_SIZE);
+                return;
+            }
+            self._unmask(edits: p, data, at, size);
+        } else {
+            if (c.length() + size > most) {
+                let code = self._wrong(WRONG_SIZE);
+                return;
+            }
+            self._unmask(edits: c, data, at, size);
+        }
+        if (not isLast) { return; }
+        if (self.isPacked) {
+            let i = self.inflater;
+            let how = i.inflate(p.view(), edits: c, most);
+            p.reset();
+            if (how != INFLATED) {
+                if (how == TOO_MUCH) { let code = self._wrong(WRONG_SIZE); } else { let code = self._wrong(WRONG_FRAME); }
+                return;
+            }
+        }
+        self.kind = self.piece;
+        self.piece = 0;
+        if (self.kind == WS_TEXT and not isUtf8(c.view())) {
+            let code = self._wrong(WS_WRONG_CONTENT);
+            return;
+        }
+        self.came = CAME_MESSAGE;
+    }
+}
+
+## Writes what a server says.
+pub class WebSocketWriter {
+    let kind: int;
+    let deflater: Deflater;
+    # How far back a match may be; 0 if nothing is compressed.
+    let window: int;
+    ## The close frame is written: nothing comes after it.
+    pub var isShut: bool;
+    pub func constructor(kind: int, deflater: Deflater, window: int) {
+        self.kind = kind;
+        self.deflater = deflater;
+        self.window = window;
+        self.isShut = false;
+    }
+    func _head(edits to: WireWriter, first: int, size: int): void {
+        safe {
+            to.u8(first);
+            if (size < 126) {
+                to.u8(size);
+            } else if (size < 65536) {
+                to.u8(126);
+                to.u16(size);
+            } else {
+                to.u8(127);
+                to.u64(size);
+            }
+        }
+    }
+    pub safe func message(edits to: WireWriter, content: BufferView): void {
+        if (self.isShut) { return; }
+        if (self.window > 0 and content.length() >= WORTH_DEFLATING) {
+            let w = WireWriter(content.length() / 2 + 64);
+            let d = self.deflater;
+            d.deflate(content, edits: w, self.window);
+            if (w.length() < content.length()) {
+                self._head(edits: to, 192 + self.kind, w.length());
+                to.bytesOf(w.view());
+                return;
+            }
+        }
+        self._head(edits: to, 128 + self.kind, content.length());
+        to.bytesOf(content);
+    }
+    pub safe func pong(edits to: WireWriter, content: BufferView): void {
+        if (self.isShut) { return; }
+        self._head(edits: to, 128 + PONG, content.length());
+        to.bytesOf(content);
+    }
+    ## With code 0 it says nothing.
+    pub safe modifier func close(edits to: WireWriter, code: int, reason: string): void {
+        if (self.isShut) { return; }
+        self.isShut = true;
+        if (code == 0) {
+            self._head(edits: to, 128 + CLOSE, 0);
+            return;
+        }
+        let said = shortened(reason);
+        self._head(edits: to, 128 + CLOSE, 2 + said.byteLength());
+        to.u16(code);
+        to.text(said);
+    }
+}
+func shortened(reason: string): string {
+    if (reason.byteLength() <= LONGEST_REASON) { return reason; }
+    let out: list[string] = [];
+    var n = 0;
+    for (var i = 0; i < reason.length(); i = i + 1) {
+        let c = reason.substring(i, i + 1);
+        n = n + c.byteLength();
+        if (n > LONGEST_REASON) { return out.join(""); }
+        out.push(c);
+    }
+    return out.join("");
+}
+
+func hasWord(header: string, word: string): bool {
+    for (w in header.to_lowercase().split(",")) { if (w.trim() == word) { return true; } }
+    return false;
+}
+## What is wrong with a request to become a WebSocket, as a status; 0 if nothing is.
+pub func upgradeProblem(r: HttpRequest): int {
+    if (r.version == 10) { return 501; }
+    if (r.method != "GET" or not hasWord(r.header("connection"), "upgrade") or not hasWord(r.header("upgrade"), "websocket")) {
+        return 426;
+    }
+    let v = r.header("sec-websocket-version").trim();
+    if (r.header("sec-websocket-key") == "" or (v != "7" and v != "8" and v != "13")) { return 400; }
+    return 0;
+}
+
+## Which `permessage-deflate` of those that a client offers is taken: its window, 0 for none.
+pub func deflateWindow(headers: list[HttpField]): int {
+    for (h in headers) {
+        if (h.name == "sec-websocket-extensions") {
+            for (offer in h.value.split(",")) {
+                let n = windowOffered(offer);
+                if (n > 0) { return n; }
+            }
+        }
+    }
+    return 0;
+}
+func windowOffered(offer: string): int {
+    var window = 32768;
+    var seen: list[string] = [];
+    for ((i, p) in offer.split(";").enumerate()) {
+        let word = p.trim();
+        if (i == 0) {
+            if (word != "permessage-deflate") { return 0; }
+        } else {
+            var name = word;
+            var value = "";
+            let eq = word.indexOf("=");
+            if (eq >= 0) {
+                name = word.substring(0, eq).trim();
+                value = word.substring(eq + 1, word.length()).trim().replace("\"", "");
+            }
+            if (seen.contains(name)) { return 0; }
+            seen.push(name);
+            if (name == "server_max_window_bits" or (name == "client_max_window_bits" and eq >= 0)) {
+                let bits = ["8", "9", "10", "11", "12", "13", "14", "15"];
+                var k = -1;
+                for ((j, b) in bits.enumerate()) { if (b == value) { k = j; } }
+                if (k < 0) { return 0; }
+                if (name == "server_max_window_bits") { window = 256 << k; }
+            } else if ((name != "server_no_context_takeover" and name != "client_no_context_takeover" and name != "client_max_window_bits")
+                    or eq >= 0) {
+                return 0;
+            }
+        }
+    }
+    return window;
+}
+## What the server says to that offer.
+pub func deflateAnswer(window: int): string {
+    var out = "permessage-deflate; server_no_context_takeover; client_no_context_takeover";
+    if (window == 32768) { return out; }
+    var bits = 8;
+    while ((1 << bits) < window) { bits = bits + 1; }
+    return out + "; server_max_window_bits=" + bits.to_string();
+}

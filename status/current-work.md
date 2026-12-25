@@ -2,7 +2,7 @@
 
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
-streams, AMQP 1.0, the exchange types, the endpoint for Prometheus and STOMP are done, but for what belongs to later parts. Next come
+streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP and Web STOMP are done, but for what belongs to later parts. Next come
 the other plugins.
 
 ## Works
@@ -102,6 +102,7 @@ missing, always with an error where something is asked for that is not there:
 All plugins are in the program; `enabled_plugins` (`RABBITMQ_ENABLED_PLUGINS_FILE`, by default `/etc/rabbitmq/enabled_plugins`) or
 `RABBITMQ_ENABLED_PLUGINS` says which of them run. There are `rabbitmq_management`, `rabbitmq_management_agent`,
 `rabbitmq_web_dispatch`, `rabbitmq_stream`, `rabbitmq_stream_common`, `rabbitmq_stream_management`, `rabbitmq_prometheus`, `rabbitmq_stomp`,
+`rabbitmq_web_stomp`, `rabbitmq_web_stomp_examples`,
 `rabbitmq_consistent_hash_exchange`, `rabbitmq_random_exchange`, `rabbitmq_recent_history_exchange`,
 `rabbitmq_jms_topic_exchange`, `rabbitmq_event_exchange`, `rabbitmq_amqp1_0` (which does nothing, as there) and `rabbitmq_sharding`; one that is not ported yet is refused, a name
 that upstream does not know is ignored with a warning, as there.
@@ -140,6 +141,11 @@ Different or missing, each refused if it is configured or asked for:
 settings and `list_stomp_connections`. Upstream's own Python suite passes (`tests/harness/stomp_python.py`), and the cases of its
 `system_SUITE` were written again (`tests/harness/stomp_suite.py`). There is no TLS (so no `stomp.ssl_cert_login`) and no proxy
 protocol; both are refused if they are configured.
+
+`rabbitmq_web_stomp` has the same by WebSockets, on port 15674 at `/ws`, with `web_stomp.*`: origins, HTTP authentication, compression,
+limits and close codes as upstream has them (`tests/harness/web_stomp.py`). A compressed message stands by itself
+(`no_context_takeover`), HTTP/2 comes with TLS, and settings for the number of acceptors, the backlog and the lengths of headers are
+taken with a warning and do nothing. `rabbitmq_web_stomp_examples` serves upstream's pages on port 15670.
 
 ## Does not work yet
 

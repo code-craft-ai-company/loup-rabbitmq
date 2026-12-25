@@ -43,17 +43,23 @@ from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.signal import (Signal, nextCall);
 from rabbit.tool import (Line, NodePlace, askFor, connect);
 from rabbitmq_stomp.rabbit_stomp_sup import (StompProtocol);
+from rabbitmq_web_dispatch.web_settings import (WebSettings);
+from rabbitmq_web_stomp_examples.static_site import (StaticContext, StaticSite);
+from rabbitmq_web_stomp.rabbit_web_stomp_listener import (WebStompProtocol);
 from rabbitmq_stream.rabbit_stream import (StreamProtocol);
-from rabbitmq_management.http_streams import (AccessLogFile, letBrowsersIn, readUserInterface);
+from rabbitmq_management.http_streams import (AccessLogFile, letBrowsersIn, readPages, readUserInterface);
 from rabbitmq_management.rabbit_mgmt_dispatcher import (ManagementSite, WebFiles);
 from rabbitmq_management.rabbit_mgmt_util import (Backstage);
 from rabbitmq_prometheus.rabbit_prometheus_handler import (PrometheusSite);
-from rabbitmq_web_dispatch.http_listener import (HttpService);
+from rabbitmq_web_dispatch.http_listener import (HttpListener, HttpService);
 from rabbitmq_management_agent.rabbit_mgmt_data import (MgmtData);
 from rabbitmq_management_agent.rabbit_mgmt_metrics_collector import (Collector);
 
 const QUEUE_TICK_MS: int = 20;
 const LOOK_MS: int = 20;
+# So long may plugins take to listen, or to stop that.
+const PLUGINS_MS: int = 10000;
+const EXAMPLES_PORT: int = 15670;
 const SEGMENT_BYTES: int = 16777216;
 # With less than this, the log is not tidied.
 const LOG_FLOOR: int = 67108864;
@@ -104,6 +110,23 @@ class Order {
     }
 }
 
+# Who changed the plugins, and what with.
+class PluginsAsker {
+    let change: FieldValue;
+    let desk: Desk;
+    let by: Asker;
+    pub func constructor(change: FieldValue, desk: Desk, by: Asker) {
+        self.change = change;
+        self.desk = desk;
+        self.by = by;
+    }
+    # (what comes of that is the answer, too)
+    pub safe func tell(): void {
+        let d = self.desk;
+        d.ask(PLUGINS_CHANGED, self.change, self.by);
+    }
+}
+
 # Who answers tools: orders are for the application, other questions for the broker, if it runs.
 class FrontDesk implements Desk {
     let app: Application;
@@ -126,10 +149,8 @@ class FrontDesk implements Desk {
             let v = a.ensurePlugins(Request(request).arg(0));
             match a.pluginsChanged {
                 Some(change) => {
-                    # (which is the answer, too)
                     a.pluginsTold();
-                    let d = self.inner;
-                    d.ask(PLUGINS_CHANGED, change, by);
+                    a.tellLater(PluginsAsker(change, self.inner, by));
                 }
                 None => { to.answer(v); }
             }
@@ -235,8 +256,10 @@ pub class Application {
     pub var hasRun: bool;
     ## Plugins that were started and stopped, as long as nobody was told.
     pub var pluginsChanged: FieldValue?;
+    var askers: list[PluginsAsker];
     pub func constructor(options: Options, node: string, settings: Settings, facts: Machinery, files: StoreFiles) {
         self.pluginsChanged = None;
+        self.askers = [];
         self.options = options;
         self.node = node;
         self.nodePort = settings.nodePort;
@@ -270,6 +293,14 @@ pub class Application {
         l.change(home, "", true);
         self.links = Some(l);
         return l;
+    }
+    pub modifier func tellLater(a: PluginsAsker): void { self.askers.push(a); }
+    pub func hasAsker(): bool { return self.askers.length() > 0; }
+    pub safe modifier func tellAskers(): void {
+        while (self.askers.length() > 0) {
+            let a = self.askers.remove(0);
+            a.tell();
+        }
     }
     pub modifier func setState(s: string): void { self.state = s; }
     ## The configuration as it is now; it is read each time that the application starts, but for the first.
@@ -473,16 +504,55 @@ async func speakStream(app: Application, broker: Broker, life: Life, settings: S
     let l = life;
     let door = PluginDoor(life, settings, "rabbitmq_stream");
     let protocol = StreamProtocol(broker, machine, settings.stream);
-    let why = await letProtocolIn(door, protocol, streamPlaces(settings), broker, sockets, machine, app.facts);
+    let why = await letProtocolIn(door, protocol, streamPlaces(settings), broker, sockets, machine, app.facts, -1);
     if (why != "") { safe { l.fail(why); } }
 }
 async func speakStomp(app: Application, broker: Broker, life: Life, settings: Settings, machine: Machine, sockets: Sockets): Task[void] {
     let l = life;
     let door = PluginDoor(life, settings, "rabbitmq_stomp");
     let protocol = StompProtocol(broker, machine, settings.stomp);
-    let why = await letProtocolIn(door, protocol, stompPlaces(settings), broker, sockets, machine, app.facts);
+    let why = await letProtocolIn(door, protocol, stompPlaces(settings), broker, sockets, machine, app.facts, -1);
     if (why != "") { safe { l.fail(why); } }
 }
+async func speakWebStomp(app: Application, broker: Broker, life: Life, settings: Settings, machine: Machine, sockets: Sockets): Task[void] {
+    let l = life;
+    let door = PluginDoor(life, settings, "rabbitmq_web_stomp");
+    let web = settings.webStomp;
+    let protocol = WebStompProtocol(broker, machine, settings.stomp, web);
+    let why = await letProtocolIn(door, protocol, webPlaces(web), broker, sockets, machine, app.facts, web.maxConnections);
+    if (why != "") { safe { l.fail(why); } }
+}
+# The examples of Web STOMP, for browsers.
+class ExamplesDoor implements Door {
+    let life: Life;
+    let settings: Settings;
+    pub func constructor(life: Life, settings: Settings) {
+        self.life = life;
+        self.settings = settings;
+    }
+    pub func isOpen(): bool { return self.life.isOpen() and self.settings.management.isOn("rabbitmq_web_stomp_examples"); }
+    pub func isOver(): bool { return self.life.isOver(); }
+}
+async func showExamples(of: Application, life: Life, settings: Settings, machine: Machine): Task[void] {
+    let app = of;
+    let l = life;
+    let door = ExamplesDoor(life, settings);
+    while (not door.isOpen() and not door.isOver()) { await sleep(Duration.milliseconds(LOOK_MS)); }
+    if (door.isOver()) { return; }
+    let stomp = WebFiles();
+    await readPages(stomp, "rabbitmq_web_stomp_examples", machine);
+    # (`startUp` waits for the management plugin by the name `http`, which is the name of these too)
+    while (settings.management.isOn("rabbitmq_management") and not app.facts.listensFor("http") and not l.isOver() and l.why == "") {
+        await sleep(Duration.milliseconds(LOOK_MS));
+    }
+    let site = StaticSite(machine);
+    safe { site.add(StaticContext("rabbitmq_web_stomp_examples", "web-stomp-examples", "WEB-STOMP: examples", stomp)); }
+    let wanted = [HttpListener("", EXAMPLES_PORT)];
+    let service = HttpService("http", "Web STOMP examples", wanted, 65536, false);
+    let why = await letBrowsersIn(door, site, service, machine, app.facts);
+    if (why != "") { safe { l.fail(why); } }
+}
+func webPlaces(web: WebSettings): list[ListenAddress] { safe { return web.places(); } }
 func stompPlaces(settings: Settings): list[ListenAddress] {
     let s = settings.stomp.tcp;
     safe { return s.places(); }
@@ -536,6 +606,36 @@ async func answerStarter(of: Application, life: Life): Task[void] {
     if (l.why == "") { safe { app.tellStarter(); } }
 }
 
+func isIn(facts: Machinery, settings: Settings, plugin: string, protocol: string, places: int): bool {
+    return facts.listensFor(protocol) == (places > 0 and settings.management.isOn(plugin));
+}
+# Whether all plugins that are on listen for their clients, and no others do.
+func areListening(facts: Machinery, settings: Settings): bool {
+    let m = settings.management;
+    let hasPages = m.isOn("rabbitmq_management") or m.isOn("rabbitmq_web_stomp_examples");
+    return facts.listensFor("http") == hasPages and facts.listensAt(EXAMPLES_PORT, "http") == m.isOn("rabbitmq_web_stomp_examples")
+        and isIn(facts, settings, "rabbitmq_prometheus", "http/prometheus", 1)
+        and isIn(facts, settings, "rabbitmq_stream", "stream", streamPlaces(settings).length())
+        and isIn(facts, settings, "rabbitmq_stomp", "stomp", stompPlaces(settings).length())
+        and isIn(facts, settings, "rabbitmq_web_stomp", "http/web-stomp", webPlaces(settings.webStomp).length());
+}
+# Tools that enable plugins hear of it once those listen.
+async func tellOfPlugins(of: Application, life: Life, settings: Settings, machine: Machine): Task[void] {
+    let app = of;
+    let l = life;
+    while (not l.isOver()) {
+        await sleep(Duration.milliseconds(LOOK_MS));
+        if (app.hasAsker()) {
+            let until = machine.nowMs() + PLUGINS_MS;
+            while (l.isOpen() and not areListening(app.facts, settings) and not l.isOver() and l.why == "" and machine.nowMs() < until) {
+                await sleep(Duration.milliseconds(1));
+            }
+            safe { app.tellAskers(); }
+        }
+    }
+    safe { app.tellAskers(); }
+}
+
 # When the broker is ready, clients may come.
 async func startUp(of: Application, broker: Broker, life: Life, settings: Settings, machine: Machine, sockets: Sockets): Task[void] {
     let app = of;
@@ -571,21 +671,7 @@ async func startUp(of: Application, broker: Broker, life: Life, settings: Settin
         return;
     }
     # (plugins listen before the broker lets clients in, so that all is there once a client can connect)
-    while (settings.management.isOn("rabbitmq_management") and not app.facts.listensFor("http") and not l.isOver() and l.why == "") {
-        await sleep(Duration.milliseconds(1));
-    }
-    while (settings.management.isOn("rabbitmq_prometheus") and not app.facts.listensFor("http/prometheus") and not l.isOver()
-            and l.why == "") {
-        await sleep(Duration.milliseconds(1));
-    }
-    while (settings.management.isOn("rabbitmq_stream") and streamPlaces(settings).length() > 0 and not app.facts.listensFor("stream")
-            and not l.isOver() and l.why == "") {
-        await sleep(Duration.milliseconds(1));
-    }
-    while (settings.management.isOn("rabbitmq_stomp") and stompPlaces(settings).length() > 0 and not app.facts.listensFor("stomp")
-            and not l.isOver() and l.why == "") {
-        await sleep(Duration.milliseconds(1));
-    }
+    while (not areListening(app.facts, settings) and not l.isOver() and l.why == "") { await sleep(Duration.milliseconds(1)); }
     let why = await letClientsIn(l, broker, sockets, settings, machine, app.facts, Amqp10Protocol(broker, machine));
     if (why != "") { safe { l.fail(why); } }
 }
@@ -733,7 +819,10 @@ async func runOnce(of: Application): Task[string] {
         spawn showMetrics(app, broker, life, settings, machine);
         spawn speakStream(app, broker, life, settings, machine, sockets);
         spawn speakStomp(app, broker, life, settings, machine, sockets);
+        spawn speakWebStomp(app, broker, life, settings, machine, sockets);
+        spawn showExamples(app, life, settings, machine);
         spawn answerStarter(app, life);
+        spawn tellOfPlugins(app, life, settings, machine);
         spawn startUp(app, broker, life, settings, machine, sockets);
         spawn watch(app, broker, life, machine, sockets, written, diskCalls);
     }

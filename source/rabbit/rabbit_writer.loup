@@ -12,10 +12,13 @@ from rabbit_common.rabbit_binary_generator import (WireWriter, FRAME_METHOD, FRA
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicCancel, MethodRecord);
 from rabbit.mc import (Message);
 from rabbit.rabbit_store import (Store, StoreWaiter);
+from rabbitmq_web_dispatch.websocket import (WebSocketWriter);
 
 # With this much unsent, a connection's consumers get no more messages.
 const FULL: int = 262144;
 const BASIC_CLASS: int = 60;
+# What is put together in a buffer of its own keeps no more than this.
+const MOST_KEPT: int = 65536;
 const BASIC_DELIVER: int = 3932220;
 
 ## Tells the writer task that there is something to send.
@@ -62,6 +65,8 @@ pub class ConnOutput implements StoreWaiter, ChannelOutput {
     ## How many bytes were sent, and in how many pieces.
     pub var bytesOut: int;
     pub var sends: int;
+    # Set for a client that comes by a WebSocket.
+    var web: WebSocketWriter?;
     pub func constructor(waker: Waker, store: Store) {
         self.w = WireWriter(4096);
         self.scratch = WireWriter(512);
@@ -73,7 +78,42 @@ pub class ConnOutput implements StoreWaiter, ChannelOutput {
         self.active = false;
         self.bytesOut = 0;
         self.sends = 0;
+        self.web = None;
     }
+    # ---- WebSockets
+
+    pub modifier func speaksWeb(w: WebSocketWriter): void { self.web = Some(w); }
+    ## A message by itself, if it comes by a WebSocket.
+    safe modifier func _said(v: BufferView): void {
+        let w = self.w;
+        match self.web {
+            Some(x) => { x.message(edits: w, v); }
+            None => { w.bytesOf(v); }
+        }
+        self._wrote();
+    }
+    pub safe modifier func plain(v: BufferView): void {
+        let w = self.w;
+        w.bytesOf(v);
+        self._wrote();
+    }
+    pub safe modifier func pong(v: BufferView): void {
+        let w = self.w;
+        match self.web {
+            Some(x) => { x.pong(edits: w, v); }
+            None => {}
+        }
+        self._wrote();
+    }
+    ## Says goodbye, unless that was done or it is no WebSocket. (0: no code)
+    pub safe modifier func closeWeb(code: int, reason: string): void {
+        let w = self.w;
+        match self.web {
+            Some(x) => { x.close(edits: w, code, reason); }
+            None => {}
+        }
+    }
+
     pub func length(): int {
         let w = self.w;
         return w.length();
@@ -196,18 +236,30 @@ pub class ConnOutput implements StoreWaiter, ChannelOutput {
 
     ## A frame of STOMP, without the zero byte at its end.
     pub safe modifier func stompFrame(head: string, body: BufferView): void {
-        let w = self.w;
-        w.text(head);
-        w.bytesOf(body);
-        w.u8(0);
-        w.u8(10);
-        self._wrote();
+        if (self.web == None) {
+            let w = self.w;
+            w.text(head);
+            w.bytesOf(body);
+            w.u8(0);
+            w.u8(10);
+            self._wrote();
+            return;
+        }
+        let s = self.scratch;
+        s.reset();
+        s.text(head);
+        s.bytesOf(body);
+        s.u8(0);
+        s.u8(10);
+        self._said(s.view());
+        if (s.length() > MOST_KEPT) { self.scratch = WireWriter(512); }
     }
     ## An empty line, which tells the client that the connection stands.
     pub safe modifier func lineFeed(): void {
-        let w = self.w;
-        w.u8(10);
-        self._wrote();
+        let s = self.scratch;
+        s.reset();
+        s.u8(10);
+        self._said(s.view());
     }
 
     ## A frame of the stream protocol, whose length goes before it.

@@ -25,6 +25,7 @@ loup run tools/precompile_ejs_templates.lpscr build/www/rabbitmq_management/js/m
 cp source/rabbitmq_stream_management/www/js/stream.js build/www/rabbitmq_management/js/
 loup run tools/precompile_ejs_templates.lpscr build/www/rabbitmq_management/js/stream_management-ejs.js \
     source/rabbitmq_stream_management/www/js/tmpl/*.ejs
+cp -r source/rabbitmq_web_stomp_examples/www build/www/rabbitmq_web_stomp_examples
 # the command line tools are the same program under other names
 for t in rabbitmqctl rabbitmq-diagnostics rabbitmq-queues rabbitmq-plugins rabbitmq-upgrade rabbitmq-streams; do
     ln -sf loup-rabbitmq "build/$t"

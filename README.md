@@ -4,7 +4,7 @@ A port of [RabbitMQ](https://github.com/rabbitmq/rabbitmq-server) 4.4.2 to Loup:
 line tools and the libraries under it (Ra, Khepri, Osiris, and the parts of Erlang/OTP they rely on).
 
 **The port is not finished:** an AMQP 0-9-1 and AMQP 1.0 broker with classic queues, quorum queues, streams, clusters, the management
-interface, the command line tools, the exchange types, the endpoint for Prometheus and STOMP. MQTT, shovels, federation, TLS and other
+interface, the command line tools, the exchange types, the endpoint for Prometheus, STOMP and STOMP over WebSockets. MQTT, shovels, federation, TLS and other
 authentication backends are missing, and it is not fit for production. [`status/current-work.md`](status/current-work.md) says what works today and
 [`specs/module-map.tsv`](specs/module-map.tsv) lists every upstream module with its state.
 
@@ -43,6 +43,7 @@ python3 tests/harness/amqp10.py all /tmp/logs           # AMQP 1.0; amqp10_clust
 python3 tests/harness/exchange_types.py all /tmp/logs   # also event_exchange.py, sharding.py
 python3 tests/harness/prometheus.py all /tmp/logs       # the endpoint for Prometheus
 python3 tests/harness/stomp_suite.py all /tmp/logs      # STOMP; stomp_python.py: upstream's own suite, with stomp.py
+python3 tests/harness/web_stomp.py all /tmp/logs        # STOMP over WebSockets; `stomp_suite.py all /tmp/logs web`: all of STOMP by them
 python3 tests/harness/web_ui.py       # its web pages, in a browser: needs Node.js with Playwright
 ```
 

@@ -2,13 +2,18 @@
 """STOMP, after upstream's system_SUITE, connections_SUITE, user_id_SUITE and command_SUITE. Needs `pip install pika`; run
 tools/build.sh first. (Upstream's Python suite is run by stomp_python.py.)
 
-    stomp_suite.py all|<test> LOGDIR"""
+    stomp_suite.py all|<test> LOGDIR [web]
+
+With `web`, all that these say goes by WebSockets."""
 import functools, json, os, socket, sys, threading, time, traceback, urllib.parse, urllib.request
 import pika
 from broker import Broker
-from stomp_client import Closed, Stomp, encoded
+from stomp_client import Closed, Stomp, WebStomp, encoded
 
 TESTS = []
+OVER_WEB = sys.argv[3:] == ["web"]
+# These look at bare sockets, or at what lists only the connections by TCP.
+TCP_ONLY = ["heartbeats", "commands", "limits_and_settings"]
 
 
 def test(f):
@@ -40,13 +45,18 @@ def eventually(f, want, seconds=10):
 
 class StompBroker(Broker):
     def __init__(self, log, config="", plugins=()):
-        self.stomp_port, self.metrics_port = free_port(), free_port()
+        self.stomp_port, self.metrics_port, self.web_port = free_port(), free_port(), free_port()
+        if OVER_WEB:
+            plugins = list(plugins) + ["rabbitmq_web_stomp"]
+            config += "\nweb_stomp.tcp.listener = 127.0.0.1:%d\n" % self.web_port
         super().__init__(log, plugins=["rabbitmq_stomp", "rabbitmq_management", "rabbitmq_prometheus"] + list(plugins),
                          config="stomp.listeners.tcp.1 = 127.0.0.1:%d\nprometheus.tcp.port = %d\n%s"
                                 % (self.stomp_port, self.metrics_port, config))
         self.amqp = None
 
     def client(self, version="1.2", **more):
+        if OVER_WEB:
+            return WebStomp(self.web_port, version, **more)
         return Stomp(self.stomp_port, version, **more)
 
     @property
@@ -764,6 +774,8 @@ def main():
     failed = 0
     for name, f in TESTS:
         if what not in ("all", name) and not name.startswith(what + "_1_"):
+            continue
+        if OVER_WEB and name in TCP_ONLY:
             continue
         begun = time.time()
         b = StompBroker(os.path.join(logs, "stomp_%s.log" % name))

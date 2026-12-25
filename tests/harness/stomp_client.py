@@ -1,5 +1,6 @@
-"""A client that speaks STOMP frame by frame, over TCP."""
+"""A client that speaks STOMP frame by frame, over TCP or (WebStomp) by a WebSocket."""
 import socket
+from web_socket import TEXT, WebSocket
 
 ESCAPES = [("\\", "\\\\"), ("\n", "\\n"), ("\r", "\\r"), (":", "\\c")]
 
@@ -33,7 +34,7 @@ class Stomp:
     """`connect=False` for a bare socket."""
 
     def __init__(self, port, version="1.2", user="guest", password="guest", vhost="/", connect=True, timeout=10, **headers):
-        self.socket = socket.create_connection(("127.0.0.1", port), timeout)
+        self._open(port, timeout)
         self.version, self.data = version, b""
         if connect:
             h = {"accept-version": version, "host": vhost, "login": user, "passcode": password}
@@ -44,7 +45,10 @@ class Stomp:
     def send(self, command, headers=None, body=b"", **more):
         h = dict(headers or {})
         h.update({k.replace("_", "-"): v for k, v in more.items()})
-        self.socket.sendall(encoded(command, h, body))
+        self.raw(encoded(command, h, body))
+
+    def _open(self, port, timeout):
+        self.socket = socket.create_connection(("127.0.0.1", port), timeout)
 
     def raw(self, data):
         self.socket.sendall(data)
@@ -133,3 +137,25 @@ class Stomp:
 
     def close(self):
         self.socket.close()
+
+
+class WebStomp(Stomp):
+    """Set `web` in a subclass for other options of the WebSocket."""
+    web, kind = {}, TEXT
+
+    def _open(self, port, timeout):
+        self.over = WebSocket(port, timeout=timeout, **self.web)
+        self.socket = self.over.socket
+
+    def raw(self, data):
+        self.over.send(data, op=self.kind)
+
+    def _more(self):
+        try:
+            self.data += self.over.read(self.socket.gettimeout())
+        except ConnectionError:
+            raise Closed()
+
+    def closing(self, timeout=10):
+        """The code and the reason."""
+        return self.over.closing(timeout)
