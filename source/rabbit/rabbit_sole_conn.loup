@@ -1,0 +1,168 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_sole_conn.erl
+
+# AMQP 1.0: no more than one connection of a container id to a virtual host, for clients who ask for that. Who has a
+# container id is in the metadata store. (Upstream has a second store for it, which starts when the first client asks.)
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_misc import (AmqpError);
+from rabbit.rabbit_db import (Definitions, SOLE_KEY, definitionKey);
+from rabbit.rabbit_fifo_msg import (nodeOf);
+from rabbit.rabbit_khepri import (OP_CONTAINER, OpWaiter, opBegin);
+
+## What is done with a container id: taken if nobody has it, or nobody but the connection that it is `expected` to have;
+## taken from whom it may be; let go of; or let go of whoever has it.
+pub const CONTAINER_TAKE: int = 1;
+pub const CONTAINER_SEIZE: int = 2;
+pub const CONTAINER_LEAVE: int = 3;
+pub const CONTAINER_FREE: int = 4;
+
+## Names of errors: it has the container id whom the explanation says.
+pub const CONTAINER_HELD: string = "container_held";
+pub const CONTAINER_OF_OTHER: string = "container_of_other";
+pub const CONTAINER_ABSENT: string = "container_absent";
+
+const SOLE_LOOK_MS: int = 5000;
+
+pub interface SoleHome {
+    func nowMs(): int;
+    func connectionPrefix(): string;
+    func hasConnection(key: string): bool;
+    func submit(op: BufferView, waiter: OpWaiter): int;
+}
+class SoleUnheard implements OpWaiter {
+    pub func constructor() {}
+    pub func opDone(number: int, name: string, explanation: string): void {}
+}
+
+pub safe func containerOp(what: int, vhost: string, container: string, connection: string, user: string, expected: string): BufferView {
+    let w = opBegin(OP_CONTAINER, vhost, container);
+    w.u8(what);
+    w.longstr(connection);
+    w.longstr(user);
+    w.longstr(expected);
+    return w.view();
+}
+
+class Lease {
+    pub let vhost: string;
+    pub let container: string;
+    pub let connection: string;
+    pub let user: string;
+    pub func constructor(vhost: string, container: string, connection: string, user: string) {
+        self.vhost = vhost;
+        self.container = container;
+        self.connection = connection;
+        self.user = user;
+    }
+}
+func readLease(v: BufferView): Lease {
+    let r = WireReader(v);
+    let vhost = r.longstr();
+    let container = r.longstr();
+    let connection = r.longstr();
+    return Lease(vhost, container, connection, r.longstr());
+}
+
+pub class SoleConnections {
+    let definitions: Definitions;
+    # Which connection has it, by its key in the definitions.
+    var known: dict[string, string];
+    # Connections that lost theirs to another.
+    var displaced: list[string];
+    var lookAt: int;
+    pub func constructor(definitions: Definitions) {
+        self.definitions = definitions;
+        self.known = {};
+        self.displaced = [];
+        self.lookAt = 0;
+    }
+    ## The definitions are others.
+    pub modifier func reload(): void {
+        let before = self.known;
+        self.known = {};
+        for (k in self.definitions.keys()) {
+            if (k.startsWith(SOLE_KEY)) {
+                let l = readLease(self.definitions.value(k)!);
+                self.known[k] = l.connection;
+                match before.get(k) {
+                    Some(old) => { if (old != l.connection) { self.displaced.push(old); } }
+                    None => {}
+                }
+            }
+        }
+    }
+    pub func hasDisplaced(): bool { return self.displaced.length() > 0; }
+    pub modifier func takeDisplaced(): list[string] {
+        let all = self.displaced;
+        self.displaced = [];
+        return all;
+    }
+    safe modifier func _drop(key: string): void {
+        let d = self.definitions;
+        d.drop(key);
+        let gone = self.known.remove(key);
+    }
+    ## Every node does this.
+    pub safe modifier func apply(vhost: string, container: string, r: WireReader): void {
+        let what = r.u8();
+        let connection = r.longstr();
+        let user = r.longstr();
+        let expected = r.longstr();
+        let names = [vhost, container];
+        let key = definitionKey(SOLE_KEY, names);
+        var holder = "";
+        match self.definitions.value(key) {
+            Some(v) => {
+                let l = readLease(v);
+                holder = l.connection;
+                if (what <= CONTAINER_SEIZE and holder != connection and l.user != user) { throw AmqpError(CONTAINER_OF_OTHER, holder); }
+            }
+            None => {}
+        }
+        if (what == CONTAINER_FREE) {
+            if (holder == "") { throw AmqpError(CONTAINER_ABSENT, ""); }
+            self._drop(key);
+            return;
+        }
+        if (what == CONTAINER_LEAVE) {
+            if (holder == connection) { self._drop(key); }
+            return;
+        }
+        if (what == CONTAINER_TAKE and holder != "" and holder != connection and holder != expected) { throw AmqpError(CONTAINER_HELD, holder); }
+        if (what == CONTAINER_SEIZE and holder != "" and holder != connection) { self.displaced.push(holder); }
+        let w = WireWriter(128);
+        w.longstr(vhost);
+        w.longstr(container);
+        w.longstr(connection);
+        w.longstr(user);
+        let d = self.definitions;
+        d.put(key, w.view());
+        self.known[key] = connection;
+    }
+    ## The node starts anew, or is no more.
+    pub safe modifier func nodeGone(node: string): void {
+        for (k in self.known.keys()) { if (nodeOf(self.known[k]) == node) { self._drop(k); } }
+    }
+    ## Looks after what this node's connections left behind.
+    pub safe modifier func tick(home: SoleHome): void {
+        if (self.known.length() == 0) { return; }
+        let h = home;
+        let now = h.nowMs();
+        if (now < self.lookAt) { return; }
+        self.lookAt = now + SOLE_LOOK_MS;
+        let mine = h.connectionPrefix();
+        for (k in self.known.keys()) {
+            let c = self.known[k];
+            if (c.startsWith(mine) and not h.hasConnection(c)) {
+                let l = readLease(self.definitions.value(k)!);
+                let n = h.submit(containerOp(CONTAINER_LEAVE, l.vhost, l.container, c, "", ""), SoleUnheard());
+            }
+        }
+    }
+}

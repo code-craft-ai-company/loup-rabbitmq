@@ -158,6 +158,7 @@ class Client:
     def __init__(self, port, user="guest", password="guest", vhost=None, container="test", open=True, frame_max=None, idle=None,
                  properties=None, desired=None, mechanism="PLAIN", channel_max=None):
         self.s = socket.create_connection(("127.0.0.1", port), 5)
+        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buffer = b""
         self.frames = []
         if not open: return
@@ -301,6 +302,13 @@ class Sender:
         s.send(TRANSFER, [UInt(self.handle), UInt(id), tag or struct.pack(">I", id), UInt(0), settled, more] + list(extra), payload)
         s.out_id += 1
         return id
+    def settled(self, n):
+        """That many are accepted; one word may be about several."""
+        while n > 0:
+            d = self.s.expect(DISPOSITION)
+            assert d[4].descriptor == ACCEPTED, d
+            n -= (d[1] if d[2] is None else d[2]) - d[1] + 1
+        assert n == 0
     def go(self, body, **kw):
         """Sends, and gives back what became of it."""
         id = self.put(body, **kw)

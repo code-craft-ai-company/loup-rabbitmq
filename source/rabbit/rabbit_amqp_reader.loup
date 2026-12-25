@@ -15,11 +15,11 @@ from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED);
 from rabbit_common.rabbit_misc import (AmqpError, SERVER_VERSION);
 from rabbit_common.terms import (ListOf, MapOf, intOf);
 from amqp10_common.amqp10_binary_generator import (AMQP_FRAME, SASL_FRAME, writeValue10);
-from amqp10_common.amqp10_binary_parser import (V_MAP, V_SYMBOL, V_UBYTE, V_USHORT, V_UTF8, Value10, array10, map10, noValues, null10, number10,
+from amqp10_common.amqp10_binary_parser import (V_SYMBOL, V_UBYTE, V_USHORT, V_UTF8, Value10, array10, bool10, map10, noValues, null10, number10,
     readValue10, symbol10, utf810);
-from amqp10_common.amqp10_framing import (BEGIN, CLOSE, E_DECODE, E_FRAMING, E_FRAME_SIZE_TOO_SMALL, E_INTERNAL, E_LIMIT, E_NOT_ALLOWED,
-    E_NOT_FOUND, E_UNAUTHORIZED, Error10, OPEN, OPEN_CHANNEL_MAX, OPEN_CONTAINER_ID, OPEN_HOSTNAME, OPEN_IDLE_TIME_OUT,
-    OPEN_MAX_FRAME_SIZE, OPEN_PROPERTIES, Performative, SASL_INIT, SASL_MECHANISMS, SASL_OUTCOME, SASL_RESPONSE, error10,
+from amqp10_common.amqp10_framing import (BEGIN, CLOSE, E_DECODE, E_INVALID_FIELD, E_RESOURCE_LOCKED, E_FRAMING, E_FRAME_SIZE_TOO_SMALL, E_INTERNAL, E_LIMIT, E_NOT_ALLOWED,
+    E_NOT_FOUND, E_UNAUTHORIZED, Error10, OPEN, OPEN_CHANNEL_MAX, OPEN_CONTAINER_ID, OPEN_DESIRED, OPEN_HOSTNAME, OPEN_IDLE_TIME_OUT,
+    OPEN_MAX_FRAME_SIZE, OPEN_PROPERTIES, Performative, SASL_INIT, SASL_MECHANISMS, SASL_OUTCOME, SASL_RESPONSE, error10, namesOf,
     readPerformative, symbols10, uint10, writePerformative);
 from rabbit.mc_amqpl import (tableOf10);
 from rabbit.pid import (pidOfKey);
@@ -27,7 +27,9 @@ from rabbit.protocol_connection import (Protocol, ProtocolConnection, ProtocolEn
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_access_control import (User);
 from rabbit.rabbit_amqp_session import (Session10, SessionOwner);
+from rabbit.rabbit_fifo_msg import (nodeOf);
 from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
+from rabbit.rabbit_sole_conn import (CONTAINER_HELD, CONTAINER_LEAVE, CONTAINER_OF_OTHER, CONTAINER_SEIZE, CONTAINER_TAKE, containerOp);
 from rabbit.rabbit_reader import (COPYRIGHT, hostOf, portOf, saslLogin);
 from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_stream_sac_coordinator import (SacNews);
@@ -44,12 +46,17 @@ const WAITING_INIT: int = 0;
 const SECURING: int = 1;
 const WAITING_HEADER: int = 2;
 const WAITING_OPEN: int = 3;
-const RUNNING: int = 4;
+# It is to have its container id for itself, and does not yet.
+const ACQUIRING: int = 4;
+const RUNNING: int = 5;
 # A close was sent; what else comes is ignored but for the client's own.
-const CLOSED: int = 5;
+const CLOSED: int = 6;
 # The client gets no answer any more; the socket closes in a moment.
-const DEAD: int = 6;
-let STATES: list[string] = ["waiting_sasl_init", "securing", "waiting_amqp0100", "waiting_open", "running", "closed", "closed"];
+const DEAD: int = 7;
+let STATES: list[string] = ["waiting_sasl_init", "securing", "waiting_amqp0100", "waiting_open", "waiting_open", "running", "closed", "closed"];
+
+const SOLE_CONNECTION: string = "sole-connection-for-container";
+const MAINTENANCE: string = "Node was put into maintenance mode";
 
 const SASL_OK: int = 0;
 const SASL_AUTH: int = 1;
@@ -92,6 +99,11 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
     var receives: int;
     var isCounted: bool;
     var done: bool;
+    # The frame size, idle time-out and highest channel that the client opened it with, -1 for none.
+    var wants: list[int];
+    # It is to be the only one of its container id; the operation that asks for that.
+    var isSole: bool;
+    var asked: int;
     # `goOn` will be called.
     var isCalled: bool;
     var sessions: dict[int, SessionSlot];
@@ -131,6 +143,9 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
         self.isCounted = false;
         self.done = false;
         self.isCalled = false;
+        self.wants = [-1, -1, -1];
+        self.isSole = false;
+        self.asked = -1;
         self.sessions = {};
         self.busy = [];
     }
@@ -173,7 +188,7 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
         if (n > 0) { self.receivedAt = self.host.nowMs(); }
         self.receives = self.receives + 1;
         var at = 0;
-        while (not self.done and self.state != DEAD and n - at >= 8) {
+        while (not self.done and self.state != DEAD and self.state != ACQUIRING and n - at >= 8) {
             if (self.state == WAITING_HEADER) {
                 self._header(data.slice(at, at + 8));
                 at = at + 8;
@@ -360,39 +375,109 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
         }
         let u: User = self.user!;
         self._checkUser(u, vhost);
+        self.container = name.text;
+        # (its values are parts of what was read)
+        self.properties = keptValues(p.entries(OPEN_PROPERTIES));
+        self.vhostName = vhost;
+        self.wants = [p.number(OPEN_MAX_FRAME_SIZE), p.number(OPEN_IDLE_TIME_OUT), p.number(OPEN_CHANNEL_MAX)];
+        for (c in namesOf(p.at(OPEN_DESIRED))) { if (c == SOLE_CONNECTION) { self.isSole = true; } }
+        if (not self.isSole) {
+            self._welcome();
+            return;
+        }
+        self._acquire(CONTAINER_TAKE, "");
+    }
+    # Asks for the container id; what the client sends meanwhile waits.
+    safe modifier func _acquire(how: int, expected: string): void {
+        var what = how;
+        if (self._property("sole-connection-enforcement-policy").num == 1) { what = CONTAINER_SEIZE; }
+        self.state = ACQUIRING;
+        let h = self.home;
+        self.asked = h.submit(containerOp(what, self.vhostName, self.container, self.key, self._userName(), expected), self);
+    }
+    func _property(name: string): Value10 {
+        for ((i, x) in self.properties.enumerate()) {
+            if (i % 2 == 1 and self.properties[i - 1].kind == V_SYMBOL and self.properties[i - 1].text == name) { return x; }
+        }
+        return null10();
+    }
+    # `holder` has the container id, if it is known who; `why` is the error.
+    safe modifier func _notAcquired(why: string, holder: string): void {
+        if (why == CONTAINER_HELD and not self.home.isNodeUp(nodeOf(holder)) and nodeOf(holder) != self.home.homeNode()) {
+            self._acquire(CONTAINER_TAKE, holder);
+            return;
+        }
+        let of = "Container ID conflict (vhost " + self.vhostName + ", CID " + self.container;
+        let own = pidOfKey(self.key, 0);
+        if (why == CONTAINER_HELD) {
+            self._log("warning", of + ", user " + self._userName() + ", existing connection " + pidOfKey(holder, 0) + ", new connection " + own
+                + "). Refusing connection.");
+        } else if (why == CONTAINER_OF_OTHER) {
+            self._log("warning", of + ", existing connection " + pidOfKey(holder, 0) + ", new connection " + own + "), user " + self._userName()
+                + " cannot take ownership. Refusing connection.");
+        } else {
+            self._log("info", "Unexpected error for connection '" + self.container + "' in vhost " + self.vhostName + ": " + why
+                + ". Refusing connection.");
+        }
+        let says = self._says();
+        says.push(symbol10("amqp:connection-establishment-failed"));
+        says.push(bool10(true));
+        self._send(AMQP_FRAME, OPEN, [utf810(self.home.clusterName()), null10(), null10(), null10(), null10(), null10(), null10(), self._offered(),
+            null10(), map10(says)]);
+        self.vhost = None;
+        let field = [symbol10("invalid-field"), symbol10("container-id")];
+        self._close(error10(E_INVALID_FIELD, "the container-id is already in use", field));
+    }
+    ## Another connection has its container id now.
+    pub safe modifier func displaced(): void {
+        if (self.state != RUNNING) { return; }
+        self._log("warning", "Container ID conflict (vhost " + self.vhostName + ", CID " + self.container + ", user " + self._userName()
+            + ", existing connection " + pidOfKey(self.key, 0) + "). Closing existing connection.");
+        self.isSole = false;
+        let parts = [symbol10("sole-connection-enforcement"), bool10(true)];
+        self._close(error10(E_RESOURCE_LOCKED, "connection closed because another connection with the same container-id was established", parts));
+    }
+    # It may work with its virtual host.
+    safe modifier func _welcome(): void {
+        let u: User = self.user!;
+        let vhost = self.vhostName;
         self._attempted(true);
-        self._log("info", "Connection from AMQP 1.0 container '" + name.text + "': user '" + u.name
+        self._log("info", "Connection from AMQP 1.0 container '" + self.container + "': user '" + u.name
             + "' authenticated using SASL mechanism " + self.mechanism + " and granted access to vhost '" + vhost + "'");
-        let most = p.number(OPEN_MAX_FRAME_SIZE);
+        let most = self.wants[0];
         if (most >= 0 and most < LEAST_FRAME) {
             throw Error10(E_FRAME_SIZE_TOO_SMALL, "max_frame_size (" + most.to_string() + ") < minimum maximum frame size ("
                 + LEAST_FRAME.to_string() + ")");
         }
-        let idle = p.number(OPEN_IDLE_TIME_OUT);
+        let idle = self.wants[1];
         if (idle > 0 and idle < 1000) {
             throw Error10(E_NOT_ALLOWED, "idle-time-out (" + idle.to_string() + " ms) < minimum idle-time-out (1000 ms)");
         }
         if (most > 0) { self.frameMax = most; }
         if (idle > 0) { self.hears = idle; }
-        let channels = p.number(OPEN_CHANNEL_MAX);
+        let channels = self.wants[2];
         if (channels >= 0 and channels < self.channelMax) { self.channelMax = channels; }
-        self.container = name.text;
-        # (its values are parts of what was read)
-        self.properties = keptValues(p.entries(OPEN_PROPERTIES));
-        self.vhostName = vhost;
         self.vhost = self.home.vhostNamed(vhost);
         self.state = RUNNING;
         self.deadline = -1;
         self.isCounted = true;
         let n = self.home.coreMetrics();
         n.count(CONNECTION_CREATED);
+        let says = self._says();
         self._send(AMQP_FRAME, OPEN, [utf810(self.home.clusterName()), null10(), uint10(self.settings.frameMax),
             number10(V_USHORT, self.channelMax), uint10(self.settings.heartbeat * 500), null10(), null10(), self._offered(), null10(),
-            map10(self._says())]);
+            map10(says)]);
     }
-    func _offered(): Value10 { return symbols10(["LINK_PAIR_V1_0", "ANONYMOUS-RELAY", "DELAYED_DELIVERY", "SHARED-SUBS"]); }
+    func _offered(): Value10 {
+        if (self.isSole) { return symbols10([SOLE_CONNECTION, "LINK_PAIR_V1_0", "ANONYMOUS-RELAY", "DELAYED_DELIVERY", "SHARED-SUBS"]); }
+        return symbols10(["LINK_PAIR_V1_0", "ANONYMOUS-RELAY", "DELAYED_DELIVERY", "SHARED-SUBS"]);
+    }
     func _says(): list[Value10] {
         let out = noValues();
+        if (self.isSole) {
+            out.push(symbol10("sole-connection-detection-policy"));
+            out.push(uint10(1));
+        }
         let names = ["node", "cluster_name", "copyright", "information", "platform", "product", "version"];
         let values = [self.home.homeNode(), self.home.clusterName(), COPYRIGHT, "Licensed under the MPL 2.0. Website: https://rabbitmq.com",
             "Loup", "RabbitMQ", SERVER_VERSION];
@@ -462,6 +547,7 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
     }
     ## So much waits for what its sessions do that the client should.
     pub func isHeld(): bool {
+        if (self.state == ACQUIRING and not self.done) { return true; }
         for (s in self.sessions.values()) { if (s.session.isCrowded()) { return true; } }
         return false;
     }
@@ -494,6 +580,13 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
         if (self.state == CLOSED or self.state == DEAD) { return; }
         if (self.state == RUNNING) { self._close(error10(condition, description)); } else { self._die(); }
     }
+    # Others may have the container id.
+    safe modifier func _leave(): void {
+        if (not self.isSole) { return; }
+        self.isSole = false;
+        let h = self.home;
+        let n = h.submit(containerOp(CONTAINER_LEAVE, self.vhostName, self.container, self.key, "", ""), self);
+    }
     safe modifier func _shutDown(): void {
         for (s in self.sessions.values()) {
             let x = s.session;
@@ -501,6 +594,7 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
         }
         self.sessions = {};
         self.busy = [];
+        self._leave();
         match self.vhost {
             Some(v) => {
                 if (v.hasExclusive(self.key)) {
@@ -521,9 +615,25 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
         if (self.settings.heartbeat > 0 and self.settings.heartbeat * 1000 < wait) { wait = self.settings.heartbeat * 1000; }
         self.deadline = self.host.nowMs() + wait;
     }
-    ## Its exclusive queues are gone.
-    pub func opDone(number: int, name: string, explanation: string): void {}
+    ## Its exclusive queues are gone, or it is known whether it has its container id.
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        if (number != self.asked) { return; }
+        self.asked = -1;
+        if (self.state != ACQUIRING) { return; }
+        var condition = "";
+        var why = "";
+        try {
+            if (name == "") { self._welcome(); } else { self._notAcquired(name, explanation); }
+        } catch (Error10 as e) {
+            condition = e.condition;
+            why = e.description;
+        }
+        if (condition != "") { self._fail(0, condition, why, why); }
+        let o = self.out;
+        o.nudge();
+    }
     pub safe modifier func terminate(why: string): void {
+        if (why == MAINTENANCE and self._property("ignore-maintenance").num == 1) { return; }
         if (self.state != RUNNING) {
             self._end();
             return;
@@ -533,7 +643,7 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
     }
     ## The socket is closed.
     pub safe modifier func lost(): void {
-        if (self.state == RUNNING) { self._shutDown(); }
+        if (self.state == RUNNING) { self._shutDown(); } else { self._leave(); }
         self.done = true;
         self.state = CLOSED;
         self.vhost = None;

@@ -208,12 +208,12 @@ def test_topic_permissions():
                 x = c.channel()
                 x.confirm_delivery()
                 x.basic_publish("amq.topic", key, b"2")
-            refused(ex.ChannelClosedByBroker, "write access to topic '" + key + "' in exchange topic 'amq.topic' in vhost '/' "
+            refused(ex.ChannelClosedByBroker, "write access to topic '" + key + "' in exchange 'amq.topic' in vhost '/' "
                     "refused for user 't.user'", publish)
-        refused(ex.ChannelClosedByBroker, "read access to topic '#' in exchange topic 'amq.topic' in vhost '/' refused for user",
+        refused(ex.ChannelClosedByBroker, "read access to topic '#' in exchange 'amq.topic' in vhost '/' refused for user",
                 lambda: c.channel().queue_bind("q", "amq.topic", "#"))
         c.channel().queue_bind("q", "amq.direct", "whatever")
-        refused(ex.ChannelClosedByBroker, "write access to topic 'nope' in exchange topic 'amq.topic'",
+        refused(ex.ChannelClosedByBroker, "write access to topic 'nope' in exchange 'amq.topic'",
                 lambda: c.channel().queue_declare("q2", durable=True, arguments={
                     "x-dead-letter-exchange": "amq.topic", "x-dead-letter-routing-key": "nope"}))
         c.close()

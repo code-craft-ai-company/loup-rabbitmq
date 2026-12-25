@@ -970,6 +970,201 @@ def management_links():
     c.close()
 
 
+# ---- who may do what
+
+def denied(what, f, user="limited"):
+    """The session, or link, ends as `f` is not allowed `what`."""
+    try:
+        f()
+    except Refused as e:
+        assert e.condition == "amqp:unauthorized-access" and e.description == what + " refused for user '%s'" % user, e
+        return
+    raise AssertionError("allowed")
+
+
+def with_limited(f):
+    def run():
+        ctl("add_user", "limited", "secret")
+        ctl("add_vhost", "tests")
+        try:
+            f()
+        finally:
+            ctl("delete_vhost", "tests")
+            ctl("delete_user", "limited")
+    run.__name__ = f.__name__
+    return test(run)
+
+
+def allow(configure="", write="", read=""): ctl("set_permissions", "-p", "tests", "limited", configure, write, read)
+def limited(**kw): return client(user="limited", password="secret", vhost="tests", **kw)
+
+
+@with_limited
+def managing_is_limited():
+    # (a connection ends when its user's permissions change)
+    allow()
+    at = " in vhost 'tests'"
+    def no(what, method, to, body=None):
+        s = limited().session()
+        m = Management(s)
+        def go():
+            m.ask(method, to, body)
+            m.receiver.get()
+        denied(what, go)
+    x, q, dlx = "/exchanges/x", "/queues/q", {"arguments": {"x-dead-letter-exchange": "dlx"}}
+    ae = {"arguments": {"alternate-exchange": "ae"}}
+    no("configure access to exchange 'x'" + at, "PUT", x, {})
+    no("configure access to exchange 'x'" + at, "DELETE", x)
+    no("configure access to queue 'q'" + at, "PUT", q, {})
+    no("configure access to queue 'q'" + at, "DELETE", q)
+    no("read access to queue 'q'" + at, "DELETE", q + "/messages")
+    no("write access to queue 'q'" + at, "POST", "/bindings", {"source": "x", "destination_queue": "q", "binding_key": ""})
+    no("write access to exchange 'y'" + at, "POST", "/bindings", {"source": "x", "destination_exchange": "y", "binding_key": ""})
+    no("write access to queue 'q'" + at, "DELETE", "/bindings/src=x;dstq=q;key=;args=")
+    no("write access to queue 'q'" + at, "GET", "/bindings?src=x&dstq=q&key=")
+    allow("x|q", "", "")
+    no("read access to exchange 'x'" + at, "PUT", x, ae)
+    no("read access to queue 'q'" + at, "PUT", q, dlx)
+    allow("x|q", "q", "x|q")
+    no("write access to exchange 'ae'" + at, "PUT", x, ae)
+    no("write access to exchange 'dlx'" + at, "PUT", q, dlx)
+    allow("", "q", "")
+    no("read access to exchange 'x'" + at, "POST", "/bindings", {"source": "x", "destination_queue": "q", "binding_key": ""})
+    allow("x|q", "q|ae|dlx", "x|q")
+    m = Management(limited().session())
+    assert m("PUT", x, ae)[0] == 204 and m("PUT", q, dlx)[0] == 201
+    assert m("POST", "/bindings", {"source": "x", "destination_queue": "q", "binding_key": ""})[0] == 204
+    allow(".*", ".*", ".*")
+    ctl("set_topic_permissions", "-p", "tests", "limited", "amq.topic", "^public\\..*$", "^$")
+    dead = lambda key: {"arguments": {"x-dead-letter-exchange": "amq.topic", "x-dead-letter-routing-key": key}}
+    no("write access to topic 'admin.secret' in exchange 'amq.topic'" + at, "PUT", "/queues/r", dead("admin.secret"))
+    m = Management(limited().session())
+    assert m("PUT", "/queues/r", dead("public.orders"))[0] == 201
+    no("read access to topic 'a.b' in exchange 'amq.topic'" + at, "POST", "/bindings",
+       {"source": "amq.topic", "destination_queue": "q", "binding_key": "a.b"})
+
+
+@with_limited
+def links_are_limited():
+    ctl("set_permissions", "-p", "tests", "guest", ".*", ".*", ".*")
+    g = client(vhost="tests")
+    gm = Management(g.session())
+    assert gm("PUT", "/queues/q", {})[0] == 201 and gm("PUT", "/exchanges/in", {"internal": True})[0] == 204
+    allow()
+    c = limited()
+    at = " in vhost 'tests'"
+    denied("read access to queue 'q'" + at, lambda: c.session().receiver("/queues/q", 1).get())
+    denied("write access to exchange 'amq.fanout'" + at, lambda: c.session().sender("/exchanges/amq.fanout"))
+    denied("write access to exchange 'amq.default'" + at, lambda: c.session().sender("/queues/q"))
+    def each(to):
+        s = c.session()
+        s.sender(None).put("", message=message("x", properties=[None, None, to]))
+        s.expect(DISPOSITION)
+    denied("write access to exchange 'amq.fanout'" + at, lambda: each("/exchanges/amq.fanout"))
+    allow("", ".*", "")
+    c.expect(CLOSE)
+    c = limited()
+    s = c.session()
+    s.sender(None).put("", message=message("x", properties=[None, None, "/exchanges/in"]))
+    f = s.expect(DETACH)
+    assert f[2][0] == "amqp:unauthorized-access" and f[2][1] == "forbidden to publish to internal exchange 'in'" + at, f
+    ctl("set_topic_permissions", "-p", "tests", "limited", "amq.topic", "^a", "")
+    c = limited()
+    each("/exchanges/amq.topic/a.b")
+    c = limited()
+    denied("write access to topic 'b.c' in exchange 'amq.topic'" + at, lambda: each("/exchanges/amq.topic/b.c"))
+    ctl("clear_permissions", "-p", "tests", "limited")
+    c.expect(CLOSE)
+    g.close()
+
+
+@with_limited
+def connection_limits():
+    allow(".*", ".*", ".*")
+    ctl("set_vhost_limits", "-p", "tests", '{"max-connections": 1}')
+    c = limited()
+    gone(limited)
+    c2 = client()
+    c.close()
+    until(lambda: "limited" in ctl("list_connections", "user"), False)
+    ctl("clear_vhost_limits", "-p", "tests")
+    ctl("set_user_limits", "limited", '{"max-connections": 0}')
+    gone(limited)
+    ctl("clear_user_limits", "limited", "max-connections")
+    limited().close()
+    c2.close()
+
+
+def gone(f):
+    """The socket closes without a word."""
+    try:
+        f()
+    except (EOFError, ConnectionError):
+        return
+    except AssertionError as e:
+        assert "the connection is closed; frames before: []" in str(e), e
+        return
+    raise AssertionError("let in")
+
+
+# ---- one connection of a container id
+
+SOLE = [Sym("sole-connection-for-container")]
+CLOSE_EXISTING = {Sym("sole-connection-enforcement-policy"): UInt(1)}
+
+
+def in_use(f):
+    """It is opened to be closed at once."""
+    c = f()
+    assert c.opened[9]["amqp:connection-establishment-failed"] is True and c.opened[7][0] == SOLE[0], c.opened.fields
+    f = c.expect(CLOSE)
+    assert f[0].value == ["amqp:invalid-field", "the container-id is already in use", {"invalid-field": "container-id"}], f[0].value
+
+
+@test
+def sole_connections():
+    c = client(container="one")
+    assert SOLE[0] not in c.opened[7] and "sole-connection-detection-policy" not in c.opened[9]
+    c.close()
+    sole = lambda **kw: client(container="one", desired=SOLE, **kw)
+    a = sole()
+    assert a.opened[7][0] == SOLE[0] and a.opened[9]["sole-connection-detection-policy"] == 1, a.opened.fields
+    in_use(sole)
+    in_use(lambda: sole(properties={Sym("sole-connection-enforcement-policy"): UInt(0)}))
+    client(container="one").close()
+    client(container="two", desired=SOLE).close()
+    s = a.session()
+    b = sole(properties=CLOSE_EXISTING)
+    f = a.expect(CLOSE)
+    assert f[0].value == ["amqp:resource-locked", "connection closed because another connection with the same container-id was established",
+                          {"sole-connection-enforcement": True}], f[0].value
+    a.send(CLOSE, [])
+    s = b.session()
+    in_use(sole)
+    b.close()
+    c = sole()
+    c.s.close()
+    until(lambda: "one" in ctl("list_connections", "container_id"), False)
+    c = sole()
+    # its lease is taken from it, and it goes on
+    assert "Force-deleting" in ctl("sole_connection_force_delete", "one")
+    code, out, err = B.tool("sole_connection_force_delete", "one")
+    assert code == 64 and "Could not find an AMQP 1.0 sole connection lease for the given virtual host and container ID" in err, (code, err)
+    d = sole()
+    c.session()
+    c.close()
+    in_use(sole)
+    d.close()
+    assert "Raft State" in ctl("sole_connection_status")
+    # nobody but its user takes it over
+    ctl("add_user", "limited", "secret")
+    ctl("set_permissions", "limited", ".*", ".*", ".*")
+    a = sole()
+    in_use(lambda: sole(user="limited", password="secret", properties=CLOSE_EXISTING))
+    a.close()
+    ctl("delete_user", "limited")
+
+
 # ---- alarms and tools
 
 @test

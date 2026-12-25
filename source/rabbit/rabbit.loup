@@ -36,7 +36,7 @@ from rabbit.rabbit_fifo_client import (FifoClient, FifoPost, FifoUser);
 from rabbit.rabbit_fifo_dlx_worker import (DeadLetterHome, DeadLetterWorker);
 from rabbit.rabbit_fifo_msg import (ENDED, FOUND, FifoEvent, FifoParcel, NEW_LEADER, NOT_LEADER, TAKEN, enqueueCommand, nodeOf);
 from rabbit.rabbit_peer_discovery import (Discovery, DiscoveryHome);
-from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, MetadataStore, OP_BIND, OP_CHANGE, OP_CONSUMER_GROUP, OP_EXCHANGE_ADD,
+from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, MetadataStore, OP_BIND, OP_CHANGE, OP_CONSUMER_GROUP, OP_CONTAINER, OP_EXCHANGE_ADD,
     OP_EXCHANGE_DELETE, OP_NODE_FORGOTTEN, OP_NODE_STARTED, OP_OWNER_GONE, OP_QUEUE_ADD, OP_QUEUE_DELETE, OP_QUEUE_PLACE, OP_STREAM_LEADER,
     OpWaiter, changeOp, streamLeaderOp, nodeStartedOp, ownerGoneOp, queueDeleteOp, queuePlaceOp);
 from rabbit.rabbit_quorum_queue import (QuorumHome, QuorumMember);
@@ -46,6 +46,7 @@ from rabbit.protocol_connection import (ProtocolConnection, ProtocolEntry, Proto
 from rabbit.rabbit_reader import (Connection, ConnectionHome);
 from rabbit.rabbit_realm import (AdminWork, Closing, Realm);
 from rabbit.rabbit_stream_sac_coordinator import (SacCoordinator);
+from rabbit.rabbit_sole_conn import (SoleConnections, SoleHome);
 from rabbit.sac_watch import (SacHome, SacWatch);
 from rabbit.rabbit_cuttlefish import (ListenAddress);
 from rabbit.rabbit_settings import (Settings, tagsValue);
@@ -283,7 +284,7 @@ class ClientList {
 const CLIENT_TICK_MS: int = 100;
 
 pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWaiter, QueueLinks, QuorumHome, FifoPost, DeadLetterHome,
-        NodeHome, DiscoveryHome, VisitorHome, StoreWaiter, StreamHome, CoordinatorHome, ProtocolHome, SacHome {
+        NodeHome, DiscoveryHome, VisitorHome, StoreWaiter, StreamHome, CoordinatorHome, ProtocolHome, SacHome, SoleHome {
     let host: BrokerHost;
     pub let nodeName: string;
     ## Which run of the node this is.
@@ -314,6 +315,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     ## The groups of single active consumers of streams.
     pub let groups: SacCoordinator;
     let groupWatch: SacWatch;
+    let containers: SoleConnections;
     # Quorum queues: this node's members, by queue; the workers of those that lead; the clients on this node.
     var members: dict[int, QuorumMember];
     var workers: dict[int, DeadLetterWorker];
@@ -378,6 +380,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let groups = SacCoordinator(realm.definitions);
         self.groups = groups;
         self.groupWatch = SacWatch(self, groups);
+        self.containers = SoleConnections(realm.definitions);
         self.members = {};
         self.workers = {};
         self.workersByName = {};
@@ -638,6 +641,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             }
             # (whoever joined a group hears first that it did)
             if (self.groups.hasNews()) { self._tellGroups(); }
+            if (self.containers.hasDisplaced()) { self._tellDisplaced(); }
             on = self.results.length() > 0 or self.called.length() > 0 or self.letters.length() > 0 or self.taken.length() > 0 or self.unsettled.length() > 0
                 or self.busy.length() > 0 or self.mail.length() > 0 or realm.closings.length() > 0 or ra.hasWork();
         }
@@ -765,6 +769,16 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             }
         }
     }
+    safe modifier func _tellDisplaced(): void {
+        let s = self.containers;
+        let all = s.takeDisplaced();
+        for (o in self.others.values()) {
+            if (all.contains(o.key)) {
+                let c = o.connection;
+                c.displaced();
+            }
+        }
+    }
     safe modifier func _runStreams(): void {
         let some = self.mail;
         self.mail = [];
@@ -796,7 +810,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let c = self.coordinator;
         c.tick(self.membersStart and self.meta.leader() == self.nodeName, self.streamQueues);
         let w = self.groupWatch;
-        if (self.isReady) { w.tick(self.meta.leader() == self.nodeName); }
+        let s = self.containers;
+        if (self.isReady) {
+            w.tick(self.meta.leader() == self.nodeName);
+            s.tick(self);
+        }
     }
     pub safe modifier func streamWakes(m: StreamMember): void {
         if (m.ended) { return; }
@@ -1301,6 +1319,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         r.become(by.all);
         let g = self.groups;
         g.reload();
+        let s = self.containers;
+        s.reload();
         self._learnNodes();
     }
 
@@ -1342,6 +1362,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             l.setCluster(realm.clusterId());
             let gone = self.leaving.remove(name);
             self._learnNode(name, port);
+            let s = self.containers;
+            s.nodeGone(name);
             for (v in realm.allVhosts()) {
                 v.deleteTransient(name);
                 v.settle();
@@ -1354,7 +1376,14 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             g.apply(vhost, name, who, r);
             return;
         }
+        if (kind == OP_CONTAINER) {
+            let s = self.containers;
+            s.apply(vhost, name, r);
+            return;
+        }
         if (kind == OP_NODE_FORGOTTEN) {
+            let s = self.containers;
+            s.nodeGone(name);
             self._forget(name);
             return;
         }
@@ -1373,7 +1402,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             if (not v.hasExchange(name)) {
                 let at = r.longstr();
                 let x = readExchange(vhost, r);
-                let made = v.addExchange(name, x.kind, x.durable, x.autoDelete, x.internal, x.args);
+                let args = x.args;
+                let made = v.addExchange(name, x.kind, x.durable, x.autoDelete, x.internal, args);
             }
         } else if (kind == OP_EXCHANGE_DELETE) {
             match v.exchange(name) {
