@@ -1,0 +1,145 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/amqp_client/src/amqp_network_connection.erl (partial)
+# Ports: deps/amqp_client/src/amqp_main_reader.erl (partial)
+
+# Opens the sockets of outgoing connections (outgoing.loup) and moves their bytes.
+
+from io.buffer import (Buffer);
+from core.time import (Duration, sleep);
+from net.tcp import (Endpoint, Stream, connectTo);
+from net.addressing import (IpAddr, SocketAddr);
+from amqp_client.amqp_connection import (AmqpClient);
+from rabbit.node_names import (KnownHosts, askedAddress);
+from rabbit.node_streams import (FIRST_ROOM, KEPT, broke);
+from rabbit.outgoing import (LineSocket, OutgoingLines, OutgoingLine);
+from rabbit.signal import (Signal, nextCall);
+from rabbit.socket_options import (sendAtOnce);
+
+const LOOK_AT_LINES_MS: int = 20;
+const HELD_MS: int = 5;
+
+class SignalSocket implements LineSocket {
+    let signal: Signal;
+    pub func constructor(signal: Signal) { self.signal = signal; }
+    pub func wake(): void { self.signal.call(); }
+    pub func close(): void { self.signal.close(); }
+}
+func connectError(code: int, message: string): string {
+    if (code == 111) { return "econnrefused"; }
+    if (code == 104) { return "econnreset"; }
+    if (code == 110) { return "etimedout"; }
+    if (code == 113) { return "ehostunreach"; }
+    if (code == 101) { return "enetunreach"; }
+    if (code == 13) { return "eacces"; }
+    return message;
+}
+
+safe func takeFromLine(of: AmqpClient, spare: Buffer): Buffer {
+    let c = of;
+    return c.take(spare);
+}
+async func sendOnLine(s: Stream, of: OutgoingLine, all: OutgoingLines, signal: Signal): Task[void] {
+    let c = of.client;
+    let lines = all;
+    var spare = Buffer.allocate(4096);
+    var on = true;
+    try {
+        while (on) {
+            on = await nextCall(signal);
+            while (c.length() > 0) {
+                let full = takeFromLine(c, spare);
+                let whole = full.filled();
+                let parts = [whole];
+                await s.writeAll(parts);
+                if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
+                safe { lines.drained(of); }
+            }
+            if (c.isDone) { on = false; }
+        }
+    } catch (IoError as e) {}
+    try { s.shutdownRead(); } catch (IoError as e) {}
+}
+async func receiveOnLine(s: Stream, of: OutgoingLine, all: OutgoingLines, socket: SignalSocket): Task[void] {
+    let c = of.client;
+    let lines = all;
+    var room = Buffer.allocate(FIRST_ROOM);
+    var on = true;
+    try {
+        while (on and not c.isDone) {
+            if (lines.isHeld(of)) {
+                await sleep(Duration.milliseconds(HELD_MS));
+                continue;
+            }
+            if (room._freeLength() == 0) {
+                let larger = Buffer.allocate(room.capacity() * 2);
+                larger.append(room.filled());
+                room = larger;
+            }
+            let n = await s.read(room);
+            if (n == 0) {
+                on = false;
+            } else {
+                var used = 0;
+                try { safe { used = c.feed(room.filled()); } } catch (Exception as e) { broke(e); }
+                room.discard(used);
+                if (room.capacity() > KEPT and room.length() == 0) { room = Buffer.allocate(FIRST_ROOM); }
+            }
+        }
+    } catch (IoError as e) {}
+    try { safe { lines.gone(of); } } catch (Exception as e) { broke(e); }
+    socket.close();
+}
+async func runLine(l: OutgoingLine, all: OutgoingLines, hosts: KnownHosts): Task[void] {
+    let line = l;
+    let lines = all;
+    let here = hosts;
+    let c = l.client;
+    var made: Stream? = None;
+    var why = "";
+    try {
+        var address = "";
+        safe { address = here.address(l.params.host, 0); }
+        if (address == "") { address = await askedAddress(l.params.host); }
+        if (address == "") { why = "unknown_host"; }
+        var port = l.params.port;
+        if (port == 0) { port = 5672; }
+        if (why == "") { made = Some(await connectTo(Endpoint.Tcp(SocketAddr(IpAddr.parse(address), port)))); }
+    } catch (IoError as e) { why = connectError(e.code, e.message); } catch (Exception as e) { why = "unknown_host"; }
+    match made {
+        Some(s) => {
+            if (c.isOver()) {
+                safe { lines.gone(l); }
+            } else {
+                sendAtOnce(s);
+                let signal = Signal();
+                let socket = SignalSocket(signal);
+                try { safe { line.attach(socket); } } catch (Exception as e) { broke(e); }
+                await group {
+                    spawn sendOnLine(s, l, all, signal);
+                    spawn receiveOnLine(s, l, all, socket);
+                }
+            }
+            try { s.close(); } catch (IoError as e) {}
+        }
+        None => {
+            try { safe { if (not c.isOver()) { c.failed(why); } lines.gone(l); } } catch (Exception as e) { broke(e); }
+        }
+    }
+}
+safe func linesToDial(all: OutgoingLines): list[OutgoingLine] {
+    let lines = all;
+    return lines.toDial();
+}
+## Connects whoever wants to be. It goes on while the broker stops, so that nobody waits for a connection to be made.
+pub async func runOutgoing(all: OutgoingLines): Task[void] {
+    let hosts = KnownHosts(0);
+    await group {
+        while (true) {
+            for (l in linesToDial(all)) { spawn runLine(l, all, hosts); }
+            await sleep(Duration.milliseconds(LOOK_AT_LINES_MS));
+        }
+    }
+}

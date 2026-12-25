@@ -1,0 +1,455 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_shovel/src/rabbit_amqp091_shovel.erl (partial)
+# Ports: deps/rabbitmq_shovel/src/rabbit_local_shovel.erl (partial)
+
+# An end of a shovel that speaks AMQP 0-9-1, over a socket or within the broker. A local shovel is one, too: it is
+# within the broker, and gets and gives messages as they are, instead of what clients of AMQP 0-9-1 see of them.
+
+from io.buffer import (BufferView);
+from amqp_client.amqp_connection import (AmqpClient, ClientUser);
+from amqp_client.amqp_uri import (AmqpParams, AmqpUriError, parseAmqpUri, withoutCredentials);
+from amqp10_common.amqp10_binary_parser import (V_LONG, Value10, number10, utf810);
+from rabbit.mc import (rerouted);
+from rabbit.mc_convert import (annotated, withNote);
+from rabbit.outgoing import (OutgoingLine);
+from rabbit.rabbit_basic import (encodeProperties, headersIn, prependTableHeader, propertiesWith);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, BasicAck, BasicConsume, BasicDeliver, BasicPublish, BasicQos,
+    BasicReject, ConfirmSelect, MethodRecord, QueueBind, QueueDeclare);
+from rabbit_common.rabbit_misc import (setField);
+from rabbit_common.terms import (textOf);
+from rabbitmq_shovel.rabbit_shovel_behaviour import (ShovelMessage, ShovelEnd, ShovelEvents, ShovelHome, TagList, binaryReason,
+    carriedOf,
+    termReason);
+from rabbitmq_shovel.rabbit_shovel_parameters import (LOCAL, QUEUE_LENGTH, ShovelConfig, UNLIMITED, localCredentials);
+
+const MAIN: int = 1;
+const LOOK: int = 2;
+const MAKE: int = 3;
+const NOT_FOUND: int = 404;
+
+# What it waits for.
+const TO_CONNECT: int = 0;
+const TO_GO_ON: int = 1;
+const TO_FIND: int = 2;
+const TO_MAKE: int = 3;
+const TO_BIND: int = 4;
+const TO_CONFIRM: int = 5;
+const TO_LIMIT: int = 6;
+const TO_COUNT: int = 7;
+const TO_CONSUME: int = 8;
+const AT_WORK: int = 9;
+const AT_AN_END: int = 10;
+
+## What upstream says to people of a connection that could not be made.
+pub func connectionError(why: string): string {
+    if (why.startsWith("{auth_failure,\"")) { return why.substring(15, why.length() - 2).replace("\\\"", "\""); }
+    if (why == "not_allowed") { return "access to target virtual host was refused"; }
+    if (why == "unknown_host") { return "unknown host (failed to resolve hostname)"; }
+    if (why == "econnrefused") { return "connection to target host was refused (ECONNREFUSED)"; }
+    if (why == "econnreset") { return "connection to target host was reset by peer (ECONNRESET)"; }
+    if (why == "etimedout") { return "connection to target host timed out (ETIMEDOUT)"; }
+    if (why == "ehostunreach") { return "target host is unreachable (EHOSTUNREACH)"; }
+    if (why == "eacces") {
+        return "connection to target host failed with EACCES. This may be due to insufficient RabbitMQ process permissions or "
+            + "a reserved IP address used as destination";
+    }
+    return why;
+}
+
+pub class Amqp091End implements ShovelEnd, ClientUser {
+    let number: int;
+    let isSource: bool;
+    let config: ShovelConfig;
+    let home: ShovelHome;
+    let events: ShovelEvents;
+    let isLocal: bool;
+    var uris: list[string];
+    var current: string;
+    var connection: int;
+    var phase: int;
+    # What the source consumes from, "" for the queue it declared last.
+    var queue: string;
+    var remaining: int;
+    # What was published and is not confirmed: the source's tag of each number.
+    var unconfirmed: dict[int, int];
+    var oldest: int;
+    # What messages are given that go there.
+    var shovelled: list[TableEntry];
+    pub func constructor(number: int, isSource: bool, config: ShovelConfig, home: ShovelHome, events: ShovelEvents) {
+        self.number = number;
+        self.isSource = isSource;
+        self.config = config;
+        self.home = home;
+        self.events = events;
+        self.uris = [];
+        if (isSource) {
+            self.isLocal = config.source.protocol == LOCAL;
+            for (u in config.source.uris) { self.uris.push(u); }
+        } else {
+            self.isLocal = config.dest.protocol == LOCAL;
+            for (u in config.dest.uris) { self.uris.push(u); }
+        }
+        self.current = "";
+        self.connection = 0;
+        self.phase = TO_CONNECT;
+        self.queue = config.source.queue;
+        self.remaining = UNLIMITED;
+        self.unconfirmed = {};
+        self.oldest = 1;
+        self.shovelled = [];
+    }
+    pub func uri(): string {
+        if (self.isLocal) { return ""; }
+        return withoutCredentials(self.current);
+    }
+    pub func line(): int { return self.connection; }
+
+    # ---- connecting
+
+    pub safe modifier func open(): void {
+        let c = self.config;
+        if (self.uris.length() == 0) {
+            if (not self.isLocal) {
+                self.home.log("warning", "Shovel '" + c.name + "' in vhost '" + c.vhost
+                    + "' has no more URIs to try for connection");
+            }
+            self.phase = AT_AN_END;
+            let e = self.events;
+            e.endUnreachable(self.number, self.isSource);
+            return;
+        }
+        var i = 0;
+        if (not self.isLocal) { i = self.home.chance(self.uris.length()); }
+        self.current = self.uris[i];
+        var why = "";
+        let o = self.home.outgoing();
+        try {
+            let p = parseAmqpUri(self.current);
+            if (self.isLocal) {
+                let who = localCredentials(p);
+                self.connection = o.open(p.within(who.user, who.password), "Shovel", self, true);
+            } else {
+                self.connection = o.open(p, "Shovel", self, false);
+            }
+        } catch (AmqpUriError as e) { why = e.message; }
+        if (why != "") { self._unreachable(why); }
+    }
+    safe modifier func _unreachable(why: string): void {
+        let c = self.config;
+        if (self.isLocal) {
+            self.home.log("error", "Local shovel user was refused access: " + connectionError(why));
+            self.uris.clear();
+        } else {
+            self.home.log("warning", "Shovel '" + c.name + "' in vhost '" + c.vhost + "' failed to connect (URI: "
+                + withoutCredentials(self.current) + "): " + connectionError(why));
+            var others: list[string] = [];
+            for (u in self.uris) { if (u != self.current) { others.push(u); } }
+            self.uris = others;
+        }
+        self.open();
+    }
+    pub safe modifier func connectionOpened(): void {
+        match self._client() {
+            Some(c) => { c.openChannel(MAIN); }
+            None => {}
+        }
+    }
+    func _client(): AmqpClient? { return self.home.outgoing().client(self.connection); }
+    safe func _cast(channel: int, m: MethodRecord): void {
+        match self._client() {
+            Some(c) => { c.cast(channel, m); }
+            None => {}
+        }
+    }
+    pub safe modifier func close(): void {
+        self.phase = AT_AN_END;
+        let o = self.home.outgoing();
+        if (self.connection != 0) { o.close(self.connection); }
+    }
+
+    # ---- queues, and the rest that comes first
+
+    pub safe modifier func setUp(): void {
+        let s = self.config.source;
+        let d = self.config.dest;
+        if (self.isSource and s.queue == "") {
+            self.phase = TO_MAKE;
+            let none: list[TableEntry] = [];
+            if (self.isLocal) {
+                self.queue = "local.shovel.src.exchange." + self.config.name;
+                self._cast(MAIN, QueueDeclare(0, self.queue, false, true, false, false, false, none));
+            } else {
+                self._cast(MAIN, QueueDeclare(0, "", false, false, true, false, false, none));
+            }
+        } else if (self.isSource or d.hasQueue) {
+            self.phase = TO_FIND;
+            match self._client() {
+                Some(c) => { c.openChannel(LOOK); }
+                None => {}
+            }
+            let none: list[TableEntry] = [];
+            self._cast(LOOK, QueueDeclare(0, self._queueName(), true, false, false, false, false, none));
+        } else { self._thereIsQueue(); }
+    }
+    func _queueName(): string {
+        if (self.isSource) { return self.queue; }
+        return self.config.dest.queue;
+    }
+    safe modifier func _makeQueue(): void {
+        self.phase = TO_MAKE;
+        match self._client() {
+            Some(c) => { c.openChannel(MAKE); }
+            None => {}
+        }
+        var args = self.config.dest.queueArgs;
+        if (self.isSource) { args = self.config.source.queueArgs; }
+        self._cast(MAKE, QueueDeclare(0, self._queueName(), false, true, false, false, false, args));
+    }
+    safe modifier func _thereIsQueue(): void {
+        let acks = self.config.ackMode != "no-ack";
+        if (self.isSource) {
+            if (acks or self.isLocal) {
+                self.phase = TO_LIMIT;
+                self._cast(MAIN, BasicQos(0, self.config.source.prefetch, false));
+            } else { self._count(); }
+        } else if (self.config.ackMode == "on-confirm") {
+            self.phase = TO_CONFIRM;
+            self._cast(MAIN, ConfirmSelect(false));
+        } else { self._destReady(); }
+    }
+    safe modifier func _destReady(): void {
+        self.phase = AT_WORK;
+        let e = self.events;
+        e.endReady(self.number, false, UNLIMITED);
+    }
+    safe modifier func _count(): void {
+        let after = self.config.source.deleteAfter;
+        if (after != QUEUE_LENGTH) {
+            self.remaining = after;
+            self._consume();
+            return;
+        }
+        self.phase = TO_COUNT;
+        let none: list[TableEntry] = [];
+        self._cast(MAIN, QueueDeclare(0, self.queue, true, false, false, false, false, none));
+    }
+    safe modifier func _consume(): void {
+        let s = self.config.source;
+        if (self.remaining == 0) {
+            self.phase = AT_WORK;
+            let e = self.events;
+            e.endReady(self.number, true, 0);
+            return;
+        }
+        self.phase = TO_CONSUME;
+        self._cast(MAIN, BasicConsume(0, self.queue, s.consumerName, false, self.config.ackMode == "no-ack", false, false,
+            s.consumerArgs));
+    }
+    pub safe modifier func replied(channel: int, m: AmqpMethod): void {
+        match m {
+            AmqpMethod.ChannelOpenOk(x) => {
+                if (channel == MAIN and self.phase == TO_CONNECT) {
+                    self.phase = TO_GO_ON;
+                    let e = self.events;
+                    e.endOpened(self.number, self.isSource);
+                }
+            }
+            AmqpMethod.QueueDeclareOk(x) => { self._declared(channel, x.messageCount); }
+            AmqpMethod.QueueBindOk(x) => { self._thereIsQueue(); }
+            AmqpMethod.BasicQosOk(x) => { self._count(); }
+            AmqpMethod.ConfirmSelectOk(x) => {
+                match self._client() {
+                    Some(c) => { c.confirms(MAIN); }
+                    None => {}
+                }
+                self._destReady();
+            }
+            AmqpMethod.BasicConsumeOk(x) => {
+                self.phase = AT_WORK;
+                let e = self.events;
+                e.endReady(self.number, true, self.remaining);
+            }
+            _ => {}
+        }
+    }
+    safe modifier func _declared(channel: int, messages: int): void {
+        if (self.phase == TO_COUNT) {
+            self.remaining = messages;
+            self._consume();
+            return;
+        }
+        if (channel == MAIN) {
+            self.phase = TO_BIND;
+            let s = self.config.source;
+            let none: list[TableEntry] = [];
+            self._cast(MAIN, QueueBind(0, self.queue, s.exchange, s.key, false, none));
+            return;
+        }
+        match self._client() {
+            Some(c) => { c.closeChannel(channel); }
+            None => {}
+        }
+        self._thereIsQueue();
+    }
+
+    # ---- what goes wrong
+
+    pub safe modifier func channelClosed(channel: int, code: int, text: string): void {
+        var known = self.config.dest.predeclared;
+        if (self.isSource) { known = self.config.source.predeclared; }
+        if (self.phase == TO_FIND and channel == LOOK and code == NOT_FOUND and not known) {
+            self._makeQueue();
+            return;
+        }
+        let was = self.phase;
+        self.phase = AT_AN_END;
+        let e = self.events;
+        if (was == AT_WORK) { e.endClosed(self.number, self.isSource, binaryReason(text)); } else { e.endUnfit(self.number, text); }
+    }
+    pub safe modifier func consumerCancelled(channel: int, tag: string): void {
+        if (self.phase != AT_WORK) { return; }
+        self.phase = AT_AN_END;
+        let e = self.events;
+        if (self.isLocal) { e.endClosed(self.number, true, termReason("queue_deleted")); return; }
+        self.home.log("warning", "Shovel {<<\"" + self.config.vhost + "\">>,<<\"" + self.config.name
+            + "\">>} received a 'basic.cancel' from the server");
+        e.endClosed(self.number, true, termReason("needed a restart"));
+    }
+    pub safe modifier func connectionEnded(why: string): void {
+        let was = self.phase;
+        self.connection = 0;
+        if (was == TO_CONNECT) { self._unreachable(why); return; }
+        self.phase = AT_AN_END;
+        let e = self.events;
+        if (was == AT_WORK or was == TO_GO_ON) { e.endLost(self.number, self.isSource, why); } else { e.endUnfit(self.number,
+            why); }
+    }
+    pub safe modifier func connectionBlocked(on: bool): void {
+        let e = self.events;
+        if (not self.isSource) { e.destBlocked(self.number, on); }
+    }
+
+    # ---- from the source
+
+    pub safe modifier func delivered(channel: int, m: BasicDeliver, props: BufferView, body: BufferView): void {
+        let e = self.events;
+        if (self.isLocal) {
+            match self.home.outgoing().line(self.connection) {
+                Some(l) => {
+                    let whole = l.delivered();
+                    if (self.phase == AT_WORK) { e.arrived(self.number, carriedOf(m.deliveryTag, whole)); }
+                }
+                None => {}
+            }
+            return;
+        }
+        if (self.phase == AT_WORK) { e.arrived(self.number, ShovelMessage(m.deliveryTag, m.exchange, m.routingKey, props, body)); }
+    }
+    pub safe modifier func ack(tag: int, multiple: bool): void { self._cast(MAIN, BasicAck(tag, multiple)); }
+    pub safe modifier func reject(tag: int, requeue: bool): void { self._cast(MAIN, BasicReject(tag, requeue)); }
+
+    # ---- to the destination
+
+    ## The other end is this one: messages say where they were.
+    pub safe modifier func comesFrom(source: string): void {
+        let c = self.config;
+        let s = c.source;
+        let d = c.dest;
+        if (not d.addsHeaders) { return; }
+        var out: list[TableEntry] = [TableEntry("shovelled-by", textOf(self.home.clusterName())),
+            TableEntry("shovel-type", textOf("dynamic")), TableEntry("shovel-name", textOf(c.name)),
+            TableEntry("shovel-vhost", textOf(c.vhost)), TableEntry("src-uri", textOf(source)),
+            TableEntry("dest-uri", textOf(self.uri()))];
+        if (s.queue != "") { out.push(TableEntry("src-queue", textOf(s.queue))); } else {
+            out.push(TableEntry("src-exchange", textOf(s.exchange)));
+            out.push(TableEntry("src-exchange-key", textOf(s.key)));
+        }
+        if (d.hasExchange) { out.push(TableEntry("dest-exchange", textOf(d.exchange))); }
+        if (d.hasKey) { out.push(TableEntry("dest-exchange-key", textOf(d.key))); }
+        if (d.hasQueue) { out.push(TableEntry("dest-queue", textOf(d.queue))); }
+        self.shovelled = out;
+    }
+    safe func _properties(props: BufferView): BufferView {
+        let d = self.config.dest;
+        if (not d.addsHeaders and not d.addsTimestamp and d.properties.length() == 0) { return props; }
+        var all = propertiesWith(props, d.properties);
+        if (d.addsHeaders) {
+            all = setField(all, "headers", FieldValue.table(prependTableHeader("x-shovelled", self.shovelled, headersIn(all))));
+        }
+        if (d.addsTimestamp) {
+            let now = FieldValue.number(TAG_LONG, self.home.wallMs() / 1000);
+            all = setField(all, "headers", FieldValue.table(setField(headersIn(all), "x-shovelled-timestamp", now)));
+        }
+        return encodeProperties(all);
+    }
+    safe func _notes(): list[Value10] {
+        let d = self.config.dest;
+        var out: list[Value10] = [];
+        if (d.addsTimestamp) { out = withNote(out, "x-opt-shovelled-timestamp", number10(V_LONG, self.home.wallMs())); }
+        if (d.addsHeaders) {
+            out = withNote(out, "x-opt-shovelled-by", utf810(self.home.clusterName()));
+            out = withNote(out, "x-opt-shovel-type", utf810("dynamic"));
+            out = withNote(out, "x-opt-shovel-name", utf810(self.config.name));
+        }
+        return out;
+    }
+    pub safe modifier func forward(m: ShovelMessage): bool {
+        let d = self.config.dest;
+        var exchange = m.exchange;
+        var key = m.key;
+        if (d.hasQueue) {
+            exchange = "";
+            key = d.queue;
+        } else {
+            if (d.hasExchange) { exchange = d.exchange; }
+            if (d.hasKey) { key = d.key; }
+        }
+        var seq = 0;
+        if (self.isLocal) {
+            if (d.hasQueue and not self.home.hasQueue(self.config.vhost, d.queue)) { return false; }
+            var keys: list[string] = [];
+            if (d.hasQueue or d.hasKey) { keys.push(key); }
+            let whole = rerouted(annotated(m.message(), self._notes()), exchange, keys);
+            match self.home.outgoing().line(self.connection) {
+                Some(l) => { seq = l.publish(MAIN, BasicPublish(0, exchange, key, false, false), whole); }
+                None => {}
+            }
+        } else {
+            match self._client() {
+                Some(c) => { seq = c.publish(MAIN, BasicPublish(0, exchange, key, false, false), self._properties(m.props),
+                    m.body); }
+                None => {}
+            }
+        }
+        if (seq > 0) { self.unconfirmed[seq] = m.tag; }
+        return true;
+    }
+    pub safe modifier func confirmed(channel: int, seq: int, multiple: bool, isTaken: bool): void {
+        let tags = TagList();
+        if (multiple) {
+            while (self.oldest <= seq) {
+                match self.unconfirmed.remove(self.oldest) {
+                    Some(t) => { tags.add(t); }
+                    None => {}
+                }
+                self.oldest = self.oldest + 1;
+            }
+        } else {
+            match self.unconfirmed.remove(seq) {
+                Some(t) => { tags.add(t); }
+                None => {}
+            }
+        }
+        if (tags.all.length() == 0) {
+            self.home.log("warning", "Shovel " + self.config.name + " amqp0-9-1 destination confirm for an unknown delivery tag: "
+                + seq.to_string());
+            return;
+        }
+        let e = self.events;
+        e.settled(self.number, tags, multiple, isTaken);
+    }
+}

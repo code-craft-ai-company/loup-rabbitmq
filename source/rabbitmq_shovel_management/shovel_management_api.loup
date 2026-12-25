@@ -1,0 +1,120 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_shovel_management/src/rabbit_shovel_mgmt_shovels.erl
+# Ports: deps/rabbitmq_shovel_management/src/rabbit_shovel_mgmt_shovel.erl
+# Ports: deps/rabbitmq_shovel_management/src/rabbit_shovel_mgmt_util.erl
+
+# The HTTP API of shovels.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (MapOf, fieldNamed, numberAt, textAt, textList);
+from rabbitmq_management.rabbit_mgmt_util import (Call, CallStep, Worker, halt, notFound);
+from rabbitmq_shovel.rabbit_shovel_parameters import (SHOVEL, shownShovel);
+from rabbitmq_shovel.shovel_desk import (hasShovelRow);
+from rabbitmq_web_dispatch.http import (HttpReply, plainDate);
+
+## See `API` in rabbit_mgmt_dispatcher.loup.
+pub const SHOVEL_API: list[string] = [
+    "shovels|shovel_all|read|monitor|",
+    "shovels/:vhost|shovel_all|read|monitor|",
+    "shovels/vhost/:vhost/:name|shovel_one|HEAD,GET,DELETE,OPTIONS|shovel|",
+    "shovels/vhost/:vhost/:name/restart|shovel_restart|HEAD,GET,DELETE,OPTIONS|shovel|"];
+
+const BY_VHOST: list[string] = ["vhost", "name"];
+const COUNTS: list[string] = ["remaining", "remaining_unacked", "pending", "forwarded"];
+
+safe func shovelRequest(c: Call): FieldValue {
+    let o = MapOf();
+    if (c.has("vhost")) { o.text("vhost", c.id("vhost")); }
+    o.text("acting_user", c.who().name);
+    let m = MapOf();
+    if (c.has("name")) { m.add("args", textList([c.id("name")])); }
+    m.add("options", o.value());
+    return m.value();
+}
+pub safe func shovelApi(call: Call): void {
+    let c = call;
+    if (c.has("vhost")) { let v = c.vhost(); }
+    c.ask("shovel_status", shovelRequest(c), CallStep(c, ShovelsShown(c), 0));
+}
+
+# As the API shows what a node says of a shovel.
+safe func shovelRow(of: FieldValue): FieldValue {
+    let m = MapOf();
+    m.text("node", textAt(of, "node"));
+    m.text("timestamp", plainDate(numberAt(of, "timestamp", 0)));
+    m.text("name", textAt(of, "name"));
+    m.text("vhost", textAt(of, "vhost"));
+    m.text("type", "dynamic");
+    for (k in COUNTS) {
+        match fieldNamed(of, k) {
+            Some(v) => { m.add(k, v); }
+            None => {}
+        }
+    }
+    let state = textAt(of, "state");
+    if (state == "running") { m.text("state", textAt(of, "blocked_status")); } else { m.text("state", state); }
+    if (state == "terminated") { m.text("reason", textAt(of, "reason")); }
+    for (e in of.items) {
+        if (e.key == "blocked_status" or e.key.startsWith("src_") or e.key.startsWith("dest_")) { m.add(e.key, e.value); }
+    }
+    return m.value();
+}
+class ShovelsShown implements Worker {
+    let call: Call;
+    pub func constructor(call: Call) { self.call = call; }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        if (step == 1) { self._changed(v); return; }
+        let nothing = MapOf();
+        let all = fieldNamed(v, "result").unwrap_or(nothing.value());
+        if (c.has("name")) { self._one(all); return; }
+        var out: list[FieldValue] = [];
+        for (e in all.items) {
+            let vhost = textAt(e.value, "vhost");
+            if (c.who().mayEnter(vhost) and (not c.has("vhost") or vhost == c.id("vhost"))) { out.push(shovelRow(e.value)); }
+        }
+        c.replyList(out, BY_VHOST);
+    }
+    safe func _one(all: FieldValue): void {
+        let c = self.call;
+        let isThere = c.who().mayEnter(c.id("vhost")) and hasShovelRow(all, c.id("vhost"), c.id("name"));
+        let isRestart = c.route == "shovel_restart";
+        if (not isThere) {
+            c.stage.broker.log("error", "Shovel with the name '" + c.id("name") + "' was not found on virtual host '"
+                + c.id("vhost") + "'. It may be failing to connect and report its status.");
+            if (not c.is_("DELETE") or isRestart) { throw notFound(); }
+        }
+        if (c.is_("DELETE")) {
+            var command = "delete_shovel";
+            if (isRestart) { command = "restart_shovel"; }
+            c.ask(command, shovelRequest(c), CallStep(c, self, 1));
+            return;
+        }
+        match c.vhost().parameter(SHOVEL, c.id("name")) {
+            Some(def) => {
+                let m = MapOf();
+                m.add("value", shownShovel(def));
+                m.text("vhost", c.id("vhost"));
+                m.text("component", SHOVEL);
+                m.text("name", c.id("name"));
+                c.reply(m.value());
+            }
+            None => { throw notFound(); }
+        }
+    }
+    safe func _changed(v: FieldValue): void {
+        let c = self.call;
+        match fieldNamed(v, "error") {
+            Some(e) => {
+                if (e.items.length() > 0 and e.items[0].value.text == "protected") { c.send(HttpReply(405, "text/plain",
+                    "Protected")); return; }
+                if (c.route == "shovel_restart") { throw halt(500, "internal_server_error", "Internal Server Error"); }
+            }
+            None => {}
+        }
+        c.done();
+    }
+}

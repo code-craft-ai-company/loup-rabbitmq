@@ -1,0 +1,358 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_dyn_worker_sup_sup.erl (partial)
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_dyn_worker_sup.erl
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_util.erl (partial)
+
+# Starts the shovels that there are parameters for, each on one node of the cluster, and starts them again when they end.
+# Where upstream's nodes agree on who runs what, here every node computes it: whoever has the highest number for a
+# shovel, out of the nodes that are up and have the plugin. A node that does not see most of the cluster runs none.
+
+from rabbit.outgoing import (OutgoingLines);
+from rabbit.rabbit import (Broker, NOT_MINE, BrokerPart);
+from rabbit.rabbit_ctl import (Request);
+from rabbit.rabbit_realm import (AdminWork, Realm);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (sameField);
+from rabbit_common.terms import (ListOf, MapOf, atomOf);
+from rabbitmq_shovel.rabbit_shovel_behaviour import (ShovelMessage, EndReason, ShovelEvents, ShovelHome, TagList);
+from rabbitmq_shovel.rabbit_shovel_parameters import (SHOVEL, SHOVEL_USER, ShovelConfig);
+from rabbitmq_shovel.rabbit_shovel_status import (ShovelReport);
+from rabbitmq_shovel.rabbit_shovel_worker import (ShovelWorker);
+
+pub const SHOVEL_PLUGIN: string = "rabbitmq_shovel";
+const LOOK_MS: int = 1000;
+## A shovel that was elsewhere starts here when that has been so for a while: the other node may not know yet.
+const MOVE_MS: int = 1000;
+const CLEAR_MS: int = 5000;
+
+class KeptShovel {
+    pub let vhost: string;
+    pub let name: string;
+    pub let value: FieldValue;
+    pub let config: ShovelConfig;
+    pub let report: ShovelReport;
+    # 0 when none runs.
+    pub var worker: int;
+    pub var restarts: int;
+    ## -1: not again.
+    pub var startAt: int;
+    pub var isFinished: bool;
+    pub func constructor(vhost: string, name: string, value: FieldValue, config: ShovelConfig, startAt: int, wall: int) {
+        self.vhost = vhost;
+        self.name = name;
+        self.value = value;
+        self.config = config;
+        self.report = ShovelReport(vhost, name, wall);
+        self.worker = 0;
+        self.restarts = 0;
+        self.startAt = startAt;
+        self.isFinished = false;
+    }
+    pub modifier func started(n: int): void {
+        self.worker = n;
+        self.startAt = -1;
+    }
+    ## The first time it starts again at once, and later after its delay.
+    pub modifier func ended(isFinished: bool, now: int): void {
+        self.worker = 0;
+        if (isFinished) {
+            self.isFinished = true;
+            self.startAt = now;
+            return;
+        }
+        if (self.config.reconnectDelay <= 0) { return; }
+        if (self.restarts == 0) { self.startAt = now; } else { self.startAt = now + self.config.reconnectDelay * 1000; }
+        self.restarts = self.restarts + 1;
+    }
+    pub modifier func again(at: int): void { self.startAt = at; }
+}
+# A shovel that has nothing left to do deletes its parameter.
+class ClearShovel implements AdminWork {
+    let vhost: string;
+    let name: string;
+    pub func constructor(vhost: string, name: string) {
+        self.vhost = vhost;
+        self.name = name;
+    }
+    pub safe func work(on: Realm): void {
+        let e = on.definitions.events;
+        e.by(SHOVEL_USER);
+        match on.vhostNamed(self.vhost) {
+            Some(v) => { if (v.parameter(SHOVEL, self.name) != None) { v.clearParameter(SHOVEL, self.name); } }
+            None => {}
+        }
+    }
+    pub func finished(why: string): void {}
+}
+
+func shovelKey(vhost: string, name: string): string { return vhost + "\n" + name; }
+func mixed(s: string): int {
+    var h = 5381;
+    let n: int = s.byteLength();
+    for (var i = 0; i < n; i = i + 1) { h = (h * 33 + (s.byteAt(i) as int)) % 2147483647; }
+    # (names that differ at their ends only would come out next to each other)
+    for (var i = 0; i < 3; i = i + 1) { h = (h * 48271 + 11) % 2147483647; }
+    return h;
+}
+## Which of these nodes something is to run on.
+pub func chosenNode(nodes: list[string], what: string): string {
+    var best = "";
+    var most = -1;
+    for (n in nodes) {
+        let h = mixed(n + "\n" + what);
+        if (h > most or h == most and n > best) {
+            most = h;
+            best = n;
+        }
+    }
+    return best;
+}
+
+pub class ShovelSupervisor implements BrokerPart, ShovelHome, ShovelEvents {
+    let broker: Broker;
+    let lines: OutgoingLines;
+    var kept: dict[string, KeptShovel];
+    var workers: dict[int, ShovelWorker];
+    var last: int;
+    var version: int;
+    var nodes: string;
+    var lookAt: int;
+    var began: int;
+    pub func constructor(broker: Broker, lines: OutgoingLines) {
+        self.broker = broker;
+        self.lines = lines;
+        self.kept = {};
+        self.workers = {};
+        self.last = 0;
+        self.version = -1;
+        self.nodes = "";
+        self.lookAt = 0;
+        self.began = -1;
+    }
+
+    # ---- for the shovels
+
+    pub func log(level: string, text: string): void { self.broker.log(level, text); }
+    pub func wallMs(): int { return self.broker.wallMs(); }
+    pub func clusterName(): string { return self.broker.clusterName(); }
+    pub func outgoing(): OutgoingLines { return self.lines; }
+    pub func hasQueue(vhost: string, name: string): bool {
+        match self.broker.realm.vhostNamed(vhost) {
+            Some(v) => { return v.queue(name) != None; }
+            None => { return false; }
+        }
+    }
+    pub func chance(n: int): int {
+        let random = self.broker.realm.randomBytes(2);
+        return ((random[0] as int) * 256 + (random[1] as int)) % n;
+    }
+
+    # ---- which there are to be
+
+    func _wants(): bool {
+        let b = self.broker;
+        if (not b.isReady or not b.realm.hasPlugin(SHOVEL_PLUGIN) or not b.realm.settings.shovel.isStandard) { return false; }
+        return b.seesMost();
+    }
+    pub safe modifier func tick(now: int): void {
+        self._sweep(now);
+        let nodes = self.broker.nodesWith(SHOVEL_PLUGIN);
+        let there = nodes.join(" ");
+        let version = self.broker.realm.parametersVersion;
+        if (now >= self.lookAt or version != self.version or there != self.nodes) {
+            self.lookAt = now + LOOK_MS;
+            self.version = version;
+            self.nodes = there;
+            self._look(nodes, now);
+        }
+        for (k in self.kept.values()) { if (k.startAt >= 0 and now >= k.startAt) { self._start(k, now); } }
+        for (w in self.workers.values()) { w.tick(now); }
+        let b = self.broker;
+        let e = b.coreMetrics().events;
+        for (k in self.kept.values()) {
+            let r = k.report;
+            for (m in r.takeNews()) { e.happened("shovel_worker_status", m); }
+        }
+    }
+    safe modifier func _look(nodes: list[string], now: int): void {
+        var wanted: dict[string, bool] = {};
+        if (self._wants()) {
+            if (self.began < 0) { self.began = now; }
+            for (v in self.broker.realm.allVhosts()) {
+                for (p in v.parametersOfPlugins()) {
+                    if (p.component == SHOVEL and chosenNode(nodes, shovelKey(v.name, p.name)) == self.broker.nodeName) {
+                        wanted[shovelKey(v.name, p.name)] = true;
+                        self._want(v.name, p.name, p.value, now, nodes.length() > 1);
+                    }
+                }
+            }
+        }
+        for (key in self.kept.keys()) { if (not wanted.contains(key)) { self._drop(key, now); } }
+    }
+    safe modifier func _want(vhost: string, name: string, value: FieldValue, now: int, hasOthers: bool): void {
+        let key = shovelKey(vhost, name);
+        var at = now;
+        if (hasOthers) { at = now + MOVE_MS; }
+        match self.kept.get(key) {
+            Some(k) => {
+                if (sameField(k.value, value)) { return; }
+                self._drop(key, now);
+                at = now;
+            }
+            None => {}
+        }
+        let config = ShovelConfig(vhost, name, value, self.broker.realm.settings.shovel);
+        self.kept[key] = KeptShovel(vhost, name, value, config, at, self.wallMs());
+    }
+    safe modifier func _drop(key: string, now: int): void {
+        match self.kept.remove(key) {
+            Some(k) => {
+                match self.workers.remove(k.worker) {
+                    Some(w) => { w.stop(); }
+                    None => {}
+                }
+                let m = MapOf();
+                m.text("name", k.name);
+                m.text("vhost", k.vhost);
+                let b = self.broker;
+                let e = b.coreMetrics().events;
+                e.happened("shovel_worker_removed", m);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _start(of: KeptShovel, now: int): void {
+        let k = of;
+        if (k.isFinished) {
+            k.again(now + CLEAR_MS);
+            let b = self.broker;
+            b.administer(ClearShovel(k.vhost, k.name));
+            return;
+        }
+        self.last = self.last + 1;
+        let n = self.last;
+        k.started(n);
+        let r = k.report;
+        if (r.state != "starting") { r.starting(self.wallMs()); }
+        let w = ShovelWorker(n, k.config, self, self, r);
+        self.workers[n] = w;
+        w.start();
+    }
+    # Those that ended.
+    safe modifier func _sweep(now: int): void {
+        for (k in self.kept.values()) {
+            match self.workers.get(k.worker) {
+                Some(w) => {
+                    if (w.isOver) {
+                        let gone = self.workers.remove(k.worker);
+                        k.ended(w.isFinished, now);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    # ---- what is asked of it
+
+    pub safe func statusRows(): FieldValue {
+        let l = ListOf();
+        for (k in self.kept.values()) { if (not k.isFinished) { l.add(k.report.row(self.broker.nodeName)); } }
+        return l.value();
+    }
+    ## False if there is no such shovel here.
+    pub safe modifier func restart(vhost: string, name: string, now: int): bool {
+        match self.kept.get(shovelKey(vhost, name)) {
+            Some(k) => {
+                self.log("info", "Shovel '" + name + "' in virtual host '" + vhost + "' will be restarted");
+                let value = k.value;
+                self._drop(shovelKey(vhost, name), now);
+                self._want(vhost, name, value, now, false);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    pub safe modifier func answerTo(command: string, request: FieldValue): FieldValue {
+        if (command == "local_shovel_status") { return self.statusRows(); }
+        if (command != "local_restart_shovel") { return atomOf(NOT_MINE); }
+        let r = Request(request);
+        let l = ListOf();
+        if (self.restart(r.vhost(), r.arg(0), self.broker.nowMs())) { l.atom("restarted"); }
+        return l.value();
+    }
+
+    # ---- as a part of the broker
+
+    pub func work(): void {}
+    pub func hasWork(): bool { return false; }
+    pub func forced(user: string, vhost: string, why: string): void {}
+    pub safe modifier func letGo(): void {
+        for (w in self.workers.values()) { w.stop(); }
+        self.workers.clear();
+        self.kept.clear();
+    }
+
+    # ---- what the ends say
+
+    pub safe func endOpened(n: int, isSource: bool): void {
+        match self.workers.get(n) {
+            Some(w) => { w.endOpened(isSource); }
+            None => {}
+        }
+    }
+    pub safe func endUnreachable(n: int, isSource: bool): void {
+        match self.workers.get(n) {
+            Some(w) => { w.endUnreachable(isSource); }
+            None => {}
+        }
+    }
+    pub safe func endReady(n: int, isSource: bool, remaining: int): void {
+        match self.workers.get(n) {
+            Some(w) => {
+                w.endReady(isSource, remaining, self.broker.nowMs(), self.broker.realm.settings.shovel.durationFloor());
+            }
+            None => {}
+        }
+    }
+    pub safe func endUnfit(n: int, why: string): void {
+        match self.workers.get(n) {
+            Some(w) => { w.endUnfit(why); }
+            None => {}
+        }
+    }
+    pub safe func arrived(n: int, m: ShovelMessage): void {
+        match self.workers.get(n) {
+            Some(w) => { w.arrived(m); }
+            None => {}
+        }
+    }
+    pub safe func settled(n: int, tags: TagList, multiple: bool, isTaken: bool): void {
+        match self.workers.get(n) {
+            Some(w) => { w.settled(tags, multiple, isTaken); }
+            None => {}
+        }
+    }
+    pub safe func destBlocked(n: int, on: bool): void {
+        match self.workers.get(n) {
+            Some(w) => { w.destBlocked(on); }
+            None => {}
+        }
+    }
+    pub safe func endLost(n: int, isSource: bool, why: string): void {
+        match self.workers.get(n) {
+            Some(w) => { w.endLost(isSource, why); }
+            None => {}
+        }
+    }
+    pub safe func endClosed(n: int, isSource: bool, why: EndReason): void {
+        match self.workers.get(n) {
+            Some(w) => { w.endClosed(isSource, why); }
+            None => {}
+        }
+    }
+}

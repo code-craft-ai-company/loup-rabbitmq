@@ -298,7 +298,7 @@ def test_plugins():
                 return False
         all_ = ["rabbitmq_management", "rabbitmq_management_agent", "rabbitmq_web_dispatch"]
         file = n.b.plugins_file
-        assert tool("list", "management", "-m", "-s").split() == all_[:2] + ["rabbitmq_stream_management"]
+        assert tool("list", "management", "-m", "-s").split() == all_[:2] + ["rabbitmq_shovel_management", "rabbitmq_stream_management"]
         assert "running" in tool("list", "--formatter", "json") and not http()
         out = tool("enable", "rabbitmq_management")
         has(out, "Enabling plugins on node %s:\nrabbitmq_management\n" % LOCAL, "configured:\n  rabbitmq_management\n",
@@ -321,7 +321,7 @@ def test_plugins():
         has(tool("list", "dispatch"), "[E ] rabbitmq_web_dispatch 4.4.2")
         has(tool("enable", "--all", "--online"), "Enabling ALL plugins on node " + LOCAL, "  rabbitmq_management\n", "\nstarted ")
         until(http)
-        has(tool("enable", "rabbitmq_shovel", code=65), "not ported")
+        has(tool("enable", "rabbitmq_top", code=65), "not ported")
         has(tool("enable", code=64), "not enough arguments")
         n.b.environment = (lambda e: lambda: dict(e(), RABBITMQ_ENABLED_PLUGINS_FILE=file + "2"))(n.b.environment)
         has(tool("enable", "rabbitmq_web_dispatch", code=65), "uses a different path (%s)" % file)

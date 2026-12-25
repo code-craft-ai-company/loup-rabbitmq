@@ -1,0 +1,230 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/amqp_client/src/amqp_uri.erl (partial)
+
+# Where a client is to connect to, as a URI says it: `amqp://user:password@host:port/vhost?heartbeat=5`, or without a host for the
+# broker that this runs in. Partial: `amqps` is understood, but there is no TLS to connect with.
+
+from amqp_client.uri_parser import (UriError, UriParts, parseUri);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_misc import (codesOf, textOfCodes);
+
+pub const MAX_CONNECTION_TIMEOUT: int = 180000;
+
+pub class AmqpParams {
+    ## To the broker that this runs in. Then an empty `hasUser` means someone who may do anything.
+    pub let isDirect: bool;
+    pub let isTls: bool;
+    pub let host: string;
+    ## 0 for the usual one.
+    pub let port: int;
+    pub let hasUser: bool;
+    pub let user: string;
+    pub let hasPassword: bool;
+    pub let password: string;
+    pub let vhost: string;
+    ## "PLAIN" and so on, in the order they are to be tried.
+    pub let mechanisms: list[string];
+    pub let channelMax: int;
+    pub let frameMax: int;
+    pub let heartbeat: int;
+    pub let connectionTimeout: int;
+    pub func constructor(isDirect: bool, isTls: bool, host: string, port: int, hasUser: bool, user: string, hasPassword: bool,
+            password: string, vhost: string, mechanisms: list[string], channelMax: int, frameMax: int, heartbeat: int,
+            connectionTimeout: int) {
+        self.isDirect = isDirect;
+        self.isTls = isTls;
+        self.host = host;
+        self.port = port;
+        self.hasUser = hasUser;
+        self.user = user;
+        self.hasPassword = hasPassword;
+        self.password = password;
+        self.vhost = vhost;
+        self.mechanisms = mechanisms;
+        self.channelMax = channelMax;
+        self.frameMax = frameMax;
+        self.heartbeat = heartbeat;
+        self.connectionTimeout = connectionTimeout;
+    }
+    ## The same user and virtual host, but of the broker that this runs in.
+    pub func within(user: string, password: string): AmqpParams {
+        return AmqpParams(true, false, "", 0, true, user, true, password, self.vhost, self.mechanisms, 0, 0, 0, -1);
+    }
+}
+
+## The message is what upstream prints of the reason, such as `{unterminated_entity,vhost}`. It never says what was given.
+pub class AmqpUriError : Exception {
+    pub func constructor(message: string) { super(message); }
+}
+
+const HEX: string = "0123456789abcdef";
+func hexAt(s: string, i: int): int {
+    if (i >= s.length()) { return -2; }
+    return HEX.indexOf(s.substring(i, i + 1).to_lowercase());
+}
+## With its %xx as what they stand for; `part` is for the error.
+pub func uriUnescaped(part: string, s: string): string {
+    if (not s.contains("%")) { return s; }
+    var codes: list[int] = [];
+    var i = 0;
+    while (i < s.length()) {
+        let c = s.substring(i, i + 1);
+        if (c == "%") {
+            let a = hexAt(s, i + 1);
+            let b = hexAt(s, i + 2);
+            if (a == -2 or b == -2) { throw AmqpUriError("{unterminated_entity," + part + "}"); }
+            if (a < 0 or b < 0) { throw AmqpUriError("{invalid_entity," + part + "}"); }
+            codes.push(a * 16 + b);
+            i = i + 3;
+        } else {
+            for (x in codesOf(c)) { codes.push(x); }
+            i = i + 1;
+        }
+    }
+    try { return textOfCodes(codes); } catch (ValueError as e) { throw AmqpUriError("invalid_uri"); }
+}
+
+func number(p: UriParts, key: string, otherwise: int): int {
+    match p.queryValue(key) {
+        Some(t) => {
+            match parseInt(t) {
+                Ok(n) => { return n; }
+                Err(e) => { throw AmqpUriError("{invalid_amqp_params_parameter," + key + "}"); }
+            }
+        }
+        None => { return otherwise; }
+    }
+}
+const OF_NETWORK: list[string] = ["username", "virtual_host", "host", "port", "ssl_options", "auth_mechanisms",
+    "client_properties", "socket_options"];
+const OF_DIRECT: list[string] = ["username", "virtual_host", "node", "adapter_info", "client_properties"];
+const OF_TLS: list[string] = ["cacertfile", "certfile", "keyfile", "verify", "fail_if_no_peer_cert", "password",
+    "server_name_indication", "depth", "customize_hostname_check"];
+
+func checkTls(p: UriParts): void {
+    for (k in OF_TLS) {
+        match p.queryValue(k) {
+            Some(v) => {
+                var good = true;
+                try { let text = uriUnescaped("query", v); } catch (AmqpUriError as e) { good = false; }
+                if (k == "verify") {
+                    good = v == "verify_peer" or v == "verify_none";
+                } else if (k == "fail_if_no_peer_cert") {
+                    good = v == "true" or v == "false";
+                } else if (k == "customize_hostname_check") {
+                    good = v == "https";
+                } else if (k == "depth") {
+                    match parseInt(v) {
+                        Ok(n) => {}
+                        Err(e) => { good = false; }
+                    }
+                }
+                if (not good) { throw AmqpUriError("{invalid_ssl_parameter," + k + "}"); }
+            }
+            None => {}
+        }
+    }
+}
+func mechanismsIn(p: UriParts): list[string] {
+    var out: list[string] = [];
+    for (q in p.query) {
+        if (q.key == "auth_mechanism") {
+            var name = q.value.unwrap_or("");
+            if (name.startsWith("amqp_auth_mechanisms:")) { name = name.substring(21, name.length()); }
+            if (name != "plain" and name != "amqplain" and name != "external" and name != "crdemo") {
+                throw AmqpUriError("unknown_mechanism");
+            }
+            if (name == "crdemo") { out.push("RABBIT-CR-DEMO"); } else { out.push(name.to_uppercase()); }
+        }
+    }
+    if (out.length() == 0) { return ["PLAIN", "AMQPLAIN"]; }
+    return out;
+}
+
+## Throws an `AmqpUriError`.
+pub func parseAmqpUri(uri: string, defaultVhost: string = "/"): AmqpParams {
+    var parsed: UriParts? = None;
+    try { parsed = Some(parseUri(uri)); } catch (UriError as e) { throw AmqpUriError("unable_to_parse_uri"); }
+    let p: UriParts = parsed!;
+    let scheme = p.scheme.to_lowercase();
+    if (scheme != "amqp" and scheme != "amqps") { throw AmqpUriError("unexpected_uri_scheme"); }
+    var port = 0;
+    match p.port {
+        Some(n) => {
+            if (n < 1 or n > 65535) { throw AmqpUriError("port_out_of_range"); }
+            port = n;
+        }
+        None => {}
+    }
+    var vhost = defaultVhost;
+    match p.path {
+        Some(x) => {
+            if (not x.startsWith("/")) { throw AmqpUriError("invalid_uri"); }
+            let rest = x.substring(1, x.length());
+            if (rest.contains("/")) { throw AmqpUriError("invalid_vhost"); }
+            vhost = uriUnescaped("vhost", rest);
+        }
+        None => {}
+    }
+    let isDirect = p.host == None;
+    if (isDirect and port != 0) { throw AmqpUriError("port_requires_host"); }
+    # (there is no TLS within the broker; upstream finds no place for the options, and says this)
+    if (isDirect and scheme == "amqps") { throw AmqpUriError("invalid_uri"); }
+    let host = uriUnescaped("host", p.host.unwrap_or(""));
+    var mechanisms: list[string] = [];
+    if (not isDirect) { mechanisms = mechanismsIn(p); }
+    var user = "guest";
+    var password = "guest";
+    if (isDirect) {
+        user = "none";
+        password = "";
+    }
+    let known = p.userinfo;
+    if (known.length() > 0) { user = uriUnescaped("userinfo", known[0]); }
+    if (known.length() > 1) { password = uriUnescaped("userinfo", known[1]); }
+    if (scheme == "amqps") { checkTls(p); }
+    var fixed = OF_NETWORK;
+    if (isDirect) { fixed = OF_DIRECT; }
+    for (k in fixed) {
+        if (p.queryValue(k) != None) { throw AmqpUriError("{invalid_amqp_params_parameter," + k + "}"); }
+    }
+    return AmqpParams(isDirect, scheme == "amqps", host, port, known.length() > 0, user, known.length() > 1, password, vhost,
+        mechanisms, number(p, "channel_max", 2047), number(p, "frame_max", 0), number(p, "heartbeat", 10),
+        number(p, "connection_timeout", 60000));
+}
+
+## The URI without user, password and query, to be shown.
+pub func withoutCredentials(uri: string): string {
+    try {
+        let p = parseUri(uri);
+        var out = p.scheme + "://" + p.host.unwrap_or("");
+        match p.port {
+            Some(n) => { out = out + ":" + n.to_string(); }
+            None => {}
+        }
+        return out + p.path.unwrap_or("");
+    } catch (UriError as e) { return redactUnparsable(uri); }
+}
+func isScheme(s: string): bool {
+    for (var i = 0; i < s.length(); i = i + 1) {
+        let c = s.substring(i, i + 1).to_lowercase();
+        let isLetter = c >= "a" and c <= "z";
+        if (not isLetter and (i == 0 or not (c >= "0" and c <= "9") and c != "+" and c != "." and c != "-")) { return false; }
+    }
+    return s != "";
+}
+func redactUnparsable(uri: string): string {
+    let at = uri.indexOf("://");
+    if (at < 1 or not isScheme(uri.substring(0, at))) { return "<redacted>"; }
+    var rest = uri.substring(at + 3, uri.length());
+    let sign = rest.lastIndexOf("@");
+    if (sign >= 0) { rest = "<redacted>@" + rest.substring(sign + 1, rest.length()); }
+    for (x in ["?", "#"]) {
+        let i = rest.indexOf(x);
+        if (i >= 0) { rest = rest.substring(0, i); }
+    }
+    return uri.substring(0, at) + "://" + rest;
+}

@@ -1,0 +1,588 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/amqp_client/src/amqp_connection.erl (partial)
+# Ports: deps/amqp_client/src/amqp_gen_connection.erl (partial)
+# Ports: deps/amqp_client/src/amqp_network_connection.erl (partial)
+# Ports: deps/amqp_client/src/amqp_main_reader.erl (partial)
+# Ports: deps/amqp_client/src/amqp_channel.erl (partial)
+# Ports: deps/amqp_client/src/amqp_auth_mechanisms.erl (partial)
+
+# A client of AMQP 0-9-1, for the plugins that connect to other brokers, or to their own. It only reads and writes bytes; who
+# moves them is not its business. Methods are not queued as upstream does it: they are sent at once, and the answers come in
+# the same order.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_generator import (FRAME_BODY, FRAME_END, FRAME_HEADER, FRAME_HEARTBEAT, FRAME_METHOD, WireWriter,
+    emptyView, viewOf, writeContentFrames, writeHeartbeatFrame);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireError, WireReader);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, BasicDeliver, BasicPublish, ChannelClose, ChannelCloseOk,
+    ChannelFlowOk, ChannelOpen, ConnectionClose, ConnectionCloseOk, ConnectionOpen, ConnectionStart, ConnectionStartOk,
+    ConnectionTune, ConnectionTuneOk, MethodRecord, amqpErrorCode, amqpMethodHasContent, amqpMethodName, decodeAmqpMethod);
+from rabbit_common.rabbit_misc import (SERVER_VERSION, codesOf, formatFieldTerm);
+from rabbit_common.terms import (MapOf, textOf);
+from amqp_client.amqp_uri import (AmqpParams);
+
+const BASIC: int = 60;
+const FRAME_MIN: int = 8192;
+const FRAME_MOST: int = 67108871;
+const HANDSHAKE_MS: int = 60000;
+## How long a connection may take to say goodbye.
+const CLOSING_MS: int = 10000;
+
+# What a client waits for.
+const OF_SOCKET: int = 0;
+const OF_START: int = 1;
+const OF_TUNE: int = 2;
+const OF_OPEN: int = 3;
+const OPEN: int = 4;
+const CLOSING: int = 5;
+const OVER: int = 6;
+
+const EXPECTED: list[string] = ["", "connection.start", "connection.tune", "connection.open_ok"];
+const ERRORS: list[string] = ["content_too_large", "no_route", "no_consumers", "access_refused", "not_found", "resource_locked",
+    "precondition_failed", "connection_forced", "invalid_path", "frame_error", "syntax_error", "command_invalid", "channel_error",
+    "unexpected_frame", "resource_error", "not_allowed", "not_implemented", "internal_error"];
+
+const COPYRIGHT_TEXT: string = "Copyright (c) 2007-2026 Broadcom. All Rights Reserved. The term “Broadcom” refers to Broadcom "
+    + "Inc. and/or its subsidiaries.";
+
+## Whom a client tells what happens. Why something ended is said as upstream prints it.
+pub interface ClientUser {
+    func connectionOpened(): void;
+    ## The answer to a method that has one.
+    func replied(channel: int, m: AmqpMethod): void;
+    func delivered(channel: int, m: BasicDeliver, props: BufferView, body: BufferView): void;
+    ## What came of publishing, if the channel confirms: number `seq`, and with `multiple` all before it, too.
+    func confirmed(channel: int, seq: int, multiple: bool, isTaken: bool): void;
+    ## The broker ended a consumer.
+    func consumerCancelled(channel: int, tag: string): void;
+    func channelClosed(channel: int, code: int, text: string): void;
+    func connectionBlocked(on: bool): void;
+    ## Not after `close`.
+    func connectionEnded(why: string): void;
+}
+## Who sends what the client has to say.
+pub interface ClientWaker {
+    func wakeClient(): void;
+}
+
+class ClientChannel {
+    pub var isClosing: bool;
+    # 0 if publishing is not confirmed.
+    pub var nextSeq: int;
+    var method: AmqpMethod?;
+    var props: BufferView;
+    var body: WireWriter?;
+    var left: int;
+    pub func constructor() {
+        self.isClosing = false;
+        self.nextSeq = 0;
+        self.method = None;
+        self.props = emptyView();
+        self.body = None;
+        self.left = -1;
+    }
+    pub modifier func closing(): void { self.isClosing = true; }
+    pub modifier func confirm(): void { if (self.nextSeq == 0) { self.nextSeq = 1; } }
+    pub modifier func published(): int {
+        let n = self.nextSeq;
+        if (n > 0) { self.nextSeq = n + 1; }
+        return n;
+    }
+    pub modifier func begin(m: AmqpMethod): void {
+        self.method = Some(m);
+        self.left = -1;
+    }
+    pub func isBegun(): bool { return self.method != None; }
+    ## Whether it is whole, as after `add`.
+    pub safe modifier func header(v: BufferView): bool {
+        let r = WireReader(v);
+        let class_ = r.u16();
+        let weight = r.u16();
+        self.left = r.u64();
+        let w = WireWriter(v.length());
+        w.bytesOf(v.slice(12, v.length()));
+        self.props = w.view();
+        var room = self.left;
+        if (room > 1048576) { room = 1048576; }
+        self.body = Some(WireWriter(room + 1));
+        return self.left == 0;
+    }
+    pub safe modifier func add(v: BufferView): bool {
+        if (self.left < v.length()) { throw WireError("a body that is longer than its header says"); }
+        let w = self.body!;
+        w.bytesOf(v);
+        self.left = self.left - v.length();
+        return self.left == 0;
+    }
+    pub func wholeProps(): BufferView { return self.props; }
+    pub func wholeBody(): BufferView { return self.body!.view(); }
+    pub modifier func takeMethod(): AmqpMethod {
+        let m: AmqpMethod = self.method!;
+        self.method = None;
+        self.body = None;
+        return m;
+    }
+}
+
+safe func clientProperties(name: string): list[TableEntry] {
+    let can = MapOf();
+    for (k in ["publisher_confirms", "exchange_exchange_bindings", "basic.nack", "consumer_cancel_notify", "connection.blocked",
+            "authentication_failure_close"]) { can.flag(k, true); }
+    let m = MapOf();
+    m.text("product", "RabbitMQ");
+    m.text("version", SERVER_VERSION);
+    m.text("platform", "Loup");
+    m.text("copyright", COPYRIGHT_TEXT);
+    m.text("information", "Licensed under the MPL.  See https://www.rabbitmq.com/");
+    m.add("capabilities", can.value());
+    if (name != "") { m.text("connection_name", name); }
+    return m.items;
+}
+# (as `~p` prints a list of characters)
+func quotedText(s: string): string { return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""; }
+func bothFlags(client: int, server: int): int {
+    if (client == 0 or server == 0) { if (client > server) { return client; } else { return server; } }
+    if (client < server) { return client; }
+    return server;
+}
+
+pub class AmqpClient {
+    let params: AmqpParams;
+    let name: string;
+    # None once nobody wants to hear any more: it holds the client, too.
+    var user: UserOf?;
+    var waker: WakerOf?;
+    var state: int;
+    var w: WireWriter;
+    var scratch: WireWriter;
+    var channels: dict[int, ClientChannel];
+    var frameMax: int;
+    var heartbeatMs: int;
+    # Since when nothing was heard or sent; -1: as of the next `tick`.
+    var heardAt: int;
+    var sentAt: int;
+    var startedAt: int;
+    # What the broker closed the connection with; then the socket is to go.
+    var closeReason: string;
+    ## The socket is to be closed once everything is sent.
+    pub var isDone: bool;
+    pub func constructor(params: AmqpParams, name: string, user: ClientUser, waker: ClientWaker) {
+        self.params = params;
+        self.name = name;
+        self.user = Some(UserOf(user));
+        self.waker = Some(WakerOf(waker));
+        self.state = OF_SOCKET;
+        self.w = WireWriter(4096);
+        self.scratch = WireWriter(256);
+        self.channels = {};
+        self.frameMax = 131072;
+        self.heartbeatMs = 0;
+        self.heardAt = -1;
+        self.sentAt = -1;
+        self.startedAt = -1;
+        self.closeReason = "";
+        self.isDone = false;
+    }
+    pub func isOpen(): bool { return self.state == OPEN; }
+    pub func isConnecting(): bool { return self.state == OF_SOCKET; }
+    pub func isOver(): bool { return self.state == OVER; }
+
+    # ---- the socket
+
+    pub func length(): int { return self.w.length(); }
+    ## What there is to send; `spare` is what gathers from now on.
+    pub safe modifier func take(spare: Buffer): Buffer {
+        let w = self.w;
+        self.sentAt = -1;
+        return w.exchange(spare);
+    }
+    ## The socket is connected.
+    pub safe modifier func connected(): void {
+        if (self.state != OF_SOCKET) { return; }
+        let w = self.w;
+        w.text("AMQP");
+        w.u8(0);
+        w.u8(0);
+        w.u8(9);
+        w.u8(1);
+        self.state = OF_START;
+        self._wake();
+    }
+    ## There is no socket between the client and the broker, and nothing to say about who it is.
+    pub safe modifier func within(frameMax: int): void {
+        self.frameMax = frameMax;
+        self.state = OPEN;
+        match self.user {
+            Some(u) => { u.of.connectionOpened(); }
+            None => {}
+        }
+    }
+    ## The socket could not be connected.
+    pub safe modifier func failed(why: string): void { self._end(why); }
+    ## The socket was closed.
+    pub safe modifier func lost(): void {
+        if (self.closeReason != "") { self._end(self.closeReason); return; }
+        if (self.state == OF_START) { self._end("{socket_closed_unexpectedly,'connection.start'}"); return; }
+        if (self.state == OF_TUNE) { self._end("{auth_failure,\"Disconnected\"}"); return; }
+        if (self.state == OF_OPEN) { self._end("access_refused"); return; }
+        self._end("socket_closed_unexpectedly");
+    }
+    safe modifier func _wake(): void {
+        match self.waker {
+            Some(x) => { x.of.wakeClient(); }
+            None => {}
+        }
+    }
+    safe modifier func _end(why: string): void {
+        self.isDone = true;
+        let was = self.state;
+        self.state = OVER;
+        let to = self.user;
+        self.user = None;
+        self._wake();
+        self.waker = None;
+        if (was == OVER or was == CLOSING) { return; }
+        match to {
+            Some(u) => { u.of.connectionEnded(why); }
+            None => {}
+        }
+    }
+    ## As if the broker had said that it is blocked, or no more.
+    pub safe modifier func tellBlocked(on: bool): void {
+        match self.user {
+            Some(u) => { u.of.connectionBlocked(on); }
+            None => {}
+        }
+    }
+    ## Nobody reads what comes for now.
+    pub modifier func excused(): void { self.heardAt = -1; }
+    ## Nobody wants to hear of it any more.
+    pub modifier func forget(): void { self.user = None; }
+
+    ## Handles what is whole of what the broker sent; how many bytes are done with.
+    pub safe modifier func feed(data: BufferView): int {
+        self.heardAt = -1;
+        var at = 0;
+        let n = data.length();
+        if (self.state == OF_START and n >= 8 and data.byteAt(0) == 65) {
+            self._end("{server_refused_connection,{" + data.byteAt(5).to_string() + "," + data.byteAt(6).to_string() + ","
+                + data.byteAt(7).to_string() + "}}");
+            return n;
+        }
+        while (n - at >= 7 and self.state != OVER) {
+            let r = WireReader(data.slice(at, at + 7));
+            let kind = r.u8();
+            let channel = r.u16();
+            let size = r.u32();
+            if (self.frameMax > 0 and size + 8 > self.frameMax) {
+                self._end("{socket_error,{frame_too_large," + size.to_string() + "," + (self.frameMax - 8).to_string() + "}}");
+                return n;
+            }
+            if (n - at < size + 8) { return at; }
+            if (data.byteAt(at + 7 + size) != FRAME_END) {
+                self._end("{socket_error,invalid_frame_end_marker}");
+                return n;
+            }
+            try { self._frame(kind, channel, data.slice(at + 7, at + 7 + size)); } catch (WireError as e) {
+                self._end("{socket_error," + quotedText(e.message) + "}");
+                return n;
+            }
+            at = at + size + 8;
+        }
+        if (self.state == OVER) { return n; }
+        return at;
+    }
+    safe modifier func _frame(kind: int, number: int, v: BufferView): void {
+        if (kind == FRAME_HEARTBEAT) { return; }
+        if (number == 0) {
+            if (kind != FRAME_METHOD) { throw WireError("content on channel 0"); }
+            let r = WireReader(v);
+            let id = r.u32();
+            self._connectionMethod(decodeAmqpMethod(id, r), id);
+            return;
+        }
+        match self.channels.get(number) {
+            Some(c) => { self._channelFrame(kind, number, c, v); }
+            # (it was closed)
+            None => {}
+        }
+    }
+    safe modifier func _channelFrame(kind: int, number: int, of: ClientChannel, v: BufferView): void {
+        let c = of;
+        if (kind == FRAME_METHOD) {
+            let r = WireReader(v);
+            let id = r.u32();
+            let m = decodeAmqpMethod(id, r);
+            if (amqpMethodHasContent(id)) { c.begin(m); } else { self._method(number, c, m); }
+            return;
+        }
+        if (not c.isBegun()) { throw WireError("content without a method"); }
+        var isWhole = false;
+        if (kind == FRAME_HEADER) { isWhole = c.header(v); } else if (kind == FRAME_BODY) { isWhole = c.add(v); }
+        if (not isWhole) { return; }
+        let props = c.wholeProps();
+        let body = c.wholeBody();
+        let m = c.takeMethod();
+        if (c.isClosing) { return; }
+        match self.user {
+            Some(u) => {
+                match m {
+                    AmqpMethod.BasicDeliver(d) => { u.of.delivered(number, d, props, body); }
+                    # (nothing is published here with `mandatory`, or got)
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+    }
+    safe modifier func _method(number: int, of: ClientChannel, m: AmqpMethod): void {
+        let c = of;
+        var isClose = false;
+        match m {
+            AmqpMethod.ChannelClose(x) => {
+                self.cast(number, ChannelCloseOk());
+                let gone = self.channels.remove(number);
+                if (c.isClosing) { return; }
+                match self.user {
+                    Some(u) => { u.of.channelClosed(number, x.replyCode, x.replyText); }
+                    None => {}
+                }
+                return;
+            }
+            AmqpMethod.ChannelCloseOk(x) => {
+                let gone = self.channels.remove(number);
+                isClose = true;
+            }
+            AmqpMethod.ChannelFlow(x) => {
+                self.cast(number, ChannelFlowOk(x.active));
+                return;
+            }
+            _ => {}
+        }
+        if (c.isClosing and not isClose) { return; }
+        match self.user {
+            Some(u) => {
+                match m {
+                    AmqpMethod.BasicAck(x) => { u.of.confirmed(number, x.deliveryTag, x.multiple, true); }
+                    AmqpMethod.BasicNack(x) => { u.of.confirmed(number, x.deliveryTag, x.multiple, false); }
+                    AmqpMethod.BasicCancel(x) => { u.of.consumerCancelled(number, x.consumerTag); }
+                    _ => { u.of.replied(number, m); }
+                }
+            }
+            None => {}
+        }
+    }
+
+    # ---- channel 0
+
+    safe modifier func _connectionMethod(m: AmqpMethod, id: int): void {
+        match m {
+            AmqpMethod.ConnectionClose(x) => { self._closedByBroker(x); return; }
+            AmqpMethod.ConnectionCloseOk(x) => { self._end(""); return; }
+            _ => {}
+        }
+        if (self.state == OPEN) {
+            match self.user {
+                Some(u) => {
+                    match m {
+                        AmqpMethod.ConnectionBlocked(x) => { u.of.connectionBlocked(true); }
+                        AmqpMethod.ConnectionUnblocked(x) => { u.of.connectionBlocked(false); }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+            return;
+        }
+        if (self.state == CLOSING) { return; }
+        match m {
+            AmqpMethod.ConnectionStart(x) => { if (self.state == OF_START) { self._start(x); return; } }
+            AmqpMethod.ConnectionSecure(x) => {
+                if (self.state == OF_TUNE) { self._end("no_suitable_auth_mechanism"); return; }
+            }
+            AmqpMethod.ConnectionTune(x) => { if (self.state == OF_TUNE) { self._tune(x); return; } }
+            AmqpMethod.ConnectionOpenOk(x) => {
+                if (self.state == OF_OPEN) {
+                    self.state = OPEN;
+                    match self.user {
+                        Some(u) => { u.of.connectionOpened(); }
+                        None => {}
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self._end("{unexpected_method,{'" + amqpMethodName(id) + "'},{expecting,'" + EXPECTED[self.state] + "'}}");
+    }
+    safe modifier func _closedByBroker(x: ConnectionClose): void {
+        self.cast(0, ConnectionCloseOk());
+        if (self.state == OF_TUNE and x.replyCode == amqpErrorCode("access_refused")) {
+            self.closeReason = "{auth_failure," + quotedText(x.replyText) + "}";
+        } else if (self.state == OF_OPEN) {
+            self.closeReason = x.replyCode.to_string();
+            for (n in ERRORS) { if (amqpErrorCode(n) == x.replyCode) { self.closeReason = n; } }
+        } else {
+            self.closeReason = "{server_initiated_close," + x.replyCode.to_string() + "," + formatFieldTerm(textOf(x.replyText))
+                + "}";
+        }
+        self._end(self.closeReason);
+    }
+    safe modifier func _start(x: ConnectionStart): void {
+        if (x.versionMajor != 0 or x.versionMinor != 9) {
+            self._end("{protocol_version_mismatch," + x.versionMajor.to_string() + "," + x.versionMinor.to_string() + "}");
+            return;
+        }
+        let offered = " " + x.mechanisms + " ";
+        let p = self.params;
+        for (m in p.mechanisms) {
+            if (offered.contains(" " + m + " ")) {
+                let known = clientProperties(self.name);
+                self.cast(0, ConnectionStartOk(known, m, firstWord(p, m), "en_US"));
+                self.state = OF_TUNE;
+                return;
+            }
+        }
+        self._end("{no_suitable_auth_mechanism," + quotedText(x.mechanisms) + "}");
+    }
+    safe modifier func _tune(x: ConnectionTune): void {
+        let p = self.params;
+        let channels = bothFlags(p.channelMax, x.channelMax);
+        let beat = bothFlags(p.heartbeat, x.heartbeat);
+        var most = bothFlags(p.frameMax, x.frameMax);
+        if (most == 0 or most > FRAME_MOST) { most = FRAME_MOST; }
+        if (most < FRAME_MIN) {
+            self._end("{frame_max_too_low," + most.to_string() + "," + FRAME_MIN.to_string() + "}");
+            return;
+        }
+        self.frameMax = most;
+        self.heartbeatMs = beat * 1000;
+        self.cast(0, ConnectionTuneOk(channels, most, beat));
+        self.cast(0, ConnectionOpen(p.vhost, "", false));
+        self.state = OF_OPEN;
+    }
+
+    # ---- what its user does
+
+    pub safe modifier func openChannel(number: int): void {
+        self.channels[number] = ClientChannel();
+        self.cast(number, ChannelOpen(""));
+    }
+    ## Its answer is `ChannelCloseOk`; nothing else comes from the channel any more.
+    pub safe modifier func closeChannel(number: int): void {
+        match self.channels.get(number) {
+            Some(c) => {
+                c.closing();
+                self.cast(number, ChannelClose(200, "Goodbye", 0, 0));
+            }
+            None => {}
+        }
+    }
+    ## What is published from now on will be confirmed (after `confirm.select`).
+    pub safe modifier func confirms(number: int): void {
+        match self.channels.get(number) {
+            Some(c) => { c.confirm(); }
+            None => {}
+        }
+    }
+    pub safe modifier func cast(channel: int, m: MethodRecord): void {
+        if (self.state == OVER) { return; }
+        self._write(channel, m);
+        self._wake();
+    }
+    safe modifier func _write(channel: int, m: MethodRecord): void {
+        let s = self.scratch;
+        s.reset();
+        m.encodeFields(edits: s);
+        let w = self.w;
+        w.u8(FRAME_METHOD);
+        w.u16(channel);
+        w.u32(4 + s.length());
+        w.u32(m.methodNumber());
+        w.bytesOf(s.view());
+        w.u8(FRAME_END);
+    }
+    ## The number of the message, 0 if it is not confirmed.
+    pub safe modifier func publish(channel: int, m: BasicPublish, props: BufferView, body: BufferView): int {
+        if (self.state != OPEN) { return 0; }
+        var seq = 0;
+        match self.channels.get(channel) {
+            Some(c) => {
+                if (c.isClosing) { return 0; }
+                seq = c.published();
+            }
+            None => { return 0; }
+        }
+        self._write(channel, m);
+        let w = self.w;
+        writeContentFrames(edits: w, channel, BASIC, props, body, self.frameMax);
+        self._wake();
+        return seq;
+    }
+    ## Says goodbye; nobody hears of it any more.
+    pub safe modifier func close(): void {
+        self.user = None;
+        if (self.state != OPEN) { self._end(""); return; }
+        self.cast(0, ConnectionClose(200, "Goodbye", 0, 0));
+        self.state = CLOSING;
+        self.startedAt = -1;
+    }
+
+    ## Heartbeats and deadlines.
+    pub safe modifier func tick(now: int): void {
+        if (self.state == OVER) { return; }
+        if (self.startedAt < 0) { self.startedAt = now; }
+        if (self.state == OPEN) { self.startedAt = now; }
+        if (self.state == CLOSING) {
+            if (now - self.startedAt > CLOSING_MS) { self._end(""); }
+            return;
+        }
+        if (self.state != OPEN and self.state != OF_SOCKET and now - self.startedAt > HANDSHAKE_MS) {
+            self._end("handshake_receive_timed_out");
+            return;
+        }
+        if (self.heardAt < 0) { self.heardAt = now; }
+        if (self.sentAt < 0) { self.sentAt = now; }
+        if (self.heartbeatMs == 0) { return; }
+        if (now - self.heardAt > 2 * self.heartbeatMs) { self._end("heartbeat_timeout"); return; }
+        if (now - self.sentAt >= self.heartbeatMs / 2) {
+            self.sentAt = now;
+            let w = self.w;
+            writeHeartbeatFrame(edits: w);
+            self._wake();
+        }
+    }
+}
+# (natively, an interface's value straight in an optional field loses what it is in Loup 1.36.1)
+class UserOf {
+    pub let of: ClientUser;
+    pub func constructor(of: ClientUser) { self.of = of; }
+}
+class WakerOf {
+    pub let of: ClientWaker;
+    pub func constructor(of: ClientWaker) { self.of = of; }
+}
+
+# What a mechanism says first.
+safe func firstWord(p: AmqpParams, mechanism: string): bytes {
+    let w = WireWriter(64);
+    if (mechanism == "PLAIN") {
+        w.u8(0);
+        w.text(p.user);
+        w.u8(0);
+        w.text(p.password);
+    } else if (mechanism == "AMQPLAIN") {
+        let t = WireWriter(64);
+        t.shortstr("LOGIN");
+        t.fieldValue(textOf(p.user));
+        t.shortstr("PASSWORD");
+        t.fieldValue(textOf(p.password));
+        w.bytesOf(t.view());
+    } else if (mechanism == "RABBIT-CR-DEMO") {
+        w.text(p.user);
+    }
+    return w.view().toBytes();
+}

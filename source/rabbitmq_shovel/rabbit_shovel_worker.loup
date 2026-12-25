@@ -1,0 +1,241 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_worker.erl
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_behaviour.erl (partial)
+
+# A shovel: messages from its source go to its destination, and when that has them, the source hears of it.
+
+from rabbitmq_shovel.rabbit_amqp091_shovel import (Amqp091End);
+from rabbitmq_shovel.rabbit_shovel_behaviour import (ShovelMessage, EndReason, ShovelEvents, ShovelHome, TagList, saidReason,
+    termReason);
+from rabbitmq_shovel.rabbit_shovel_parameters import (LOCAL, ShovelConfig, UNLIMITED);
+from rabbitmq_shovel.rabbit_shovel_status import (ShovelReport);
+
+## So many messages may wait for a destination that is blocked before the source is asked for no more.
+const MOST_WAITING: int = 2000;
+
+pub class ShovelWorker {
+    let number: int;
+    let config: ShovelConfig;
+    let home: ShovelHome;
+    let source: Amqp091End;
+    let dest: Amqp091End;
+    ## What is to be seen of it.
+    pub let report: ShovelReport;
+    ## It will do nothing any more: someone may start another one, unless there was nothing left to do.
+    pub var isOver: bool;
+    pub var isFinished: bool;
+    var isAtWork: bool;
+    # -1: no limit. `unsent` are those that may still go, `remaining` those that did not arrive.
+    var remaining: int;
+    var unsent: int;
+    var isBlocked: bool;
+    var waiting: list[ShovelMessage];
+    var head: int;
+    var isPaused: bool;
+    # -1 for never.
+    var expiresAt: int;
+    pub func constructor(number: int, config: ShovelConfig, home: ShovelHome, events: ShovelEvents, report: ShovelReport) {
+        self.number = number;
+        self.config = config;
+        self.home = home;
+        self.source = Amqp091End(number, true, config, home, events);
+        self.dest = Amqp091End(number, false, config, home, events);
+        self.report = report;
+        self.isOver = false;
+        self.isFinished = false;
+        self.isAtWork = false;
+        self.remaining = UNLIMITED;
+        self.unsent = UNLIMITED;
+        self.isBlocked = false;
+        self.waiting = [];
+        self.head = 0;
+        self.isPaused = false;
+        self.expiresAt = -1;
+    }
+    func _name(): string { return "'" + self.config.name + "' in virtual host '" + self.config.vhost + "'"; }
+    func _say(level: string, text: string): void { self.home.log(level, "Shovel " + self._name() + " " + text); }
+
+    pub safe modifier func start(): void {
+        self._say("info", "will now try to connect...");
+        let s = self.source;
+        s.open();
+    }
+    ## Nobody wants it any more.
+    pub safe modifier func stop(): void {
+        self.isOver = true;
+        let s = self.source;
+        let d = self.dest;
+        s.close();
+        d.close();
+        self.waiting.clear();
+        self.head = 0;
+    }
+    safe modifier func _fail(why: EndReason): void {
+        if (self.isOver) { return; }
+        let r = self.report;
+        r.terminated(why, self.home.wallMs());
+        self._say("warning", "is stopping to restart");
+        self.stop();
+    }
+    safe modifier func _finish(): void {
+        if (self.isOver) { return; }
+        self.home.log("info", "Shovel '" + self._name()
+            + "' is stopping (it was configured to autodelete and transfer is completed)");
+        self.isFinished = true;
+        self.stop();
+    }
+
+    # ---- its ends
+
+    pub safe modifier func endOpened(isSource: bool): void {
+        let s = self.source;
+        let d = self.dest;
+        if (isSource) {
+            self._say("debug", "connected to source");
+            d.open();
+            return;
+        }
+        self._say("debug", "connected to destination");
+        d.setUp();
+    }
+    pub safe modifier func endUnreachable(isSource: bool): void {
+        var which = "destination";
+        if (isSource) { which = "source"; }
+        self._say("warning", "could not connect to " + which + ": error failed_to_connect_using_provided_uris");
+        self._fail(saidReason("failed to connect to " + which));
+    }
+    pub safe modifier func endReady(isSource: bool, remaining: int, now: int, floor: int): void {
+        if (self.isOver) { return; }
+        let s = self.source;
+        let d = self.dest;
+        if (not isSource) {
+            s.setUp();
+            return;
+        }
+        if (remaining == 0) { self._finish(); return; }
+        self._say("debug", "has finished setting up its topology");
+        self.remaining = remaining;
+        self.unsent = remaining;
+        self.isAtWork = true;
+        var after = self.config.source.duration;
+        if (after > 0) {
+            if (after < floor) {
+                self.home.log("warning", "Shovel '" + self.config.name + "' has src-delete-after-duration of " + after.to_string()
+                    + " seconds, adjusting to the minimum allowed " + floor.to_string() + " seconds");
+                after = floor;
+            }
+            self.expiresAt = now + after * 1000;
+        }
+        d.comesFrom(s.uri());
+        let o = self.home.outgoing();
+        o.lead(s.line(), d.line());
+        let r = self.report;
+        r.running(self.config, s.uri(), d.uri(), self.home.wallMs());
+        self._count();
+    }
+    pub safe modifier func endUnfit(why: string): void {
+        if (self.isOver) { return; }
+        self._say("warning", "could not set up its topology: " + why);
+        self._fail(saidReason("failed to set up topology"));
+    }
+    pub safe modifier func endLost(isSource: bool, why: string): void {
+        if (self.isOver) { return; }
+        var which = "destination";
+        if (isSource) { which = "source"; }
+        if (why == "heartbeat_timeout") {
+            self._say("warning", "detected missed heartbeats on " + which + " connection");
+            self._fail(saidReason("heartbeat timeout"));
+            return;
+        }
+        self._say("warning", "detected " + which + " connection failure: " + why);
+        self._fail(termReason(why));
+    }
+    pub safe modifier func endClosed(isSource: bool, why: EndReason): void {
+        if (self.isOver) { return; }
+        if (isSource) {
+            self._say("warning", "detected source Shovel (or link,  or channel) failure: " + why.term);
+        } else { self._say("warning", "detected destination shovel failure: " + why.term); }
+        self._fail(why);
+    }
+
+    # ---- messages
+
+    pub safe modifier func arrived(m: ShovelMessage): void {
+        if (self.isOver or not self.isAtWork) { return; }
+        if (self.isBlocked or self.waiting.length() > 0) {
+            self.waiting.push(m);
+            if (not self.isPaused and self.waiting.length() - self.head >= MOST_WAITING) {
+                self.isPaused = true;
+                let o = self.home.outgoing();
+                o.pause(self.source.line(), true);
+            }
+            self._count();
+            return;
+        }
+        self._forward(m);
+    }
+    safe modifier func _forward(m: ShovelMessage): void {
+        if (self.unsent == 0) { return; }
+        let s = self.source;
+        let d = self.dest;
+        if (not d.forward(m)) {
+            self.endClosed(false, termReason("queue_deleted"));
+            return;
+        }
+        let r = self.report;
+        r.forward();
+        if (self.unsent > 0) { self.unsent = self.unsent - 1; }
+        let mode = self.config.ackMode;
+        if (mode == "on-publish") { s.ack(m.tag, false); }
+        self._count();
+        if (mode != "on-confirm") { self._arrivedThere(1); }
+    }
+    safe modifier func _arrivedThere(n: int): void {
+        if (self.remaining < 0) { return; }
+        if (self.remaining > n) {
+            self.remaining = self.remaining - n;
+            self._count();
+            return;
+        }
+        self.home.log("info", "shutting down Shovel '" + self.config.name + "', no messages left to transfer");
+        self._finish();
+    }
+    pub safe modifier func settled(tags: TagList, multiple: bool, isTaken: bool): void {
+        if (self.isOver) { return; }
+        let s = self.source;
+        let all = tags.all;
+        if (isTaken) { s.ack(all[all.length() - 1], multiple); } else { for (t in all) { s.reject(t, true); } }
+        self._arrivedThere(all.length());
+    }
+    pub safe modifier func destBlocked(on: bool): void {
+        self.isBlocked = on;
+        let r = self.report;
+        r.blocked(on);
+        while (not self.isBlocked and not self.isOver and self.head < self.waiting.length()) {
+            let m = self.waiting[self.head];
+            self.head = self.head + 1;
+            self._forward(m);
+        }
+        if (self.isOver) { return; }
+        if (self.head >= self.waiting.length()) {
+            self.waiting.clear();
+            self.head = 0;
+            if (self.isPaused) {
+                self.isPaused = false;
+                let o = self.home.outgoing();
+                o.pause(self.source.line(), false);
+            }
+        }
+        self._count();
+    }
+    safe modifier func _count(): void {
+        let r = self.report;
+        r.counts(self.remaining, self.unsent, self.waiting.length() - self.head);
+    }
+    pub safe modifier func tick(now: int): void {
+        if (self.expiresAt >= 0 and now >= self.expiresAt and not self.isOver) { self._finish(); }
+    }
+}

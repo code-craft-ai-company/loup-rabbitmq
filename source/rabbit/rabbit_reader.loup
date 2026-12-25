@@ -15,9 +15,11 @@
 from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader, WireError, TAG_LONGSTR, TAG_BINARY,
     TAG_TABLE);
-from rabbit_common.rabbit_binary_generator import (WireWriter, FRAME_METHOD, FRAME_HEADER, FRAME_BODY, FRAME_HEARTBEAT, FRAME_END, EMPTY_FRAME_SIZE, viewOf);
+from rabbit_common.rabbit_binary_generator import (WireWriter, FRAME_METHOD, FRAME_HEADER, FRAME_BODY, FRAME_HEARTBEAT, FRAME_END,
+    EMPTY_FRAME_SIZE, viewOf);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, amqpErrorCode, amqpErrorIsHard, amqpErrorText,
-    amqpMethodHasContent, amqpMethodName, decodeAmqpMethod, BasicGetEmpty, BasicPublish, ChannelClose, ConnectionBlocked, ConnectionClose,
+    amqpMethodHasContent, amqpMethodName, decodeAmqpMethod, BasicGetEmpty, BasicPublish, ChannelClose, ConnectionBlocked,
+        ConnectionClose,
     ConnectionCloseOk, ConnectionOpenOk, ConnectionStart, ConnectionStartOk, ConnectionTune, ConnectionTuneOk, ConnectionUnblocked,
     ConnectionUpdateSecretOk);
 from rabbit_common.rabbit_misc import (AmqpError, fieldIsTrue, lookupField, sortFields, SERVER_VERSION);
@@ -26,6 +28,7 @@ from rabbit_common.terms import (ListOf, MapOf, intOf);
 from rabbit_common.numbers import (parseInt);
 from rabbit.pid import (pidOfKey);
 from rabbit.rabbit_alarm import (blockedBy);
+from rabbit.mc import (MessageTray);
 from rabbit.rabbit_access_control import (AccessControl, LoginOutcome, User, checkVhostAccess);
 from rabbit.amqqueue import (AmqQueue, NodeNames, PlacedQueues);
 from rabbit.rabbit_channel import (Channel, ChannelHome, CHANNEL_GONE);
@@ -88,6 +91,8 @@ pub interface ConnectionHome {
     func checkConnectionLimits(user: User, vhost: string): void;
     ## Throws when the user may have no further channel.
     func checkChannelLimits(user: User): void;
+    ## A client within the broker is gone.
+    func leftWithin(key: string): void;
     func submit(op: BufferView, waiter: OpWaiter): int;
     func deleteQueue(q: AmqQueue): void;
     func homeNode(): string;
@@ -238,6 +243,8 @@ pub class Connection implements ChannelHome, OpWaiter {
     var channelMax: int;
     var frameMax: int;
     var heartbeat: int;
+    # At most one: what messages come by, instead of their bytes.
+    var trays: list[MessageTray];
     var slots: dict[int, ChannelSlot];
     var confirming: list[ChannelSlot];
     # A channel that published more to quorum queues than they have taken yet.
@@ -258,7 +265,8 @@ pub class Connection implements ChannelHome, OpWaiter {
     # When the socket closes whatever the client does; -1 for no such time.
     var deadline: int;
 
-    pub func constructor(id: int, key: string, name: string, loopback: bool, home: ConnectionHome, host: BrokerHost, out: ConnOutput) {
+    pub func constructor(id: int, key: string, name: string, loopback: bool, home: ConnectionHome, host: BrokerHost,
+        out: ConnOutput) {
         self.id = id;
         self.key = key;
         self.heldBytes = 0;
@@ -290,6 +298,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.frameMax = FRAME_MIN;
         self.heartbeat = 0;
         self.slots = {};
+        self.trays = [];
         self.confirming = [];
         self.crowded = None;
         self.isNewer = false;
@@ -558,6 +567,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         let c = Channel(number, self.id, self.key, self, self.host, v, u, self.settings, self.out,
             fieldIsTrue(self.capabilityTable, "consumer_cancel_notify"), self.home.coreMetrics());
         if (not self.isWithin) { c.announce(self.name); }
+        for (t in self.trays) { c.publishFrom(t); }
         let s = ChannelSlot(c);
         self.slots[number] = s;
         return s;
@@ -701,7 +711,8 @@ pub class Connection implements ChannelHome, OpWaiter {
     pub func isBlocked(): bool { return self.blocked and self.state == RUNNING and not self.done; }
     safe modifier func _publishing(): void {
         let low = self.home.alarmed();
-        if (low == 0 or self.state != RUNNING) { return; }
+        # (a client within the broker is told otherwise, and holds itself up)
+        if (low == 0 or self.state != RUNNING or self.isWithin) { return; }
         self.blocked = true;
         if (not self.saidBlocked and fieldIsTrue(self.capabilityTable, "connection.blocked")) {
             self.saidBlocked = true;
@@ -876,6 +887,8 @@ pub class Connection implements ChannelHome, OpWaiter {
     pub safe modifier func lost(): void {
         if (self.isWithin) {
             # (nobody else saw it come)
+            let h = self.home;
+            h.leftWithin(self.key);
         } else if (self.state == RUNNING) {
             self._log("warning", "closing AMQP connection " + self._what()
                 + ":\nclient unexpectedly closed TCP connection");
@@ -1075,14 +1088,22 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.state = OPENING;
     }
 
+    ## Messages come from its client by `incoming`, and go to it by `outgoing`, instead of their bytes.
+    pub safe modifier func tradeMessages(incoming: MessageTray, outgoing: MessageTray): void {
+        self.trays.push(incoming);
+        let o = self.out;
+        o.deliverInto(outgoing);
+    }
     ## A client within the broker: there is nothing left to say about who it is. (No limits hold for it, and it is no connection
     ## that anyone sees.)
-    pub safe modifier func beginWithin(user: User, vhost: VHost): void {
+    pub safe modifier func beginWithin(user: User, vhost: VHost, channels: int = 1): void {
         self.user = Some(user);
         self.vhost = Some(vhost);
         self.vhostName = vhost.name;
         self.isWithin = true;
-        self.channelMax = 1;
+        self.channelMax = channels;
+        # (a client that has more than one hears of everything)
+        if (channels > 1) { self.capabilityTable = [TableEntry("consumer_cancel_notify", FieldValue.bool(true))]; }
         self.frameMax = WITHIN_FRAME;
         self.state = RUNNING;
         self.deadline = -1;

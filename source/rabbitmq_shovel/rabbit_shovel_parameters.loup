@@ -1,0 +1,400 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_parameters.erl (partial)
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_util.erl (partial)
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_behaviour.erl (partial)
+
+# What a shovel is defined with: a runtime parameter, checked when it is set, and read when the shovel starts.
+
+from amqp_client.amqp_uri import (AmqpParams, AmqpUriError, MAX_CONNECTION_TIMEOUT, parseAmqpUri, withoutCredentials);
+from rabbit.rabbit_access_control import (User);
+from rabbit.rabbit_amqqueue import (checkConsumeArg, checkDeclareArg);
+from rabbit.rabbit_parameter_validation import (ValueChecker, checkEntries, isWhole, jsonTerm, rulesOf, shouldBeBinary,
+    shouldBeBoolean, shouldBeList, shouldBeNumber, shouldBeOneOf, shouldBeQueueName, shouldBeUri, shouldNotBeNegative, wrong);
+from rabbit.rabbit_realm import (Realm);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_ARRAY, TAG_TABLE);
+from rabbit_common.rabbit_misc import (lookupField);
+from rabbit_common.terms import (fieldNamed, isOn, isText, numberAt, textAt, textOf);
+from rabbitmq_shovel.rabbit_shovel_settings import (ShovelSettings);
+
+pub const SHOVEL: string = "shovel";
+pub const SHOVEL_USER: string = "rmq-shovel";
+pub const DEFAULT_PREFETCH: int = 1000;
+pub const DEFAULT_RECONNECT_DELAY: int = 5;
+pub const AMQP091: string = "amqp091";
+pub const AMQP10: string = "amqp10";
+pub const LOCAL: string = "local";
+const LARGEST_DURATION: int = 315360000;
+
+## How many messages are to go before the shovel does.
+pub const UNLIMITED: int = -1;
+pub const QUEUE_LENGTH: int = -2;
+
+const PROTOCOLS: list[string] = [AMQP091, AMQP10, LOCAL];
+const ACK_MODES: list[string] = ["no-ack", "on-publish", "on-confirm"];
+const COMMON: string = "internal boolean internal_owner owner reconnect-delay delay ack-mode ack src-protocol protocol dest-protocol"
+    + " protocol";
+const OF_SOURCE: string = "src-uri uri! src-exchange binary src-exchange-key binary src-queue binary src-queue-args queue-args "
+    + "src-consumer-args consumer-args src-consumer-name binary";
+const FROM_091: string = " prefetch-count number src-prefetch-count number delete-after delete-after";
+const UNTIL: string = " src-delete-after delete-after src-delete-after-duration duration src-predeclared boolean";
+const OF_DEST: string = "dest-uri uri! dest-exchange binary dest-exchange-key binary dest-queue queue dest-queue-args queue-args";
+const TO_091: string = " add-forward-headers boolean add-timestamp-header boolean";
+const HEADERS: string = " dest-add-forward-headers boolean dest-add-timestamp-header boolean";
+const PROPERTIES_091: string = " publish-properties properties dest-publish-properties properties";
+const PREDECLARED: string = " dest-predeclared boolean";
+const PROPERTIES: string = "content_type binary content_encoding binary delivery_mode number priority number correlation_id binary "
+    + "reply_to binary expiration binary message_id binary timestamp number type binary user_id binary app_id binary "
+    + "cluster_id binary";
+const DECLARE_ARGS: list[string] = ["x-expires", "x-message-ttl", "x-dead-letter-exchange", "x-dead-letter-routing-key",
+    "x-dead-letter-strategy", "x-max-length", "x-max-length-bytes", "x-max-in-memory-length", "x-max-in-memory-bytes",
+    "x-max-priority", "x-overflow", "x-queue-version", "x-single-active-consumer", "x-consumer-timeout",
+    "x-consumer-disconnected-timeout", "x-queue-type", "x-quorum-initial-group-size", "x-max-age",
+    "x-stream-max-segment-size-bytes", "x-stream-filter-size-bytes", "x-stream-initial-offset", "x-initial-cluster-size",
+    "x-queue-leader-locator"];
+
+func protocolIn(def: FieldValue, key: string): string {
+    let p = textAt(def, key);
+    if (p == AMQP10 or p == LOCAL) { return p; }
+    return AMQP091;
+}
+pub func srcProtocol(def: FieldValue): string { return protocolIn(def, "src-protocol"); }
+pub func destProtocol(def: FieldValue): string { return protocolIn(def, "dest-protocol"); }
+
+## Protected: only its owner may delete it.
+pub func isInternalShovel(def: FieldValue): bool { return isOn(def, "internal"); }
+## `queue 'q' in vhost '/'`, "" if nobody owns it.
+pub func internalOwner(def: FieldValue): string {
+    match fieldNamed(def, "internal_owner") {
+        Some(o) => { return textAt(o, "kind") + " '" + textAt(o, "name") + "' in vhost '" + textAt(o, "virtual_host") + "'"; }
+        None => { return ""; }
+    }
+}
+
+# ---- checking
+
+pub class Credentials {
+    pub let user: string;
+    pub let password: string;
+    pub func constructor(user: string, password: string) {
+        self.user = user;
+        self.password = password;
+    }
+}
+## Whom a shovel within the broker logs in as.
+pub func localCredentials(p: AmqpParams): Credentials {
+    if (p.isDirect and not p.hasUser) { return Credentials("guest", "guest"); }
+    return Credentials(p.user, p.password);
+}
+
+class ShovelChecker implements ValueChecker {
+    let on: Realm;
+    # Who sets the parameter, None for someone who may do anything.
+    let by: User?;
+    let protocol: string;
+    pub func constructor(on: Realm, by: User?, protocol: string) {
+        self.on = on;
+        self.by = by;
+        self.protocol = protocol;
+    }
+    pub func check(key: string, kind: string, v: FieldValue): string {
+        if (kind == "boolean") { return shouldBeBoolean(key, v); }
+        if (kind == "binary") { return shouldBeBinary(key, v); }
+        if (kind == "number") { return shouldBeNumber(key, v); }
+        if (kind == "queue") { return shouldBeQueueName(key, v); }
+        if (kind == "delay") { return shouldNotBeNegative(key, v); }
+        if (kind == "ack") { return shouldBeOneOf(key, ACK_MODES, v); }
+        if (kind == "protocol") { return shouldBeOneOf(key, PROTOCOLS, v); }
+        if (kind == "kind") { return shouldBeOneOf(key, ["exchange", "queue"], v); }
+        if (kind == "owner") { return checkEntries(key, rulesOf("name binary kind kind virtual_host binary"), v, self); }
+        if (kind == "properties") { return checkEntries(key, rulesOf(PROPERTIES), v, self); }
+        if (kind == "queue-args") { return checkArgs(key, v, DECLARE_ARGS, true); }
+        if (kind == "consumer-args") { return checkArgs(key, v, ["x-priority", "x-consumer-timeout", "x-stream-offset"], false); }
+        if (kind == "delete-after") { return checkDeleteAfter(key, v); }
+        if (kind == "duration") { return checkDuration(key, v); }
+        return self._uris(key, v);
+    }
+    func _uris(key: string, v: FieldValue): string {
+        if (isText(v)) { return self._uri(key, v); }
+        if ((v.tag == TAG_ARRAY or v.tag == TAG_TABLE) and v.items.length() == 0) { return wrong(key
+            + " should not be an empty list"); }
+        let why = shouldBeList(key, v);
+        if (why != "") { return why; }
+        for (e in v.items) {
+            var bad = wrong(key + " should be a URI or a list of URIs");
+            if (isText(e.value) and v.tag == TAG_ARRAY) { bad = self._uri(key, e.value); }
+            if (bad != "") { return bad; }
+        }
+        return "";
+    }
+    func _uri(key: string, v: FieldValue): string {
+        let why = shouldBeUri(key, v);
+        if (why != "") { return why; }
+        try {
+            let p = parseAmqpUri(v.text);
+            if (not p.isDirect and p.connectionTimeout > MAX_CONNECTION_TIMEOUT) {
+                return wrong(key + " connection_timeout must not exceed " + MAX_CONNECTION_TIMEOUT.to_string() + " ms");
+            }
+            # (upstream would connect)
+            if (p.isTls and self.protocol != LOCAL) { throw AmqpUriError("tls_not_supported"); }
+            return self._mayUse(p);
+        } catch (AmqpUriError as e) {
+            return wrong("\"" + withoutCredentials(v.text) + "\" not a valid URI: " + e.message);
+        }
+    }
+    func _mayUse(p: AmqpParams): string {
+        match self.by {
+            Some(u) => {
+                if (self.protocol != LOCAL and not p.isDirect) { return self._mayBe(u, p.user, true); }
+                let exists = self.on.vhostNamed(p.vhost) != None;
+                if (not exists or not u.mayEnter(p.vhost)) {
+                    return wrong("user \"" + u.name + "\" may not connect to vhost \"" + p.vhost + "\"");
+                }
+                if (self.protocol == LOCAL) {
+                    let c = localCredentials(p);
+                    return self._mayBe(u, c.user, c.password != "");
+                }
+                if (not p.hasUser) { return self._mayBe(u, "", false); }
+                return self._mayBe(u, p.user, p.password != "");
+            }
+            None => { return ""; }
+        }
+    }
+    # Whether `u` may have someone log in as `name` ("": as nobody).
+    func _mayBe(u: User, name: string, hasPassword: bool): string {
+        for (t in u.tags) { if (t == "administrator") { return ""; } }
+        if (name != "" and name == u.name and hasPassword) { return ""; }
+        if (name == "") { return wrong("user \"" + u.name + "\" may not use a URI without a hostname or a username"); }
+        for (l in self.on.settings.loopbackUsers) {
+            if (l == name) {
+                return wrong("user \"" + u.name + "\" may not use the credentials of user \"" + name
+                    + "\", who can only connect from localhost");
+            }
+        }
+        if (hasPassword) { return ""; }
+        return wrong("user \"" + u.name + "\" may not use the username \"" + name + "\" without a password");
+    }
+}
+func checkArgs(name: string, v: FieldValue, known: list[string], ofQueue: bool): string {
+    if (v.tag != TAG_TABLE and not (v.tag == TAG_ARRAY and v.items.length() == 0)) { return shouldBeList(name, v); }
+    var out = "";
+    for (k in known) {
+        match lookupField(v.items, k) {
+            Some(x) => {
+                var why = "";
+                if (ofQueue) { why = checkDeclareArg(k, x, v.items); } else { why = checkConsumeArg(k, x); }
+                if (why != "") { out = out + wrong("invalid arg '" + k + "' in " + name + ": " + why); }
+            }
+            None => {}
+        }
+    }
+    return out;
+}
+func checkDeleteAfter(name: string, v: FieldValue): string {
+    if (isText(v) and (v.text == "never" or v.text == "queue-length")) { return ""; }
+    if (isWhole(v) and v.num >= 0) { return ""; }
+    return wrong(name + " should be a number greater than or equal to 0, \"never\" or \"queue-length\", actually was "
+        + jsonTerm(v));
+}
+func checkDuration(name: string, v: FieldValue): string {
+    if (not isWhole(v) or v.num <= 0) {
+        return wrong(name + " should be a positive integer (seconds), actually was " + jsonTerm(v));
+    }
+    if (v.num <= LARGEST_DURATION) { return ""; }
+    return wrong(name + " is " + v.num.to_string() + " seconds, which exceeds the maximum supported duration");
+}
+func hasBoth(def: FieldValue, a: string, b: string): bool { return fieldNamed(def, a) != None and fieldNamed(def, b) != None; }
+
+## What is wrong with the definition, "" if nothing is. `by` sets it; None for someone who may do anything.
+pub safe func checkShovel(on: Realm, name: string, def: FieldValue, by: User?): string {
+    if (def.tag != TAG_TABLE) { return wrong(name + " not a list " + jsonTerm(def)); }
+    let from_ = srcProtocol(def);
+    let to = destProtocol(def);
+    if (from_ == AMQP10 or to == AMQP10) { return wrong("shovels with the protocol amqp10 are not ported to loup-rabbitmq yet"); }
+    var found = "";
+    if (hasBoth(def, "src-exchange", "src-queue")) {
+        found = wrong("Cannot specify 'src-exchange' and 'src-queue'");
+    } else if (fieldNamed(def, "src-exchange") == None and fieldNamed(def, "src-queue") == None) {
+        found = wrong("Must specify 'src-exchange' or 'src-queue'");
+    }
+    var after = fieldNamed(def, "src-delete-after");
+    if (after == None) { after = fieldNamed(def, "delete-after"); }
+    match after {
+        Some(a) => {
+            if (isWhole(a) and textAt(def, "ack-mode") == "no-ack") {
+                found = found + wrong("Cannot specify 'no-ack' and numerical 'delete-after'");
+            }
+        }
+        None => {}
+    }
+    if (hasBoth(def, "dest-exchange", "dest-queue")) { found = found + wrong("Cannot specify 'dest-exchange' and 'dest-queue'"); }
+    var source = OF_SOURCE;
+    if (from_ == AMQP091) { source = source + FROM_091; }
+    var dest = OF_DEST;
+    if (to == AMQP091) { dest = dest + TO_091; }
+    dest = dest + HEADERS;
+    if (to == AMQP091) { dest = dest + PROPERTIES_091; }
+    let sides = TwoSides(ShovelChecker(on, by, from_), ShovelChecker(on, by, to));
+    return found + checkEntries(name, rulesOf(COMMON + " " + source + UNTIL + " " + dest + PREDECLARED), def, sides);
+}
+# What each side's protocol lets be.
+class TwoSides implements ValueChecker {
+    let source: ShovelChecker;
+    let dest: ShovelChecker;
+    pub func constructor(source: ShovelChecker, dest: ShovelChecker) {
+        self.source = source;
+        self.dest = dest;
+    }
+    pub func check(key: string, kind: string, v: FieldValue): string {
+        if (key.startsWith("dest-")) { return self.dest.check(key, kind, v); }
+        return self.source.check(key, kind, v);
+    }
+}
+
+# ---- reading
+
+func uriTexts(def: FieldValue, key: string): list[string] {
+    var out: list[string] = [];
+    match fieldNamed(def, key) {
+        Some(v) => { if (isText(v)) { out.push(v.text); } else { for (e in v.items) { out.push(e.value.text); } } }
+        None => {}
+    }
+    return out;
+}
+func tableAt(def: FieldValue, key: string): list[TableEntry] {
+    match fieldNamed(def, key) {
+        Some(v) => { return v.items; }
+        None => { return []; }
+    }
+}
+func firstOn(def: FieldValue, a: string, b: string): bool {
+    if (fieldNamed(def, a) != None) { return isOn(def, a); }
+    return isOn(def, b);
+}
+
+pub class ShovelSource {
+    pub let protocol: string;
+    pub let uris: list[string];
+    ## "" when it is an exchange that messages come from.
+    pub let queue: string;
+    pub let queueArgs: list[TableEntry];
+    pub let exchange: string;
+    pub let key: string;
+    pub let predeclared: bool;
+    pub let deleteAfter: int;
+    ## In seconds, -1 for never.
+    pub let duration: int;
+    pub let prefetch: int;
+    pub let consumerArgs: list[TableEntry];
+    pub let consumerName: string;
+    pub func constructor(def: FieldValue, predeclared: bool, credit: int) {
+        self.protocol = srcProtocol(def);
+        self.uris = uriTexts(def, "src-uri");
+        self.queue = textAt(def, "src-queue");
+        self.queueArgs = tableAt(def, "src-queue-args");
+        self.exchange = textAt(def, "src-exchange");
+        self.key = textAt(def, "src-exchange-key");
+        self.predeclared = predeclared;
+        self.deleteAfter = deleteAfterIn(def);
+        self.duration = numberAt(def, "src-delete-after-duration", -1);
+        var most = numberAt(def, "src-prefetch-count", numberAt(def, "prefetch-count", DEFAULT_PREFETCH));
+        if (self.protocol == LOCAL) { most = credit; }
+        self.prefetch = most;
+        self.consumerArgs = tableAt(def, "src-consumer-args");
+        self.consumerName = textAt(def, "src-consumer-name");
+    }
+}
+func deleteAfterIn(def: FieldValue): int {
+    var found = fieldNamed(def, "src-delete-after");
+    if (found == None) { found = fieldNamed(def, "delete-after"); }
+    match found {
+        Some(v) => {
+            if (isWhole(v)) { return v.num; }
+            if (v.text == "queue-length") { return QUEUE_LENGTH; }
+        }
+        None => {}
+    }
+    return UNLIMITED;
+}
+pub class ShovelDest {
+    pub let protocol: string;
+    pub let uris: list[string];
+    pub let queue: string;
+    pub let hasQueue: bool;
+    pub let queueArgs: list[TableEntry];
+    ## Without one, what a message came through.
+    pub let hasExchange: bool;
+    pub let exchange: string;
+    ## Without one, what a message came with.
+    pub let hasKey: bool;
+    pub let key: string;
+    pub let predeclared: bool;
+    pub let addsHeaders: bool;
+    pub let addsTimestamp: bool;
+    pub let properties: list[TableEntry];
+    pub func constructor(def: FieldValue, predeclared: bool) {
+        self.protocol = destProtocol(def);
+        self.uris = uriTexts(def, "dest-uri");
+        self.queue = textAt(def, "dest-queue");
+        self.hasQueue = fieldNamed(def, "dest-queue") != None;
+        self.queueArgs = tableAt(def, "dest-queue-args");
+        self.hasExchange = fieldNamed(def, "dest-exchange") != None;
+        self.exchange = textAt(def, "dest-exchange");
+        self.hasKey = fieldNamed(def, "dest-exchange-key") != None;
+        self.key = textAt(def, "dest-exchange-key");
+        self.predeclared = predeclared;
+        self.addsHeaders = firstOn(def, "dest-add-forward-headers", "add-forward-headers");
+        self.addsTimestamp = firstOn(def, "dest-add-timestamp-header", "add-timestamp-header");
+        var from_ = "dest-publish-properties";
+        if (fieldNamed(def, from_) == None) { from_ = "publish-properties"; }
+        self.properties = tableAt(def, from_);
+    }
+}
+pub class ShovelConfig {
+    pub let vhost: string;
+    pub let name: string;
+    pub let source: ShovelSource;
+    pub let dest: ShovelDest;
+    ## "on-confirm" and so on.
+    pub let ackMode: string;
+    ## In seconds; 0 when it is not to start again by itself.
+    pub let reconnectDelay: int;
+    pub func constructor(vhost: string, name: string, def: FieldValue, settings: ShovelSettings) {
+        self.vhost = vhost;
+        self.name = name;
+        var here = settings.predeclared;
+        if (fieldNamed(def, "src-predeclared") != None) { here = isOn(def, "src-predeclared"); }
+        var there = settings.predeclared;
+        if (fieldNamed(def, "dest-predeclared") != None) { there = isOn(def, "dest-predeclared"); }
+        self.source = ShovelSource(def, here, settings.maxCredit);
+        self.dest = ShovelDest(def, there);
+        var mode = textAt(def, "ack-mode");
+        if (mode == "") { mode = "on-confirm"; }
+        self.ackMode = mode;
+        var delay = DEFAULT_RECONNECT_DELAY;
+        match fieldNamed(def, "reconnect-delay") {
+            Some(v) => { if (isWhole(v)) { delay = v.num; } else { delay = 0; } }
+            None => {}
+        }
+        self.reconnectDelay = delay;
+    }
+}
+
+## The definition with URIs that can be shown.
+pub safe func shownShovel(def: FieldValue): FieldValue {
+    var out: list[TableEntry] = [];
+    for (e in def.items) {
+        if (e.key == "src-uri" or e.key == "dest-uri") {
+            if (isText(e.value)) {
+                out.push(TableEntry(e.key, textOf(withoutCredentials(e.value.text))));
+            } else {
+                var some: list[TableEntry] = [];
+                for (u in e.value.items) { some.push(TableEntry("", textOf(withoutCredentials(u.value.text)))); }
+                out.push(TableEntry(e.key, FieldValue.array(some)));
+            }
+        } else { out.push(e); }
+    }
+    return FieldValue.table(out);
+}

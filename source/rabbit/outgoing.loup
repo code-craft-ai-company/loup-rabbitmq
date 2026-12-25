@@ -1,0 +1,481 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/amqp_client/src/amqp_direct_connection.erl (partial)
+# Ports: deps/amqp_client/src/amqp_network_connection.erl (partial)
+
+# The connections that plugins open as clients: to other brokers, and to this one. Those within the broker are worked here;
+# whoever has the sockets takes the others from `toDial` and moves their bytes. Everybody else knows them by number: a
+# client holds its user, so that the user must not hold the client.
+
+from io.buffer import (Buffer);
+from amqp_client.amqp_connection import (AmqpClient, ClientUser, ClientWaker);
+from amqp_client.amqp_uri import (AmqpParams);
+from rabbit.mc import (Message, MessageTray);
+from rabbit.rabbit import (Broker, NOT_MINE, BrokerPart);
+from rabbit.rabbit_access_control import (User, anyoneIn);
+from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_writer import (Waker);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicPublish);
+from rabbit_common.terms import (atomOf);
+
+const FRAME_WITHIN: int = 131072;
+const CHANNELS_WITHIN: int = 2047;
+## A client that has this much to send lets nobody hear more that would add to it.
+const FULL: int = 1048576;
+
+## The socket of a line.
+pub interface LineSocket {
+    func wake(): void;
+    func close(): void;
+}
+class SocketOf {
+    pub let of: LineSocket;
+    pub func constructor(of: LineSocket) { self.of = of; }
+}
+# Who has rung.
+class RungLines {
+    pub var numbers: list[int];
+    var broker: Broker?;
+    pub func constructor() {
+        self.numbers = [];
+        self.broker = None;
+    }
+    pub modifier func serve(b: Broker?): void { self.broker = b; }
+    pub safe modifier func ring(n: int): void {
+        if (self.numbers.contains(n)) { return; }
+        self.numbers.push(n);
+        match self.broker {
+            Some(b) => { b.wake(); }
+            None => {}
+        }
+    }
+    pub modifier func takeAll(): list[int] {
+        let some = self.numbers;
+        self.numbers = [];
+        return some;
+    }
+}
+class LineBell implements ClientWaker, Waker {
+    let rung: RungLines;
+    let number: int;
+    var socket: SocketOf?;
+    pub func constructor(rung: RungLines, number: int) {
+        self.rung = rung;
+        self.number = number;
+        self.socket = None;
+    }
+    pub modifier func attach(s: LineSocket): void { self.socket = Some(SocketOf(s)); }
+    pub safe func wakeClient(): void { self.wake(); }
+    pub safe func wake(): void {
+        match self.socket {
+            Some(s) => { s.of.wake(); }
+            None => {
+                let r = self.rung;
+                r.ring(self.number);
+            }
+        }
+    }
+    pub safe modifier func close(): void {
+        match self.socket {
+            Some(s) => { s.of.close(); }
+            None => {}
+        }
+    }
+}
+
+pub class OutgoingLine {
+    pub let number: int;
+    pub let params: AmqpParams;
+    pub let client: AmqpClient;
+    let bell: LineBell;
+    ## The number of the line that what comes from here goes to, 0 if none does.
+    pub var onward: int;
+    pub var isDialled: bool;
+    ## Its user wants to hear nothing for now.
+    pub var isPaused: bool;
+    ## It ends as soon as the broker has what there is.
+    pub var isClosing: bool;
+    ## Within the broker, messages can go as they are.
+    pub let tradesMessages: bool;
+    let toBroker: MessageTray;
+    let fromBroker: MessageTray;
+    var isBlocked: bool;
+    var since: int;
+    # Within the broker: the other end, and what it did not take yet.
+    var connection: Connection?;
+    var userName: string;
+    var unread: WireWriter;
+    var spare: Buffer;
+    pub func constructor(number: int, params: AmqpParams, client: AmqpClient, bell: LineBell, tradesMessages: bool) {
+        self.number = number;
+        self.params = params;
+        self.client = client;
+        self.bell = bell;
+        self.onward = 0;
+        self.isDialled = false;
+        self.isPaused = false;
+        self.isClosing = false;
+        self.tradesMessages = tradesMessages;
+        self.toBroker = MessageTray();
+        self.fromBroker = MessageTray();
+        self.isBlocked = false;
+        self.since = -1;
+        self.connection = None;
+        self.userName = "none";
+        self.unread = WireWriter(1);
+        self.spare = Buffer.allocate(256);
+    }
+    ## The socket is there.
+    pub safe modifier func attach(s: LineSocket): void {
+        let b = self.bell;
+        b.attach(s);
+        let c = self.client;
+        c.connected();
+    }
+    pub safe modifier func hangUp(): void {
+        let b = self.bell;
+        b.close();
+        match self.connection {
+            Some(c) => { hang(c); }
+            None => {}
+        }
+        self.connection = None;
+    }
+    pub modifier func dialled(): void { self.isDialled = true; }
+    pub modifier func leadsTo(n: int): void { self.onward = n; }
+    pub modifier func pause(on: bool): void { self.isPaused = on; }
+    pub modifier func closing(): void { self.isClosing = true; }
+    ## The message that came with the delivery the client just told of.
+    pub safe func delivered(): Message {
+        let t = self.fromBroker;
+        return t.take();
+    }
+    pub safe func publish(channel: int, m: BasicPublish, message: Message): int {
+        let t = self.toBroker;
+        let c = self.client;
+        if (not c.isOpen()) { return 0; }
+        t.put(message);
+        let nothing = WireWriter(2);
+        nothing.u16(0);
+        return c.publish(channel, m, nothing.view(), emptyView());
+    }
+    ## Whether alarms are on, for a client within the broker.
+    pub safe modifier func alarms(on: bool): void {
+        if (self.connection == None or on == self.isBlocked) { return; }
+        self.isBlocked = on;
+        let c = self.client;
+        c.tellBlocked(on);
+    }
+    pub func isWithin(): bool { return self.params.isDirect; }
+    ## Whether `user` ("": anyone) is connected to this virtual host of the broker by this line.
+    pub func isOf(user: string, vhost: string): bool {
+        return self.params.isDirect and self.connection != None and (user == "" or user == self.userName)
+            and (vhost == "" or vhost == self.params.vhost);
+    }
+    pub safe modifier func tick(now: int): void {
+        let c = self.client;
+        if (self.since < 0) { self.since = now; }
+        if (not self.params.isDirect and not self.isDialled) { return; }
+        if (self.params.connectionTimeout > 0 and now - self.since > self.params.connectionTimeout and c.isConnecting()) {
+            c.failed("etimedout");
+            return;
+        }
+        c.tick(now);
+    }
+    ## Both ends hear what the other said.
+    pub safe modifier func exchange(broker: Broker, isHeld: bool): void {
+        let c = self.client;
+        if (self.connection == None and not c.isOver()) { self._enter(broker); }
+        match self.connection {
+            Some(x) => {
+                self.alarms(broker.alarmed() != 0);
+                self._exchange(x, isHeld);
+            }
+            None => {}
+        }
+        if (c.isOver()) { self.hangUp(); }
+    }
+    safe modifier func _enter(broker: Broker): void {
+        let b = broker;
+        let c = self.client;
+        if (not b.isReady) { c.failed("broker_not_found_on_node"); return; }
+        match directUser(b, self.params) {
+            Some(u) => {
+                match b.realm.vhostNamed(self.params.vhost) {
+                    Some(v) => {
+                        if (not u.mayEnter(v.name)) { c.failed("not_allowed"); return; }
+                        self.userName = u.name;
+                        let made = b.connectWithin(u, v, self.bell, CHANNELS_WITHIN);
+                        if (self.tradesMessages) { made.tradeMessages(self.toBroker, self.fromBroker); }
+                        self.connection = Some(made);
+                    }
+                    None => { c.failed("not_allowed"); return; }
+                }
+            }
+            None => { c.failed("{auth_failure,\"Refused\"}"); return; }
+        }
+        c.within(FRAME_WITHIN);
+    }
+    safe modifier func _exchange(to: Connection, isHeld: bool): void {
+        let c = self.client;
+        let x = to;
+        let o = x.out;
+        var on = true;
+        # (a message that is given back at once comes again at once: the others get their turn in between)
+        var left = 20;
+        while (on and left > 0) {
+            on = false;
+            left = left - 1;
+            if (self.unread.length() > 0) {
+                let was = self.unread;
+                let used = x.feed(was.view());
+                if (used > 0) {
+                    let v = was.view();
+                    let rest = WireWriter(v.length() - used + 1);
+                    rest.bytesOf(v.slice(used, v.length()));
+                    self.unread = rest;
+                }
+            }
+            if (self.unread.length() == 0 and c.length() > 0) {
+                let full = c.take(self.spare);
+                let v = full.filled();
+                let used = x.feed(v);
+                if (used < v.length()) {
+                    let rest = WireWriter(v.length() - used + 1);
+                    rest.bytesOf(v.slice(used, v.length()));
+                    self.unread = rest;
+                }
+                self._keep(full);
+                on = true;
+            }
+            if (not isHeld and o.ready() > 0) {
+                let full = o.take(self.spare);
+                let used = c.feed(full.filled());
+                self._keep(full);
+                x.drained();
+                on = true;
+            }
+            # (what comes next may be held)
+            if (self.onward > 0) { return; }
+        }
+    }
+    safe modifier func _keep(b: Buffer): void {
+        let mine = b;
+        if (mine.capacity() > FULL) { self.spare = Buffer.allocate(256); return; }
+        mine.clear();
+        self.spare = mine;
+    }
+    ## Whether there is more for either end to hear.
+    pub func hasMore(isHeld: bool): bool {
+        match self.connection {
+            Some(x) => {
+                if (self.client.length() > 0 and self.unread.length() == 0) { return true; }
+                return not isHeld and x.out.ready() > 0;
+            }
+            None => { return false; }
+        }
+    }
+}
+safe func hang(c: Connection): void {
+    let x = c;
+    x.lost();
+}
+# Who a client within the broker is; None if it may not be let in.
+safe func directUser(b: Broker, p: AmqpParams): User? {
+    let a = b.realm.accessControl();
+    if (not p.hasUser or p.user == "none") { return Some(anyoneIn(p.vhost)); }
+    if (not p.hasPassword) { return a.user(p.user); }
+    let outcome = a.checkLogin(p.user, p.password);
+    return outcome.user;
+}
+
+pub class OutgoingLines implements BrokerPart {
+    var broker: Broker?;
+    var lines: dict[int, OutgoingLine];
+    let rung: RungLines;
+    var last: int;
+    pub func constructor() {
+        self.broker = None;
+        self.lines = {};
+        self.rung = RungLines();
+        self.last = 0;
+    }
+    pub safe modifier func serve(b: Broker): void {
+        self.broker = Some(b);
+        let r = self.rung;
+        r.serve(Some(b));
+    }
+    ## The broker stops.
+    pub safe modifier func letGo(): void {
+        for (n in self.lines.keys()) {
+            match self.lines.get(n) {
+                Some(l) => {
+                    let c = l.client;
+                    c.close();
+                    if (l.isWithin()) { l.hangUp(); }
+                }
+                None => {}
+            }
+        }
+        for (n in self.lines.keys()) { self._drop(n, true); }
+        self.broker = None;
+        let r = self.rung;
+        r.serve(None);
+        let rest = r.takeAll();
+    }
+
+    ## A new connection; `user` hears of it, but not at once. With `tradesMessages` it is one within the broker, and messages
+    ## go by `take` and `publish`.
+    pub safe modifier func open(params: AmqpParams, name: string, user: ClientUser, tradesMessages: bool = false): int {
+        self.last = self.last + 1;
+        let n = self.last;
+        let bell = LineBell(self.rung, n);
+        self.lines[n] = OutgoingLine(n, params, AmqpClient(params, name, user, bell), bell, tradesMessages);
+        self._ring(n);
+        return n;
+    }
+    pub func client(n: int): AmqpClient? {
+        match self.lines.get(n) {
+            Some(l) => { return Some(l.client); }
+            None => { return None; }
+        }
+    }
+    pub func line(n: int): OutgoingLine? { return self.lines.get(n); }
+    ## The user hears no more of what comes, or goes on to.
+    pub safe modifier func pause(n: int, on: bool): void {
+        match self.lines.get(n) {
+            Some(l) => {
+                l.pause(on);
+                if (not on and l.isWithin()) { self._ring(n); }
+            }
+            None => {}
+        }
+    }
+    ## What comes from `source` is passed on to `dest`: nothing more does while that has much to send.
+    pub safe modifier func lead(source: int, dest: int): void {
+        match self.lines.get(source) {
+            Some(l) => { l.leadsTo(dest); }
+            None => {}
+        }
+    }
+    pub safe modifier func close(n: int): void {
+        match self.lines.get(n) {
+            Some(l) => {
+                let c = l.client;
+                if (l.isWithin()) {
+                    c.forget();
+                    l.closing();
+                    self._ring(n);
+                    return;
+                }
+                c.close();
+                if (not l.isDialled) { let gone = self.lines.remove(n); }
+            }
+            None => {}
+        }
+    }
+    modifier func _ring(n: int): void {
+        let r = self.rung;
+        safe { r.ring(n); }
+    }
+
+    pub func answerTo(command: string, request: FieldValue): FieldValue { return atomOf(NOT_MINE); }
+
+    # ---- sockets
+
+    ## The lines that have none yet.
+    pub safe modifier func toDial(): list[OutgoingLine] {
+        var out: list[OutgoingLine] = [];
+        for (l in self.lines.values()) {
+            if (not l.isWithin() and not l.isDialled) {
+                l.dialled();
+                out.push(l);
+            }
+        }
+        return out;
+    }
+    pub func isHeld(l: OutgoingLine): bool {
+        if (l.isPaused) { return true; }
+        if (l.onward == 0) { return false; }
+        match self.lines.get(l.onward) {
+            Some(to) => { return to.client.length() > FULL; }
+            None => { return false; }
+        }
+    }
+    ## Some of what this line had to send is gone.
+    pub safe modifier func drained(l: OutgoingLine): void {
+        for (x in self.lines.values()) { if (x.onward == l.number and x.isWithin()) { self._ring(x.number); } }
+    }
+    ## The socket is closed, or never was.
+    pub safe modifier func gone(l: OutgoingLine): void {
+        let c = l.client;
+        if (not c.isOver()) { c.lost(); }
+        self._drop(l.number, false);
+    }
+    safe modifier func _drop(n: int, onlyWithin: bool): void {
+        match self.lines.get(n) {
+            Some(l) => { if (not onlyWithin or l.isWithin() or not l.isDialled) { let gone = self.lines.remove(n); } }
+            None => {}
+        }
+    }
+
+    # ---- within the broker
+
+    pub func hasWork(): bool { return self.rung.numbers.length() > 0; }
+    pub safe modifier func work(): void {
+        match self.broker {
+            Some(b) => { self._work(b); }
+            None => {}
+        }
+    }
+    safe modifier func _work(b: Broker): void {
+        let r = self.rung;
+        for (n in r.takeAll()) {
+            match self.lines.get(n) {
+                Some(l) => {
+                    if (l.isWithin() and l.isClosing) {
+                        if (l.client.isOpen()) { l.exchange(b, true); }
+                        l.hangUp();
+                        self._drop(n, false);
+                    } else if (l.isWithin()) {
+                        l.exchange(b, self.isHeld(l));
+                        if (l.client.isOver()) { self._drop(n, false); } else if (l.hasMore(self.isHeld(l))) { r.ring(n); }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    pub safe modifier func tick(now: int): void {
+        var isLow = false;
+        match self.broker {
+            Some(b) => { isLow = b.alarmed() != 0; }
+            None => { return; }
+        }
+        for (l in self.lines.values()) {
+            l.tick(now);
+            if (l.isWithin()) {
+                l.alarms(isLow);
+                self._ring(l.number);
+            } else if (self.isHeld(l)) {
+                let c = l.client;
+                c.excused();
+            }
+        }
+    }
+    ## An administrator had the connections of `user` ("": of everyone) to `vhost` closed.
+    pub safe modifier func forced(user: string, vhost: string, why: string): void {
+        for (l in self.lines.values()) {
+            if (l.isOf(user, vhost)) {
+                let c = l.client;
+                c.failed("{server_initiated_close,320,<<\"" + why + "\">>}");
+                l.hangUp();
+                self._drop(l.number, false);
+            }
+        }
+    }
+}

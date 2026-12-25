@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Shovels with a cluster of brokers, after upstream's local_dynamic_cluster_SUITE and what its tools do across nodes.
+
+    shovel_cluster.py [LOGDIR] [test...]"""
+import json, sys, time, traceback
+
+import cluster
+from broker import Broker
+from cluster import Cluster
+from shovel import until
+
+TESTS = []
+
+
+def test(f):
+    TESTS.append(f)
+    return f
+
+
+def ctl(n, *a, code=0):
+    got, out, err = n.tool(*a)
+    assert got == code, (a, got, out, err)
+    return out + err
+
+
+def rows(n): return json.loads(ctl(n, "shovel_status", "--formatter", "json", "-q"))
+
+
+def shovel(n, name="test", **d):
+    d = {k.replace("_", "-"): v for k, v in d.items()}
+    ctl(n, "set_parameter", "shovel", name, json.dumps(dict({"src-uri": "amqp://", "dest-uri": "amqp://"}, **d)))
+
+
+def gone(n, name="test"):
+    ctl(n, "clear_parameter", "shovel", name)
+    until(lambda: rows(n) == [])
+
+
+def runs(n, name="test"):
+    """The node that it runs on."""
+    until(lambda: [r["state"] for r in rows(n) if r["name"] == name] == ["running"], 30)
+    return [r["node"] for r in rows(n) if r["name"] == name][0]
+
+
+def counts(n):
+    return {l.split("\t")[0]: int(l.split("\t")[1] or 0)
+            for l in ctl(n, "list_queues", "-q", "--no-table-headers", "name", "messages").strip().split("\n") if l}
+
+
+class On:
+    """A channel on this node."""
+    def __init__(self, n, confirms=False): self.n, self.confirms = n, confirms
+
+    def __enter__(self):
+        self.c = self.n.connect()
+        ch = self.c.channel()
+        if self.confirms: ch.confirm_delivery()
+        return ch
+
+    def __exit__(self, *x): self.c.close()
+
+
+def fill(n, q, count=10):
+    with On(n, True) as ch:
+        for i in range(count): ch.basic_publish("", q, b"%d" % i)
+
+
+def bodies(n, q):
+    out = []
+    with On(n) as ch:
+        while True:
+            m, p, b = ch.basic_get(q, auto_ack=True)
+            if not m: return out
+            out.append(int(b))
+
+
+def down_and_up(c, exchange, key, queues):
+    """`queues`: name -> node; the second node stops while there are messages to go."""
+    a, b = c.nodes[0], c.nodes[1]
+    with On(a) as ch: ch.queue_declare("src", durable=True)
+    for q, i in queues.items():
+        with On(c.nodes[i]) as ch:
+            ch.queue_declare(q, durable=True)
+            if exchange: ch.queue_bind(q, exchange, q)
+    shovel(a, src_protocol="local", src_queue="src", dest_protocol="local", dest_exchange=exchange, dest_exchange_key=key)
+    runs(a)
+    b.kill()
+    runs(a)
+    fill(a, "src")
+    return a, b
+
+
+@test
+def destination_down(c):
+    a, b = down_and_up(c, "", "dst", {"dst": 1})
+    time.sleep(1)
+    assert counts(a)["src"] == 10, counts(a)
+    b.start()
+    b.wait()
+    until(lambda: counts(a) == {"src": 0, "dst": 10}, 30)
+    assert sorted(bodies(a, "dst")) == list(range(10))
+
+
+@test
+def all_destinations_down(c):
+    a, b = down_and_up(c, "amq.fanout", "", {"dst": 1, "dst2": 1})
+    time.sleep(1)
+    assert counts(a)["src"] == 10, counts(a)
+    b.start()
+    b.wait()
+    until(lambda: counts(a)["src"] == 0 and counts(a)["dst"] >= 10 and counts(a)["dst2"] >= 10, 30)
+    assert set(bodies(a, "dst")) == set(range(10))
+
+
+@test
+def some_destinations_down(c):
+    a, b = down_and_up(c, "amq.fanout", "", {"dst": 1, "dst2": 2})
+    until(lambda: counts(a)["src"] == 10 and counts(a)["dst2"] > 10, 30)
+    b.start()
+    b.wait()
+    until(lambda: counts(a)["src"] == 0 and counts(a)["dst"] >= 10, 30)
+    assert set(bodies(a, "dst")) == set(range(10))
+
+
+@test
+def no_destination(c):
+    a = c.nodes[0]
+    with On(a) as ch: ch.queue_declare("src", durable=True)
+    shovel(a, src_protocol="local", src_queue="src", dest_protocol="local", dest_exchange="amq.fanout", dest_exchange_key="dst")
+    fill(a, "src")
+    until(lambda: counts(a) == {"src": 0})
+
+
+@test
+def one_node_runs_it(c):
+    """All nodes see it, any may tell it to stop, and when its node goes another one takes it."""
+    a = c.nodes[0]
+    names = ["s%d" % i for i in range(6)]
+    for s in names: shovel(a, s, src_queue="src-" + s, dest_queue="dst-" + s, src_queue_args={"x-queue-type": "quorum"},
+                           dest_queue_args={"x-queue-type": "quorum"}, reconnect_delay=1)
+    at = {s: runs(a, s) for s in names}
+    print("      ", at)
+    assert len(set(at.values())) > 1, at
+    for n in c.nodes: assert {r["name"]: r["node"] for r in rows(n)} == at
+    for n in c.nodes:
+        ctl(n, "restart_shovel", "s0")
+        runs(a, "s0")
+    for s in names: fill(a, "src-" + s)
+    until(lambda: all(r["forwarded"] == 10 for r in rows(a)))
+    lost = [n for n in c.nodes if n.name == at["s0"]][0]
+    left = [n for n in c.nodes if n is not lost]
+    lost.kill()
+    until(lambda: {r["state"] for r in rows(left[0])} == {"running"} and len(rows(left[0])) == 6, 30)
+    assert lost.name not in {r["node"] for r in rows(left[0])}
+    for s in names: fill(left[0], "src-" + s)
+    for s in names: until(lambda: counts(left[0])["dst-" + s] == 20, 20)
+    lost.start()
+    lost.wait()
+    time.sleep(1)
+    now = rows(lost)
+    assert sorted(r["name"] for r in now) == names, now
+    ctl(lost, "delete_shovel", "s1")
+    until(lambda: "s1" not in [r["name"] for r in rows(left[1])])
+    for s in names[2:] + ["s0"]: ctl(left[0], "clear_parameter", "shovel", s)
+    for n in c.nodes: until(lambda: rows(n) == [])
+
+
+def main():
+    want = sys.argv[2:]
+    if len(sys.argv) > 1: cluster.LOGS = sys.argv[1]
+    bad = 0
+    for f in TESTS:
+        if want and f.__name__ not in want: continue
+        t = time.time()
+        c = Cluster(3, plugins=["rabbitmq_shovel"])
+        try:
+            f(c)
+            print("%-30s ok %.1f s" % (f.__name__, time.time() - t), flush=True)
+        except Exception:
+            traceback.print_exc()
+            bad += 1
+            print("%-30s FAILED" % f.__name__, flush=True)
+        finally:
+            c.stop()
+    print("%d failed" % bad)
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__": main()

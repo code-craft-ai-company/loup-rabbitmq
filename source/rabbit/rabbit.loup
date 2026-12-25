@@ -32,7 +32,7 @@ from rabbit.rabbit_amqqueue import (QueueSettings, deliveryTime, textArg);
 from rabbit.rabbit_channel import (nodeDown);
 from rabbit.rabbit_classic_visitor import (ClassicVisitor, VisitorHome, visitorPuts);
 from rabbit.rabbit_access_control import (AccessControl, User);
-from rabbit_common.terms import (MapOf, numberAt, sayError, textOf);
+from rabbit_common.terms import (ListOf, MapOf, numberAt, sayError, textOf);
 from rabbit.desk import (ANSWERS, ASKS, Asker, Desk);
 from rabbit.rabbit_dist import (NodeHome, NodeLink, NodeLinks);
 from rabbit.rabbit_db import (Pairs, readBinding, readExchange);
@@ -270,6 +270,28 @@ const SAYS_GONE: int = 27;
 const SAYS_STREAM: int = 28;
 const SAYS_ENDPOINT: int = 29;
 const SAYS_CLIENT: int = 30;
+const SAYS_PLUGINS: int = 31;
+# Plugins that do something on one node only, out of those that have them.
+const SHARED_PLUGINS: list[string] = ["rabbitmq_shovel", "rabbitmq_exchange_federation", "rabbitmq_queue_federation"];
+
+## Something that works along with the broker: a plugin's own doing.
+pub interface BrokerPart {
+    func tick(now: int): void;
+    func work(): void;
+    func hasWork(): bool;
+    ## An administrator had the connections of `user` ("": of everyone) to `vhost` closed.
+    func forced(user: string, vhost: string, why: string): void;
+    ## The broker stops.
+    func letGo(): void;
+    ## The answer to a question, `NOT_MINE` if someone else has it.
+    func answerTo(command: string, request: FieldValue): FieldValue;
+}
+pub const NOT_MINE: string = "not_mine";
+const MOST_ROUNDS: int = 50;
+class PartOf {
+    pub let of: BrokerPart;
+    pub func constructor(of: BrokerPart) { self.of = of; }
+}
 
 # How often a leader looks whether nodes that are no members think they are.
 const STRANGERS_MS: int = 1000;
@@ -373,6 +395,14 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     # While this node has yet to become part of a cluster.
     # Who answers what administrators ask.
     let metrics: CoreMetrics;
+    var parts: list[PartOf];
+    # The keys of the clients within the broker.
+    var within: dict[string, bool];
+    ## Parts can keep each other busy for good: `run` stopped, so that others get their turn, and wants to be called again.
+    pub var isBreathless: bool;
+    # Which of the shared plugins nodes have, each with a space between.
+    var pluginsOf: dict[string, string];
+    var sharedPlugins: string;
     var desk: AtDesk?;
     let alarms: Alarms;
     pub let monitor: ResourceMonitor;
@@ -499,6 +529,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.held = [];
         self.early = [];
         self.discovery = None;
+        self.parts = [];
+        self.within = {};
+        self.isBreathless = false;
+        self.pluginsOf = {};
+        self.sharedPlugins = "";
         self.desk = None;
         self.alarms = Alarms();
         self.monitor = ResourceMonitor(settings.memoryLimit, settings.diskLimit);
@@ -562,6 +597,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.results = [];
         self.unsettled = {};
         self.discovery = None;
+        for (p in self.parts) { p.of.letGo(); }
+        self.parts.clear();
         self.desk = None;
         let r = self.realm;
         r.letGo();
@@ -714,6 +751,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let ra = self.ra;
         let realm = self.realm;
         var on = true;
+        var rounds = 0;
+        self.isBreathless = false;
         let meta = self.meta;
         while (on) {
             ra.run();
@@ -732,9 +771,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 }
                 None => {}
             }
+            for (p in self.parts) { p.of.work(); }
             if (self.metrics.events.all.length() > 0) { self._publishEvents(); }
             for (c in realm.takeClosings()) {
                 self.closeConnections(c.user, c.vhost, c.why);
+                for (p in self.parts) { p.of.forced(c.user, c.vhost, c.why); }
                 if (c.user == "" and (self.isReady or realm.vhostNamed(c.vhost) == None)) { self._forgetKept(c.vhost); }
             }
             let some = self.results;
@@ -760,11 +801,19 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 or self.unsettled.length() > 0
                 or self.metrics.events.all.length() > 0 or self.busy.length() > 0 or self.mail.length() > 0
                     or realm.closings.length() > 0 or ra.hasWork();
+            for (p in self.parts) { if (p.of.hasWork()) { on = true; } }
+            rounds = rounds + 1;
+            if (on and rounds >= MOST_ROUNDS and self.parts.length() > 0) {
+                self.isBreathless = true;
+                on = false;
+            }
         }
     }
 
     ## Time passed: messages expire, unused queues go, and what other nodes do not answer is asked again.
     pub safe modifier func tickQueues(): void {
+        self._lookAtPlugins();
+        for (p in self.parts) { p.of.tick(self.nowMs()); }
         let had = self.keepsHistories;
         if (self.isReady) {
             let there = self.lookAtEvents();
@@ -1884,7 +1933,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     # The connection that an exclusive queue is for may have ended before the queue was there.
     safe modifier func _checkOwner(q: AmqQueue): void {
         let mine = self.connectionPrefix();
-        if (not q.owner.startsWith(mine)) { return; }
+        if (not q.owner.startsWith(mine) or self.within.contains(q.owner)) { return; }
         for (c in self.connections.values()) { if (c.key == q.owner and c.isOpen()) { return; } }
         for (x in self.others.values()) { if (x.key == q.owner and not x.connection.isDone()) { return; } }
         let n = self.submit(ownerGoneOp(q.owner, q.vhost), NoWaiter());
@@ -1945,6 +1994,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self._sayCluster(node);
         self._sayAlarms(node);
         self._sayEndpoint(node);
+        self._sayPlugins(node);
         let ra = self.ra;
         ra.nodeUp(node);
         self._nodeChanged(node, true);
@@ -2048,6 +2098,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             self._displaceClient(client, r.u8() == 1);
         } else if (kind == SAYS_ALARMS) {
             self._alarmsAre(node, r.u8());
+        } else if (kind == SAYS_PLUGINS) {
+            self.pluginsOf[node] = r.longstr();
         } else if (kind == SAYS_GONE) {
             self._wasForgotten(node, r.u64());
         } else if (kind == SAYS_JOIN) {
@@ -2167,6 +2219,47 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         w.shortstr(command);
         w.fieldValue(request);
         l.post(node);
+    }
+
+    # ---- parts
+
+    pub modifier func addPart(p: BrokerPart): void { self.parts.push(PartOf(p)); }
+    ## Rows; none if no part knows of it.
+    pub safe modifier func askParts(command: string, request: FieldValue): FieldValue {
+        for (p in self.parts) {
+            let v = p.of.answerTo(command, request);
+            if (v.text != NOT_MINE) { return v; }
+        }
+        let none = ListOf();
+        return none.value();
+    }
+    ## Whether this node and those it hears are more than half of the cluster.
+    pub safe func seesMost(): bool { return (self.links.upNodes().length() + 1) * 2 > self.realm.clusterNodes().length(); }
+    ## The nodes that are up and have this plugin, one of `SHARED_PLUGINS`.
+    pub func nodesWith(plugin: string): list[string] {
+        var out: list[string] = [];
+        if (self.realm.hasPlugin(plugin)) { out.push(self.nodeName); }
+        for (n in self.links.upNodes()) {
+            match self.pluginsOf.get(n) {
+                Some(all) => { if ((" " + all + " ").contains(" " + plugin + " ")) { out.push(n); } }
+                None => {}
+            }
+        }
+        return out;
+    }
+    safe func _sayPlugins(node: string): void {
+        let l = self.links;
+        let w = l.frame(SAYS_PLUGINS);
+        w.longstr(self.sharedPlugins);
+        l.post(node);
+    }
+    safe modifier func _lookAtPlugins(): void {
+        var some: list[string] = [];
+        for (p in SHARED_PLUGINS) { if (self.realm.hasPlugin(p)) { some.push(p); } }
+        let all = some.join(" ");
+        if (all == self.sharedPlugins) { return; }
+        self.sharedPlugins = all;
+        for (n in self.links.upNodes()) { self._sayPlugins(n); }
     }
 
     pub modifier func setDesk(desk: Desk): void { self.desk = Some(AtDesk(desk)); }
@@ -2596,13 +2689,15 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
 
     ## One of the broker's own (see rabbit_direct.loup).
-    pub safe modifier func connectWithin(user: User, vhost: VHost, waker: Waker): Connection {
+    pub safe modifier func connectWithin(user: User, vhost: VHost, waker: Waker, channels: int = 1): Connection {
         self.lastId = self.lastId + 1;
         let c = Connection(self.lastId, self.connectionPrefix() + self.lastId.to_string(), "<" + self.nodeName + ".direct>", true,
             self, self.host, ConnOutput(waker, self.store));
-        c.beginWithin(user, vhost);
+        c.beginWithin(user, vhost, channels);
+        self.within[self.connectionPrefix() + self.lastId.to_string()] = true;
         return c;
     }
+    pub modifier func leftWithin(key: string): void { let gone = self.within.remove(key); }
 
     pub safe modifier func disconnect(gone: Connection): void {
         let c = gone;
