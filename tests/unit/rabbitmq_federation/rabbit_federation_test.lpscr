@@ -1,0 +1,129 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_federation_common/test/unit_SUITE.erl (partial)
+# Ports: deps/rabbitmq_federation_common/test/unit_inbroker_SUITE.erl (partial)
+# Ports: deps/rabbitmq_exchange_federation/test/unit_inbroker_SUITE.erl (partial)
+# Ports: deps/rabbitmq_queue_federation/test/unit_SUITE.erl (partial)
+
+# What an upstream's definition means, and what links say in headers. (Which definitions are refused is in tests/harness/federation.py.)
+
+from debug.assert import (expect, expectEq);
+from rabbit.rabbit_basic import (FieldSet);
+from rabbit_common.rabbit_binary_parser import (TableEntry);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.rabbit_misc import (AmqpError);
+from rabbitmq_exchange_federation.rabbit_federation_exchange_link import (bindingHops, upstreamQueueName);
+from rabbitmq_exchange_federation.rabbit_federation_upstream_exchange import (checkUpstreamArguments, goesOn);
+from rabbitmq_federation_common.rabbit_federation_upstream import (Federated, NoPlace, Upstream, upstreamPlace);
+from rabbitmq_federation_common.rabbit_federation_util import (shouldForward);
+from rabbitmq_queue_federation.rabbit_federation_queue_link import (visited);
+
+func fields(json: string): list[TableEntry] { return parseJson(json).items; }
+func linked(isQueue: bool, name: string): Federated { return Federated("/", isQueue, name, "p", [], "1"); }
+func upstream(first: string, then: string, isQueue: bool): Upstream {
+    return Upstream("up", linked(isQueue, "here"), parseJson(first), parseJson(then));
+}
+
+safe func test_a_plain_one(): void {
+    let u = upstream("{}", "{\"uri\":\"amqp://a\"}", false);
+    expectEq(u.uris.join(" "), "amqp://a", "a URI");
+    expectEq(u.remote + " " + u.consumerTag + " " + u.ackMode + " " + u.queueType, "here federation-link-up on-confirm classic",
+        "words");
+    expectEq([u.prefetch, u.reconnectMs, u.maxHops, u.expires, u.messageTtl], [1000, 5000, 1, -1, -1], "numbers");
+    expect(u.cleansUp and not u.trustsUserId and not u.bindsNowait and not u.hasOneChannel, "flags");
+}
+
+safe func test_a_set_goes_first(): void {
+    let then = "{\"uri\":[\"amqp://a\",\"amqp://b\"],\"exchange\":\"e\",\"queue\":\"q\",\"max-hops\":5,\"trust-user-id\":true}";
+    let u = upstream("{\"upstream\":\"up\",\"max-hops\":2,\"trust-user-id\":false}", then, false);
+    expectEq(u.uris.length(), 2, "URIs");
+    expectEq(u.remote, "e", "the exchange");
+    expectEq(u.maxHops, 2, "the set's");
+    expect(not u.trustsUserId, "the set's, too");
+    let q = upstream("{}", then, true);
+    expectEq(q.remote, "q", "the queue");
+    expect(q.trustsUserId, "the upstream's");
+}
+
+# As older versions let anything be stored.
+safe func test_hops_that_make_no_sense(): void {
+    for (x in [["-1", "0"], ["1.5", "1"], ["99999999", "32767"], ["1e300", "32767"], ["-2.5", "0"], ["\"5\"", "0"], ["7", "7"]]) {
+        expectEq(upstream("{}", "{\"max-hops\":" + x[0] + "}", false).maxHops.to_string(), x[1], x[0]);
+    }
+}
+
+safe func test_delays(): void {
+    expectEq(upstream("{}", "{\"reconnect-delay\":0}", false).reconnectMs, 0, "none");
+    expectEq(upstream("{}", "{\"reconnect-delay\":0.25}", false).reconnectMs, 250, "less than a second");
+}
+
+safe func test_the_name_of_the_queue(): void {
+    let of = linked(false, "x");
+    expectEq(upstreamQueueName("x", "/", of, "c"), "federation: x -> c", "all alike");
+    expectEq(upstreamQueueName("y", "/", of, "c"), "federation: y -> c:x", "another exchange");
+    expectEq(upstreamQueueName("x", "up", of, "c"), "federation: x -> c:/:x", "another virtual host");
+}
+
+safe func test_where_to(): void {
+    let one: list[string] = ["amqp://u:p@h:1/v"];
+    let p = upstreamPlace(one, "/");
+    expectEq(p.uri, "amqp://h:1/v", "shown without who");
+    let bad: list[string] = ["amqps://h"];
+    var said = "";
+    try { let q = upstreamPlace(bad, "/"); } catch (NoPlace as e) { said = e.message; }
+    expect(said != "", "nowhere to go");
+}
+
+safe func test_messages_go_on(): void {
+    let been = fields("{\"x-received-from\":[{\"cluster-name\":\"a\",\"vhost\":\"/\"},{\"cluster-name\":\"b\",\"vhost\":\"/\"}]}");
+    let none: list[TableEntry] = [];
+    expect(shouldForward(none, 1, "a", "/"), "from here");
+    expect(shouldForward(been, 3, "c", "/"), "new there");
+    expect(not shouldForward(been, 2, "c", "/"), "too far");
+    expect(not shouldForward(been, 3, "a", "/"), "was there");
+    expect(shouldForward(been, 3, "a", "v"), "another virtual host of it");
+    expect(shouldForward(fields("{\"x-received-from\":\"odd\"}"), 1, "a", "/"), "no list");
+    let args = fields("{\"x-max-hops\":2,\"x-downstream-name\":\"c\",\"x-downstream-vhost\":\"/\"}");
+    expect(not goesOn(args, been), "as the exchange says");
+    expect(goesOn(args, none), "from here");
+}
+
+safe func test_arguments_of_the_exchange(): void {
+    for (x in [["{}", "Argument x-max-hops missing"], ["{\"x-max-hops\":\"1\"}", "Argument x-max-hops must be of type long"],
+            ["{\"x-max-hops\":1}", ""]]) {
+        let args = fields(x[0]);
+        var said = "";
+        try { checkUpstreamArguments(args); } catch (AmqpError as e) { said = e.explanation; }
+        expectEq(said, x[1], x[0]);
+    }
+}
+
+safe func test_bindings_go_back(): void {
+    let from_ = "{\"x-bound-from\":[{\"cluster-name\":\"a\",\"vhost\":\"/\",\"hops\":3}]}";
+    let none: list[TableEntry] = [];
+    expectEq(bindingHops(none, 4, "z", "/"), 4, "made here");
+    expectEq(bindingHops(fields(from_), 4, "z", "/"), 2, "one less");
+    expectEq(bindingHops(fields(from_), 1, "z", "/"), 1, "no more than this link's");
+    expectEq(bindingHops(fields(from_), 4, "a", "/"), 0, "that is where it came from");
+    for (odd in ["\"odd\"", "[]", "[1]", "[{}]", "[{\"hops\":\"3\"}]", "[{\"hops\":-3}]", "[{\"hops\":1}]"]) {
+        expectEq(bindingHops(fields("{\"x-bound-from\":" + odd + "}"), 4, "z", "/"), 0, odd);
+    }
+}
+
+safe func after(headers: string): string {
+    let had = fields(headers);
+    let all = FieldSet();
+    all.addAll(had);
+    visited(all, "amqp://u", "q", false, "x", "k");
+    return jsonOf(all.table());
+}
+safe func test_queues_that_a_message_was_in(): void {
+    let one = "{\"uri\":\"amqp://u\",\"queue\":\"q\",\"redelivered\":false,\"visit-count\":";
+    let first = "\"x-original-exchange\":\"x\",\"x-original-routing-key\":\"k\"";
+    expectEq(after("{}"), "{" + first + ",\"x-received-from\":[" + one + "1}]}", "the first time");
+    expectEq(after("{\"x-received-from\":[" + one + "4}]}"), "{\"x-received-from\":[" + one + "5}]}", "once more");
+    expectEq(after("{\"x-received-from\":[{\"queue\":\"z\"}," + one + "4}]}"),
+        "{\"x-received-from\":[" + one + "5},{\"queue\":\"z\"}]}", "to the front");
+}

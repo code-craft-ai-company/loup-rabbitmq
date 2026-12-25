@@ -3,7 +3,7 @@
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
 streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP, Web STOMP,
-MQTT, Web MQTT and shovels are done, but for what belongs to later parts. Next comes federation, then authentication backends and
+MQTT, Web MQTT, shovels and federation are done, but for what belongs to later parts. Next come shovels over AMQP 1.0, then authentication backends and
 TLS, then the rest.
 
 ## Works
@@ -113,7 +113,6 @@ has most cases of upstream's own suite), and serves upstream's web pages; `tests
 Different or missing, each refused if it is configured or asked for:
 
 - TLS, OAuth 2 logins, and `management.credential_encryption_secret`.
-- The pages for federation, which come with its plugin.
 - `rabbitmqadmin` for download. The version of Erlang is shown as `none`, the threads of the program as its processes.
 - The memory of a quorum queue is not known and shows as `?`.
 
@@ -171,6 +170,24 @@ beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py
 - `amqps://`, until there is TLS, and `amqp10`, until there is a client for AMQP 1.0.
 - Static shovels: there is no `advanced.config` yet.
 - The connections of shovels within the broker are not in the lists of connections, and the status `flow` is never reported.
+
+## Federation
+
+`rabbitmq-plugins enable rabbitmq_federation` (or `rabbitmq_exchange_federation` and `rabbitmq_queue_federation` one by one, and
+`rabbitmq_federation_management` and `rabbitmq_federation_prometheus`): upstreams and sets of them as parameters, and policies with
+`federation-upstream`, `-set` or `-pattern`. Links of exchanges carry bindings to the upstream and messages back, as far as `max-hops` says;
+those of queues take messages only while there is a consumer here and none there. An exchange's links run on one node of a cluster, a
+queue's where it is led, and both move. `federation_status`, `restart_federation_link`, the management API and its pages (not yet tested in a
+browser), the metrics and the events are there. Cases of upstream's suites were written again (`tests/harness/federation.py`,
+`federation_cluster.py`). What to know:
+
+- `amqps://` upstreams are refused until there is TLS.
+- As upstream, the queue that a link keeps there has the cluster's name in it, and before `set_cluster_name` each node has another one: a
+  link that moves then begins a new queue, and what is left in the old one stays there.
+- As upstream, exported definitions of a broker that others federate from have bindings whose exchanges are not in the file; importing them
+  where these exchanges are not fails.
+- The connections of links within the broker are not in the lists of connections, and `local_channel` is not in the rows of the API.
+- A link that starts again leaves about 4 KB behind, and setting a policy about 2 KB.
 
 ## Does not work yet
 
@@ -248,7 +265,8 @@ imports.
 
 Also:
 
-- `Regex.compile` leaks about 1 KB each time (for each request with a `queue` filter to the endpoint for Prometheus).
+- `Regex.compile` leaks about 1 KB each time (for each request with a `queue` filter to the endpoint for Prometheus). Those of
+  permissions, policies and upstreams are kept (`source/rabbit/patterns.loup`).
 - `net.tcp` cannot set `TCP_NODELAY`; `source/rabbit/socket_options.loup` does.
 - There is no name lookup and no UDP; `source/rabbit/node_names.loup` asks over TCP.
 - `dict.remove` takes time proportional to the size of the dict.

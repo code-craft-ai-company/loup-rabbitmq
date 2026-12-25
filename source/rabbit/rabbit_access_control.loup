@@ -8,6 +8,7 @@
 # Users, their permissions, and the checks on them.
 
 from system.regex import (Regex);
+from rabbit.patterns import (BadPattern, Patterns);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64);
 from rabbit_common.terms import (MapOf, textList);
 from io.buffer import (BufferView);
@@ -27,13 +28,14 @@ func permissionName(p: int): string {
     return "read";
 }
 
-func compiled(text: string): Regex {
+safe func namePattern(text: string, by: Patterns): NamePattern {
+    if (text == ".*") { return NamePattern(text, None); }
     var pattern = text;
     # an empty one matches the empty name only
     if (pattern == "") { pattern = "^$"; }
-    match Regex.compile(pattern) {
-        Ok(r) => { return r; }
-        Err(e) => { throw AdminError("{invalid_regexp,\"" + text + "\"," + e + "}"); }
+    let all = by;
+    try { return NamePattern(text, Some(all.compiled(pattern))); } catch (BadPattern as e) {
+        throw AdminError("{invalid_regexp,\"" + text + "\"," + e.message + "}");
     }
 }
 
@@ -42,10 +44,10 @@ class NamePattern {
     pub let text: string;
     let all: bool;
     let regex: Regex?;
-    pub func constructor(text: string, regex: Regex) {
+    pub func constructor(text: string, regex: Regex?) {
         self.text = text;
         self.all = text == ".*";
-        self.regex = Some(regex);
+        self.regex = regex;
     }
     pub func covers(name: string): bool {
         if (self.all) { return true; }
@@ -55,8 +57,6 @@ class NamePattern {
         }
     }
 }
-
-func namePattern(text: string): NamePattern { return NamePattern(text, compiled(text)); }
 
 class Permission {
     pub let patterns: list[NamePattern];
@@ -97,13 +97,16 @@ class TopicPermission {
     # With all but the client's id filled in.
     let writeText: string;
     let readText: string;
-    pub func constructor(user: string, vhost: string, write: string, read: string) {
+    # Those of clients.
+    let ofClients: Patterns;
+    pub safe func constructor(user: string, vhost: string, write: string, read: string, by: Patterns) {
+        self.ofClients = Patterns();
         self.write = write;
         self.read = read;
         self.writeText = write.replace("{username}", escaped(user)).replace("{vhost}", escaped(vhost));
         self.readText = read.replace("{username}", escaped(user)).replace("{vhost}", escaped(vhost));
-        self.writeNames = namePattern(self.writeText);
-        self.readNames = namePattern(self.readText);
+        self.writeNames = namePattern(self.writeText, by);
+        self.readNames = namePattern(self.readText, by);
         self.neverReads = (read.contains("{username}") and hasWildcard(user)) or (read.contains("{vhost}") and hasWildcard(vhost));
     }
     pub func covers(what: int, key: string): bool {
@@ -111,14 +114,14 @@ class TopicPermission {
         return not self.neverReads and self.readNames.covers(key);
     }
     ## The same for a client with an id.
-    pub func coversFor(what: int, key: string, client: string): bool {
+    pub safe func coversFor(what: int, key: string, client: string): bool {
         if (what == WRITE) {
             if (not self.write.contains("{client_id}")) { return self.covers(what, key); }
-            return namePattern(self.writeText.replace("{client_id}", escaped(client))).covers(key);
+            return namePattern(self.writeText.replace("{client_id}", escaped(client)), self.ofClients).covers(key);
         }
         if (not self.read.contains("{client_id}")) { return self.covers(what, key); }
         if (self.neverReads or hasWildcard(client)) { return false; }
-        return namePattern(self.readText.replace("{client_id}", escaped(client))).covers(key);
+        return namePattern(self.readText.replace("{client_id}", escaped(client)), self.ofClients).covers(key);
     }
 }
 
@@ -315,7 +318,8 @@ pub class AccessControl {
         let x = readTexts(WireReader(v));
         match self.users.get(x[0]) {
             Some(u) => {
-                let patterns = [namePattern(x[2]), namePattern(x[3]), namePattern(x[4])];
+                let by = self.store.patterns;
+                let patterns = [namePattern(x[2], by), namePattern(x[3], by), namePattern(x[4], by)];
                 u.setPermission(x[1], Permission(patterns));
             }
             None => {}
@@ -324,7 +328,7 @@ pub class AccessControl {
     pub safe modifier func restoreTopicPermission(v: BufferView): void {
         let x = readTexts(WireReader(v));
         match self.users.get(x[0]) {
-            Some(u) => { u.setTopic(x[1], x[2], TopicPermission(x[0], x[1], x[3], x[4])); }
+            Some(u) => { u.setTopic(x[1], x[2], TopicPermission(x[0], x[1], x[3], x[4], self.store.patterns)); }
             None => {}
         }
     }
@@ -422,7 +426,8 @@ pub class AccessControl {
 
     ## True when the user had other permissions in the virtual host before.
     pub safe modifier func setPermission(name: string, vhost: string, configure: string, write: string, read: string): bool {
-        let patterns = [namePattern(configure), namePattern(write), namePattern(read)];
+        let by = self.store.patterns;
+        let patterns = [namePattern(configure, by), namePattern(write, by), namePattern(read, by)];
         let p = Permission(patterns);
         let u = self._userOrFail(name);
         var changed = false;
@@ -455,7 +460,7 @@ pub class AccessControl {
     ## True when the user had other permissions for the exchange before, or none.
     pub safe modifier func setTopicPermission(name: string, vhost: string, exchange: string, write: string, read: string): bool {
         let u = self._userOrFail(name);
-        let p = TopicPermission(name, vhost, write, read);
+        let p = TopicPermission(name, vhost, write, read, self.store.patterns);
         var changed = true;
         match u.topics.get(vhost) {
             Some(d) => {
@@ -542,7 +547,7 @@ pub class AccessControl {
 pub safe func anyoneIn(vhost: string): User {
     # (and in anybody's name, as rabbit_auth_backend_dummy's user may)
     let u = User("none", ["impersonator"], "", []);
-    let all = Permission([namePattern(".*"), namePattern(".*"), namePattern(".*")]);
+    let all = Permission([NamePattern(".*", None), NamePattern(".*", None), NamePattern(".*", None)]);
     u.permissions[vhost] = all;
     return u;
 }

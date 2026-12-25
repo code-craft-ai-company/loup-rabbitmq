@@ -298,7 +298,7 @@ def test_plugins():
                 return False
         all_ = ["rabbitmq_management", "rabbitmq_management_agent", "rabbitmq_web_dispatch"]
         file = n.b.plugins_file
-        assert tool("list", "management", "-m", "-s").split() == all_[:2] + ["rabbitmq_shovel_management", "rabbitmq_stream_management"]
+        assert tool("list", "management", "-m", "-s").split() == ["rabbitmq_federation_management"] + all_[:2] + ["rabbitmq_shovel_management", "rabbitmq_stream_management"]
         assert "running" in tool("list", "--formatter", "json") and not http()
         out = tool("enable", "rabbitmq_management")
         has(out, "Enabling plugins on node %s:\nrabbitmq_management\n" % LOCAL, "configured:\n  rabbitmq_management\n",
