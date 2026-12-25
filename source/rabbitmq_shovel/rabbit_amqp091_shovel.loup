@@ -9,18 +9,18 @@
 # within the broker, and gets and gives messages as they are, instead of what clients of AMQP 0-9-1 see of them.
 
 from io.buffer import (BufferView);
-from amqp_client.amqp_connection import (AmqpClient, ClientUser);
+from amqp_client.amqp_connection import (AmqpClient, ClientReply, ClientUser);
 from amqp_client.amqp_uri import (AmqpParams, AmqpUriError, parseAmqpUri, withoutCredentials);
 from amqp10_common.amqp10_binary_parser import (V_LONG, Value10, number10, utf810);
-from rabbit.mc import (rerouted);
-from rabbit.mc_convert import (annotated, withNote);
+from rabbit.mc import (propertyList, rerouted);
+from rabbit.mc_convert import (NoteList, annotated);
 from rabbit.outgoing import (OutgoingLine);
-from rabbit.rabbit_basic import (encodeProperties, headersIn, prependTableHeader, propertiesWith);
+from rabbit.rabbit_basic import (FieldSet, encodeProperties);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG);
-from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, BasicAck, BasicConsume, BasicDeliver, BasicPublish, BasicQos,
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicAck, BasicConsume, BasicPublish, BasicQos,
     BasicReject, ConfirmSelect, MethodRecord, QueueBind, QueueDeclare);
-from rabbit_common.rabbit_misc import (setField);
-from rabbit_common.terms import (textOf);
+from rabbit_common.rabbit_misc import (lookupField);
+from rabbit_common.terms import (MapOf);
 from rabbitmq_shovel.rabbit_shovel_behaviour import (ShovelMessage, ShovelEnd, ShovelEvents, ShovelHome, TagList, binaryReason,
     carriedOf,
     termReason);
@@ -78,7 +78,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     var unconfirmed: dict[int, int];
     var oldest: int;
     # What messages are given that go there.
-    var shovelled: list[TableEntry];
+    var shovelled: FieldValue;
     pub func constructor(number: int, isSource: bool, config: ShovelConfig, home: ShovelHome, events: ShovelEvents) {
         self.number = number;
         self.isSource = isSource;
@@ -100,7 +100,8 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         self.remaining = UNLIMITED;
         self.unconfirmed = {};
         self.oldest = 1;
-        self.shovelled = [];
+        let nothing = MapOf();
+        self.shovelled = nothing.value();
     }
     pub func uri(): string {
         if (self.isLocal) { return ""; }
@@ -249,31 +250,29 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         self._cast(MAIN, BasicConsume(0, self.queue, s.consumerName, false, self.config.ackMode == "no-ack", false, false,
             s.consumerArgs));
     }
-    pub safe modifier func replied(channel: int, m: AmqpMethod): void {
-        match m {
-            AmqpMethod.ChannelOpenOk(x) => {
-                if (channel == MAIN and self.phase == TO_CONNECT) {
-                    self.phase = TO_GO_ON;
-                    let e = self.events;
-                    e.endOpened(self.number, self.isSource);
-                }
-            }
-            AmqpMethod.QueueDeclareOk(x) => { self._declared(channel, x.messageCount); }
-            AmqpMethod.QueueBindOk(x) => { self._thereIsQueue(); }
-            AmqpMethod.BasicQosOk(x) => { self._count(); }
-            AmqpMethod.ConfirmSelectOk(x) => {
-                match self._client() {
-                    Some(c) => { c.confirms(MAIN); }
-                    None => {}
-                }
-                self._destReady();
-            }
-            AmqpMethod.BasicConsumeOk(x) => {
-                self.phase = AT_WORK;
+    pub safe modifier func replied(channel: int, what: ClientReply): void {
+        if (what.name == "channel.open_ok") {
+            if (channel == MAIN and self.phase == TO_CONNECT) {
+                self.phase = TO_GO_ON;
                 let e = self.events;
-                e.endReady(self.number, true, self.remaining);
+                e.endOpened(self.number, self.isSource);
             }
-            _ => {}
+        } else if (what.name == "queue.declare_ok") {
+            self._declared(channel, what.messages);
+        } else if (what.name == "queue.bind_ok") {
+            self._thereIsQueue();
+        } else if (what.name == "basic.qos_ok") {
+            self._count();
+        } else if (what.name == "confirm.select_ok") {
+            match self._client() {
+                Some(c) => { c.confirms(MAIN); }
+                None => {}
+            }
+            self._destReady();
+        } else if (what.name == "basic.consume_ok") {
+            self.phase = AT_WORK;
+            let e = self.events;
+            e.endReady(self.number, true, self.remaining);
         }
     }
     safe modifier func _declared(channel: int, messages: int): void {
@@ -335,19 +334,20 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
 
     # ---- from the source
 
-    pub safe modifier func delivered(channel: int, m: BasicDeliver, props: BufferView, body: BufferView): void {
+    pub safe modifier func delivered(channel: int, tag: int, exchange: string, key: string, props: BufferView,
+        body: BufferView): void {
         let e = self.events;
         if (self.isLocal) {
             match self.home.outgoing().line(self.connection) {
                 Some(l) => {
                     let whole = l.delivered();
-                    if (self.phase == AT_WORK) { e.arrived(self.number, carriedOf(m.deliveryTag, whole)); }
+                    if (self.phase == AT_WORK) { e.arrived(self.number, carriedOf(tag, whole)); }
                 }
                 None => {}
             }
             return;
         }
-        if (self.phase == AT_WORK) { e.arrived(self.number, ShovelMessage(m.deliveryTag, m.exchange, m.routingKey, props, body)); }
+        if (self.phase == AT_WORK) { e.arrived(self.number, ShovelMessage(tag, exchange, key, props, body)); }
     }
     pub safe modifier func ack(tag: int, multiple: bool): void { self._cast(MAIN, BasicAck(tag, multiple)); }
     pub safe modifier func reject(tag: int, requeue: bool): void { self._cast(MAIN, BasicReject(tag, requeue)); }
@@ -360,40 +360,49 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         let s = c.source;
         let d = c.dest;
         if (not d.addsHeaders) { return; }
-        var out: list[TableEntry] = [TableEntry("shovelled-by", textOf(self.home.clusterName())),
-            TableEntry("shovel-type", textOf("dynamic")), TableEntry("shovel-name", textOf(c.name)),
-            TableEntry("shovel-vhost", textOf(c.vhost)), TableEntry("src-uri", textOf(source)),
-            TableEntry("dest-uri", textOf(self.uri()))];
-        if (s.queue != "") { out.push(TableEntry("src-queue", textOf(s.queue))); } else {
-            out.push(TableEntry("src-exchange", textOf(s.exchange)));
-            out.push(TableEntry("src-exchange-key", textOf(s.key)));
+        let m = MapOf();
+        m.text("shovelled-by", self.home.clusterName());
+        m.text("shovel-type", "dynamic");
+        m.text("shovel-name", c.name);
+        m.text("shovel-vhost", c.vhost);
+        m.text("src-uri", source);
+        m.text("dest-uri", self.uri());
+        if (s.queue != "") { m.text("src-queue", s.queue); } else {
+            m.text("src-exchange", s.exchange);
+            m.text("src-exchange-key", s.key);
         }
-        if (d.hasExchange) { out.push(TableEntry("dest-exchange", textOf(d.exchange))); }
-        if (d.hasKey) { out.push(TableEntry("dest-exchange-key", textOf(d.key))); }
-        if (d.hasQueue) { out.push(TableEntry("dest-queue", textOf(d.queue))); }
-        self.shovelled = out;
+        if (d.hasExchange) { m.text("dest-exchange", d.exchange); }
+        if (d.hasKey) { m.text("dest-exchange-key", d.key); }
+        if (d.hasQueue) { m.text("dest-queue", d.queue); }
+        self.shovelled = m.value();
     }
     safe func _properties(props: BufferView): BufferView {
         let d = self.config.dest;
         if (not d.addsHeaders and not d.addsTimestamp and d.properties.length() == 0) { return props; }
-        var all = propertiesWith(props, d.properties);
-        if (d.addsHeaders) {
-            all = setField(all, "headers", FieldValue.table(prependTableHeader("x-shovelled", self.shovelled, headersIn(all))));
+        let all = FieldSet();
+        let had = propertyList(props);
+        all.addAll(had);
+        for (e in d.properties) { all.set(e.key, e.value); }
+        if (d.addsHeaders or d.addsTimestamp) {
+            let h = FieldSet();
+            match lookupField(all.items, "headers") {
+                Some(v) => { h.addAll(v.items); }
+                None => {}
+            }
+            if (d.addsHeaders) { h.prepend("x-shovelled", self.shovelled); }
+            if (d.addsTimestamp) { h.set("x-shovelled-timestamp", FieldValue.number(TAG_LONG, self.home.wallMs() / 1000)); }
+            all.set("headers", h.table());
         }
-        if (d.addsTimestamp) {
-            let now = FieldValue.number(TAG_LONG, self.home.wallMs() / 1000);
-            all = setField(all, "headers", FieldValue.table(setField(headersIn(all), "x-shovelled-timestamp", now)));
-        }
-        return encodeProperties(all);
+        return encodeProperties(all.items);
     }
-    safe func _notes(): list[Value10] {
+    safe func _notes(): NoteList {
         let d = self.config.dest;
-        var out: list[Value10] = [];
-        if (d.addsTimestamp) { out = withNote(out, "x-opt-shovelled-timestamp", number10(V_LONG, self.home.wallMs())); }
+        let out = NoteList();
+        if (d.addsTimestamp) { out.add("x-opt-shovelled-timestamp", number10(V_LONG, self.home.wallMs())); }
         if (d.addsHeaders) {
-            out = withNote(out, "x-opt-shovelled-by", utf810(self.home.clusterName()));
-            out = withNote(out, "x-opt-shovel-type", utf810("dynamic"));
-            out = withNote(out, "x-opt-shovel-name", utf810(self.config.name));
+            out.add("x-opt-shovelled-by", utf810(self.home.clusterName()));
+            out.add("x-opt-shovel-type", utf810("dynamic"));
+            out.add("x-opt-shovel-name", utf810(self.config.name));
         }
         return out;
     }
@@ -413,7 +422,10 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             if (d.hasQueue and not self.home.hasQueue(self.config.vhost, d.queue)) { return false; }
             var keys: list[string] = [];
             if (d.hasQueue or d.hasKey) { keys.push(key); }
-            let whole = rerouted(annotated(m.message(), self._notes()), exchange, keys);
+            let notes = self._notes();
+            let there = m.message();
+            let noted = annotated(there, notes.items);
+            let whole = rerouted(noted, exchange, keys);
             match self.home.outgoing().line(self.connection) {
                 Some(l) => { seq = l.publish(MAIN, BasicPublish(0, exchange, key, false, false), whole); }
                 None => {}

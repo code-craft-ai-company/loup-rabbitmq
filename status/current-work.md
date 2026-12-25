@@ -3,7 +3,7 @@
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
 streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP, Web STOMP,
-MQTT and Web MQTT are done, but for what belongs to later parts. Next come shovels and federation, then authentication backends and
+MQTT, Web MQTT and shovels are done, but for what belongs to later parts. Next comes federation, then authentication backends and
 TLS, then the rest.
 
 ## Works
@@ -113,7 +113,7 @@ has most cases of upstream's own suite), and serves upstream's web pages; `tests
 Different or missing, each refused if it is configured or asked for:
 
 - TLS, OAuth 2 logins, and `management.credential_encryption_secret`.
-- The pages for shovels and federation, which come with their plugins; moving messages needs the shovel plugin.
+- The pages for federation, which come with its plugin.
 - `rabbitmqadmin` for download. The version of Erlang is shown as `none`, the threads of the program as its processes.
 - The memory of a quorum queue is not known and shows as `?`.
 
@@ -160,6 +160,18 @@ messages are, as upstream has it, only known to the node they were published at 
 (`tests/harness/mqtt_suite.py`, also by WebSockets, and `mqtt_cluster.py`). There is no TLS (so no `mqtt.ssl_cert_login`), no proxy protocol, no
 message interceptor, and no tracing yet.
 
+## Shovels
+
+`rabbitmq-plugins enable rabbitmq_shovel` (also `rabbitmq_shovel_management` and `rabbitmq_shovel_prometheus`): dynamic shovels, set as
+parameters, with `src-protocol` and `dest-protocol` `amqp091` or `local`, by the network or within the broker (`amqp://` without a host).
+Each runs on one node of a cluster and moves to another if that one goes. `shovel_status`, `restart_shovel` and `delete_shovel`, the
+management API and its pages (which are not yet tested in a browser), and the metrics are there. `source/amqp_client` is the client library
+beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`). Missing, and refused:
+
+- `amqps://`, until there is TLS, and `amqp10`, until there is a client for AMQP 1.0.
+- Static shovels: there is no `advanced.config` yet.
+- The connections of shovels within the broker are not in the lists of connections, and the status `flow` is never reported.
+
 ## Does not work yet
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
@@ -191,6 +203,12 @@ message interceptor, and no tracing yet.
 Each of these leaks memory; the code works around them.
 
 - An enum with an object in it, held in an optional field of a class.
+- A class that an enum's case holds, as a parameter or the result of any method of any interface: nothing that this enum holds is ever
+  released again, anywhere in the program. `tools/check_payloads.py` finds such methods.
+- An enum itself as a parameter of a method of an interface: each value passed stays.
+- `x = changed(x, ...)`, where `x` is a list variable that takes another list's place: the old one stays. Change an object with a list
+  in it (`FieldSet`, `NoteList`).
+- `option.unwrap_or(object.value()).items` with objects: what the option held stays. Use `match`.
 - A list or dict that crosses an interface, as argument or result; wrap it in an object, and bind that before use.
 - A list that an early return leaves behind.
 - Two objects that refer to each other; break the circle.

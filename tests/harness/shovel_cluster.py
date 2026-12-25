@@ -2,7 +2,7 @@
 """Shovels with a cluster of brokers, after upstream's local_dynamic_cluster_SUITE and what its tools do across nodes.
 
     shovel_cluster.py [LOGDIR] [test...]"""
-import json, sys, time, traceback
+import base64, json, sys, time, traceback, urllib.request
 
 import cluster
 from broker import Broker
@@ -23,7 +23,10 @@ def ctl(n, *a, code=0):
     return out + err
 
 
-def rows(n): return json.loads(ctl(n, "shovel_status", "--formatter", "json", "-q"))
+def rows(n):
+    r = urllib.request.Request("http://127.0.0.1:%d/api/shovels" % n.management_port)
+    r.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
+    with urllib.request.urlopen(r, timeout=10) as a: return json.load(a)
 
 
 def shovel(n, name="test", **d):
@@ -172,7 +175,7 @@ def main():
     for f in TESTS:
         if want and f.__name__ not in want: continue
         t = time.time()
-        c = Cluster(3, plugins=["rabbitmq_shovel"])
+        c = Cluster(3, plugins=["rabbitmq_shovel_management"], management=True)
         try:
             f(c)
             print("%-30s ok %.1f s" % (f.__name__, time.time() - t), flush=True)

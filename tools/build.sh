@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 . tools/env.sh
 # (two functions or classes of one name in different modules leak memory natively)
 python3 tools/check_names.py
+python3 tools/check_payloads.py || exit 1
 mkdir -p build
 loup build . --runtime libos -o build/loup-rabbitmq "$@"
 # (Loup 1.36.1 compiles functions wrongly where the ids of the program and of a module of the standard library meet: see

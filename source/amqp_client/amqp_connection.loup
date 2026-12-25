@@ -49,11 +49,32 @@ const COPYRIGHT_TEXT: string = "Copyright (c) 2007-2026 Broadcom. All Rights Res
     + "Inc. and/or its subsidiaries.";
 
 ## Whom a client tells what happens. Why something ended is said as upstream prints it.
+pub class ClientReply {
+    ## As the protocol names it, such as "queue.declare_ok".
+    pub let name: string;
+    ## Of queue.declare_ok.
+    pub var queue: string;
+    pub var messages: int;
+    ## Of basic.consume_ok.
+    pub var tag: string;
+    pub func constructor(name: string) {
+        self.name = name;
+        self.queue = "";
+        self.messages = 0;
+        self.tag = "";
+    }
+    pub modifier func declared(queue: string, messages: int): void {
+        self.queue = queue;
+        self.messages = messages;
+    }
+    pub modifier func consumes(tag: string): void { self.tag = tag; }
+}
 pub interface ClientUser {
     func connectionOpened(): void;
     ## The answer to a method that has one.
-    func replied(channel: int, m: AmqpMethod): void;
-    func delivered(channel: int, m: BasicDeliver, props: BufferView, body: BufferView): void;
+    func replied(channel: int, what: ClientReply): void;
+    ## (Not as `BasicDeliver`: natively, Loup 1.36.1 releases nothing that an enum holds if one of its cases crosses an interface.)
+    func delivered(channel: int, tag: int, exchange: string, key: string, props: BufferView, body: BufferView): void;
     ## What came of publishing, if the channel confirms: number `seq`, and with `multiple` all before it, too.
     func confirmed(channel: int, seq: int, multiple: bool, isTaken: bool): void;
     ## The broker ended a consumer.
@@ -72,14 +93,16 @@ class ClientChannel {
     pub var isClosing: bool;
     # 0 if publishing is not confirmed.
     pub var nextSeq: int;
-    var method: AmqpMethod?;
+    pub var isBegun: bool;
+    pub var delivery: BasicDeliver?;
     var props: BufferView;
     var body: WireWriter?;
     var left: int;
     pub func constructor() {
         self.isClosing = false;
         self.nextSeq = 0;
-        self.method = None;
+        self.isBegun = false;
+        self.delivery = None;
         self.props = emptyView();
         self.body = None;
         self.left = -1;
@@ -92,10 +115,13 @@ class ClientChannel {
         return n;
     }
     pub modifier func begin(m: AmqpMethod): void {
-        self.method = Some(m);
+        self.isBegun = true;
         self.left = -1;
+        match m {
+            AmqpMethod.BasicDeliver(d) => { self.delivery = Some(d); }
+            _ => { self.delivery = None; }
+        }
     }
-    pub func isBegun(): bool { return self.method != None; }
     ## Whether it is whole, as after `add`.
     pub safe modifier func header(v: BufferView): bool {
         let r = WireReader(v);
@@ -119,11 +145,10 @@ class ClientChannel {
     }
     pub func wholeProps(): BufferView { return self.props; }
     pub func wholeBody(): BufferView { return self.body!.view(); }
-    pub modifier func takeMethod(): AmqpMethod {
-        let m: AmqpMethod = self.method!;
-        self.method = None;
+    pub modifier func done(): void {
+        self.isBegun = false;
+        self.delivery = None;
         self.body = None;
-        return m;
     }
 }
 
@@ -316,29 +341,30 @@ pub class AmqpClient {
             let r = WireReader(v);
             let id = r.u32();
             let m = decodeAmqpMethod(id, r);
-            if (amqpMethodHasContent(id)) { c.begin(m); } else { self._method(number, c, m); }
+            if (amqpMethodHasContent(id)) { c.begin(m); } else { self._method(number, c, m, id); }
             return;
         }
-        if (not c.isBegun()) { throw WireError("content without a method"); }
+        if (not c.isBegun) { throw WireError("content without a method"); }
         var isWhole = false;
         if (kind == FRAME_HEADER) { isWhole = c.header(v); } else if (kind == FRAME_BODY) { isWhole = c.add(v); }
         if (not isWhole) { return; }
         let props = c.wholeProps();
         let body = c.wholeBody();
-        let m = c.takeMethod();
+        let m = c.delivery;
+        c.done();
         if (c.isClosing) { return; }
         match self.user {
             Some(u) => {
                 match m {
-                    AmqpMethod.BasicDeliver(d) => { u.of.delivered(number, d, props, body); }
+                    Some(d) => { u.of.delivered(number, d.deliveryTag, d.exchange, d.routingKey, props, body); }
                     # (nothing is published here with `mandatory`, or got)
-                    _ => {}
+                    None => {}
                 }
             }
             None => {}
         }
     }
-    safe modifier func _method(number: int, of: ClientChannel, m: AmqpMethod): void {
+    safe modifier func _method(number: int, of: ClientChannel, m: AmqpMethod, id: int): void {
         let c = of;
         var isClose = false;
         match m {
@@ -369,7 +395,20 @@ pub class AmqpClient {
                     AmqpMethod.BasicAck(x) => { u.of.confirmed(number, x.deliveryTag, x.multiple, true); }
                     AmqpMethod.BasicNack(x) => { u.of.confirmed(number, x.deliveryTag, x.multiple, false); }
                     AmqpMethod.BasicCancel(x) => { u.of.consumerCancelled(number, x.consumerTag); }
-                    _ => { u.of.replied(number, m); }
+                    AmqpMethod.QueueDeclareOk(x) => {
+                        let r = ClientReply("queue.declare_ok");
+                        r.declared(x.queue, x.messageCount);
+                        u.of.replied(number, r);
+                    }
+                    AmqpMethod.BasicConsumeOk(x) => {
+                        let r = ClientReply("basic.consume_ok");
+                        r.consumes(x.consumerTag);
+                        u.of.replied(number, r);
+                    }
+                    _ => {
+                        let r = ClientReply(amqpMethodName(id));
+                        u.of.replied(number, r);
+                    }
                 }
             }
             None => {}
