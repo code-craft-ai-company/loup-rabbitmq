@@ -15,7 +15,8 @@ from rabbit_common.rabbit_misc import (AmqpError);
 from rabbit.amqqueue import (AmqQueue);
 from rabbit.pid import (pidOfClient, plainTag);
 from rabbit.rabbit_amqqueue_process import (ClassicQueue, Consumer, QueueClient, QueuedMessage);
-from rabbit.rabbit_fifo_msg import (ASK_COUNTS, ASK_SEEN, CANCEL, CHECKOUT, ConsumerSpec, COUNTS, DELIVERY, DEQUEUE, DISCARD, DONE,
+from rabbit.rabbit_fifo_msg import (ASK_COUNTS, ASK_SEEN, CANCEL, CHECKOUT, ConsumerSpec, CREDIT, CREDITED, CreditReply, Modification, MODIFY,
+    COUNTS, DELIVERY, DEQUEUE, DISCARD, DONE,
     DOWN, ENQUEUE, FAILED, FifoDelivery, FifoEvent, GOT, PURGE, REFUSED, RETURN, SETTLE);
 from rabbit.rabbit_store import (readMessage, writeMessage);
 from rabbit.rabbit_vhost import (Route, VHost);
@@ -138,11 +139,11 @@ pub class ClassicVisitor implements QueueClient {
 
     safe func _carry(on: FifoEvent, id: int, m: QueuedMessage): void {
         let e = on;
-        let w = WireWriter(128 + m.message.props.length() + m.message.body.length());
+        let w = WireWriter(128 + m.message.wholeSize());
         writeMessage(edits: w, m.message);
         var before = 0;
         if (m.redelivered) { before = 1; }
-        let all = [FifoDelivery(id, before, 0, w.view(), "")];
+        let all = [FifoDelivery(id, before, m.failed, w.view(), "")];
         e.carry(all);
     }
     safe func _tell(e: FifoEvent): void {
@@ -178,8 +179,22 @@ pub class ClassicVisitor implements QueueClient {
             let tag = r.longstr();
             self._subscribe(number, tag, ConsumerSpec.read(r));
         } else if (kind == SETTLE or kind == RETURN or kind == DISCARD) {
-            self._settle(kind, r);
+            self._settle(kind, r, kind == DISCARD);
             self._done(number, 0);
+        } else if (kind == MODIFY) {
+            let from_ = r.position();
+            r.skip(r.u32());
+            r.skip(8 * r.u32());
+            let how = Modification.read(r);
+            let ids = WireReader(data.slice(from_, data.length()));
+            # (what a consumer writes on a message is not kept)
+            if (how.notHere) { self._settle(DISCARD, ids, how.failed); } else { self._settle(RETURN, ids, how.failed); }
+            self._done(number, 0);
+        } else if (kind == CREDIT) {
+            let tag = r.longstr();
+            let count = r.u32();
+            let credit = r.u32();
+            self._grant(number, tag, count, credit, r.u8() == 1);
         } else if (kind == DEQUEUE) {
             let tag = r.longstr();
             self._get(number, tag, r.u8() == 1);
@@ -199,9 +214,26 @@ pub class ClassicVisitor implements QueueClient {
         }
     }
 
+    safe modifier func _grant(number: int, tag: string, count: int, credit: int, drain: bool): void {
+        let q = self.classic;
+        match self.holdings.get(tag) {
+            Some(held) => {
+                let c: Consumer = held.consumer!;
+                q.grant(c, count, credit, drain);
+                let reply = CreditReply(c.deliveryCount, c.credit, q.messageCount(), drain, q.isActive(c), 0);
+                let e = FifoEvent(CREDITED, self.name, number);
+                e.say(tag, true, 0, 0);
+                e.name(reply.numbers());
+                self._tell(e);
+            }
+            None => { self._done(number, 0); }
+        }
+    }
+
     safe modifier func _subscribe(number: int, tag: string, spec: ConsumerSpec): void {
         let q = self.classic;
-        let c = Consumer(self, tag, spec.ack, spec.prefetch, spec.priority, spec.exclusive, spec.args);
+        let c = Consumer(self, tag, spec.ack, spec.prefetch, spec.priority, spec.exclusive, spec.args,
+            spec.deliveryCount);
         self.holdings[tag] = Holding(Some(c));
         try {
             q.addConsumer(c);
@@ -235,7 +267,7 @@ pub class ClassicVisitor implements QueueClient {
         self._tell(e);
     }
 
-    safe modifier func _settle(kind: int, r: WireReader): void {
+    safe modifier func _settle(kind: int, r: WireReader, failed: bool): void {
         let q = self.classic;
         let tag = r.longstr();
         let n = r.u32();
@@ -244,7 +276,10 @@ pub class ClassicVisitor implements QueueClient {
                 var back: list[QueuedMessage] = [];
                 for (var i = 0; i < n; i = i + 1) {
                     match held.take(r.u64()) {
-                        Some(m) => { if (kind == SETTLE) { q.ack(m); } else if (kind == DISCARD) { q.discard(m); } else { back.push(m); } }
+                        Some(m) => {
+                            if (failed) { m.fail(); }
+                            if (kind == SETTLE) { q.ack(m); } else if (kind == DISCARD) { q.discard(m); } else { back.push(m); }
+                        }
                         None => {}
                     }
                 }
@@ -275,6 +310,7 @@ pub class ClassicVisitor implements QueueClient {
                 if (whole) {
                     var back: list[QueuedMessage] = [];
                     held.putInto(edits: back);
+                    for (m in back) { m.fail(); }
                     q.requeue(back);
                     let gone = self.holdings.remove(tag);
                 } else {
@@ -330,6 +366,7 @@ pub class ClassicVisitor implements QueueClient {
             }
         }
         self.holdings = {};
+        for (m in back) { m.fail(); }
         q.requeue(back);
         if (unused) { self._deleteUnused(); } else { q.run(); }
     }
@@ -339,7 +376,7 @@ pub class ClassicVisitor implements QueueClient {
 pub safe func visitorPuts(vhost: VHost, q: AmqQueue, r: WireReader): bool {
     let v = vhost;
     # its size, priority, and when it expires: the queue sees to that itself
-    r.skip(4 + 1 + 8 + 8);
+    r.skip(4 + 1 + 8 + 8 + 4);
     let to = Route();
     to.addQueue(q);
     return v.deliver(readMessage(r), to);

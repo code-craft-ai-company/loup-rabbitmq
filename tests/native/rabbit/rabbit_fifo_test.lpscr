@@ -12,7 +12,9 @@ from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit.mc import (Message, decodeProperties, newMessage);
 from rabbit.rabbit_store import (LogEntry, LogEntryMap, readMessage);
 from rabbit.rabbit_fifo import (FifoHost, QuorumFifo);
-from rabbit.rabbit_fifo_msg import (CLOCK, ConsumerSpec, DELIVERY, DISCARD, DLX_AT_LEAST_ONCE, DLX_AT_MOST_ONCE, DLX_SETTLE,
+from amqp10_common.amqp10_binary_parser import (noValues, symbol10, utf810);
+from rabbit.rabbit_fifo_notes import (readNotes, writeNotes);
+from rabbit.rabbit_fifo_msg import (claimCommand, creditCommand, CREDITED, CreditReply, modifyCommand, Modification, CLOCK, ConsumerSpec, DELIVERY, DISCARD, DLX_AT_LEAST_ONCE, DLX_AT_MOST_ONCE, DLX_SETTLE,
     DONE, DOWN, FAILED, FifoConfig, FifoDelivery, FifoEvent, FifoParcel, GOT, NEW_LEADER, NODE_DOWN, NODE_UP, NOT_TAKEN, PURGE, REGISTER,
     RELEASED, RETRY_FAILED, RETRY_RETURNED, RETURN, SETTLE, STATUS, cancelCommand, checkoutCommand, configCommand,
     dequeueCommand, dlxCheckoutCommand, enqueueCommand, idsCommand, nodeCommand, plainCommand);
@@ -37,6 +39,11 @@ safe func parcel(messages: list[FifoDelivery]): string {
     for (m in messages) {
         var counts = "";
         if (m.acquired > 0) { counts = "(" + m.acquired.to_string() + "/" + m.failed.to_string() + ")"; }
+        if (m.notes.length() > 0) {
+            var names: list[string] = [];
+            for ((i, n) in readNotes(m.notes).enumerate()) { if (i % 2 == 0) { names.push(n.text); } }
+            counts = counts + "{" + names.join(",") + "}";
+        }
         if (m.reason != "") { counts = counts + "[" + m.reason + "]"; }
         out.push(" " + m.id.to_string() + "=" + text(m) + counts);
     }
@@ -58,6 +65,14 @@ safe func words(e: FifoEvent): string {
         var ids: list[string] = [];
         for (i in e.ids) { ids.push(i.to_string()); }
         return "released " + e.tag + " " + ids.join(" ");
+    }
+    if (e.kind == CREDITED) {
+        let r = CreditReply.of(e.ids);
+        var how = "";
+        if (r.drain) { how = " drained"; }
+        if (not r.active) { how = how + " waits"; }
+        return e.tag + " count " + r.deliveryCount.to_string() + " credit " + r.credit.to_string() + " ready "
+            + r.available.to_string() + how;
     }
     if (e.kind == FAILED) { return "failed " + e.tag; }
     return "event " + e.kind.to_string();
@@ -151,6 +166,26 @@ class Queue {
     }
     pub safe modifier func get_(who: string, tag: string, ack: bool): string {
         return self.run(dequeueCommand(who, 9, tag, ack, 60000));
+    }
+    pub safe modifier func receive(who: string, tag: string, count: int, priority: int): string {
+        let none: list[TableEntry] = [];
+        return self.run(checkoutCommand(who, 7, tag, ConsumerSpec(true, 0, priority, 60000, false, "u", none, count)));
+    }
+    pub safe modifier func credit(who: string, tag: string, count: int, n: int, drain: bool): string {
+        return self.run(creditCommand(who, 6, tag, count, n, drain));
+    }
+    pub safe modifier func modify(who: string, tag: string, ids: list[int], failed: bool, notHere: bool, note: string,
+            due: int, token: string): string {
+        let notes = noValues();
+        if (note != "") {
+            notes.push(symbol10(note));
+            notes.push(utf810("v"));
+        }
+        if (token != "") {
+            notes.push(symbol10("x-opt-deferral-token"));
+            notes.push(utf810(token));
+        }
+        return self.run(modifyCommand(who, 5, tag, ids, Modification(failed, notHere, writeNotes(notes), due, token)));
     }
     ## Another member that has only a snapshot takes the place of this one.
     pub safe modifier func replace(): void {
@@ -371,6 +406,82 @@ safe func test_a_queue_nobody_uses(): void {
     expectEq(q.fifo.isExpired(7001), true, "it has been long enough");
 }
 
+safe func test_link_credit(): void {
+    let q = plain();
+    for (i in ["1", "2", "3"]) { q.put(i); }
+    expectEq(q.receive(B, "r", 4294967294, 0), "b done 7", "a receiver gets nothing by itself");
+    expectEq(q.credit(B, "r", 4294967294, 2, false), "b r: 0=1 1=2; b r count 0 credit 0 ready 1", "but what it asks for");
+    expectEq(q.ids(SETTLE, B, "r", [0, 1]), "b done 8", "settling gives no credit");
+    expectEq(q.credit(B, "r", 4294967295, 2, false), "b r: 2=3; b r count 1 credit 0 ready 0",
+        "what the receiver has not seen yet is a part of it");
+    expectEq(q.credit(B, "r", 1, 10, false), "b r count 1 credit 10 ready 0", "it waits for messages");
+    expectEq(q.put("4"), "a taken 4; b r: 3=4", "and gets them");
+    expectEq(q.credit(B, "r", 2, 9, true), "b r count 11 credit 0 ready 0 drained", "what is left is used up");
+    expectEq(q.put("5"), "a taken 5", "so this one stays");
+    expectEq(q.credit(B, "zzz", 0, 9, true), "b done 6", "nobody of that name");
+}
+
+safe func test_link_credit_with_a_single_active_consumer(): void {
+    let c = FifoConfig();
+    c.setSingleActive(true);
+    let q = Queue(c);
+    expectEq(q.receive(A, "one", 0, 0), "a one count 0 credit 0 ready 0; a done 7", "the active one");
+    expectEq(q.receive(B, "two", 0, 0), "b done 7", "another");
+    q.put("1");
+    expectEq(q.credit(B, "two", 0, 5, false), "b two count 0 credit 5 ready 0 waits", "it is told that it waits");
+    expectEq(q.credit(B, "two", 0, 5, true), "b two count 5 credit 0 ready 0 drained waits", "drained at once");
+    q.credit(B, "two", 5, 3, false);
+    expectEq(q.run(cancelCommand(A, 4, "one", true)), "b two count 5 credit 3 ready 1; a done 4; b two: 0=1",
+        "it hears that it is the active one, and gets what it has credit for");
+}
+
+safe func test_modified_messages(): void {
+    let c = FifoConfig();
+    c.setDlx(DLX_AT_MOST_ONCE);
+    let q = Queue(c);
+    q.put("1");
+    q.put("2");
+    q.attach(B, "t", 2, 0);
+    expectEq(q.modify(B, "t", [0], false, false, "x-a", -1, ""), "b done 5; b t: 2=1(1/0){x-a}", "back with a note");
+    expectEq(q.modify(B, "t", [2], true, false, "x-b", -1, ""), "b done 5; b t: 3=1(2/1){x-a,x-b}", "and another");
+    q.replace();
+    expectEq(q.modify(B, "t", [3], true, true, "x-a", -1, ""), "dead 1 rejected; b done 5", "not here: it is dead");
+    expectEq(q.modify(B, "t", [1], false, false, "x-a", 1500, ""), "b done 5", "not before that time");
+    expectEq(q.fifo.dueAt(), 1500, "then");
+    q.pass(500);
+    expectEq(q.run(plainCommand(CLOCK, "", 0)), "b t: 4=2(1/0){x-a}", "here it is");
+}
+
+safe func test_deferred_messages(): void {
+    let q = plain();
+    for (i in ["1", "2", "3", "4", "5"]) { q.put(i); }
+    q.receive(B, "r", 0, 0);
+    q.credit(B, "r", 0, 4, false);
+    q.modify(B, "r", [2], false, false, "", 99999, "k");
+    q.modify(B, "r", [0], false, false, "", 99999, "k");
+    q.modify(B, "r", [1], false, false, "", 99999, "other");
+    q.modify(B, "r", [3], false, false, "", 1100, "k");
+    expectEq(q.fifo.delayedCount(), 4, "they are put off");
+    expectEq(q.run(claimCommand(B, 3, "r", ["k", "none"])), "b done 3", "nothing without credit");
+    q.replace();
+    expectEq(q.credit(B, "r", 4, 2, false), "b r: 4=3(1/0){x-opt-deferral-token} 5=1(1/0){x-opt-deferral-token}; "
+        + "b r count 6 credit 0 ready 1", "those before all others, and what was put off first is first");
+    q.pass(200);
+    q.run(plainCommand(CLOCK, "", 0));
+    expectEq(q.credit(B, "r", 6, 5, false), "b r: 6=4(1/0){x-opt-deferral-token} 7=5; b r count 8 credit 3 ready 0",
+        "one came by itself");
+    expectEq(q.run(claimCommand(A, 3, "r", ["other"])), "a done 3", "no such consumer");
+    expectEq(q.run(claimCommand(B, 3, "r", ["other"])), "b done 3; b r: 8=2(1/0){x-opt-deferral-token}", "the last");
+    q.modify(B, "r", [8], false, false, "", 99999, "other");
+    q.credit(B, "r", 9, 0, false);
+    q.run(claimCommand(B, 3, "r", ["other"]));
+    q.receive(A, "s", 0, 0);
+    q.credit(A, "s", 0, 1, false);
+    expectEq(q.run(claimCommand(A, 3, "s", ["other"])), "a done 3", "another has asked for it");
+    q.run(plainCommand(DOWN, B, 5));
+    expectEq(q.fifo.ready(), 3, "what it had is back, and the other got one");
+}
+
 class Dice {
     var x: int;
     pub func constructor(seed: int) { self.x = seed; }
@@ -384,7 +495,7 @@ safe func anything(edits q: Queue, d0: Dice): string {
     let d = d0;
     let who = [A, B][d.roll(2)];
     var tag = ["s", "t"][d.roll(2)];
-    let what = d.roll(20);
+    let what = d.roll(26);
     q.pass(d.roll(30));
     if (what < 7) { return q.send(who, message(d.roll(99).to_string(), d.roll(6), d.roll(4) * 100 - 1), q.now + d.roll(3) * 40 - 40); }
     if (what == 7) { return q.attach(who, tag, d.roll(4), d.roll(2)); }
@@ -397,6 +508,15 @@ safe func anything(edits q: Queue, d0: Dice): string {
     if (what == 11) { return q.run(nodeCommand(NODE_DOWN, who.substring(0, 3), "")); }
     if (what == 12) { return q.run(nodeCommand(NODE_UP, who.substring(0, 3), who.substring(0, 6))); }
     if (what < 15) { return q.run(plainCommand(CLOCK, "", 0)); }
+    if (what == 20) { return q.receive(who, "r" + tag, d.roll(3), d.roll(2)); }
+    if (what == 21) { return q.credit(who, "r" + tag, d.roll(3), d.roll(8), d.roll(4) == 0); }
+    if (what == 22) { return q.run(claimCommand(who, 2, ["r" + tag, tag][d.roll(2)], ["1", "2"])); }
+    if (what > 22) {
+        let id = d.roll(12);
+        let due = [-1, q.now + d.roll(300)][d.roll(2)];
+        return q.modify(who, ["r" + tag, tag][d.roll(2)], [id, id + 1], d.roll(2) == 0, d.roll(5) == 0,
+            ["", "x-a", "x-b"][d.roll(3)], due, d.roll(3).to_string());
+    }
     var kind = SETTLE;
     if (what == 17) { kind = RETURN; }
     if (what == 18) { kind = DISCARD; }

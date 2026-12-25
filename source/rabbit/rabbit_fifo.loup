@@ -11,20 +11,21 @@
 # So nothing here may depend on anything but the commands: the time is that of the command, and what is gone through is
 # gone through in an order all members have.
 #
-# Of upstream's machine these are left out: credit, modified outcomes and deferred messages (AMQP 1.0 brings them), and
-# the versions before the present one.
+# Of upstream's machine the versions before the present one are left out.
 
 from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
-from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from amqp10_common.serial_number import (linkCredit, serialAdd);
 from rabbit_common.rabbit_json import (floatOf);
 from rabbit_common.terms import (ListOf, MapOf);
 from rabbit.pid import (pidOfClient, plainTag);
-from rabbit.rabbit_store import (LogEntries, LogEntry, LogEntryMap);
+from rabbit.rabbit_store import (LogEntries, LogEntry, LogEntryMap, readTexts);
+from rabbit.rabbit_fifo_notes import (mergedNotes);
 from ra.ra_server import (COMMAND, RaMachine);
 from rabbit.rabbit_fifo_pq import (DEFAULT_PRIORITY, DelayedList, FifoMessage, MessageList, PRIORITIES, PriorityList,
     headExpiry, popExpired, sooner);
-from rabbit.rabbit_fifo_msg import (CANCEL, CHECKOUT, CLOCK, CONFIG, ConsumerSpec, COUNTS, DELIVERY, DEQUEUE, DISCARD,
+from rabbit.rabbit_fifo_msg import (CANCEL, CHECKOUT, CLAIM, CLOCK, CONFIG, ConsumerSpec, CREDIT, CREDITED, CreditReply, Modification, MODIFY, COUNTS, DELIVERY, DEQUEUE, DISCARD,
     DLX_AT_LEAST_ONCE, DLX_CHECKOUT, DLX_NONE, DLX_SETTLE, DONE, DOWN, ENDED, ENQUEUE, FAILED, FifoConfig, FifoDelivery, FifoParcel,
     FifoEvent, GOT, NEW_LEADER, NODE_DOWN, NODE_GONE, NODE_UP, NOT_TAKEN, PURGE, REGISTER, RELEASED, RETRY_ALL,
     RETRY_DISABLED, RETRY_FAILED, RETRY_RETURNED, RETURN, SETTLE, STATUS, TAKEN, nodeOf, writeBool);
@@ -64,6 +65,12 @@ pub class FifoConsumer {
     pub var status: int;
     pub var trouble: int;
     pub var credit: int;
+    ## Of a receiver of AMQP 1.0: how many messages it was sent by its count, and whether it wants all it gets at once.
+    pub var deliveryCount: int;
+    pub var drain: bool;
+    ## Messages it asked for by their tokens. Some may have come out of the delayed ones by themselves since: those do
+    ## not have its name in `claimed` any more.
+    pub var claims: list[FifoMessage];
     pub var nextId: int;
     pub let checked: MessageList;
     pub var late: list[int];
@@ -80,6 +87,9 @@ pub class FifoConsumer {
         self.status = UP;
         self.trouble = 0;
         self.credit = 0;
+        self.deliveryCount = spec.deliveryCount;
+        self.drain = false;
+        self.claims = [];
         self.nextId = 0;
         self.checked = MessageList();
         self.late = [];
@@ -90,6 +100,18 @@ pub class FifoConsumer {
     pub func isUp(): bool { return self.status == UP and self.trouble == 0; }
     pub func isSuspected(): bool { return self.trouble == SUSPECTED_DOWN; }
     pub modifier func setCredit(n: int): void { self.credit = n; }
+    ## Before it has credit of its own.
+    pub modifier func begin(): void { if (not self.spec.isCredited()) { self.credit = included(self.spec.prefetch); } }
+    pub modifier func setCount(n: int, drain: bool): void {
+        self.deliveryCount = n;
+        self.drain = drain;
+    }
+    pub modifier func setClaims(all: list[FifoMessage]): void { self.claims = all; }
+    ## What is left of its credit it does not want any more.
+    pub modifier func drained(): void {
+        self.deliveryCount = serialAdd(self.deliveryCount, self.credit);
+        self.credit = 0;
+    }
     pub modifier func setQueued(on: bool): void { self.queued = on; }
     pub modifier func setStatus(status: int, trouble: int): void {
         self.status = status;
@@ -104,12 +126,17 @@ pub class FifoConsumer {
         self.once = once;
         self.status = UP;
         self.trouble = 0;
+        if (spec.isCredited()) {
+            self.deliveryCount = spec.deliveryCount;
+            self.credit = 0;
+            return;
+        }
         self.credit = included(spec.prefetch) - self.checked.length;
         if (self.credit < 0) { self.credit = 0; }
     }
     ## `n` messages are settled or gone back.
     pub modifier func earn(n: int): void {
-        if (self.once) { return; }
+        if (self.once or self.spec.isCredited()) { return; }
         self.credit = self.credit + n;
         let most = included(self.spec.prefetch);
         if (self.credit > most) { self.credit = most; }
@@ -120,6 +147,7 @@ pub class FifoConsumer {
         self.checked.push(x);
         self.nextId = self.nextId + 1;
         self.credit = self.credit - 1;
+        if (self.spec.isCredited()) { self.deliveryCount = serialAdd(self.deliveryCount, 1); }
     }
     ## Some of those it was too late with are settled at last.
     pub modifier func settledLate(ids: list[int]): void {
@@ -178,6 +206,10 @@ class Parcel {
 }
 
 func deliveryOf(m: FifoMessage): FifoDelivery {
+    match m.notes {
+        Some(n) => { return FifoDelivery(m.id, m.acquired, m.failed, m.data(), m.reason, n); }
+        None => {}
+    }
     return FifoDelivery(m.id, m.acquired, m.failed, m.data(), m.reason);
 }
 
@@ -223,6 +255,10 @@ pub class QuorumFifo implements RaMachine {
     var says: bool;
     var index: int;
     var parcels: list[Parcel];
+    # How often a message was put off under a token.
+    var parked: int;
+    # Consumers that asked for some of those, by their keys.
+    var claimers: list[string];
 
     pub func constructor(host: FifoHost) {
         self.host = host;
@@ -250,6 +286,8 @@ pub class QuorumFifo implements RaMachine {
         self.says = false;
         self.index = 0;
         self.parcels = [];
+        self.parked = 0;
+        self.claimers = [];
     }
 
     # ---- how much there is
@@ -381,7 +419,21 @@ pub class QuorumFifo implements RaMachine {
             return;
         } else if (kind == SETTLE or kind == RETURN or kind == DISCARD) {
             reply = Some(FifoEvent(DONE, client, number));
-            self._settle(kind, client, r);
+            self._settle(kind, client, r, asKind(kind));
+        } else if (kind == MODIFY) {
+            reply = Some(FifoEvent(DONE, client, number));
+            let from_ = r.position();
+            r.skip(r.u32());
+            r.skip(8 * r.u32());
+            let how = Modification.read(r);
+            let ids = WireReader(e.data.slice(from_, e.data.length()));
+            if (how.notHere) { self._settle(DISCARD, client, ids, how); } else { self._settle(RETURN, client, ids, how); }
+        } else if (kind == CREDIT) {
+            self._credit(client, number, r, wasLow, wasLimited);
+            return;
+        } else if (kind == CLAIM) {
+            reply = Some(FifoEvent(DONE, client, number));
+            self._claim(keyOf(client, r.longstr()), readTexts(r));
         } else if (kind == CHECKOUT) {
             let tag = r.longstr();
             let c = self._checkout(client, tag, ConsumerSpec.read(r));
@@ -475,12 +527,14 @@ pub class QuorumFifo implements RaMachine {
         }
         var ttl = r.u64();
         let due = r.u64();
+        let failures = r.u32();
         ttl = sooner(ttl, self.config.ttl);
         var expiry = -1;
         if (ttl == 0) { expiry = e.time + 1; }
         if (ttl > 0) { expiry = e.time + ttl; }
         e.need(true);
         let m = FifoMessage(e, r.position(), size, priority, expiry);
+        if (failures > 0) { m.count(0, failures); }
         self.bytes = self.bytes + size;
         if (due > e.time) {
             m.delay(due);
@@ -501,7 +555,7 @@ pub class QuorumFifo implements RaMachine {
 
     func _consumer(key: string): FifoConsumer? { return self.consumers.get(key); }
 
-    safe modifier func _settle(kind: int, client: string, r: WireReader): void {
+    safe modifier func _settle(kind: int, client: string, r: WireReader, how: Modification): void {
         let tag = r.longstr();
         var ids: list[int] = [];
         let n = r.u32();
@@ -510,7 +564,7 @@ pub class QuorumFifo implements RaMachine {
             Some(c) => {
                 c.settledLate(ids);
                 if (kind == RETURN) {
-                    self._return(c, ids, false);
+                    self._return(c, ids, how);
                 } else if (kind == SETTLE) {
                     self._complete(c, ids);
                 } else {
@@ -519,7 +573,7 @@ pub class QuorumFifo implements RaMachine {
                     for (id in ids) {
                         match self._takeBack(c, id) {
                             Some(m) => {
-                                m.count(m.acquired + 1, m.failed + 1);
+                                self._note(m, how);
                                 gone.push(m);
                             }
                             None => {}
@@ -574,21 +628,41 @@ pub class QuorumFifo implements RaMachine {
         self._updated(c);
     }
 
-    safe modifier func _return(of: FifoConsumer, ids: list[int], failed: bool): void {
+    # It was with a consumer, with what that one had to say.
+    safe func _note(what: FifoMessage, how: Modification): void {
+        let m = what;
+        var f = m.failed;
+        if (how.failed) { f = f + 1; }
+        m.count(m.acquired + 1, f);
+        if (how.notes.length() == 0) { return; }
+        match m.notes {
+            Some(old) => { m.annotate(mergedNotes(old, how.notes)); }
+            None => { m.annotate(mergedNotes(emptyView(), how.notes)); }
+        }
+    }
+
+    safe modifier func _return(of: FifoConsumer, ids: list[int], how: Modification): void {
         let c = of;
         let over = MessageList();
         for (id in ids) {
             match self._takeBack(c, id) {
                 Some(m) => {
-                    var f = m.failed;
-                    if (failed) { f = f + 1; }
-                    m.count(m.acquired + 1, f);
+                    self._note(m, how);
+                    let f = m.failed;
                     c.earn(1);
                     if (f > 0 and self.config.deliveryLimit >= 0 and f > self.config.deliveryLimit) {
                         over.push(m);
                     } else {
                         self.bytes = self.bytes + m.size;
-                        let at = self._retryAt(m, failed);
+                        var at = -1;
+                        if (how.due > self.lastTime) {
+                            at = how.due;
+                            m.park(how.token, self.parked);
+                            self.parked = self.parked + 1;
+                        } else {
+                            at = self._retryAt(m, how.failed);
+                            m.park("", 0);
+                        }
                         if (at >= 0) {
                             m.delay(at);
                             self.delayed.push(m);
@@ -606,7 +680,7 @@ pub class QuorumFifo implements RaMachine {
     safe modifier func _returnAll(c: FifoConsumer, failed: bool): void {
         var ids: list[int] = [];
         for (m in c.checked.all()) { ids.push(m.id); }
-        self._return(c, ids, failed);
+        self._return(c, ids, plainly(failed));
     }
 
     # When a message that came back is to be tried again, -1 for at once.
@@ -675,12 +749,14 @@ pub class QuorumFifo implements RaMachine {
             self._forget(c);
             self.waiting.push(c);
             self._sortWaiting();
+            self._sayActive(c, false);
             return;
         }
         self._serve(c);
     }
     safe modifier func _drop(c: FifoConsumer): void {
         self._forget(c);
+        self._unclaim(c);
         self.lastActive = self.now;
     }
     # Not among those that messages go to any more.
@@ -753,6 +829,7 @@ pub class QuorumFifo implements RaMachine {
                 }
                 self._forget(a);
                 self.waiting.push(a);
+                self._sayActive(a, false);
             }
             None => {}
         }
@@ -763,12 +840,21 @@ pub class QuorumFifo implements RaMachine {
         match self._consumer(next.key()) {
             Some(old) => {
                 # it came anew under the same tag while it still had messages
+                let credit = next.credit;
+                let count = next.deliveryCount;
                 old.renew(next.spec, false);
+                if (next.spec.isCredited()) {
+                    old.setCredit(credit);
+                    old.setCount(count, next.drain);
+                }
+                for (m in next.claims) { if (m.claimed == next.key()) { old.claims.push(m); } }
                 self._serve(old);
+                self._sayActive(old, true);
             }
             None => {
                 self.consumers[next.key()] = next;
                 self._serve(next);
+                self._sayActive(next, true);
             }
         }
     }
@@ -785,7 +871,7 @@ pub class QuorumFifo implements RaMachine {
                 None => {}
             }
             let c = FifoConsumer(client, tag, self.index, spec, false);
-            c.setCredit(included(spec.prefetch));
+            c.begin();
             self.consumers[key] = c;
             self._serve(c);
             return c;
@@ -817,7 +903,7 @@ pub class QuorumFifo implements RaMachine {
             return w;
         }
         let c = FifoConsumer(client, tag, self.index, spec, false);
-        c.setCredit(included(spec.prefetch));
+        c.begin();
         self.waiting.push(c);
         self._sortWaiting();
         self._activate();
@@ -911,6 +997,7 @@ pub class QuorumFifo implements RaMachine {
                     self._returnAll(c, failed);
                     # (it may have gone with the last of what it had)
                     if (self.consumers.contains(key)) { self._forget(c); }
+                    self._unclaim(c);
                     self.lastActive = self.now;
                 } else {
                     c.end();
@@ -923,10 +1010,144 @@ pub class QuorumFifo implements RaMachine {
             }
             None => {
                 var left: list[FifoConsumer] = [];
-                for (w in self.waiting) { if (w.key() != key) { left.push(w); } }
+                for (w in self.waiting) { if (w.key() != key) { left.push(w); } else { self._unclaim(w); } }
                 self.waiting = left;
             }
         }
+    }
+
+    # ---- receivers of AMQP 1.0
+
+    # A consumer wants so many messages. It hears what it has left after it got what there is.
+    safe modifier func _credit(client: string, number: int, r: WireReader, wasLow: bool, wasLimited: bool): void {
+        let key = keyOf(client, r.longstr());
+        let count = r.u32();
+        let credit = r.u32();
+        let drain = r.u8() == 1;
+        let a = FifoEvent(CREDITED, client, number);
+        match self._consumer(key) {
+            Some(c) => {
+                c.setCredit(linkCredit(count, credit, c.deliveryCount));
+                c.setCount(c.deliveryCount, drain);
+                self._serve(c);
+                self._deliver();
+                if (drain) { c.drained(); }
+                self._evaluate(wasLow, wasLimited);
+                self._send();
+                self._tellCredit(a, c, true);
+                return;
+            }
+            None => {}
+        }
+        for (w in self._allWaiting()) {
+            if (w.key() == key) {
+                w.setCredit(linkCredit(count, credit, w.deliveryCount));
+                w.setCount(w.deliveryCount, drain);
+                if (drain) { w.drained(); }
+                self._sortWaiting();
+                self._tellCredit(a, w, false);
+                return;
+            }
+        }
+        # (nobody has to wait for the answer to a consumer that is gone)
+        self._tell(FifoEvent(DONE, client, number));
+    }
+    func _allWaiting(): list[FifoConsumer] {
+        var all: list[FifoConsumer] = [];
+        for (w in self.waiting) { all.push(w); }
+        return all;
+    }
+    safe func _tellCredit(on: FifoEvent, c: FifoConsumer, active: bool): void {
+        let a = on;
+        var available = 0;
+        if (active) { available = self.ready(); }
+        let reply = CreditReply(c.deliveryCount, c.credit, available, c.drain, active, c.nextId);
+        a.say(c.tag, active, 0, 0);
+        a.name(reply.numbers());
+        self._tell(a);
+    }
+    safe func _sayActive(c: FifoConsumer, active: bool): void {
+        if (c.spec.isCredited() and self.says) { self._tellCredit(FifoEvent(CREDITED, c.client, 0), c, active); }
+    }
+
+    # The messages that were put off under these tokens are to go to the consumer.
+    safe modifier func _claim(key: string, tokens: list[string]): void {
+        var who = self._consumer(key);
+        for (w in self.waiting) { if (w.key() == key) { who = Some(w); } }
+        match who {
+            Some(c) => {
+                var wanted: dict[string, bool] = {};
+                for (t in tokens) { wanted[t] = true; }
+                var all: list[FifoMessage] = [];
+                for (m in c.claims) { if (m.claimed == key) { all.push(m); } }
+                let before = all.length();
+                for (m in self.delayed.all()) {
+                    if (m.token != "" and m.claimed == "" and wanted.contains(m.token)) {
+                        m.claim(key);
+                        all.push(m);
+                    }
+                }
+                if (all.length() == before) { return; }
+                c.setClaims(sortedParked(all));
+                self._addClaimer(key);
+            }
+            None => {}
+        }
+    }
+    # They are served in the order of their keys.
+    safe modifier func _addClaimer(key: string): void {
+        if (self.claimers.contains(key)) { return; }
+        var at = self.claimers.length();
+        self.claimers.push(key);
+        while (at > 0 and key < self.claimers[at - 1]) {
+            self.claimers[at] = self.claimers[at - 1];
+            at = at - 1;
+        }
+        self.claimers[at] = key;
+    }
+    safe func _unclaim(who: FifoConsumer): void {
+        let c = who;
+        for (m in c.claims) { if (m.claimed == c.key()) { m.claim(""); } }
+        c.setClaims([]);
+    }
+    # These go out before all others, for their consumers asked for just them.
+    safe modifier func _deliverClaimed(): void {
+        if (self.claimers.length() == 0) { return; }
+        var left: list[string] = [];
+        for (key in self.claimers) {
+            var isWaiting = false;
+            for (w in self.waiting) { if (w.key() == key and w.claims.length() > 0) { isWaiting = true; } }
+            match self._consumer(key) {
+                Some(c) => { if (self._deliverClaimedTo(c)) { left.push(key); } }
+                None => { if (isWaiting) { left.push(key); } }
+            }
+        }
+        self.claimers = left;
+    }
+    # True when it has claims left.
+    safe modifier func _deliverClaimedTo(who: FifoConsumer): bool {
+        let c = who;
+        if (c.claims.length() == 0) { return false; }
+        if (c.credit <= 0 or not c.isUp()) { return true; }
+        let key = c.key();
+        var out: list[FifoMessage] = [];
+        var left: list[FifoMessage] = [];
+        for (m in c.claims) {
+            if (m.claimed == key) { if (out.length() < c.credit) { out.push(m); } else { left.push(m); } }
+        }
+        c.setClaims(left);
+        if (out.length() > 0) {
+            let d = self.delayed;
+            d.takeOut(out);
+            for (m in out) {
+                m.park("", 0);
+                self.bytes = self.bytes - m.size;
+                self._giveTo(c, m);
+                if (self.says) { self._parcelFor(c).add(deliveryOf(m)); }
+            }
+            self._updated(c);
+        }
+        return left.length() > 0;
     }
 
     # ---- clients and nodes that go and come
@@ -934,7 +1155,7 @@ pub class QuorumFifo implements RaMachine {
     safe modifier func _down(client: string): void {
         let e = self.enqueuers.remove(client);
         var left: list[FifoConsumer] = [];
-        for (w in self.waiting) { if (w.client != client) { left.push(w); } }
+        for (w in self.waiting) { if (w.client != client) { left.push(w); } else { self._unclaim(w); } }
         self.waiting = left;
         for (c in self.consumers.values()) { if (c.client == client) { self._cancel(c.key(), true, true); } }
         if (self.deadWorker == client) { self._checkoutDead("", 0); }
@@ -992,17 +1213,22 @@ pub class QuorumFifo implements RaMachine {
 
     # Something is due.
     safe modifier func _clock(): void {
-        while (self.delayed.length() > 0 and self.delayed.nextDue() <= self.now) { self.returns.push(self.delayed.pop()); }
+        while (self.delayed.length() > 0 and self.delayed.nextDue() <= self.now) {
+            let m = self.delayed.pop();
+            m.park("", 0);
+            self.returns.push(m);
+        }
         self._expire();
         for (c in self.consumers.values()) {
             if (c.isSuspected() and c.deadline >= 0 and c.deadline <= self.now) {
                 c.setDeadline(-1);
                 let key = c.key();
                 self._returnAll(c, false);
+                if (not self._isSingle()) { self._unclaim(c); }
                 if (self._isSingle()) {
                     if (self.consumers.contains(key)) {
                         self._forget(c);
-                        if (c.status != CANCELLED) {
+                        if (c.status == CANCELLED) { self._unclaim(c); } else {
                             c.setStatus(UP, SUSPECTED_DOWN);
                             self.waiting.push(c);
                             self._sortWaiting();
@@ -1034,11 +1260,12 @@ pub class QuorumFifo implements RaMachine {
         a.name(ids);
         self._tell(a);
         let key = c.key();
-        self._return(c, ids, false);
+        self._return(c, ids, plainly(false));
         if (self._isSingle() and c.checked.length == 0 and self.consumers.contains(key)) {
             self._forget(c);
             self.waiting.push(c);
             self._sortWaiting();
+            self._sayActive(c, false);
         }
     }
 
@@ -1074,6 +1301,9 @@ pub class QuorumFifo implements RaMachine {
         while (self.deadOut.length > 0) { h.release(self.deadOut.pop()!.entry); }
         self.bytes = 0;
         self.deadBytes = 0;
+        for (c in self.consumers.values()) { c.setClaims([]); }
+        for (w in self.waiting) { w.setClaims([]); }
+        self.claimers = [];
         return n;
     }
 
@@ -1138,6 +1368,7 @@ pub class QuorumFifo implements RaMachine {
 
     safe modifier func _deliver(): void {
         self._expire();
+        self._deliverClaimed();
         var on = true;
         while (on and self.service.length() > 0 and self.ready() > 0) {
             let c = self._nextServed();
@@ -1190,6 +1421,7 @@ pub class QuorumFifo implements RaMachine {
                 Some(m) => { gone.push(m); }
                 None => {
                     let m = self.delayed.pop();
+                    m.park("", 0);
                     self.bytes = self.bytes - m.size;
                     gone.push(m);
                 }
@@ -1286,8 +1518,12 @@ pub class QuorumFifo implements RaMachine {
         while (self.dead.length > 0) { let m = self.dead.pop(); }
         while (self.deadOut.length > 0) { let m = self.deadOut.pop(); }
         for (c in self.consumers.values()) { while (c.checked.length > 0) { let m = c.checked.pop(); } }
+        for (c in self.consumers.values()) { c.setClaims([]); }
+        for (w in self.waiting) { w.setClaims([]); }
         self.consumers = {};
         self.waiting = [];
+        self.claimers = [];
+        self.parked = 0;
         self.service = [];
         self.enqueuers = {};
         self.parcels = [];
@@ -1338,6 +1574,7 @@ pub class QuorumFifo implements RaMachine {
         writeConsumers(edits: w, self.waiting);
         w.u32(self.service.length());
         for (c in self.service) { w.longstr(c.key()); }
+        w.u64(self.parked);
         return w.view();
     }
 
@@ -1394,8 +1631,39 @@ pub class QuorumFifo implements RaMachine {
                 None => {}
             }
         }
+        self.parked = r.u64();
+        for (c in self.consumers.values()) { self._claimAgain(c); }
+        for (c in self.waiting) { self._claimAgain(c); }
+    }
+    safe modifier func _claimAgain(who: FifoConsumer): void {
+        let c = who;
+        let key = c.key();
+        var mine: list[FifoMessage] = [];
+        for (m in self.delayed.all()) { if (m.claimed == key) { mine.push(m); } }
+        if (mine.length() == 0) { return; }
+        c.setClaims(sortedParked(mine));
+        self._addClaimer(key);
     }
 }
+
+# By their tokens, and the one that was put off first is the first of those of one token.
+func sortedParked(all: list[FifoMessage]): list[FifoMessage] {
+    var xs: list[FifoMessage] = [];
+    for (m in all) {
+        var at = xs.length();
+        xs.push(m);
+        while (at > 0 and (m.token < xs[at - 1].token or (m.token == xs[at - 1].token and m.parked < xs[at - 1].parked))) {
+            xs[at] = xs[at - 1];
+            at = at - 1;
+        }
+        xs[at] = m;
+    }
+    return xs;
+}
+
+func plainly(failed: bool): Modification { return Modification(failed, false, emptyView(), -1, ""); }
+# What RETURN and DISCARD say.
+func asKind(kind: int): Modification { return Modification(kind == DISCARD, kind == DISCARD, emptyView(), -1, ""); }
 
 class MessageGroup {
     pub let messages: list[FifoMessage];
@@ -1441,6 +1709,16 @@ safe func writeMessages(edits w: WireWriter, xs: list[FifoMessage]): void {
         w.u64(m.until);
         w.u64(m.due);
         w.shortstr(m.reason);
+        w.longstr(m.token);
+        w.u64(m.parked);
+        w.longstr(m.claimed);
+        match m.notes {
+            Some(n) => {
+                w.u32(n.length());
+                w.bytesOf(n);
+            }
+            None => { w.u32(0); }
+        }
     }
 }
 safe func readMessages(r: WireReader, entries: dict[int, LogEntry]): list[FifoMessage] {
@@ -1459,6 +1737,11 @@ safe func readMessages(r: WireReader, entries: dict[int, LogEntry]): list[FifoMe
         m.checkOut(id, r.u64());
         m.delay(r.u64());
         m.die(r.shortstr());
+        let token = r.longstr();
+        m.park(token, r.u64());
+        m.claim(r.longstr());
+        let notes = r.slice(r.u32());
+        if (notes.length() > 0) { m.annotate(mergedNotes(emptyView(), notes)); }
         out.push(m);
     }
     return out;
@@ -1475,6 +1758,8 @@ safe func writeConsumers(edits w: WireWriter, xs: list[FifoConsumer]): void {
         w.u8(c.status);
         w.u8(c.trouble);
         w.u64(c.credit);
+        w.u64(c.deliveryCount);
+        writeBool(edits: w, c.drain);
         w.u64(c.nextId);
         w.u64(c.deadline);
         w.u32(c.late.length());
@@ -1494,6 +1779,8 @@ safe func readConsumers(r: WireReader, entries: dict[int, LogEntry]): list[FifoC
         let status = r.u8();
         c.setStatus(status, r.u8());
         c.setCredit(r.u64());
+        let count = r.u64();
+        c.setCount(count, r.u8() == 1);
         c.setNextId(r.u64());
         c.setDeadline(r.u64());
         var late: list[int] = [];

@@ -10,7 +10,7 @@
 # transactions, and direct reply-to.
 
 from io.buffer import (BufferView);
-from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, TAG_LONGSTR, WireReader);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, TAG_LONGSTR);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, MethodRecord, amqpErrorCode, amqpErrorText,
     AccessRequestOk, BasicAck, BasicCancel, BasicCancelOk, BasicConsume, BasicConsumeOk, BasicGetEmpty, BasicGetOk,
     BasicNack, BasicPublish, BasicQosOk, BasicRecoverOk, BasicReturn, ChannelCloseOk, ChannelFlowOk, ChannelOpenOk,
@@ -27,17 +27,18 @@ from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkRes
 from rabbit.rabbit_amqqueue import (groupSizeIn, augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments, checkQuorumFits, checkStreamFits,
     deliveryTime, isQuorum, isStream, textArg);
 from rabbit.amqqueue import (AmqQueue, CLASSIC, NodeNames, QUORUM, STREAM, kindFor);
-from rabbit.rabbit_stream_client import (StreamConsumer, StreamUser, streamMatcher, streamStart);
+from rabbit.rabbit_stream_client import (AcceptAll, StreamConsumer, StreamUser, streamMatcher, streamStart);
 from rabbit.rabbit_stream_queue import (StreamMember);
 from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, QueueClient, QueuedMessage);
 from rabbit.rabbit_db import (exchangeValue);
 from rabbit.rabbit_exchange import (Binding, Exchange, isExchangeType);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoSubscription, FifoUser, Unconfirmed);
-from rabbit.rabbit_fifo_msg import (DONE, ConsumerSpec, FAILED, FifoDelivery, FifoEvent);
+from rabbit.rabbit_fifo_msg import (CreditReply, DONE, ConsumerSpec, FAILED, FifoDelivery, FifoEvent);
 from rabbit.rabbit_khepri import (OpWaiter, bindOp, exchangeAddOp, exchangeDeleteOp, queueAddOp, queueDeleteOp);
 from rabbit.rabbit_quorum_queue import (consumerTimeout, rejectsWhenFull);
 from rabbit.rabbit_settings import (Settings);
-from rabbit.rabbit_store import (readMessage, sortedInts);
+from rabbit.rabbit_store import (sortedInts);
+from rabbit.rabbit_fifo_notes import (letterOf);
 from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, isReplyName);
 from rabbit.rabbit_writer import (ConnOutput);
 from rabbit_common.rabbit_core_metrics import (ACK, ChannelCounts, CoreMetrics, DELIVER, DELIVER_NO_ACK, GET, GET_EMPTY,
@@ -54,6 +55,9 @@ const REPLY_TO: string = "amq.rabbitmq.reply-to";
 const OP_ACK: int = 0;
 const OP_REQUEUE: int = 1;
 const OP_DISCARD: int = 2;
+# `basic.reject` with requeue says that the delivery failed, and `basic.nack` never does.
+const OP_REJECT: int = 3;
+const OP_DROP: int = 4;
 
 # A message the client has.
 class PendingAck {
@@ -608,6 +612,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         o.deliver(self.number, to.tag, tag, d.acquired > 0, messageOf(c.queue, d));
     }
 
+    pub func fifoCredits(c: FifoClient, to: FifoSubscription, r: CreditReply): void {}
+    pub func streamCredits(c: StreamConsumer, r: CreditReply): void {}
+
     pub safe func streamIsBlocked(): bool { return self.isBlocked(); }
     pub safe modifier func streamDelivers(c: StreamConsumer, offset: int, m: Message): void {
         let tag = self.nextTag;
@@ -921,7 +928,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     safe modifier func _other(m: AmqpMethod): void {
         match m {
             AmqpMethod.BasicAck(x) => { self._settleTag(x.deliveryTag, x.multiple, OP_ACK); }
-            AmqpMethod.BasicNack(x) => { self._settleTag(x.deliveryTag, x.multiple, rejectOp(x.requeue)); }
+            AmqpMethod.BasicNack(x) => { self._settleTag(x.deliveryTag, x.multiple, nackOp(x.requeue)); }
             AmqpMethod.BasicReject(x) => { self._settleTag(x.deliveryTag, false, rejectOp(x.requeue)); }
             AmqpMethod.BasicGet(x) => { self._get(self._queueName(x.queue), x.noAck); }
             AmqpMethod.BasicConsume(x) => { self._consume(x); }
@@ -1055,7 +1062,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         for (t in self.txAcks) { for (a in t.acks) { back.push(a); } }
         self.txAcks = [];
         self.txPublishes = [];
-        self._perform(OP_REQUEUE, back);
+        self._perform(OP_REJECT, back);
         v.settle();
     }
 
@@ -1283,6 +1290,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                             f.settle(a.wireTag, a.id);
                         } else if (op == OP_REQUEUE) {
                             f.giveBack(a.wireTag, a.id);
+                        } else if (op == OP_REJECT) {
+                            f.modify(a.wireTag, a.id, true, false);
+                        } else if (op == OP_DROP) {
+                            f.modify(a.wireTag, a.id, false, true);
                         } else {
                             f.discard(a.wireTag, a.id);
                         }
@@ -1304,7 +1315,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
 
     safe modifier func _performOn(queue: ClassicQueue, op: int, items: list[QueuedMessage]): void {
         let q = queue;
-        if (op == OP_REQUEUE) {
+        if (op == OP_REJECT or op == OP_DISCARD) { for (m in items) { m.fail(); } }
+        if (op == OP_REQUEUE or op == OP_REJECT) {
             q.requeue(items);
         } else {
             for (m in items) { if (op == OP_ACK) { q.ack(m); } else { q.discard(m); } }
@@ -1413,7 +1425,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         match self.home.streamMember(q.id) {
             Some(m) => {
                 let c = StreamConsumer(m, self, tag, self.prefetch, streamStart(x.arguments, self.host.wallMs()),
-                    streamMatcher(x.arguments));
+                    streamMatcher(x.arguments), AcceptAll());
                 self.consumers[tag] = Subscription(tag, None, None, None, None, Some(c));
                 self._reply(x.nowait, BasicConsumeOk(tag));
                 c.begin();
@@ -1819,8 +1831,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
 const QUEUE_DELETION_TIMED_OUT: string = "The operation to delete the queue from the metadata store timed out";
 
 # A message of a quorum queue, with how often it was delivered before.
-func messageOf(q: AmqQueue, d: FifoDelivery): Message {
-    let m = readMessage(WireReader(d.data));
+safe func messageOf(q: AmqQueue, d: FifoDelivery): Message {
+    let m = letterOf(d);
     if (d.acquired <= 0 or q.kind != QUORUM) { return m; }
     let p = m.parsed;
     var headers = setField(p.headers, "x-acquired-count", FieldValue.number(TAG_LONG, d.acquired));
@@ -1858,8 +1870,12 @@ func here(r: AmqQueue): ClassicQueue {
 }
 
 func rejectOp(requeue: bool): int {
-    if (requeue) { return OP_REQUEUE; }
+    if (requeue) { return OP_REJECT; }
     return OP_DISCARD;
+}
+func nackOp(requeue: bool): int {
+    if (requeue) { return OP_REQUEUE; }
+    return OP_DROP;
 }
 
 func notDefaultExchange(name: string): void {

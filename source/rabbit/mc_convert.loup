@@ -1,0 +1,194 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/mc.erl (partial)
+# Ports: deps/rabbit/src/mc_amqp.erl (partial)
+
+# Messages that came by AMQP 1.0, from what the client sent to what the queues keep, and any message as clients of AMQP
+# 1.0 and streams get it.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (TableEntry, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_misc import (setField);
+from amqp10_common.amqp10_binary_parser import (SECTION_MESSAGE_ANNOTATIONS, V_MAP, V_SYMBOL, V_TIMESTAMP, V_UINT, V_ULONG,
+    V_UTF8, Value10, array10, map10, noValues, number10, readValue10, symbol10, utf810);
+from amqp10_common.amqp10_binary_generator import (writeValue10);
+from rabbit.mc import (Death, Message, Properties, deadLettered091, rebuildProperties);
+from rabbit.mc_amqp import (Header10, Message10, readMessage10, writeHeader10, writeMapSection);
+from rabbit.mc_amqpl import (fromAmqp10, to091, toAmqp10);
+
+func deathValue(d: Death): Value10 {
+    let items = noValues();
+    if (d.ttl >= 0) {
+        items.push(symbol10("ttl"));
+        items.push(number10(V_UINT, d.ttl));
+    }
+    let keys = noValues();
+    for (k in d.routingKeys) { keys.push(utf810(k)); }
+    items.push(symbol10("queue"));
+    items.push(utf810(d.queue));
+    items.push(symbol10("reason"));
+    items.push(symbol10(d.reason));
+    items.push(symbol10("count"));
+    items.push(number10(V_ULONG, d.count));
+    items.push(symbol10("first-time"));
+    items.push(number10(V_TIMESTAMP, d.firstTimeMs));
+    items.push(symbol10("last-time"));
+    items.push(number10(V_TIMESTAMP, d.lastTimeMs));
+    items.push(symbol10("exchange"));
+    items.push(utf810(d.exchange));
+    items.push(symbol10("routing-keys"));
+    items.push(array10(V_UTF8, keys));
+    return map10(items);
+}
+
+func deathsValue(all: list[Death]): Value10 {
+    let maps = noValues();
+    for (d in all) { maps.push(deathValue(d)); }
+    return array10(V_MAP, maps);
+}
+
+## The annotations with this one instead of any of its name.
+pub func withNote(notes: list[Value10], name: string, value: Value10): list[Value10] {
+    let out = noValues();
+    for ((i, k) in notes.enumerate()) {
+        if (i % 2 == 0 and k.text != name) {
+            out.push(k);
+            out.push(notes[i + 1]);
+        }
+    }
+    out.push(symbol10(name));
+    out.push(value);
+    return out;
+}
+
+# `m` with these annotations, for the queues.
+safe func tenOf(m: Message10, header: Header10, notes: list[Value10], exchange: string, keys: list[string],
+        deaths: list[Death], failures: int): Message {
+    var all = notes;
+    if (deaths.length() > 0) { all = withNote(notes, "x-opt-deaths", deathsValue(deaths)); }
+    let whole = Message10(true, header, all, m.properties, m.applicationProperties, m.bare, m.bodyAt, m.bodyCode);
+    let none: list[TableEntry] = [];
+    let x = fromAmqp10(whole, exchange, keys, none);
+    return Message(exchange, keys, x.bccKeys, x.props, x.body, x.parsed, deaths, true, notes, m.bare, failures);
+}
+
+## A client's message. `m` must not be a part of a buffer that is used again.
+pub safe func newMessage10(m: Message10, exchange: string, keys: list[string]): Message {
+    let deaths: list[Death] = [];
+    # (a message that does not say so is not durable)
+    let h = m.header;
+    var durable = h.durable;
+    if (durable < 0) { durable = 0; }
+    return tenOf(m, Header10(durable, h.priority, h.ttl), m.annotations, exchange, keys, deaths, 0);
+}
+
+func headerOf(m: Message, ttl: int): Header10 {
+    var durable = 0;
+    if (m.parsed.deliveryMode == 2) { durable = 1; }
+    return Header10(durable, m.parsed.priority, ttl);
+}
+
+## The message as it leaves `queue` for the dead letter exchange `dlx`: its history gains this death, its expiration
+## goes, and `key` (when `hasKey`) replaces its routing keys.
+pub safe func deadLettered(m: Message, reason: string, queue: string, dlx: string, hasKey: bool, key: string,
+        wallMs: int): Message {
+    let d = deadLettered091(m, reason, queue, dlx, hasKey, key, wallMs);
+    if (not m.isTen) { return d; }
+    var notes = m.notes;
+    var which = ["first", "last"];
+    if (m.deaths.length() > 0) { which = ["last"]; }
+    for (w in which) {
+        notes = withNote(notes, "x-" + w + "-death-reason", utf810(reason));
+        notes = withNote(notes, "x-" + w + "-death-queue", utf810(queue));
+        notes = withNote(notes, "x-" + w + "-death-exchange", utf810(m.exchange));
+    }
+    return tenOf(readMessage10(m.bare, false), headerOf(m, -1), notes, dlx, d.routingKeys, d.deaths, m.failures);
+}
+
+## The message with annotations that consumers gave it.
+pub safe func annotated(m: Message, notes: list[Value10]): Message {
+    if (notes.length() == 0) { return m; }
+    if (m.isTen) {
+        var all = m.notes;
+        for ((i, k) in notes.enumerate()) { if (i % 2 == 0) { all = withNote(all, k.text, notes[i + 1]); } }
+        return tenOf(readMessage10(m.bare, false), headerOf(m, m.parsed.ttl), all, m.exchange, m.routingKeys, m.deaths,
+            m.failures);
+    }
+    let p = m.parsed;
+    var headers = p.headers;
+    for ((i, k) in notes.enumerate()) {
+        if (i % 2 == 0 and k.text.byteLength() < 256 and k.text.startsWith("x-")) { headers = setField(headers, k.text, to091(notes[i + 1])); }
+    }
+    let props = rebuildProperties(m.props, true, headers, "", false);
+    let parsed = Properties(true, headers, p.deliveryMode, p.priority, p.ttl, p.replyTo, p.hasUserId, p.userId);
+    let none = noValues();
+    return Message(m.exchange, m.routingKeys, m.bccKeys, props, m.body, parsed, m.deaths, false, none, emptyView(),
+        m.failures);
+}
+
+## What `writeMessage` has for such a message, and back.
+pub safe func writeTen(edits w: WireWriter, m: Message): void {
+    let p = m.parsed;
+    w.u8(p.deliveryMode);
+    w.u64(p.priority);
+    w.u64(p.ttl);
+    let inner = WireWriter(256);
+    for (v in m.notes) { writeValue10(edits: inner, v); }
+    w.u32(inner.length());
+    w.bytesOf(inner.view());
+    w.bytesOf(m.bare);
+}
+pub safe func readTen(view: BufferView, exchange: string, keys: list[string], deaths: list[Death],
+        failures: int): Message {
+    let r = WireReader(view);
+    let mode = r.u8();
+    let priority = r.u64();
+    let header = Header10(mode - 1, priority, r.u64());
+    let end = r.u32() + r.position();
+    let notes = noValues();
+    while (r.position() < end) { notes.push(readValue10(r)); }
+    let bare = view.slice(end, view.length());
+    return tenOf(readMessage10(bare, false), header, notes, exchange, keys, deaths, failures);
+}
+
+## A message as AMQP 1.0 has it. `isFirst`: nobody had it before; `failures`: how often its delivery failed. `more`: the
+## broker's own annotations, which come instead of the message's of the same name.
+pub safe func message10(m: Message, isFirst: bool, failures: int, more: list[Value10]): BufferView {
+    let hidden = ["x-exchange", "x-routing-key"];
+    for ((i, k) in more.enumerate()) { if (i % 2 == 0) { hidden.push(k.text); } }
+    if (m.deaths.length() > 0) {
+        hidden.push("x-opt-deaths");
+        hidden.push("x-death");
+    }
+    var all = m.notes;
+    var bare = m.bare;
+    if (not m.isTen) {
+        let c = toAmqp10(m);
+        all = c.annotations;
+        bare = c.bare;
+    }
+    let notes = noValues();
+    for ((i, k) in all.enumerate()) {
+        if (i % 2 == 0 and not hidden.contains(k.text)) {
+            notes.push(k);
+            notes.push(all[i + 1]);
+        }
+    }
+    notes.push(symbol10("x-exchange"));
+    notes.push(utf810(m.exchange));
+    notes.push(symbol10("x-routing-key"));
+    notes.push(utf810(m.routingKey()));
+    for (v in more) { notes.push(v); }
+    if (m.deaths.length() > 0) {
+        notes.push(symbol10("x-opt-deaths"));
+        notes.push(deathsValue(m.deaths));
+    }
+    let w = WireWriter(bare.length() + 256);
+    writeHeader10(edits: w, headerOf(m, m.parsed.ttl), isFirst and m.deaths.length() == 0, failures);
+    writeMapSection(edits: w, SECTION_MESSAGE_ANNOTATIONS, notes);
+    w.bytesOf(bare);
+    return w.view();
+}

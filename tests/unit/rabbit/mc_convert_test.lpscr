@@ -1,0 +1,114 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# A message of AMQP 1.0 on its way through the queues: what its client sent stays as it was.
+from debug.assert import (expect, expectEq);
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (lookupField);
+from amqp10_common.amqp10_binary_parser import (SECTION_MESSAGE_ANNOTATIONS, SECTION_PROPERTIES, SECTION_VALUE, V_LONG,
+    V_SYMBOL, V_UINT, V_ULONG, Value10, noValues, null10, number10, symbol10, utf810);
+from amqp10_common.amqp10_binary_generator import (writeDescriptor10, writeValue10);
+from rabbit.mc import (Message, decodeProperties, isDeathCycle, newMessage);
+from rabbit.mc_amqp import (Header10, Message10, annotation, readMessage10, writeHeader10, writeListSection, writeMapSection);
+from rabbit.mc_convert import (deadLettered, message10, newMessage10);
+from rabbit.rabbit_store import (readMessage, writeMessage);
+from rabbit.rabbit_stream_msg import (messageFromStream, streamEntry);
+
+safe func sent(durable: int, ttl: int, notes: list[Value10]): BufferView {
+    let w = WireWriter(128);
+    writeHeader10(edits: w, Header10(durable, 7, ttl), true, 0);
+    writeMapSection(edits: w, SECTION_MESSAGE_ANNOTATIONS, notes);
+    writeListSection(edits: w, SECTION_PROPERTIES, [number10(V_ULONG, 5), null10(), utf810("/queues/q"), utf810("subj")]);
+    writeDescriptor10(edits: w, SECTION_VALUE);
+    writeValue10(edits: w, utf810("body"));
+    return w.view();
+}
+safe func stored(m: Message): Message {
+    let w = WireWriter(256);
+    writeMessage(edits: w, m);
+    return readMessage(WireReader(w.view()));
+}
+func same(a: BufferView, b: BufferView): bool { return a.toBytes() == b.toBytes(); }
+func found(m: Message10, key: string): string {
+    match annotation(m.annotations, key) {
+        Some(v) => { return v.kind.to_string() + ":" + v.num.to_string() + ":" + v.text; }
+        None => { return "none"; }
+    }
+}
+func header(m: Message, key: string): string {
+    match lookupField(m.parsed.headers, key) {
+        Some(v) => { return v.num.to_string() + ":" + v.text; }
+        None => { return "none"; }
+    }
+}
+func more(): list[Value10] { return noValues(); }
+
+safe func test_stays_as_sent(): void {
+    let from_ = readMessage10(sent(1, 9000, [symbol10("x-mine"), symbol10("s"), symbol10("x-n"), number10(V_UINT, 3)]), true);
+    let m = stored(newMessage10(from_, "ex", ["key", "other"]));
+    expect(m.isTen, "it is still one of AMQP 1.0");
+    expect(same(m.bare, from_.bare), "the bare message is the same bytes");
+    expectEq(m.parsed.deliveryMode, 2, "durable");
+    expectEq(m.parsed.priority, 7, "priority");
+    expectEq(m.parsed.ttl, 9000, "ttl");
+    expectEq(m.routingKeys.join(","), "key,other", "routing keys");
+    expectEq(header(m, "x-n"), "3:", "clients of 0-9-1 see the annotation");
+    let out = readMessage10(message10(m, true, 0, [symbol10("x-n"), number10(V_LONG, 4)]), true);
+    expect(same(out.bare, from_.bare), "and so it leaves");
+    expectEq(found(out, "x-mine"), "17:0:s", "a symbol stays one");
+    expectEq(found(out, "x-n"), "9:4:", "the broker's own annotation comes instead");
+    expectEq(found(out, "x-exchange"), "16:0:ex", "exchange");
+    expectEq(found(out, "x-routing-key"), "16:0:key", "routing key");
+    expectEq(out.header.ttl, 9000, "ttl");
+}
+
+safe func test_not_durable_unless_it_says_so(): void {
+    let w = WireWriter(64);
+    writeDescriptor10(edits: w, SECTION_VALUE);
+    writeValue10(edits: w, utf810("v"));
+    let m = stored(newMessage10(readMessage10(w.view(), true), "", ["q"]));
+    expectEq(m.parsed.deliveryMode, 1, "a transient message");
+    let out = readMessage10(message10(m, true, 0, more()), true);
+    expect(out.hasHeader, "a header is sent anyway");
+    expectEq(out.header.durable, 0, "not durable");
+    expectEq(out.header.priority, -1, "no priority");
+}
+
+safe func test_dead_letters(): void {
+    let from_ = readMessage10(sent(1, 50, [symbol10("x-mine"), symbol10("s")]), true);
+    let a = stored(deadLettered(newMessage10(from_, "ex", ["key"]), "expired", "q1", "dlx", false, "", 1000));
+    expect(a.isTen, "still 1.0");
+    expectEq(a.parsed.ttl, -1, "it does not expire again");
+    let b = stored(deadLettered(a, "rejected", "q2", "dlx2", true, "other", 2000));
+    let c = stored(deadLettered(b, "expired", "q1", "dlx", true, "k3", 3000));
+    expectEq(b.routingKeys.join(","), "other", "the key is replaced");
+    let out = readMessage10(message10(c, true, 0, more()), true);
+    expect(same(out.bare, from_.bare), "the bare message is the same bytes");
+    expectEq(found(out, "x-first-death-queue"), "16:0:q1", "first");
+    expectEq(found(out, "x-first-death-exchange"), "16:0:ex", "first exchange");
+    expectEq(found(out, "x-last-death-exchange"), "16:0:dlx2", "last exchange");
+    expectEq(found(out, "x-last-death-reason"), "16:0:expired", "last reason");
+    expectEq(c.deaths.length(), 2, "two places");
+    expectEq(c.deaths[0].count, 2, "the latest is first and counted");
+    expectEq(c.deaths[0].firstTimeMs, 1000, "first time");
+    expectEq(c.deaths[0].lastTimeMs, 3000, "last time");
+    expectEq(c.deaths[0].ttl, 50, "what it expired by");
+    expect(header(c, "x-death") != "none", "clients of 0-9-1 see it, too");
+    expect(not isDeathCycle(a, "q2"), "never there");
+    expect(isDeathCycle(a, "q1"), "a circle");
+}
+
+safe func test_through_a_stream(): void {
+    let from_ = readMessage10(sent(1, -1, [symbol10("x-mine"), symbol10("s")]), true);
+    let m = messageFromStream(streamEntry(newMessage10(from_, "ex", ["key"])), "st", 12);
+    expect(m.isTen, "it is one of AMQP 1.0");
+    expect(same(m.bare, from_.bare), "the same bytes");
+    expectEq(header(m, "x-stream-offset"), "12:", "offset for clients of 0-9-1");
+    let out = readMessage10(message10(m, true, 0, more()), true);
+    expectEq(found(out, "x-stream-offset"), "9:12:", "offset");
+    expectEq(found(out, "x-mine"), "17:0:s", "annotation");
+    expectEq(found(out, "x-exchange"), "16:0:ex", "exchange");
+}

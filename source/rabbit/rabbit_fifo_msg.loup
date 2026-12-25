@@ -12,9 +12,9 @@
 
 from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_parser import (TableEntry, WireReader);
-from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from rabbit.mc import (Message);
-from rabbit.rabbit_store import (writeMessage);
+from rabbit.rabbit_store import (writeMessage, writeTexts);
 
 pub const ENQUEUE: int = 1;
 pub const REGISTER: int = 2;
@@ -33,6 +33,11 @@ pub const CONFIG: int = 14;
 pub const CLOCK: int = 15;
 pub const DLX_CHECKOUT: int = 16;
 pub const DLX_SETTLE: int = 17;
+## From receivers of AMQP 1.0: how many messages one wants; messages that come back with what is to be changed in them;
+## messages that were put off before under a token.
+pub const CREDIT: int = 18;
+pub const MODIFY: int = 19;
+pub const CLAIM: int = 20;
 
 ## Of events. `number` is the command's, as its client gave it.
 pub const TAKEN: int = 1;
@@ -51,6 +56,9 @@ pub const COUNTS: int = 12;
 pub const FOUND: int = 13;
 ## From a classic queue on another node: it does not take the message.
 pub const REFUSED: int = 14;
+## What came of CREDIT, or whether the consumer is the active one has changed (then without a number). `ids` are the
+## numbers of `CreditReply`.
+pub const CREDITED: int = 15;
 
 # What a leader is asked beside the log.
 pub const ASK_COUNTS: int = 100;
@@ -74,13 +82,14 @@ safe func begin(kind: int, client: string, number: int, room: int): WireWriter {
 
 ## `client` is "" for a message that nobody waits for; `ttl` and `due` are -1 when the message has none.
 pub safe func enqueueCommand(client: string, number: int, m: Message, due: int): BufferView {
-    let size = m.props.length() + m.body.length();
+    let size = m.wholeSize();
     let w = begin(ENQUEUE, client, number, 128 + size);
     let p = m.parsed;
     w.u32(size);
     w.u8(p.priority + 1 & 255);
     w.u64(p.ttl);
     w.u64(due);
+    w.u32(m.failures);
     writeMessage(edits: w, m);
     return w.view();
 }
@@ -107,8 +116,11 @@ pub class ConsumerSpec {
     pub let exclusive: bool;
     pub let user: string;
     pub let args: list[TableEntry];
+    ## A receiver of AMQP 1.0, which gets what it has credit for, begins with this count; -1 for all others.
+    pub let deliveryCount: int;
     pub func constructor(ack: bool, prefetch: int, priority: int, timeout: int, exclusive: bool, user: string,
-            args: list[TableEntry]) {
+            args: list[TableEntry], deliveryCount: int = -1) {
+        self.deliveryCount = deliveryCount;
         self.ack = ack;
         self.prefetch = prefetch;
         self.priority = priority;
@@ -117,7 +129,9 @@ pub class ConsumerSpec {
         self.user = user;
         self.args = args;
     }
+    pub func isCredited(): bool { return self.deliveryCount >= 0; }
     pub safe func write(edits w: WireWriter): void {
+        w.u64(self.deliveryCount);
         writeBool(edits: w, self.ack);
         w.u32(self.prefetch);
         w.u64(self.priority);
@@ -127,13 +141,14 @@ pub class ConsumerSpec {
         w.table(self.args);
     }
     pub static func read(r: WireReader): ConsumerSpec {
+        let count = r.u64();
         let ack = r.u8() == 1;
         let prefetch = r.u32();
         let priority = r.u64();
         let timeout = r.u64();
         let exclusive = r.u8() == 1;
         let user = r.longstr();
-        return ConsumerSpec(ack, prefetch, priority, timeout, exclusive, user, r.table());
+        return ConsumerSpec(ack, prefetch, priority, timeout, exclusive, user, r.table(), count);
     }
 }
 
@@ -159,6 +174,93 @@ pub safe func cancelCommand(client: string, number: int, tag: string, whole: boo
     writeBool(edits: w, whole);
     return w.view();
 }
+pub safe func creditCommand(client: string, number: int, tag: string, deliveryCount: int, credit: int, drain: bool): BufferView {
+    let w = begin(CREDIT, client, number, 32 + tag.byteLength());
+    w.longstr(tag);
+    w.u32(deliveryCount);
+    w.u32(credit);
+    writeBool(edits: w, drain);
+    return w.view();
+}
+pub safe func claimCommand(client: string, number: int, tag: string, tokens: list[string]): BufferView {
+    let w = begin(CLAIM, client, number, 128 + tag.byteLength());
+    w.longstr(tag);
+    writeTexts(edits: w, tokens);
+    return w.view();
+}
+
+## The outcome `modified` of AMQP 1.0.
+pub class Modification {
+    pub let failed: bool;
+    ## They go to the dead letter exchange, not back into the queue.
+    pub let notHere: bool;
+    ## Message annotations: encoded keys and values in turn.
+    pub let notes: BufferView;
+    ## Not before this time are they to be delivered again, -1 for none; and the token by which they can be had earlier.
+    pub let due: int;
+    pub let token: string;
+    pub func constructor(failed: bool, notHere: bool, notes: BufferView, due: int, token: string) {
+        self.failed = failed;
+        self.notHere = notHere;
+        self.notes = notes;
+        self.due = due;
+        self.token = token;
+    }
+    pub safe func write(edits w: WireWriter): void {
+        writeBool(edits: w, self.failed);
+        writeBool(edits: w, self.notHere);
+        w.u64(self.due);
+        w.longstr(self.token);
+        w.u32(self.notes.length());
+        w.bytesOf(self.notes);
+    }
+    pub static func read(r: WireReader): Modification {
+        let failed = r.u8() == 1;
+        let notHere = r.u8() == 1;
+        let due = r.u64();
+        let token = r.longstr();
+        return Modification(failed, notHere, r.slice(r.u32()), due, token);
+    }
+}
+pub safe func modifyCommand(client: string, number: int, tag: string, ids: list[int], how: Modification): BufferView {
+    let w = begin(MODIFY, client, number, 64 + tag.byteLength() + 8 * ids.length() + how.notes.length());
+    w.longstr(tag);
+    w.u32(ids.length());
+    for (i in ids) { w.u64(i); }
+    how.write(edits: w);
+    return w.view();
+}
+
+## What a queue answers to CREDIT.
+pub class CreditReply {
+    pub let deliveryCount: int;
+    pub let credit: int;
+    ## How many messages are ready, as far as the queue knows.
+    pub let available: int;
+    pub let drain: bool;
+    ## Whether it is the consumer that gets the messages, where only one does.
+    pub let active: bool;
+    ## The number of the next message for the consumer: all before it are to come first.
+    pub let next: int;
+    pub func constructor(deliveryCount: int, credit: int, available: int, drain: bool, active: bool, next: int) {
+        self.deliveryCount = deliveryCount;
+        self.credit = credit;
+        self.available = available;
+        self.drain = drain;
+        self.active = active;
+        self.next = next;
+    }
+    pub func numbers(): list[int] {
+        var flags = 0;
+        if (self.drain) { flags = flags + 1; }
+        if (self.active) { flags = flags + 2; }
+        return [self.deliveryCount, self.credit, self.available, flags, self.next];
+    }
+    pub static func of(xs: list[int]): CreditReply {
+        return CreditReply(xs[0], xs[1], xs[2], (xs[3] & 1) != 0, (xs[3] & 2) != 0, xs[4]);
+    }
+}
+
 ## NODE_DOWN, NODE_UP and NODE_GONE. Clients of the node whose name does not begin with `prefix` are from before it
 ## started anew.
 pub safe func nodeCommand(kind: int, node: string, prefix: string): BufferView {
@@ -286,7 +388,11 @@ pub class FifoDelivery {
     pub let data: BufferView;
     ## Why it is dead, when it goes to the dead letter exchange.
     pub let reason: string;
-    pub func constructor(id: int, acquired: int, failed: int, data: BufferView, reason: string) {
+    ## Annotations that consumers gave it, as in `Modification`.
+    pub let notes: BufferView;
+    pub func constructor(id: int, acquired: int, failed: int, data: BufferView, reason: string,
+            notes: BufferView = emptyView()) {
+        self.notes = notes;
         self.id = id;
         self.acquired = acquired;
         self.failed = failed;
@@ -349,6 +455,8 @@ pub class FifoEvent {
             w.u32(m.acquired);
             w.u32(m.failed);
             w.shortstr(m.reason);
+            w.u32(m.notes.length());
+            w.bytesOf(m.notes);
             w.u32(m.data.length());
             w.bytesOf(m.data);
         }
@@ -373,7 +481,8 @@ pub class FifoEvent {
             let acquired = r.u32();
             let failed = r.u32();
             let reason = r.shortstr();
-            messages.push(FifoDelivery(id, acquired, failed, r.slice(r.u32()), reason));
+            let notes = r.slice(r.u32());
+            messages.push(FifoDelivery(id, acquired, failed, r.slice(r.u32()), reason, notes));
         }
         e.carry(messages);
         return e;

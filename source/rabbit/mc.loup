@@ -12,9 +12,10 @@
 from io.buffer import (Buffer, BufferView);
 from rabbit_common.rabbit_binary_parser import (WireReader, WireError, FieldValue, TableEntry, TAG_ARRAY, TAG_LONGSTR,
     TAG_LONG, TAG_TIMESTAMP, TAG_TABLE);
-from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (PROP_HEADERS, PROP_DELIVERY_MODE, PROP_PRIORITY, PROP_REPLY_TO,
     PROP_EXPIRATION, PROP_USER_ID, PROP_COUNT, basicPropertyKind);
+from amqp10_common.amqp10_binary_parser import (Value10, noValues);
 from rabbit_common.rabbit_misc import (AmqpError, lookupField, setField, sortFields, withoutField, fieldTypeName);
 
 const MAX_ROUTING_HEADER_ENTRIES: int = 64;
@@ -232,14 +233,16 @@ pub class Death {
     pub let count: int;
     pub let firstTimeMs: int;
     pub let ttl: int;
+    pub let lastTimeMs: int;
     pub func constructor(queue: string, reason: string, exchange: string, routingKeys: list[string], count: int,
-            firstTimeMs: int, ttl: int) {
+            firstTimeMs: int, ttl: int, lastTimeMs: int) {
         self.queue = queue;
         self.reason = reason;
         self.exchange = exchange;
         self.routingKeys = routingKeys;
         self.count = count;
         self.firstTimeMs = firstTimeMs;
+        self.lastTimeMs = lastTimeMs;
         self.ttl = ttl;
     }
 }
@@ -254,8 +257,17 @@ pub class Message {
     pub let parsed: Properties;
     ## Latest first.
     pub let deaths: list[Death];
+    ## It came by AMQP 1.0 (mc_convert.loup makes such ones). Then `notes` are its message annotations, keys and values in
+    ## turn, and `bare` is what its client sent from the properties on. Properties and body are as for AMQP 0-9-1 here, too.
+    pub let isTen: bool;
+    pub let notes: list[Value10];
+    pub let bare: BufferView;
+    ## How often its delivery failed in the queues it was in before (it is a dead letter).
+    pub let failures: int;
     pub func constructor(exchange: string, routingKeys: list[string], bccKeys: list[string], props: BufferView,
-            body: BufferView, parsed: Properties, deaths: list[Death]) {
+            body: BufferView, parsed: Properties, deaths: list[Death], isTen: bool = false,
+            notes: list[Value10] = noValues(), bare: BufferView = emptyView(), failures: int = 0) {
+        self.failures = failures;
         self.exchange = exchange;
         self.routingKeys = routingKeys;
         self.bccKeys = bccKeys;
@@ -263,9 +275,25 @@ pub class Message {
         self.body = body;
         self.parsed = parsed;
         self.deaths = deaths;
+        self.isTen = isTen;
+        self.notes = notes;
+        self.bare = bare;
     }
     pub func routingKey(): string { return self.routingKeys[0]; }
-    pub func size(): int { return self.body.length(); }
+    ## What limits on bytes count.
+    pub func size(): int {
+        if (self.isTen) { return self.bare.length(); }
+        return self.body.length();
+    }
+    pub func failing(n: int): Message {
+        return Message(self.exchange, self.routingKeys, self.bccKeys, self.props, self.body, self.parsed, self.deaths,
+            self.isTen, self.notes, self.bare, n);
+    }
+    ## With its properties.
+    pub func wholeSize(): int {
+        if (self.isTen) { return self.bare.length(); }
+        return self.props.length() + self.body.length();
+    }
 }
 
 ## A client's publish as a message. BCC is taken out of the headers.
@@ -309,7 +337,7 @@ func deathTable(d: Death): FieldValue {
 
 ## The message as it leaves `queue` for the dead letter exchange `dlx`: its history gains this death, its expiration
 ## goes, and `key` (when `hasKey`) replaces its routing keys.
-pub func deadLettered(m: Message, reason: string, queue: string, dlx: string, hasKey: bool, key: string,
+pub func deadLettered091(m: Message, reason: string, queue: string, dlx: string, hasKey: bool, key: string,
         wallMs: int): Message {
     var visible: list[string] = [];
     for (k in m.routingKeys) {
@@ -318,11 +346,11 @@ pub func deadLettered(m: Message, reason: string, queue: string, dlx: string, ha
         if (not hidden) { visible.push(k); }
     }
     let p = m.parsed;
-    var latest = Death(queue, reason, m.exchange, visible, 1, wallMs, p.ttl);
+    var latest = Death(queue, reason, m.exchange, visible, 1, wallMs, p.ttl, wallMs);
     var others: list[Death] = [];
     for (d in m.deaths) {
         if (d.queue == queue and d.reason == reason) {
-            latest = Death(queue, reason, d.exchange, d.routingKeys, d.count + 1, d.firstTimeMs, d.ttl);
+            latest = Death(queue, reason, d.exchange, d.routingKeys, d.count + 1, d.firstTimeMs, d.ttl, wallMs);
         } else {
             others.push(d);
         }
@@ -344,7 +372,8 @@ pub func deadLettered(m: Message, reason: string, queue: string, dlx: string, ha
     let parsed = Properties(true, headers, p.deliveryMode, p.priority, -1, p.replyTo, p.hasUserId, p.userId);
     var keys = m.routingKeys;
     if (hasKey) { keys = [key]; }
-    return Message(dlx, keys, m.bccKeys, props, m.body, parsed, deaths);
+    let none = noValues();
+    return Message(dlx, keys, m.bccKeys, props, m.body, parsed, deaths, false, none, emptyView(), m.failures);
 }
 
 ## Whether sending `m` to `queue` would close a circle of deaths none of which was a rejection.

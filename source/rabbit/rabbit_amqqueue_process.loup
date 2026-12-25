@@ -13,6 +13,7 @@ from core.math import (exp);
 from rabbit_common.rabbit_json import (floatOf);
 from rabbit_common.rabbit_misc import (AmqpError, rsQueue, assertBoolEquivalence, assertArgsEquivalence);
 from rabbit_common.terms import (ListOf, MapOf);
+from amqp10_common.serial_number import (linkCredit, serialAdd);
 from rabbit.mc import (Message, PERSISTENT, timestampOf);
 from rabbit.rabbit_store import (Place, Stored);
 from rabbit.rabbit_amqqueue import (QueueSettings, classicQueueArgs, OVERFLOW_DROP_HEAD, OVERFLOW_REJECT_DLX);
@@ -35,6 +36,8 @@ pub class QueuedMessage {
     ## When it expires, in the broker's milliseconds; -1 for never.
     pub let expiry: int;
     pub var redelivered: bool;
+    ## How often its delivery failed.
+    pub var failed: int;
     pub var holder: Consumer?;
     pub var next: QueuedMessage?;
     ## Where the log has it; none for a message that need not survive a restart.
@@ -45,10 +48,12 @@ pub class QueuedMessage {
         self.lane = lane;
         self.expiry = expiry;
         self.redelivered = false;
+        self.failed = message.failures;
         self.holder = None;
         self.next = None;
         self.place = place;
     }
+    pub modifier func fail(): void { self.failed = self.failed + 1; }
 }
 
 ## What a queue tells a channel.
@@ -115,14 +120,17 @@ pub class Consumer {
     pub let priority: int;
     pub let exclusive: bool;
     pub let args: list[TableEntry];
-    ## How many more messages it may hold, when `prefetch` is not 0.
+    ## How many more messages it may hold, when `prefetch` is not 0; or how many more it may get, when it is `credited`.
     pub var credit: int;
+    ## A receiver of AMQP 1.0, which says how many messages it wants (`grant`), and how many it was sent by its count.
+    pub let credited: bool;
+    pub var deliveryCount: int;
     ## In the ring of consumers that can take a message.
     pub var waiting: bool;
     pub var gone: bool;
     pub var next: Consumer?;
     pub func constructor(client: QueueClient, tag: string, ackRequired: bool, prefetch: int, priority: int,
-            exclusive: bool, args: list[TableEntry]) {
+            exclusive: bool, args: list[TableEntry], deliveryCount: int = -1) {
         self.client = client;
         self.tag = tag;
         self.ackRequired = ackRequired;
@@ -131,12 +139,16 @@ pub class Consumer {
         self.exclusive = exclusive;
         self.args = args;
         self.credit = prefetch;
+        self.credited = deliveryCount >= 0;
+        self.deliveryCount = deliveryCount;
         self.waiting = false;
         self.gone = false;
         self.next = None;
     }
     pub func canTake(): bool {
-        if (self.prefetch > 0 and self.ackRequired and self.credit <= 0) { return false; }
+        if (self.credited) {
+            if (self.credit <= 0) { return false; }
+        } else if (self.prefetch > 0 and self.ackRequired and self.credit <= 0) { return false; }
         let c = self.client;
         return not c.isBlocked();
     }
@@ -375,7 +387,7 @@ pub class ClassicQueue {
             let over = (s.maxLength >= 0 and self.ready + 1 > s.maxLength)
                 or (s.maxBytes >= 0 and self.readyBytes + m.size() > s.maxBytes);
             if (over) {
-                if (s.overflow == OVERFLOW_REJECT_DLX) { self._deadLetter(m, "maxlen"); }
+                if (s.overflow == OVERFLOW_REJECT_DLX) { self._deadLetterOf(m, "maxlen"); }
                 return false;
             }
         }
@@ -430,7 +442,14 @@ pub class ClassicQueue {
         return None;
     }
 
-    safe modifier func _deadLetter(m: Message, reason: string): void {
+    safe modifier func _deadLetter(m: QueuedMessage, reason: string): void {
+        if (m.failed == m.message.failures) {
+            self._deadLetterOf(m.message, reason);
+        } else {
+            self._deadLetterOf(m.message.failing(m.failed), reason);
+        }
+    }
+    safe modifier func _deadLetterOf(m: Message, reason: string): void {
         let s = self.settings;
         if (not s.hasDlx) { return; }
         let h = self.host;
@@ -445,7 +464,7 @@ pub class ClassicQueue {
                 or (s.maxBytes >= 0 and self.readyBytes > s.maxBytes))) {
             match self._pop() {
                 Some(q) => {
-                    self._deadLetter(q.message, "maxlen");
+                    self._deadLetter(q, "maxlen");
                     self._release(q);
                 }
                 None => {}
@@ -473,7 +492,7 @@ pub class ClassicQueue {
                         let gone = lane.pop();
                         self.ready = self.ready - 1;
                         self.readyBytes = self.readyBytes - q.message.size();
-                        self._deadLetter(q.message, "expired");
+                        self._deadLetter(q, "expired");
                         self._release(q);
                         on = true;
                     }
@@ -563,6 +582,10 @@ pub class ClassicQueue {
     safe modifier func _handOver(who: Consumer, what: QueuedMessage): void {
         let c = who;
         let q = what;
+        if (c.credited) {
+            c.credit = c.credit - 1;
+            c.deliveryCount = serialAdd(c.deliveryCount, 1);
+        }
         if (c.ackRequired) {
             q.holder = Some(c);
             self.unacked = self.unacked + 1;
@@ -648,7 +671,7 @@ pub class ClassicQueue {
     pub safe modifier func discard(m: QueuedMessage): void {
         if (not self.closed) {
             self._settled(m);
-            self._deadLetter(m.message, "rejected");
+            self._deadLetter(m, "rejected");
         }
         self._release(m);
     }
@@ -773,6 +796,28 @@ pub class ClassicQueue {
                 }
             }
             None => {}
+        }
+    }
+
+    ## Whether it gets the messages: with a single active consumer only that one does.
+    pub func isActive(c: Consumer): bool {
+        if (not self.settings.singleActive) { return true; }
+        match self.active {
+            Some(a) => { return a.tag == c.tag and a.client.pid() == c.client.pid(); }
+            None => { return false; }
+        }
+    }
+
+    ## A receiver of AMQP 1.0 grants credit. `drain`: what it is not sent at once it does not want any more. What is said to
+    ## it then are the consumer's count and credit, and how many messages are ready.
+    pub safe modifier func grant(who: Consumer, deliveryCount: int, credit: int, drain: bool): void {
+        let c = who;
+        if (c.gone or not c.credited) { return; }
+        c.credit = linkCredit(deliveryCount, credit, c.deliveryCount);
+        self.resume(c);
+        if (drain and c.credit > 0) {
+            c.deliveryCount = serialAdd(c.deliveryCount, c.credit);
+            c.credit = 0;
         }
     }
 

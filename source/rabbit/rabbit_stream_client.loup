@@ -5,17 +5,20 @@
 # Ports: deps/rabbit/src/rabbit_stream_queue.erl (partial)
 
 # A channel's consumer of a stream. It reads what this node has, and hands on one message for each that it has credit
-# for: as many as the prefetch count to begin with, and one more for each that is acknowledged.
+# for: as many as the prefetch count to begin with, and one more for each that is acknowledged; or what a receiver of
+# AMQP 1.0 grants.
 
 from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_generator import (emptyView);
 from rabbit_common.rabbit_binary_parser import (TAG_ARRAY, TAG_BOOL, TAG_LONGSTR, TAG_TIMESTAMP, TableEntry, WireReader);
 from rabbit_common.rabbit_misc import (lookupField);
+from amqp10_common.serial_number import (linkCredit, serialAdd);
 from osiris.osiris_bloom import (FilterMatcher);
 from osiris.osiris_reader import (FROM_FIRST, FROM_LAST, FROM_NEXT, FROM_OFFSET, FROM_TIMESTAMP, READ_END, READ_FILE,
     StreamReader);
 from rabbit.mc import (Message);
 from rabbit.rabbit_amqqueue import (ageMs);
+from rabbit.rabbit_fifo_msg import (CreditReply);
 from rabbit.rabbit_stream_msg import (messageFromStream);
 from rabbit.rabbit_stream_queue import (StreamListener, StreamMember, StreamReadWaiter);
 
@@ -23,11 +26,24 @@ pub interface StreamUser {
     ## No more messages now; the user calls `feed` later.
     func streamIsBlocked(): bool;
     func streamDelivers(c: StreamConsumer, offset: int, m: Message): void;
+    ## What came of `grant`: all that there was is delivered.
+    func streamCredits(c: StreamConsumer, r: CreditReply): void;
     ## The stream is deleted, or this node has it no longer.
     func streamEnded(c: StreamConsumer): void;
     ## That was all for now.
     func fifoHasNews(): void;
 }
+
+## Which messages a receiver of AMQP 1.0 wants.
+pub interface MessageFilter {
+    func accepts(m: Message): bool;
+}
+pub class AcceptAll implements MessageFilter {
+    pub func constructor() {}
+    pub func accepts(m: Message): bool { return true; }
+}
+# After so many that are not wanted, others get their turn.
+const MOST_UNMATCHED: int = 200;
 
 ## Where a consumer starts.
 pub class StreamStart {
@@ -87,18 +103,38 @@ pub class StreamConsumer implements StreamListener, StreamReadWaiter {
     ## Which of the member's listeners it is.
     pub var number: int;
     pub var credit: int;
+    # Of a receiver of AMQP 1.0 (-1 for others): how many it was sent by its count, whether the rest of its credit is to go
+    # when there are no more messages, and whether it waits for an answer.
+    var deliveryCount: int;
+    var drain: bool;
+    var owesReply: bool;
+    let filter: MessageFilter;
+    var unmatched: int;
     var begun: bool;
     var isReading: bool;
     var pauses: bool;
     # The rest of a chunk, and the offset of its first message.
     var rest: BufferView;
     var at: int;
+    # The rest of an entry that has several messages, and the offset of its first.
+    var inner: BufferView;
+    var innerAt: int;
+    # The last one that was looked at.
+    var last: int;
     # Messages before this one are not handed on.
     var since: int;
     pub var closed: bool;
 
     pub func constructor(member: StreamMember, user: StreamUser, tag: string, credit: int, start: StreamStart,
-            matcher: FilterMatcher) {
+            matcher: FilterMatcher, filter: MessageFilter, deliveryCount: int = -1) {
+        self.deliveryCount = deliveryCount;
+        self.drain = false;
+        self.owesReply = false;
+        self.filter = filter;
+        self.unmatched = 0;
+        self.inner = emptyView();
+        self.innerAt = 0;
+        self.last = -1;
         self.member = member;
         self.user = user;
         self.tag = tag;
@@ -126,6 +162,29 @@ pub class StreamConsumer implements StreamListener, StreamReadWaiter {
         let m = self.member;
         m.unlisten(self.number);
         self.rest = emptyView();
+        self.inner = emptyView();
+    }
+
+    ## A receiver of AMQP 1.0 says how many messages it wants; `streamCredits` follows.
+    pub safe modifier func grant(deliveryCount: int, credit: int, drain: bool): void {
+        self.credit = linkCredit(deliveryCount, credit, self.deliveryCount);
+        self.drain = drain;
+        self.owesReply = true;
+        self.feed();
+    }
+    # There is no more to be had now, or no more is wanted.
+    safe modifier func _reply(): void {
+        if (self.closed or self.deliveryCount < 0) { return; }
+        if (self.drain and self.credit > 0) {
+            self.deliveryCount = serialAdd(self.deliveryCount, self.credit);
+            self.credit = 0;
+        }
+        if (not self.owesReply) { return; }
+        self.owesReply = false;
+        var available = self.member.committed - 1 - self.last;
+        if (available < 0) { available = 0; }
+        let u = self.user;
+        u.streamCredits(self, CreditReply(self.deliveryCount, self.credit, available, self.drain, true, 0));
     }
 
     pub safe modifier func give(n: int): void {
@@ -142,16 +201,28 @@ pub class StreamConsumer implements StreamListener, StreamReadWaiter {
         if (not self.begun) {
             self.begun = true;
             r.start(log, self.from_.from_, self.from_.value, m.committed);
-            if (self.from_.from_ == FROM_OFFSET) { self.since = self.from_.value; }
+            self.last = r.offset;
+            if (self.from_.from_ == FROM_OFFSET) {
+                self.since = self.from_.value;
+                self.last = self.since;
+            }
         }
         let u = self.user;
         while (not self.closed and self.credit > 0 and not u.streamIsBlocked()) {
-            if (self.rest.length() > 0) {
+            if (self.rest.length() > 0 or self.inner.length() > 0) {
                 self._next();
                 continue;
             }
+            if (self.unmatched > MOST_UNMATCHED) {
+                self.unmatched = 0;
+                m.callLater(self.number);
+                return;
+            }
             let what = r.next(log, m.committed);
-            if (what == READ_END) { return; }
+            if (what == READ_END) {
+                self._reply();
+                return;
+            }
             if (what == READ_FILE) {
                 self.isReading = true;
                 m.read(r.file(), r.position, r.amount, self);
@@ -161,8 +232,17 @@ pub class StreamConsumer implements StreamListener, StreamReadWaiter {
             self.at = c.id;
             self.rest = c.data();
         }
+        if (self.credit <= 0) { self._reply(); }
     }
     safe modifier func _next(): void {
+        if (self.inner.length() > 0) {
+            let r = WireReader(self.inner);
+            let entry = r.slice(r.u32());
+            self.inner = r.slice(r.left());
+            self.innerAt = self.innerAt + 1;
+            self._deliver(self.innerAt - 1, entry);
+            return;
+        }
         let r = WireReader(self.rest);
         let kind = r.view.byteAt(0) as int;
         var n = 1;
@@ -172,25 +252,34 @@ pub class StreamConsumer implements StreamListener, StreamReadWaiter {
             n = r.u16();
             r.skip(4);
             let some = r.slice(r.u32());
+            # (a compressed one only clients of the stream protocol can read)
             if (kind == 128) {
-                let inner = WireReader(some);
-                var offset = self.at;
-                while (inner.left() > 0) {
-                    self._deliver(offset, inner.slice(inner.u32()));
-                    offset = offset + 1;
-                }
+                self.inner = some;
+                self.innerAt = self.at;
             }
-        } else {
-            self._deliver(self.at, r.slice(r.u32()));
+            self.at = self.at + n;
+            self.rest = r.slice(r.left());
+            return;
         }
+        let entry = r.slice(r.u32());
         self.at = self.at + n;
         self.rest = r.slice(r.left());
+        self._deliver(self.at - 1, entry);
     }
     safe modifier func _deliver(offset: int, entry: BufferView): void {
         if (offset < self.since or self.closed) { return; }
+        self.last = offset;
+        let msg = messageFromStream(entry, self.member.queue.name, offset);
+        let f = self.filter;
+        if (not f.accepts(msg)) {
+            self.unmatched = self.unmatched + 1;
+            return;
+        }
+        self.unmatched = 0;
         self.credit = self.credit - 1;
+        if (self.deliveryCount >= 0) { self.deliveryCount = serialAdd(self.deliveryCount, 1); }
         let u = self.user;
-        u.streamDelivers(self, offset, messageFromStream(entry, self.member.queue.name, offset));
+        u.streamDelivers(self, offset, msg);
     }
 
     pub safe modifier func readDone(view: BufferView): void {

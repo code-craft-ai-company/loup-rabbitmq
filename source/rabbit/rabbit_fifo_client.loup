@@ -14,10 +14,12 @@
 
 from io.buffer import (BufferView);
 from rabbit_common.rabbit_core_metrics import (ExchangeCounts);
+from rabbit_common.rabbit_binary_generator import (emptyView);
 from rabbit.amqqueue import (AmqQueue, CLASSIC, STREAM);
 from rabbit.rabbit_stream_msg import (STREAM_FROM, streamWriteCommand);
 from rabbit.mc import (Message);
-from rabbit.rabbit_fifo_msg import (ASK_CHECKED_OUT, ASK_COUNTS, ASK_SEEN, CANCEL, ConsumerSpec, COUNTS, DELIVERY, DISCARD, DONE, DOWN,
+from rabbit.rabbit_fifo_msg import (ASK_CHECKED_OUT, ASK_COUNTS, ASK_SEEN, CANCEL, claimCommand, ConsumerSpec, COUNTS, creditCommand, CREDITED,
+    CreditReply, Modification, modifyCommand, DELIVERY, DISCARD, DONE, DOWN,
     ENDED, FAILED, FifoDelivery, FifoEvent, GOT, NEW_LEADER, NOT_LEADER, NOT_TAKEN, PURGE, REFUSED, REGISTER, RELEASED, RETURN,
     SETTLE, STATUS, TAKEN, cancelCommand, checkoutCommand, dequeueCommand, enqueueCommand, idsCommand, plainCommand);
 
@@ -55,6 +57,8 @@ pub interface FifoUser {
     func fifoDelivers(c: FifoClient, to: FifoSubscription, d: FifoDelivery): void;
     ## What came of `get`, `purge` or `askCounts`: GOT, DONE, COUNTS or FAILED ("timeout" when nothing came).
     func fifoAnswers(c: FifoClient, number: int, e: FifoEvent): void;
+    ## What came of `grant`: all messages that the queue sent before are delivered.
+    func fifoCredits(c: FifoClient, to: FifoSubscription, r: CreditReply): void;
     ## The consumer took too long to acknowledge what it has.
     func fifoReleased(c: FifoClient, to: FifoSubscription): void;
     ## The queue is deleted.
@@ -83,6 +87,8 @@ pub class FifoSubscription {
     pub var next: int;
     # Since when an answer is awaited on what there is beyond the last message, -1 if none is.
     pub var askedAt: int;
+    # The queue's word on the consumer's credit, while messages that it sent before are still on their way.
+    pub var reply: CreditReply?;
     # Without acknowledgements: what the client was sent, but not told the queue, for the client is slow.
     var held: list[int];
     pub func constructor(tag: string, wireTag: string, ack: bool) {
@@ -91,8 +97,10 @@ pub class FifoSubscription {
         self.ack = ack;
         self.next = 0;
         self.askedAt = -1;
+        self.reply = None;
         self.held = [];
     }
+    modifier func keepReply(r: CreditReply?): void { self.reply = r; }
     modifier func setNext(n: int): void { self.next = n; }
     modifier func setAsked(at: int): void { self.askedAt = at; }
     modifier func hold(id: int): void { self.held.push(id); }
@@ -185,6 +193,9 @@ const COUNTS_TIMEOUT_MS: int = 250;
 # With this much on its way, the publisher is held up.
 const MOST_MESSAGES: int = 1024;
 const MOST_BYTES: int = 16777216;
+
+# In `gathering`: MODIFY, with 1 for a failure and 2 for "not here" added.
+const PLAIN_MODIFY: int = 100;
 
 const UNKNOWN: int = 0;
 const ASKED: int = 1;
@@ -378,6 +389,27 @@ pub class FifoClient {
     pub safe modifier func settle(wireTag: string, id: int): void { self._gather(SETTLE, wireTag, id); }
     pub safe modifier func giveBack(wireTag: string, id: int): void { self._gather(RETURN, wireTag, id); }
     pub safe modifier func discard(wireTag: string, id: int): void { self._gather(DISCARD, wireTag, id); }
+    ## As the outcome `modified`: back to the queue, or not (`notHere`), with or without it counting as a failure.
+    pub safe modifier func modify(wireTag: string, id: int, failed: bool, notHere: bool): void {
+        var kind = PLAIN_MODIFY;
+        if (failed) { kind = kind + 1; }
+        if (notHere) { kind = kind + 2; }
+        self._gather(kind, wireTag, id);
+    }
+    pub safe modifier func modifyAll(wireTag: string, ids: list[int], how: Modification): void {
+        self.flush();
+        self._command(modifyCommand(self.name, self._nextCommand(), wireTag, ids, how));
+    }
+    ## Credit for a consumer of AMQP 1.0: `fifoCredits` follows.
+    pub safe modifier func grant(wireTag: string, deliveryCount: int, credit: int, drain: bool): void {
+        self.flush();
+        self._command(creditCommand(self.name, self._nextCommand(), wireTag, deliveryCount, credit, drain));
+    }
+    ## Messages that were put off under these tokens are to come to the consumer.
+    pub safe modifier func claim(wireTag: string, tokens: list[string]): void {
+        self.flush();
+        self._command(claimCommand(self.name, self._nextCommand(), wireTag, tokens));
+    }
 
     safe modifier func _gather(kind: int, wireTag: string, id: int): void {
         if (self.ended) { return; }
@@ -393,6 +425,12 @@ pub class FifoClient {
         if (self.gathered.length() == 0) { return; }
         let ids = self.gathered;
         self.gathered = [];
+        let kind = self.gathering;
+        if (kind >= PLAIN_MODIFY) {
+            let how = Modification((kind & 1) != 0, (kind & 2) != 0, emptyView(), -1, "");
+            self._command(modifyCommand(self.name, self._nextCommand(), self.gatheredFor, ids, how));
+            return;
+        }
         self._command(idsCommand(self.gathering, self.name, self._nextCommand(), self.gatheredFor, ids));
     }
 
@@ -656,6 +694,13 @@ pub class FifoClient {
             if (self.wants == e.number and self.wantsCounts) { self._answer(e); }
         } else if (k == DELIVERY) {
             self._delivery(e);
+        } else if (k == CREDITED) {
+            let known = self._heard(e.number, now);
+            if (e.number != 0 and not known) { return; }
+            match self.subscriptions.get(e.tag) {
+                Some(s) => { self._credited(s, CreditReply.of(e.ids)); }
+                None => {}
+            }
         } else if (k == RELEASED) {
             match self.subscriptions.get(e.tag) {
                 Some(s) => {
@@ -704,6 +749,10 @@ pub class FifoClient {
                     s.setAsked(-1);
                     if (e.second > s.next) { s.setNext(e.second); }
                 }
+                match s.reply {
+                    Some(x) => { self._credited(s, x); }
+                    None => {}
+                }
                 if (self.isClassic) {
                     self.got = self.got + e.messages.length();
                     if (self.got - self.toldGot >= SAY_SEEN) { self._saySeen(); }
@@ -717,6 +766,17 @@ pub class FifoClient {
                 self.flush();
             }
         }
+    }
+    safe modifier func _credited(to: FifoSubscription, r: CreditReply): void {
+        let s = to;
+        if (not self.isClassic and s.next < r.next) {
+            s.keepReply(Some(r));
+            if (s.askedAt < 0) { self._askFor(s); }
+            return;
+        }
+        s.keepReply(None);
+        let u = self.user;
+        u.fifoCredits(self, s, r);
     }
     safe modifier func _give(to: FifoSubscription, d: FifoDelivery): void {
         let s = to;
