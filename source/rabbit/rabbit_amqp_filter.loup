@@ -1,0 +1,235 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_amqp_filter.erl
+# Ports: deps/rabbit/src/rabbit_amqp_filter_prop.erl
+
+# Which messages a receiver of AMQP 1.0 wants, by their properties and application properties.
+
+from io.buffer import (BufferView);
+from amqp10_common.amqp10_binary_parser import (V_BINARY, V_BOOL, V_DESCRIBED, V_DOUBLE, V_FLOAT, V_MAP, V_NULL, V_SYMBOL, V_TIMESTAMP,
+    V_UINT, V_ULONG, V_UTF8, V_UUID, Value10, noValues, null10);
+from rabbit_common.rabbit_json import (floatFromBits);
+from rabbit.mc import (Message);
+from rabbit.mc_amqp import (Message10, P_CORRELATION_ID, P_MESSAGE_ID, readMessage10);
+from rabbit.mc_amqpl import (toAmqp10);
+from rabbit.rabbit_stream_client import (MessageFilter);
+
+pub const MAX_FILTER_FIELDS: int = 16;
+const PROPERTIES_FILTER: string = "amqp:properties-filter";
+const PROPERTIES_FILTER_CODE: int = 371;
+const APPLICATION_PROPERTIES_FILTER: string = "amqp:application-properties-filter";
+const APPLICATION_PROPERTIES_FILTER_CODE: int = 372;
+
+## What a value is when it is compared. Texts, names and bytes are the same there, and whole numbers are equal to others.
+pub const T_UNKNOWN: int = 0;
+pub const T_WHOLE: int = 1;
+pub const T_REAL: int = 2;
+pub const T_TEXT: int = 3;
+pub const T_BOOL: int = 4;
+## A list or a map, which is equal to nothing.
+pub const T_OTHER: int = 5;
+
+pub class Operand {
+    pub let kind: int;
+    pub let num: int;
+    pub let real: float;
+    pub let text: string;
+    pub func constructor(kind: int, num: int, real: float, text: string) {
+        self.kind = kind;
+        self.num = num;
+        self.real = real;
+        self.text = text;
+    }
+    pub func isNumber(): bool { return self.kind == T_WHOLE or self.kind == T_REAL; }
+    ## Bytes that are no text.
+    pub func isRaw(): bool { return self.kind == T_TEXT and self.num == 1; }
+    pub func number(): float {
+        if (self.kind == T_WHOLE) { return self.num as float; }
+        return self.real;
+    }
+    pub func equals(o: Operand): bool {
+        if (self.isNumber() and o.isNumber()) {
+            if (self.kind == T_WHOLE and o.kind == T_WHOLE) { return self.num == o.num; }
+            return self.number() == o.number();
+        }
+        if (self.kind != o.kind) { return false; }
+        if (self.kind == T_TEXT) { return self.num == o.num and self.text == o.text; }
+        return self.kind == T_BOOL and self.num == o.num;
+    }
+}
+pub func unknown(): Operand { return Operand(T_UNKNOWN, 0, 0.0, ""); }
+pub func wholeOperand(n: int): Operand { return Operand(T_WHOLE, n, 0.0, ""); }
+pub func realOperand(x: float): Operand { return Operand(T_REAL, 0, x, ""); }
+pub func textOperand(s: string): Operand { return Operand(T_TEXT, 0, 0.0, s); }
+pub func boolOperand(on: bool): Operand {
+    var n = 0;
+    if (on) { n = 1; }
+    return Operand(T_BOOL, n, 0.0, "");
+}
+const HEX_DIGITS_LOW: string = "0123456789abcdef";
+## Bytes that are no text become one that no text is equal to.
+pub func bytesOperand(v: BufferView): Operand {
+    try { return textOperand(v.toText()); } catch (ValueError as e) {}
+    let parts = ["\0bytes:"];
+    for (var i = 0; i < v.length(); i = i + 1) {
+        let b = v.byteAt(i) as int;
+        parts.push(HEX_DIGITS_LOW.substring(b >> 4, (b >> 4) + 1) + HEX_DIGITS_LOW.substring(b & 15, (b & 15) + 1));
+    }
+    return Operand(T_TEXT, 1, 0.0, parts.join(""));
+}
+pub func operandOf(v: Value10): Operand {
+    if (v.kind == V_NULL) { return unknown(); }
+    if (v.isWord()) { return textOperand(v.text); }
+    if (v.kind == V_BINARY or v.kind == V_UUID) { return bytesOperand(v.raw); }
+    if (v.isWhole()) { return wholeOperand(v.num); }
+    if (v.kind == V_BOOL) { return boolOperand(v.num != 0); }
+    if (v.kind == V_DOUBLE) { return realOperand(floatFromBits(v.num, 11, 52)); }
+    if (v.kind == V_FLOAT) { return realOperand(floatFromBits(v.num, 8, 23)); }
+    return Operand(T_OTHER, 0, 0.0, "");
+}
+
+## The properties and application properties of a message, whichever client sent it.
+pub safe func sectionsIn(m: Message): Message10 {
+    if (m.isTen) { return readMessage10(m.bare, false); }
+    let c = toAmqp10(m);
+    return readMessage10(c.bare, false);
+}
+## The first one of that name.
+pub func applicationProperty(m: Message10, key: string): Value10 {
+    for ((i, k) in m.applicationProperties.enumerate()) {
+        if (i % 2 == 0 and k.text == key) {
+            let v = m.applicationProperties[i + 1];
+            return v;
+        }
+    }
+    return null10();
+}
+pub func hasApplicationProperty(m: Message10, key: string): bool {
+    for ((i, k) in m.applicationProperties.enumerate()) { if (i % 2 == 0 and k.text == key) { return true; } }
+    return false;
+}
+
+const M_ANY: int = 0;
+const M_SAME: int = 1;
+const M_PREFIX: int = 2;
+const M_SUFFIX: int = 3;
+
+# What a field must be.
+class FieldMatch {
+    pub let at: int;
+    pub let key: string;
+    pub let how: int;
+    pub let value: Operand;
+    pub func constructor(at: int, key: string, how: int, value: Operand) {
+        self.at = at;
+        self.key = key;
+        self.how = how;
+        self.value = value;
+    }
+    pub func accepts(v: Operand): bool {
+        if (self.how == M_ANY) { return true; }
+        if (self.how == M_SAME) { return self.value.equals(v); }
+        if (v.kind != T_TEXT or v.isRaw()) { return false; }
+        if (self.how == M_PREFIX) { return v.text.startsWith(self.value.text); }
+        return v.text.endsWith(self.value.text);
+    }
+}
+
+let FIELDS: list[string] = ["message-id", "user-id", "to", "subject", "reply-to", "correlation-id", "content-type",
+    "content-encoding", "absolute-expiry-time", "creation-time", "group-id", "group-sequence", "reply-to-group-id"];
+# What each may be; ids can also be a few other things.
+let FIELD_KINDS: list[int] = [V_UTF8, V_BINARY, V_UTF8, V_UTF8, V_UTF8, V_UTF8, V_SYMBOL, V_SYMBOL, V_TIMESTAMP, V_TIMESTAMP, V_UTF8, V_UINT,
+    V_UTF8];
+
+pub class PropertyFilter implements MessageFilter {
+    ## Whether it is about properties, not about application properties.
+    pub let isOfProperties: bool;
+    let fields: list[FieldMatch];
+    pub func constructor(isOfProperties: bool, fields: list[FieldMatch]) {
+        self.isOfProperties = isOfProperties;
+        self.fields = fields;
+    }
+    pub func matches(m: Message10): bool {
+        for (f in self.fields) {
+            if (self.isOfProperties) {
+                if (not f.accepts(operandOf(m.property(f.at)))) { return false; }
+            } else {
+                if (not hasApplicationProperty(m, f.key)) { return false; }
+                if (not f.accepts(operandOf(applicationProperty(m, f.key)))) { return false; }
+            }
+        }
+        return true;
+    }
+    pub safe func accepts(m: Message): bool { return self.matches(sectionsIn(m)); }
+}
+
+## Several filters, all of which a message must pass.
+pub class AllFilters implements MessageFilter {
+    pub var all: list[PropertyFilter];
+    pub func constructor() { self.all = []; }
+    pub modifier func add(f: PropertyFilter): void { self.all.push(f); }
+    pub func hasOneOf(isOfProperties: bool): bool {
+        for (f in self.all) { if (f.isOfProperties == isOfProperties) { return true; } }
+        return false;
+    }
+    pub safe func accepts(m: Message): bool {
+        let parts = sectionsIn(m);
+        for (f in self.all) { if (not f.matches(parts)) { return false; } }
+        return true;
+    }
+}
+
+# `&s:` and `&p:` ask for an end or a beginning, `&&` is a `&`, and there is nothing else that starts with one.
+func textMatch(at: int, key: string, s: string): FieldMatch? {
+    if (s.startsWith("&s:")) { return Some(FieldMatch(at, key, M_SUFFIX, textOperand(s.substring(3, s.length())))); }
+    if (s.startsWith("&p:")) { return Some(FieldMatch(at, key, M_PREFIX, textOperand(s.substring(3, s.length())))); }
+    if (s.startsWith("&&")) { return Some(FieldMatch(at, key, M_SAME, textOperand(s.substring(1, s.length())))); }
+    if (s.startsWith("&")) { return None; }
+    return Some(FieldMatch(at, key, M_SAME, textOperand(s)));
+}
+func fieldMatch(k: Value10, v: Value10): FieldMatch? {
+    if (k.kind != V_SYMBOL) { return None; }
+    for ((i, name) in FIELDS.enumerate()) {
+        if (name == k.text) {
+            let isId = i == P_MESSAGE_ID or i == P_CORRELATION_ID;
+            if (v.kind != FIELD_KINDS[i] and not (isId and (v.kind == V_ULONG or v.kind == V_UUID or v.kind == V_BINARY))) { return None; }
+            if (v.kind == V_UTF8) { return textMatch(i, name, v.text); }
+            return Some(FieldMatch(i, name, M_SAME, operandOf(v)));
+        }
+    }
+    return None;
+}
+func applicationMatch(k: Value10, v: Value10): FieldMatch? {
+    if (k.kind != V_UTF8) { return None; }
+    if (v.kind == V_UTF8) { return textMatch(0, k.text, v.text); }
+    if (v.kind == V_NULL) { return Some(FieldMatch(0, k.text, M_ANY, unknown())); }
+    return Some(FieldMatch(0, k.text, M_SAME, operandOf(v)));
+}
+
+pub func isDescribedAs(v: Value10, name: string, code: int): bool {
+    if (v.kind != V_DESCRIBED) { return false; }
+    let d = v.items[0];
+    return (d.kind == V_SYMBOL and d.text == name) or (d.kind == V_ULONG and d.num == code);
+}
+
+## None if it is not a filter of this kind, or not a good one.
+pub func parsePropertyFilter(v: Value10): PropertyFilter? {
+    let isOfProperties = isDescribedAs(v, PROPERTIES_FILTER, PROPERTIES_FILTER_CODE);
+    if (not isOfProperties and not isDescribedAs(v, APPLICATION_PROPERTIES_FILTER, APPLICATION_PROPERTIES_FILTER_CODE)) { return None; }
+    let m = v.items[1];
+    if (m.kind != V_MAP or m.items.length() == 0 or m.items.length() > MAX_FILTER_FIELDS * 2) { return None; }
+    var fields: list[FieldMatch] = [];
+    for ((i, k) in m.items.enumerate()) {
+        if (i % 2 == 0) {
+            var f = applicationMatch(k, m.items[i + 1]);
+            if (isOfProperties) { f = fieldMatch(k, m.items[i + 1]); }
+            match f {
+                Some(x) => { fields.push(x); }
+                None => { return None; }
+            }
+        }
+    }
+    return Some(PropertyFilter(isOfProperties, fields));
+}

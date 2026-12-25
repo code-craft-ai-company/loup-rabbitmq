@@ -1,0 +1,321 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_amqp_session.erl (partial)
+
+# What a client of AMQP 1.0 can attach a link to: addresses, the properties of sources and targets, and filters.
+
+from amqp10_common.amqp10_binary_parser import (V_ARRAY, V_BINARY, V_BOOL, V_DESCRIBED, V_INT, V_LIST, V_MAP, V_NULL, V_SYMBOL, V_TIMESTAMP,
+    V_UINT, V_UTF8, Value10, described10, list10, map10, noValues, null10, symbol10);
+from amqp10_common.amqp10_framing import (E_INVALID_FIELD, E_NOT_IMPLEMENTED, Error10, Performative, SOURCE_OUTCOMES, compositeOf, namesOf, symbols10);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_LONG, TAG_TIMESTAMP, TableEntry);
+from rabbit_common.rabbit_misc import (guidName);
+from rabbitmq_web_dispatch.http import (percentDecoded, percentEncoded);
+from rabbit.amqqueue import (QUORUM, STREAM);
+from rabbit.mc_amqpl import (to091);
+from rabbit.rabbit_amqp_filter import (AllFilters, parsePropertyFilter);
+from rabbit.rabbit_amqp_filter_sql import (SqlClock, SqlFilter, parseSqlFilter);
+from rabbit.rabbit_stream_client import (AcceptAll, MessageFilter);
+
+pub const MANAGEMENT_ADDRESS: string = "/management";
+pub const TEMPORARY_QUEUE: string = "temporary-queue";
+pub const VOLATILE_QUEUE: string = "rabbitmq:volatile-queue";
+const TOPIC: string = "topic";
+const TEMPORARY_TOPIC: string = "temporary-topic";
+const LINK_DETACH: string = "link-detach";
+pub const MOVE: string = "move";
+pub const COPY: string = "copy";
+const DELETE_ON_CLOSE: string = "amqp:delete-on-close:list";
+const FILTER_PROPERTIES: string = "AMQP_FILTEX_PROP_V1_0";
+const FILTER_SQL: string = "AMQP_FILTEX_SQL_V1_0";
+const DEFERRAL_TOKENS: string = "rabbitmq:deferral-tokens";
+let OUTCOMES: list[string] = ["amqp:accepted:list", "amqp:rejected:list", "amqp:released:list", "amqp:modified:list"];
+
+## A value as Erlang writes it, for what is said about bad ones.
+pub func term10(v: Value10): string { return termAt(v, 0); }
+let KIND_NAMES: list[string] = ["null", "boolean", "ubyte", "ushort", "uint", "ulong", "byte", "short", "int", "long", "float", "double",
+    "char", "timestamp", "uuid", "binary", "utf8", "symbol", "list", "map", "array", "described", "as_is"];
+func termAt(v: Value10, depth: int): string {
+    if (depth > 6) { return "..."; }
+    let k = v.kind;
+    if (k == V_NULL) { return "undefined"; }
+    if (k == V_BOOL) {
+        if (v.num != 0) { return "true"; }
+        return "false";
+    }
+    if (v.isWord()) { return "{" + KIND_NAMES[k] + ",<<\"" + v.text + "\">>}"; }
+    if (k == V_BINARY) { return "{binary,<<" + v.raw.length().to_string() + " bytes>>}"; }
+    if (k == V_DESCRIBED) { return "{described," + termAt(v.items[0], depth + 1) + "," + termAt(v.items[1], depth + 1) + "}"; }
+    if (k == V_LIST or k == V_ARRAY or k == V_MAP) {
+        let parts: list[string] = [];
+        for ((i, x) in v.items.enumerate()) {
+            if (i >= 40) {
+                parts.push("...");
+                break;
+            }
+            if (k != V_MAP) { parts.push(termAt(x, depth + 1)); } else if (i % 2 == 0) {
+                parts.push("{" + termAt(x, depth + 1) + "," + termAt(v.items[i + 1], depth + 1) + "}");
+            }
+        }
+        return "{" + KIND_NAMES[k] + ",[" + parts.join(",") + "]}";
+    }
+    return "{" + KIND_NAMES[k] + "," + v.num.to_string() + "}";
+}
+
+## Something that ends a link, and only that.
+pub class LinkError10 : Exception {
+    pub let condition: string;
+    pub let description: string;
+    pub func constructor(condition: string, description: string) {
+        super(condition + ": " + description);
+        self.condition = condition;
+        self.description = description;
+    }
+}
+pub func refusedAttach(why: string): LinkError10 { return LinkError10(E_INVALID_FIELD, "Attach refused: " + why); }
+pub func unsupported10(why: string): Error10 { return Error10(E_NOT_IMPLEMENTED, why); }
+
+# ---- addresses
+
+pub func queueAddress(name: string): string { return "/queues/" + percentEncoded(name).replace("+", "%20"); }
+
+## Where messages go: an exchange and a routing key, and the queue if one is named.
+pub class TargetAddress {
+    pub let exchange: string;
+    pub let key: string;
+    pub let queue: string;
+    pub func constructor(exchange: string, key: string, queue: string) {
+        self.exchange = exchange;
+        self.key = key;
+        self.queue = queue;
+    }
+}
+func decoded(s: string): string? { return percentDecoded(s, false); }
+## Version 2 of RabbitMQ's addresses; None for a bad one.
+pub func parseTarget(address: string): TargetAddress? {
+    if (address.startsWith("/queues/")) {
+        match decoded(address.substring(8, address.length())) {
+            Some(q) => {
+                if (q == "") { return None; }
+                return Some(TargetAddress("", q, q));
+            }
+            None => { return None; }
+        }
+    }
+    if (not address.startsWith("/exchanges/")) { return None; }
+    let parts = address.substring(11, address.length()).split("/");
+    if (parts.length() > 2 or parts[0] == "" or parts[0] == "amq.default") { return None; }
+    var key = "";
+    if (parts.length() == 2) {
+        match decoded(parts[1]) {
+            Some(k) => { key = k; }
+            None => { return None; }
+        }
+    }
+    match decoded(parts[0]) {
+        Some(x) => { return Some(TargetAddress(x, key, "")); }
+        None => { return None; }
+    }
+}
+## The queue that messages come from.
+pub func sourceQueue(address: Value10): string {
+    if (address.kind != V_UTF8) { throw refusedAttach("{bad_address," + term10(address) + "}"); }
+    if (not address.text.startsWith("/queues/")) { throw refusedAttach("{amqp_address_v1_not_permitted," + term10(address) + "}"); }
+    match decoded(address.text.substring(8, address.text.length())) {
+        Some(q) => { return q; }
+        None => { throw refusedAttach("{bad_address," + term10(address) + "}"); }
+    }
+}
+pub func targetOf(address: Value10): TargetAddress {
+    if (address.kind != V_UTF8 or not (address.text.startsWith("/exchanges/") or address.text.startsWith("/queues/"))) {
+        throw refusedAttach("{amqp_address_v1_not_permitted," + term10(address) + "}");
+    }
+    match parseTarget(address.text) {
+        Some(t) => { return t; }
+        None => { throw refusedAttach("{bad_address_string,<<\"" + address.text + "\">>}"); }
+    }
+}
+
+## A name for a queue that lives as long as the link: `random` is 16 random bytes.
+pub func dynamicQueueName(container: string, link: string, random: bytes): string {
+    if (container.byteLength() + link.byteLength() < 150) { return guidName("amq.dyn-" + container + "-" + link, random); }
+    return guidName("amq.dyn.gen", random);
+}
+pub func dynamicProperties(): Value10 {
+    return map10([symbol10("lifetime-policy"), described10(symbol10(DELETE_ON_CLOSE), list10(noValues())), symbol10("supported-dist-modes"),
+        symbols10([MOVE])]);
+}
+pub func isTopic(capabilities: Value10): bool {
+    for (c in namesOf(capabilities)) { if (c == TOPIC or c == TEMPORARY_TOPIC) { return true; } }
+    return false;
+}
+## Whether a dynamic source is to be a queue that keeps nothing. `terminus`: its fields up to its timeout are as a target's.
+pub func wantsVolatile(source: Performative, settled: bool, capabilities: list[string]): bool {
+    return capabilities.contains(VOLATILE_QUEUE) and settled and source.word(2) == LINK_DETACH and source.number(1) <= 0
+        and source.number(3) <= 0;
+}
+
+## The outcomes that a client can give a message.
+pub func outcomesOf(source: Value10): Value10 {
+    if (source.isNull()) { return symbols10(OUTCOMES); }
+    let s = compositeOf(source);
+    if (not s.has(SOURCE_OUTCOMES)) { return symbols10(OUTCOMES); }
+    let v = s.at(SOURCE_OUTCOMES);
+    if (v.kind != V_ARRAY and v.kind != V_SYMBOL) { throw unsupported10("Outcomes not supported: " + term10(v)); }
+    let bad = noValues();
+    for (n in namesOf(v)) { if (not OUTCOMES.contains(n)) { bad.push(symbol10(n)); } }
+    if (bad.length() > 0) {
+        let parts: list[string] = [];
+        for (b in bad) { parts.push(term10(b)); }
+        throw unsupported10("Outcomes not supported: [" + parts.join(",") + "]");
+    }
+    return v;
+}
+pub func releasedOutcome(): Value10 { return described10(symbol10(OUTCOMES[2]), list10(noValues())); }
+
+# ---- what kinds of queues can do
+
+pub func linkCapabilities(kind: int): Value10 {
+    if (kind == QUORUM) { return symbols10([DEFERRAL_TOKENS]); }
+    if (kind == STREAM) { return symbols10([FILTER_PROPERTIES, FILTER_SQL]); }
+    return null10();
+}
+pub func distributionMode(kind: int): Value10 {
+    if (kind == STREAM) { return symbol10(COPY); }
+    return symbol10(MOVE);
+}
+
+## The arguments of a consumer that are in the properties of a link.
+pub func attachArguments(properties: list[Value10]): list[TableEntry] {
+    let out: list[TableEntry] = [];
+    for ((i, k) in properties.enumerate()) {
+        if (i % 2 == 0 and k.kind == V_SYMBOL) {
+            let v = properties[i + 1];
+            if (k.text == "rabbitmq:priority" and v.kind == V_INT) { out.push(TableEntry("x-priority", to091(v))); }
+            if (k.text == "rabbitmq:consumer-timeout" and v.kind == V_UINT) { out.push(TableEntry("x-consumer-timeout", to091(v))); }
+        }
+    }
+    return out;
+}
+
+# ---- filters
+
+## What came of the filters that a client asked for.
+pub class ChosenFilters {
+    ## Those that hold.
+    pub let effective: Value10;
+    pub let args: list[TableEntry];
+    pub let filter: MessageFilter;
+    pub let warnings: list[string];
+    pub func constructor(effective: Value10, args: list[TableEntry], filter: MessageFilter, warnings: list[string]) {
+        self.effective = effective;
+        self.args = args;
+        self.filter = filter;
+        self.warnings = warnings;
+    }
+}
+
+func offsetArgument(v: Value10): FieldValue? {
+    if (v.kind == V_TIMESTAMP) { return Some(FieldValue.number(TAG_TIMESTAMP, v.num / 1000)); }
+    if (v.isWord()) { return Some(FieldValue.longstr(v.text)); }
+    if (v.isWhole() and v.num >= 0) { return Some(FieldValue.number(TAG_LONG, v.num)); }
+    return None;
+}
+func filterArgument(v: Value10): FieldValue? {
+    if (v.kind == V_UTF8) { return Some(FieldValue.longstr(v.text)); }
+    if (v.kind != V_LIST) { return None; }
+    let values: list[TableEntry] = [];
+    for (x in v.items) { if (x.kind == V_UTF8) { values.push(TableEntry("", FieldValue.longstr(x.text))); } }
+    return Some(FieldValue.array(values));
+}
+func matchArgument(v: Value10): FieldValue? {
+    if (v.kind != V_BOOL) { return None; }
+    return Some(FieldValue.bool(v.num != 0));
+}
+
+## Those that are not known are left out of `effective`, by which the client can tell.
+pub safe func chooseFilters(desired: Value10, clock: SqlClock): ChosenFilters {
+    let args: list[TableEntry] = [];
+    let warnings: list[string] = [];
+    if (desired.kind != V_MAP) { return ChosenFilters(null10(), args, AcceptAll(), warnings); }
+    let kept = noValues();
+    let all = AllFilters();
+    var sql: SqlFilter? = None;
+    var i = desired.items.length() - 2;
+    while (i >= 0) {
+        let k = desired.items[i];
+        let v = desired.items[i + 1];
+        i = i - 2;
+        if (k.kind != V_SYMBOL or v.kind != V_DESCRIBED) { continue; }
+        let d = v.items[0];
+        var isKept = false;
+        if (d.kind == V_SYMBOL and d.text.startsWith("rabbitmq:stream-")) {
+            var arg: FieldValue? = None;
+            var name = "x-stream-offset";
+            if (d.text == "rabbitmq:stream-offset-spec") { arg = offsetArgument(v.items[1]); }
+            if (d.text == "rabbitmq:stream-filter") {
+                name = "x-stream-filter";
+                arg = filterArgument(v.items[1]);
+            }
+            if (d.text == "rabbitmq:stream-match-unfiltered") {
+                name = "x-stream-match-unfiltered";
+                arg = matchArgument(v.items[1]);
+            }
+            match arg {
+                Some(a) => {
+                    args.push(TableEntry(name, a));
+                    isKept = true;
+                }
+                None => {}
+            }
+        } else if (sql != None) {
+            continue;
+        } else if (k.text == "sql-filter") {
+            if (all.all.length() > 0) { continue; }
+            let p = parseSqlFilter(v, clock);
+            if (p.why != "") { warnings.push(p.why); }
+            match p.filter {
+                Some(f) => {
+                    sql = Some(f);
+                    isKept = true;
+                }
+                None => {}
+            }
+        } else {
+            match parsePropertyFilter(v) {
+                Some(f) => {
+                    if (not all.hasOneOf(f.isOfProperties)) {
+                        all.add(f);
+                        isKept = true;
+                    }
+                }
+                None => {}
+            }
+        }
+        if (isKept) {
+            kept.push(v);
+            kept.push(k);
+        }
+    }
+    let inOrder = noValues();
+    var j = kept.length() - 1;
+    while (j >= 0) {
+        inOrder.push(kept[j]);
+        j = j - 1;
+    }
+    # (the arguments too in the order that they came in)
+    let argsInOrder: list[TableEntry] = [];
+    j = args.length() - 1;
+    while (j >= 0) {
+        argsInOrder.push(args[j]);
+        j = j - 1;
+    }
+    let effective = map10(inOrder);
+    match sql {
+        Some(f) => { return ChosenFilters(effective, argsInOrder, f, warnings); }
+        None => {}
+    }
+    if (all.all.length() > 0) { return ChosenFilters(effective, argsInOrder, all, warnings); }
+    return ChosenFilters(effective, argsInOrder, AcceptAll(), warnings);
+}

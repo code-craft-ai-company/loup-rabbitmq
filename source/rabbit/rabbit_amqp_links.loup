@@ -1,0 +1,452 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_amqp_session.erl (partial)
+# Ports: deps/rabbit/src/rabbit_volatile_queue.erl (partial)
+
+# The links of a session of AMQP 1.0, and what is on its way over them.
+
+from io.buffer import (BufferView);
+from amqp10_common.amqp10_binary_parser import (Value10);
+from amqp10_common.serial_number import (serialDiff);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit.rabbit_amqqueue_process import (ClassicQueue, Consumer, QueuedMessage);
+from rabbit.rabbit_fifo_client import (FifoClient, FifoSubscription);
+from rabbit.rabbit_fifo_msg import (CreditReply);
+from rabbit.rabbit_stream_client import (StreamConsumer);
+
+pub const UNSETTLED: int = 0;
+pub const SETTLED: int = 1;
+pub const MIXED: int = 2;
+
+## Where the messages of a link come from.
+pub const FROM_CLASSIC: int = 0;
+## A quorum queue, or a classic queue on another node.
+pub const FROM_FIFO: int = 1;
+pub const FROM_STREAM: int = 2;
+## A queue that is only this link: what is not taken at once is lost.
+pub const FROM_NOWHERE: int = 3;
+
+## What a client said of its credit while an earlier word of it is not answered yet.
+pub class CreditRequest {
+    pub let count: int;
+    pub let credit: int;
+    pub let drain: bool;
+    pub let echo: bool;
+    pub let tokens: list[string];
+    pub func constructor(count: int, credit: int, drain: bool, echo: bool, tokens: list[string]) {
+        self.count = count;
+        self.credit = credit;
+        self.drain = drain;
+        self.echo = echo;
+        self.tokens = tokens;
+    }
+}
+
+## A link over which a client gets messages.
+pub class SourceLink {
+    pub let handle: int;
+    pub let name: string;
+    pub let address: string;
+    pub let tag: string;
+    pub let from_: int;
+    pub let queueId: int;
+    pub let queueName: string;
+    pub let isDynamic: bool;
+    ## The client does not say what became of the messages.
+    pub let isSettled: bool;
+    ## 0 for no limit.
+    pub let maxMessageSize: int;
+    pub let filter: Value10;
+    ## One of an exclusive group says whether it is the one that gets messages.
+    pub let saysActive: bool;
+    pub var classic: ClassicQueue?;
+    pub var consumer: Consumer?;
+    pub var fifo: FifoClient?;
+    pub var to: FifoSubscription?;
+    pub var stream: StreamConsumer?;
+    # What the client said, by how many messages were sent.
+    pub var count: int;
+    pub var credit: int;
+    pub var echo: bool;
+    # -1 as long as it was not told.
+    pub var active: int;
+    # What the queue was told of it, which is never more than so many at once: other links are to have their turn.
+    pub var queueCount: int;
+    pub var queueCredit: int;
+    pub var queueDrain: bool;
+    pub var isAsking: bool;
+    pub var later: CreditRequest?;
+    pub var hasTimedOut: bool;
+    ## FROM_NOWHERE: what the client is still to be sent, and how much it was, as a queue has it of its consumers.
+    pub var ownCount: int;
+    pub var ownCredit: int;
+
+    pub func constructor(handle: int, name: string, address: string, tag: string, from_: int, queueId: int, queueName: string,
+            isDynamic: bool, isSettled: bool, maxMessageSize: int, filter: Value10, saysActive: bool) {
+        self.handle = handle;
+        self.name = name;
+        self.address = address;
+        self.tag = tag;
+        self.from_ = from_;
+        self.queueId = queueId;
+        self.queueName = queueName;
+        self.isDynamic = isDynamic;
+        self.isSettled = isSettled;
+        self.maxMessageSize = maxMessageSize;
+        self.filter = filter;
+        self.saysActive = saysActive;
+        self.classic = None;
+        self.consumer = None;
+        self.fifo = None;
+        self.to = None;
+        self.stream = None;
+        self.count = 0;
+        self.credit = 0;
+        self.echo = false;
+        self.active = -1;
+        self.queueCount = 0;
+        self.queueCredit = 0;
+        self.queueDrain = false;
+        self.isAsking = false;
+        self.later = None;
+        self.hasTimedOut = false;
+        self.ownCount = 0;
+        self.ownCredit = 0;
+    }
+    pub modifier func ownIsAt(count: int, credit: int): void {
+        self.ownCount = count;
+        self.ownCredit = credit;
+    }
+    pub modifier func ofClassic(q: ClassicQueue, c: Consumer): void {
+        self.classic = Some(q);
+        self.consumer = Some(c);
+    }
+    pub modifier func ofFifo(f: FifoClient, to: FifoSubscription): void {
+        self.fifo = Some(f);
+        self.to = Some(to);
+    }
+    pub modifier func ofStream(c: StreamConsumer): void { self.stream = Some(c); }
+    pub modifier func wants(credit: int, echo: bool): void {
+        self.credit = credit;
+        self.echo = echo;
+    }
+    pub modifier func asks(credit: int, drain: bool): void {
+        self.queueCredit = credit;
+        self.queueDrain = drain;
+        self.isAsking = true;
+    }
+    pub modifier func queueIsAt(count: int): void { self.queueCount = count; }
+    pub modifier func answered(): void { self.isAsking = false; }
+    pub modifier func isDrained(clientCount: int, queueCount: int): void {
+        self.count = clientCount;
+        self.credit = 0;
+        self.queueCount = queueCount;
+        self.queueCredit = 0;
+        self.queueDrain = false;
+        self.isAsking = false;
+    }
+    pub modifier func sentOne(count: int, queueCount: int): void {
+        self.count = count;
+        if (self.credit > 0) { self.credit = self.credit - 1; }
+        self.queueCount = queueCount;
+        if (self.queueCredit > 0) { self.queueCredit = self.queueCredit - 1; }
+    }
+    pub modifier func setActive(active: int): void { self.active = active; }
+    pub modifier func setLater(r: CreditRequest?): void { self.later = r; }
+    pub modifier func timedOut(): void { self.hasTimedOut = true; }
+    ## (it and its consumer know each other)
+    pub modifier func letGo(): void {
+        self.classic = None;
+        self.consumer = None;
+        self.fifo = None;
+        self.to = None;
+        self.stream = None;
+        self.later = None;
+    }
+}
+
+## A link over which a client sends messages.
+pub class TargetLink {
+    pub let handle: int;
+    pub let name: string;
+    ## No other link of the session has it.
+    pub let serial: int;
+    pub let settleMode: int;
+    ## "" with `isAnonymous`: each message says where it is to go.
+    pub let address: string;
+    pub let isAnonymous: bool;
+    pub let exchange: string;
+    pub let key: string;
+    ## The queue that the address names, and which one that was.
+    pub let queueName: string;
+    pub let queueId: int;
+    pub let isDynamic: bool;
+    pub let maxMessageSize: int;
+    pub var count: int;
+    pub var credit: int;
+    ## Messages of it that not all queues have confirmed.
+    pub var unconfirmed: int;
+    ## The first frames of a message that is not all there.
+    pub var parts: WireWriter?;
+    pub var partsId: int;
+    pub var partsSettled: bool;
+    pub func constructor(handle: int, name: string, serial: int, settleMode: int, address: string, isAnonymous: bool, exchange: string,
+            key: string, queueName: string, queueId: int, isDynamic: bool, maxMessageSize: int, count: int, credit: int) {
+        self.handle = handle;
+        self.name = name;
+        self.serial = serial;
+        self.settleMode = settleMode;
+        self.address = address;
+        self.isAnonymous = isAnonymous;
+        self.exchange = exchange;
+        self.key = key;
+        self.queueName = queueName;
+        self.queueId = queueId;
+        self.isDynamic = isDynamic;
+        self.maxMessageSize = maxMessageSize;
+        self.count = count;
+        self.credit = credit;
+        self.unconfirmed = 0;
+        self.parts = None;
+        self.partsId = 0;
+        self.partsSettled = false;
+    }
+    pub modifier func took(count: int): void {
+        self.count = count;
+        self.credit = self.credit - 1;
+    }
+    pub modifier func grant(credit: int): void { self.credit = credit; }
+    pub modifier func waitFor(n: int): void { self.unconfirmed = self.unconfirmed + n; }
+    pub modifier func gather(parts: WireWriter, id: int, settled: bool): void {
+        self.parts = Some(parts);
+        self.partsId = id;
+        self.partsSettled = settled;
+    }
+    pub modifier func gathered(): void { self.parts = None; }
+}
+
+pub const A_MESSAGE: int = 0;
+pub const A_CREDIT_REPLY: int = 1;
+pub const AN_ANSWER: int = 2;
+pub const A_FLOW: int = 3;
+
+## Something for the client that has to wait its turn; or a message that the client has and did not settle.
+pub class Outgoing {
+    pub let kind: int;
+    ## Of A_MESSAGE and A_CREDIT_REPLY.
+    pub let link: SourceLink?;
+    ## Of the others.
+    pub let handle: int;
+    pub var id: int;
+    pub var payload: BufferView;
+    pub var at: int;
+    ## What the queue calls the message.
+    pub let queueNumber: int;
+    pub let item: QueuedMessage?;
+    pub let reply: CreditReply?;
+    ## Of A_FLOW.
+    pub let count: int;
+    pub let credit: int;
+    pub var isGone: bool;
+    pub var next: Outgoing?;
+    pub func constructor(kind: int, link: SourceLink?, handle: int, id: int, payload: BufferView, queueNumber: int, item: QueuedMessage?,
+            reply: CreditReply?, count: int, credit: int) {
+        self.kind = kind;
+        self.link = link;
+        self.handle = handle;
+        self.id = id;
+        self.payload = payload;
+        self.at = 0;
+        self.queueNumber = queueNumber;
+        self.item = item;
+        self.reply = reply;
+        self.count = count;
+        self.credit = credit;
+        self.isGone = false;
+        self.next = None;
+    }
+    pub modifier func sent(n: int): void { self.at = self.at + n; }
+    pub modifier func encoded(payload: BufferView): void { self.payload = payload; }
+    ## It is not waited for any more what becomes of it.
+    pub modifier func leave(): void { self.isGone = true; }
+    pub modifier func isSent(): void { self.payload = emptyView(); }
+    pub modifier func setNext(n: Outgoing?): void { self.next = n; }
+}
+pub func messageOut(link: SourceLink, id: int, payload: BufferView, queueNumber: int, item: QueuedMessage?): Outgoing {
+    return Outgoing(A_MESSAGE, Some(link), link.handle, id, payload, queueNumber, item, None, 0, 0);
+}
+pub func creditOut(link: SourceLink, r: CreditReply): Outgoing {
+    return Outgoing(A_CREDIT_REPLY, Some(link), link.handle, 0, emptyView(), 0, None, Some(r), 0, 0);
+}
+pub func answerOut(handle: int, id: int, payload: BufferView): Outgoing {
+    return Outgoing(AN_ANSWER, None, handle, id, payload, 0, None, None, 0, 0);
+}
+pub func flowOut(handle: int, count: int, credit: int): Outgoing {
+    return Outgoing(A_FLOW, None, handle, 0, emptyView(), 0, None, None, count, credit);
+}
+
+## In the order that they came in.
+pub class OutgoingList {
+    pub var first: Outgoing?;
+    var last: Outgoing?;
+    pub var length: int;
+    pub func constructor() {
+        self.first = None;
+        self.last = None;
+        self.length = 0;
+    }
+    pub safe modifier func push(one: Outgoing): void {
+        let x = one;
+        x.setNext(None);
+        match self.last {
+            Some(l) => { l.setNext(Some(x)); }
+            None => { self.first = Some(x); }
+        }
+        self.last = Some(x);
+        self.length = self.length + 1;
+    }
+    pub safe modifier func putFirst(one: Outgoing): void {
+        let x = one;
+        if (self.first == None) {
+            self.push(x);
+            return;
+        }
+        x.setNext(self.first);
+        self.first = Some(x);
+        self.length = self.length + 1;
+    }
+    pub safe modifier func pop(): void {
+        match self.first {
+            Some(f) => {
+                self.first = f.next;
+                f.setNext(None);
+                if (self.first == None) { self.last = None; }
+                self.length = self.length - 1;
+            }
+            None => {}
+        }
+    }
+    ## Takes out those that go back to a queue: all of a link, or with None all there are.
+    pub safe modifier func takeOf(link: SourceLink?): list[Outgoing] {
+        let out: list[Outgoing] = [];
+        var x = self.first;
+        self.first = None;
+        self.last = None;
+        self.length = 0;
+        while (x != None) {
+            let o: Outgoing = x!;
+            x = o.next;
+            o.setNext(None);
+            if (isOfLink(o, link)) { out.push(o); } else { self.push(o); }
+        }
+        return out;
+    }
+}
+
+## The messages that the client has and did not settle, by their delivery ids, which go up.
+pub class Unsettled {
+    var items: list[Outgoing];
+    # Those before it are gone.
+    var at: int;
+    pub var length: int;
+    pub func constructor() {
+        self.items = [];
+        self.at = 0;
+        self.length = 0;
+    }
+    pub safe modifier func push(x: Outgoing): void {
+        self.items.push(x);
+        self.length = self.length + 1;
+    }
+    # The first that is not before `id`.
+    func _find(id: int): int {
+        var low = self.at;
+        var high = self.items.length();
+        while (low < high) {
+            let i = (low + high) / 2;
+            if (serialDiff(self.items[i].id, id) < 0) { low = i + 1; } else { high = i; }
+        }
+        return low;
+    }
+    ## Those from `first` to `last`, which are waited for no more.
+    pub safe modifier func take(first: int, last: int): list[Outgoing] {
+        let out: list[Outgoing] = [];
+        var i = self._find(first);
+        let n = self.items.length();
+        while (i < n and serialDiff(self.items[i].id, last) <= 0) {
+            let x = self.items[i];
+            if (not x.isGone) {
+                x.leave();
+                out.push(x);
+            }
+            i = i + 1;
+        }
+        self._forget(out.length());
+        return out;
+    }
+    ## Those of a link, or with None all.
+    pub safe modifier func takeOf(link: SourceLink?): list[Outgoing] {
+        let out: list[Outgoing] = [];
+        for (x in self.items) { if (not x.isGone and isOfLink(x, link)) { out.push(x); } }
+        for (x in out) {
+            let o = x;
+            o.leave();
+        }
+        self._forget(out.length());
+        return out;
+    }
+    ## Which of a link's messages have these numbers in their queue.
+    pub func idsOf(link: SourceLink, numbers: list[int]): list[int] {
+        let out: list[int] = [];
+        for (x in self.items) { if (not x.isGone and isOfLink(x, Some(link)) and numbers.contains(x.queueNumber)) { out.push(x.id); } }
+        return out;
+    }
+    safe modifier func _forget(n: int): void {
+        self.length = self.length - n;
+        let all = self.items.length();
+        while (self.at < all and self.items[self.at].isGone) { self.at = self.at + 1; }
+        if (self.at == all) {
+            self.items = [];
+            self.at = 0;
+        } else if (self.at > 64 and self.at * 2 > all) {
+            let left: list[Outgoing] = [];
+            for (var i = self.at; i < all; i = i + 1) { left.push(self.items[i]); }
+            self.items = left;
+            self.at = 0;
+        }
+    }
+}
+func isOfLink(x: Outgoing, link: SourceLink?): bool {
+    match link {
+        Some(l) => {
+            match x.link {
+                Some(k) => { return k.tag == l.tag; }
+                None => { return false; }
+            }
+        }
+        None => { return true; }
+    }
+}
+
+## A link that is to end, and why.
+pub class Ending {
+    pub let handle: int;
+    pub let error: Value10;
+    pub func constructor(handle: int, error: Value10) {
+        self.handle = handle;
+        self.error = error;
+    }
+}
+## A message that a queue refused.
+pub class RefusedMessage {
+    pub let id: int;
+    pub let queue: string;
+    pub let why: int;
+    pub func constructor(id: int, queue: string, why: int) {
+        self.id = id;
+        self.queue = queue;
+        self.why = why;
+    }
+}

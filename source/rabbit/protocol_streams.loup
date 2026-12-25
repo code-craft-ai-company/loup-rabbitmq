@@ -9,138 +9,22 @@
 from core.time import (Duration, sleep);
 from io.buffer import (Buffer);
 from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
-from rabbit.client_streams import (Door, Sockets, addressOf);
+from rabbit.client_streams import (Door, addressOf);
 from rabbit.node_facts import (Machinery);
-from rabbit.node_streams import (FIRST_ROOM, KEPT, TaskWaker);
-from rabbit.protocol_connection import (Protocol, ProtocolEntry);
+from rabbit.node_streams import (FIRST_ROOM);
+from rabbit.protocol_connection import (Protocol);
+from rabbit.protocol_serving import (ProtocolBox, Sockets, callerOf, serveAs);
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_cuttlefish import (ListenAddress);
 from rabbit.rabbit_vhost import (BrokerHost);
-from rabbit.rabbit_writer import (ConnOutput);
-from rabbit.signal import (Signal, nextCall);
-from rabbit.socket_options import (addressText, localEnd, sendAtOnce);
+from rabbit.socket_options import (sendAtOnce);
 
 const LOOK_MS: int = 20;
 
-# Sends what gathers for a client, and closes the socket when the connection is done.
-async func sendToClient(s: Stream, its: ProtocolEntry, of: ConnOutput, signal: Signal): Task[void] {
-    let c = its.connection;
-    let o = of;
-    var spare = Buffer.allocate(4096);
-    var on = true;
-    try {
-        while (on) {
-            on = await nextCall(signal);
-            while (o.ready() > 0) {
-                let full = takeWhole(o, spare);
-                let whole = full.filled();
-                let parts = [whole];
-                await s.writeAll(parts);
-                if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
-                safe { c.drained(); }
-            }
-            if (c.isDone() and o.length() == 0) { on = false; }
-        }
-    } catch (IoError as e) {}
-    try { s.shutdownRead(); } catch (IoError as e) {}
-}
-safe func takeWhole(of: ConnOutput, spare: Buffer): Buffer {
-    let o = of;
-    return o.take(spare);
-}
-
-async func receiveFromClient(s: Stream, its: ProtocolEntry, waker: TaskWaker, broker: Broker): Task[void] {
-    let c = its.connection;
-    var room = Buffer.allocate(FIRST_ROOM);
-    var on = true;
-    try {
-        while (on) {
-            var again = false;
-            while (c.isHeld()) {
-                again = true;
-                await sleep(Duration.milliseconds(1));
-            }
-            while (broker.isBehind() or c.isBlocked()) {
-                again = again or c.isBlocked();
-                await sleep(Duration.milliseconds(5));
-            }
-            var n = 1;
-            # (after a break, first what had been read before it)
-            if (not again) {
-                if (room._freeLength() == 0) {
-                    # a frame that does not fit
-                    let larger = Buffer.allocate(room.capacity() * 2);
-                    larger.append(room.filled());
-                    room = larger;
-                }
-                n = await s.read(room);
-            }
-            if (n == 0) {
-                on = false;
-            } else {
-                var used = 0;
-                safe { used = c.feed(room.filled()); }
-                room.discard(used);
-                if (c.isDone()) { waker.wake(); }
-            }
-        }
-    } catch (IoError as e) {}
-    waker.close();
-}
-
 async func serveClient(s: Stream, of: ProtocolBox, broker: Broker, sockets: Sockets, port: int): Task[void] {
-    let signal = Signal();
-    let waker = TaskWaker(signal);
-    var peer = "?";
-    var loopback = false;
-    try {
-        match s.peerEndpoint() {
-            Endpoint.Tcp(a) => {
-                peer = addressText(a.ip, a.port);
-                loopback = a.ip.isLoopback() or a.ip.toString() == "::ffff:7f00:1";
-            }
-            _ => {}
-        }
-    } catch (IoError as e) {}
-    var here = localEnd(s);
-    if (here == "") { here = "?:" + port.to_string(); }
-    let b = broker;
-    let open = sockets;
-    let its = welcome(of, broker, peer + " -> " + here, loopback, waker);
-    safe { open.add(its.entry.id, s); }
-    await group {
-        spawn sendToClient(s, its.entry, its.out, signal);
-        spawn receiveFromClient(s, its.entry, waker, broker);
-    }
-    safe {
-        open.drop(its.entry.id);
-        b.dismiss(its.entry.id);
-    }
-    try { s.close(); } catch (IoError as e) {}
+    let who = callerOf(s, port);
+    await serveAs(s, of, broker, sockets, who.name, who.loopback, Buffer.allocate(FIRST_ROOM));
 }
-# A connection and where it writes to.
-class ClientParts {
-    pub let entry: ProtocolEntry;
-    pub let out: ConnOutput;
-    pub func constructor(entry: ProtocolEntry, out: ConnOutput) {
-        self.entry = entry;
-        self.out = out;
-    }
-}
-safe func welcome(of: ProtocolBox, broker: Broker, name: string, loopback: bool, waker: TaskWaker): ClientParts {
-    let b = broker;
-    let p = of.protocol;
-    let id = b.nextConnection();
-    let out = b.outputFor(waker);
-    let entry = p.meet(id, b.connectionKey(id), name, loopback, out);
-    b.admit(id, entry.connection);
-    return ClientParts(entry, out);
-}
-class ProtocolBox {
-    pub let protocol: Protocol;
-    pub func constructor(protocol: Protocol) { self.protocol = protocol; }
-}
-
 async func acceptClients(l: Listener, of: ProtocolBox, broker: Broker, sockets: Sockets, port: int): Task[void] {
     await group {
         try {

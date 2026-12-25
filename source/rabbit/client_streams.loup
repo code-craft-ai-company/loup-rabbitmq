@@ -11,6 +11,8 @@ from net.addressing import (IpAddr, SocketAddr);
 from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
 from rabbit.node_facts import (Machinery);
 from rabbit.node_streams import (FIRST_ROOM, KEPT, TaskWaker);
+from rabbit.protocol_connection import (Protocol);
+from rabbit.protocol_serving import (ProtocolBox, Sockets, callerOf, serveAs);
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_reader import (Connection);
 from rabbit.rabbit_cuttlefish import (ListenAddress);
@@ -18,49 +20,9 @@ from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.rabbit_writer import (ConnOutput);
 from rabbit.signal import (Signal, nextCall);
-from rabbit.socket_options import (addressText, localEnd, sendAtOnce);
+from rabbit.socket_options import (sendAtOnce);
 
-pub const CONNECTION_TICK_MS: int = 500;
-# How long a connection that is done may take to send the rest.
-const LINGER_MS: int = 3000;
 const LOOK_MS: int = 20;
-
-pub func shut(s: Stream): void {
-    try { s.shutdownWrite(); } catch (IoError as e) {}
-    try { s.shutdownRead(); } catch (IoError as e) {}
-}
-
-# The sockets by connection, so that one whose client reads nothing any more can be shut.
-pub class Sockets {
-    pub var streams: dict[int, Stream];
-    pub var doneFor: dict[int, int];
-    pub func constructor() {
-        self.streams = {};
-        self.doneFor = {};
-    }
-    pub modifier func add(id: int, s: Stream): void { self.streams[id] = s; }
-    pub modifier func drop(id: int): void {
-        let s = self.streams.remove(id);
-        let n = self.doneFor.remove(id);
-    }
-    # The connection is done: after a while its socket is shut though not everything was sent.
-    pub modifier func done(id: int): void {
-        var n = 1;
-        match self.doneFor.get(id) {
-            Some(k) => { n = k + 1; }
-            None => {}
-        }
-        self.doneFor[id] = n;
-        if (n * CONNECTION_TICK_MS < LINGER_MS) { return; }
-        match self.streams.get(id) {
-            Some(s) => {
-                shut(s);
-            }
-            None => {}
-        }
-    }
-    pub func shutAll(): void { for (s in self.streams.values()) { shut(s); } }
-}
 
 # (A function of its own: a buffer that a `safe` block in an async function replaces leaks in Loup 1.36.1.)
 safe func takeFrom(of: ConnOutput, spare: Buffer): Buffer {
@@ -90,44 +52,47 @@ async func sendAll(s: Stream, of: Connection, signal: Signal): Task[void] {
         }
     } catch (IoError as e) {}
     # the reader sees the end of the stream and finishes
+    if (c.isNewer) { return; }
     try { s.shutdownRead(); } catch (IoError as e) {}
 }
 
-async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int): Task[void] {
+async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
     let signal = Signal();
     let waker = TaskWaker(signal);
-    var peer = "?";
-    var loopback = false;
-    try {
-        match s.peerEndpoint() {
-            Endpoint.Tcp(a) => {
-                peer = addressText(a.ip, a.port);
-                loopback = a.ip.isLoopback() or a.ip.toString() == "::ffff:7f00:1";
-            }
-            _ => {}
-        }
-    } catch (IoError as e) {}
+    let who = callerOf(s, port);
     let b = broker;
-    var here = localEnd(s);
-    if (here == "") { here = "?:" + port.to_string(); }
     var made: Connection? = None;
-    safe { made = Some(b.connect(peer + " -> " + here, loopback, waker)); }
+    safe { made = Some(b.connect(who.name, who.loopback, waker)); }
     let c: Connection = made!;
     let open = sockets;
     safe { open.add(c.id, s); }
+    let rest = Unread();
     await group {
         spawn sendAll(s, c, signal);
-        spawn receiveAll(s, c, waker, broker);
+        spawn receiveAll(s, c, waker, broker, rest);
     }
     safe {
         open.drop(c.id);
         b.disconnect(c);
     }
+    if (c.isNewer) {
+        let first = Buffer.allocate(FIRST_ROOM);
+        first.append(rest.data.filled());
+        await serveAs(s, newer, broker, sockets, who.name, who.loopback, first);
+        return;
+    }
     try { s.close(); } catch (IoError as e) {}
 }
+# What a client sent that its connection did not take.
+class Unread {
+    pub var data: Buffer;
+    pub func constructor() { self.data = Buffer.allocate(1); }
+    pub modifier func keep(b: Buffer): void { self.data = b; }
+}
 
-async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broker): Task[void] {
+async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broker, rest: Unread): Task[void] {
     let c = of;
+    let left = rest;
     var room = Buffer.allocate(FIRST_ROOM);
     var on = true;
     try {
@@ -150,6 +115,10 @@ async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broke
                 safe { used = c.feed(room.filled()); }
                 room.discard(used);
                 if (c.done) { waker.wake(); }
+                if (c.isNewer) {
+                    on = false;
+                    safe { left.keep(room); }
+                }
             }
         }
     } catch (IoError as e) {}
@@ -170,13 +139,13 @@ pub interface Door {
     func isOver(): bool;
 }
 
-async func acceptAll(l: Listener, broker: Broker, sockets: Sockets, port: int): Task[void] {
+async func acceptAll(l: Listener, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
     await group {
         try {
             while (true) {
                 let s = await l.accept();
                 sendAtOnce(s);
-                spawn serve(s, broker, sockets, port);
+                spawn serve(s, broker, sockets, port, newer);
             }
         } catch (IoError as e) {}
     }
@@ -188,10 +157,11 @@ async func closeWhenTold(listeners: list[Listener], door: Door, of: Machinery, h
     safe { facts.listensNoMore("amqp"); }
     host.log("info", "closed the TCP listeners for clients");
 }
-## Listens whenever clients may come; what is wrong if that cannot be, "" when it is over.
+## Listens whenever clients may come (`newer`: for those that speak AMQP 1.0); what is wrong if that cannot be, "" when it is over.
 pub async func letClientsIn(door: Door, broker: Broker, sockets: Sockets, settings: Settings, host: BrokerHost,
-        of: Machinery): Task[string] {
+        of: Machinery, newer: Protocol): Task[string] {
     let facts = of;
+    let box = ProtocolBox(newer);
     while (not door.isOver()) {
         if (door.isOpen()) {
             var listeners: list[Listener] = [];
@@ -210,7 +180,7 @@ pub async func letClientsIn(door: Door, broker: Broker, sockets: Sockets, settin
                 }
             }
             await group {
-                for ((i, l) in listeners.enumerate()) { spawn acceptAll(l, broker, sockets, settings.listeners[i].port); }
+                for ((i, l) in listeners.enumerate()) { spawn acceptAll(l, broker, sockets, settings.listeners[i].port, box); }
                 spawn closeWhenTold(listeners, door, facts, host);
             }
         }

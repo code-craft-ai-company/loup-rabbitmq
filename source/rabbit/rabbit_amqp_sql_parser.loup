@@ -1,0 +1,594 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_amqp_sql_lexer.xrl
+# Ports: deps/rabbit/src/rabbit_amqp_sql_parser.yrl
+# Ports: deps/rabbit/src/rabbit_amqp_sql_ast.erl
+
+# The SQL expressions by which receivers of AMQP 1.0 say which messages they want: from text to a tree.
+
+from rabbit_common.rabbit_binary_generator import (viewOf);
+from rabbit_common.rabbit_misc import (codesOf, textOfCodes);
+from rabbit.mc_amqp import (P_ABSOLUTE_EXPIRY_TIME, P_CONTENT_ENCODING, P_CONTENT_TYPE, P_CORRELATION_ID, P_CREATION_TIME, P_GROUP_ID,
+    P_GROUP_SEQUENCE, P_MESSAGE_ID, P_REPLY_TO, P_REPLY_TO_GROUP_ID, P_SUBJECT, P_TO, P_USER_ID);
+from rabbit.rabbit_amqp_filter import (Operand, boolOperand, bytesOperand, realOperand, textOperand, unknown, wholeOperand);
+from system.text import (parseFloat, parseInt);
+
+pub const MAX_TOKENS: int = 200;
+
+# Nodes; those from N_EQUAL on have two parts, or as many as they need.
+pub const N_LITERAL: int = 0;
+## An application property.
+pub const N_NAME: int = 1;
+## A property by its place, or PRIORITY.
+pub const N_FIELD: int = 2;
+pub const N_UTC: int = 3;
+pub const N_NOT: int = 4;
+pub const N_PLUS_SIGN: int = 5;
+pub const N_MINUS_SIGN: int = 6;
+pub const N_IS_NULL: int = 7;
+pub const N_LIKE: int = 8;
+pub const N_IN: int = 9;
+pub const N_AND: int = 10;
+pub const N_OR: int = 11;
+pub const N_EQUAL: int = 12;
+pub const N_DIFFERENT: int = 13;
+pub const N_MORE: int = 14;
+pub const N_LESS: int = 15;
+pub const N_AT_LEAST: int = 16;
+pub const N_AT_MOST: int = 17;
+pub const N_ADD: int = 18;
+pub const N_SUBTRACT: int = 19;
+pub const N_MULTIPLY: int = 20;
+pub const N_DIVIDE: int = 21;
+pub const N_REMAINDER: int = 22;
+
+pub const PRIORITY: int = 100;
+
+let FIELD_NAMES: list[string] = ["message_id", "user_id", "to", "subject", "reply_to", "correlation_id", "content_type",
+    "content_encoding", "absolute_expiry_time", "creation_time", "group_id", "group_sequence", "reply_to_group_id"];
+let FIELD_PLACES: list[int] = [P_MESSAGE_ID, P_USER_ID, P_TO, P_SUBJECT, P_REPLY_TO, P_CORRELATION_ID, P_CONTENT_TYPE, P_CONTENT_ENCODING,
+    P_ABSOLUTE_EXPIRY_TIME, P_CREATION_TIME, P_GROUP_ID, P_GROUP_SEQUENCE, P_REPLY_TO_GROUP_ID];
+
+## What is wrong with an expression.
+pub class SqlError : Exception {
+    pub let text: string;
+    pub func constructor(text: string) {
+        super(text);
+        self.text = text;
+    }
+}
+
+pub const ANY_ONE: int = -1;
+pub const ANY_NUMBER: int = -2;
+
+## The pattern of LIKE: characters by their numbers, ANY_ONE and ANY_NUMBER.
+pub class LikePattern {
+    pub let parts: list[int];
+    pub func constructor(parts: list[int]) { self.parts = parts; }
+    pub func matches(s: string): bool {
+        let text = characters(s);
+        # (as `$` in regular expressions, the end is also before a last line feed; and `.` is no line feed)
+        if (self.isHard() and text.length() > 0 and text[text.length() - 1] == 10) { let last = text.pop(); }
+        if (text.contains(10)) { return false; }
+        var i = 0;
+        var p = 0;
+        var star = -1;
+        var from_ = 0;
+        while (i < text.length()) {
+            if (p < self.parts.length() and self.parts[p] == ANY_NUMBER) {
+                star = p;
+                from_ = i;
+                p = p + 1;
+            } else if (p < self.parts.length() and (self.parts[p] == ANY_ONE or self.parts[p] == text[i])) {
+                i = i + 1;
+                p = p + 1;
+            } else if (star >= 0) {
+                from_ = from_ + 1;
+                i = from_;
+                p = star + 1;
+            } else {
+                return false;
+            }
+        }
+        while (p < self.parts.length() and self.parts[p] == ANY_NUMBER) { p = p + 1; }
+        return p == self.parts.length();
+    }
+    ## Whether it takes more than looking at how a text starts and ends.
+    pub func isHard(): bool {
+        var n = 0;
+        for (x in self.parts) {
+            if (x == ANY_ONE) { return true; }
+            if (x == ANY_NUMBER) { n = n + 1; }
+        }
+        return n > 1;
+    }
+}
+
+pub class SqlNode {
+    pub let kind: int;
+    pub let value: Operand;
+    pub let name: string;
+    pub let place: int;
+    pub let parts: list[SqlNode];
+    pub let pattern: LikePattern;
+    pub func constructor(kind: int, value: Operand, name: string, place: int, parts: list[SqlNode], pattern: LikePattern) {
+        self.kind = kind;
+        self.value = value;
+        self.name = name;
+        self.place = place;
+        self.parts = parts;
+        self.pattern = pattern;
+    }
+}
+
+func noPattern(): LikePattern {
+    let none: list[int] = [];
+    return LikePattern(none);
+}
+func noParts(): list[SqlNode] {
+    let none: list[SqlNode] = [];
+    return none;
+}
+func sqlNodeOf(kind: int, parts: list[SqlNode]): SqlNode { return SqlNode(kind, unknown(), "", 0, parts, noPattern()); }
+
+## The numbers of a text's characters.
+pub func characters(s: string): list[int] {
+    var out: list[int] = [];
+    var i = 0;
+    let n = s.byteLength();
+    while (i < n) {
+        let b = s.byteAt(i);
+        var c = b;
+        var more = 0;
+        if (b >= 240) {
+            c = b & 7;
+            more = 3;
+        } else if (b >= 224) {
+            c = b & 15;
+            more = 2;
+        } else if (b >= 192) {
+            c = b & 31;
+            more = 1;
+        }
+        for (var k = 1; k <= more; k = k + 1) { c = (c << 6) | (s.byteAt(i + k) & 63); }
+        out.push(c);
+        i = i + 1 + more;
+    }
+    return out;
+}
+
+# ---- tokens
+
+const T_END: int = 0;
+const T_WORD: int = 1;
+const T_LITERAL: int = 2;
+const T_STRING: int = 3;
+const T_NAME: int = 4;
+const T_FIELD: int = 5;
+
+# A keyword or a sign (`text`), a value, or the name of something.
+class SqlToken {
+    pub let kind: int;
+    pub let text: string;
+    pub let value: Operand;
+    pub let place: int;
+    pub func constructor(kind: int, text: string, value: Operand, place: int) {
+        self.kind = kind;
+        self.text = text;
+        self.value = value;
+        self.place = place;
+    }
+}
+func wordToken(text: string): SqlToken { return SqlToken(T_WORD, text, unknown(), 0); }
+func literalToken(text: string, v: Operand): SqlToken { return SqlToken(T_LITERAL, text, v, 0); }
+
+let WORDS: list[string] = ["AND", "OR", "NOT", "LIKE", "IN", "IS", "NULL", "ESCAPE", "UTC"];
+let RESERVED: list[string] = ["and", "or", "not", "like", "in", "is", "null", "escape", "true", "false", "exists", "nan", "inf", "lower",
+    "upper", "left", "right", "substring", "utc", "date"];
+
+func isDigit(c: int): bool { return c >= 48 and c <= 57; }
+func isLetter(c: int): bool { return (c >= 65 and c <= 90) or (c >= 97 and c <= 122); }
+func isCapitalHex(c: int): bool { return isDigit(c) or (c >= 65 and c <= 70); }
+func hexOf(c: int): int {
+    if (c <= 57) { return c - 48; }
+    return c - 55;
+}
+func pieceOf(codes: list[int], from_: int, to: int): string {
+    let out: list[int] = [];
+    for (var i = from_; i < to; i = i + 1) { out.push(codes[i]); }
+    return textOfCodes(out);
+}
+
+class SqlLexer {
+    let codes: list[int];
+    var at: int;
+    pub var tokens: list[SqlToken];
+    pub func constructor(s: string) {
+        # (with some ends more, so that there is always something to look at)
+        let codes = codesOf(s);
+        for (i in 0..3) { codes.push(0); }
+        self.codes = codes;
+        self.at = 0;
+        self.tokens = [];
+    }
+    func _length(): int { return self.codes.length() - 3; }
+    modifier func _word(text: string): void {
+        self.tokens.push(wordToken(text));
+        self.at = self.at + text.byteLength();
+    }
+    pub modifier func run(): void {
+        while (self.at < self._length()) {
+            let c = self.codes[self.at];
+            let d = self.codes[self.at + 1];
+            if (c == 32 or c == 9 or c == 10 or c == 12 or c == 13) {
+                self.at = self.at + 1;
+            } else if (c == 60 and d == 62) {
+                self._word("<>");
+            } else if (c == 33 and d == 61) {
+                self._word("<>");
+            } else if (c == 62 and d == 61) {
+                self._word(">=");
+            } else if (c == 60 and d == 61) {
+                self._word("<=");
+            } else if (c == 61 or c == 62 or c == 60 or c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 40 or c == 41
+                or c == 44) {
+                self._word(textOfCodes([c]));
+            } else if (c == 39 or c == 34) {
+                self._string(c);
+            } else if (c == 91) {
+                self._bracketed();
+            } else if (isDigit(c)) {
+                self._number(c, d);
+            } else if (isLetter(c)) {
+                self._name();
+            } else {
+                throw SqlError("{illegal_character,\"" + pieceOf(self.codes, self.at, self._characterEnd()) + "\"}");
+            }
+        }
+        self.tokens.push(SqlToken(T_END, "end of input", unknown(), 0));
+    }
+    func _characterEnd(): int {
+        var i = self.at + 1;
+        while (i < self._length() and (self.codes[i] & 192) == 128) { i = i + 1; }
+        return i;
+    }
+    # Two quotes in it stand for one.
+    modifier func _string(quote: int): void {
+        let out: list[int] = [];
+        var i = self.at + 1;
+        while (true) {
+            if (i >= self._length()) { throw SqlError("{illegal_character,\"" + textOfCodes([quote]) + "\"}"); }
+            let c = self.codes[i];
+            if (c == quote and self.codes[i + 1] == quote) {
+                i = i + 1;
+            } else if (c == quote) {
+                break;
+            }
+            out.push(c);
+            i = i + 1;
+        }
+        self.at = i + 1;
+        let text = textOfCodes(out);
+        self.tokens.push(SqlToken(T_STRING, text, textOperand(text), 0));
+    }
+    # A name in brackets, in which two of a bracket stand for one.
+    modifier func _bracketed(): void {
+        let out: list[int] = [];
+        var i = self.at + 1;
+        while (true) {
+            let c = self.codes[i];
+            if (i >= self._length() or (c == 91 and self.codes[i + 1] != 91)) { throw SqlError("{illegal_character,\"[\"}"); }
+            if ((c == 91 or c == 93) and self.codes[i + 1] == c) {
+                i = i + 1;
+            } else if (c == 93) {
+                break;
+            }
+            out.push(c);
+            i = i + 1;
+        }
+        for (c in out) {
+            if (c < 32 or c == 127) {
+                throw SqlError("{illegal_control_character_in_identifier,\"" + pieceOf(self.codes, self.at, i + 1) + "\"}");
+            }
+        }
+        self.at = i + 1;
+        self.tokens.push(SqlToken(T_NAME, textOfCodes(out), unknown(), 0));
+    }
+    modifier func _number(c: int, d: int): void {
+        let start = self.at;
+        var i = start + 2;
+        if (c == 48 and d == 120 and isCapitalHex(self.codes[i]) and isCapitalHex(self.codes[i + 1])) {
+            let out: list[int] = [];
+            while (i + 1 < self._length() and isCapitalHex(self.codes[i]) and isCapitalHex(self.codes[i + 1])) {
+                out.push(hexOf(self.codes[i]) * 16 + hexOf(self.codes[i + 1]));
+                i = i + 2;
+            }
+            self.at = i;
+            self.tokens.push(literalToken("0x", bytesOperand(viewOf(bytesFromInts(out)))));
+            return;
+        }
+        i = self._digits(start);
+        var isReal = false;
+        if (self.codes[i] == 46 and isDigit(self.codes[i + 1])) {
+            isReal = true;
+            i = self._digits(i + 1);
+            if (self.codes[i] == 69) {
+                var k = i + 1;
+                if (self.codes[k] == 43 or self.codes[k] == 45) { k = k + 1; }
+                if (isDigit(self.codes[k])) { i = self._digits(k); }
+            }
+        }
+        self.at = i;
+        let text = pieceOf(self.codes, start, i);
+        if (not isReal) {
+            match parseInt(text) {
+                Ok(n) => {
+                    self.tokens.push(literalToken(text, wholeOperand(n)));
+                    return;
+                }
+                Err(e) => {}
+            }
+        }
+        match parseFloat(text) {
+            Ok(x) => { self.tokens.push(literalToken(text, realOperand(x))); }
+            Err(e) => { throw SqlError("{illegal,\"" + text + "\"}"); }
+        }
+    }
+    func _digits(from_: int): int {
+        var i = from_;
+        while (isDigit(self.codes[i])) { i = i + 1; }
+        return i;
+    }
+    func _nameEnd(from_: int): int {
+        var i = from_;
+        while (isLetter(self.codes[i]) or isDigit(self.codes[i]) or self.codes[i] == 95) { i = i + 1; }
+        return i;
+    }
+    modifier func _name(): void {
+        let start = self.at;
+        # of a section: `properties.subject`
+        var i = start;
+        while (isLetter(self.codes[i]) or self.codes[i] == 95 or self.codes[i] == 45) { i = i + 1; }
+        if (self.codes[i] == 46 and isLetter(self.codes[i + 1])) {
+            let end = self._nameEnd(i + 1);
+            self.at = end;
+            self._field(pieceOf(self.codes, start, i), pieceOf(self.codes, i + 1, end));
+            return;
+        }
+        let end = self._nameEnd(start);
+        let name = pieceOf(self.codes, start, end);
+        self.at = end;
+        if (name == "TRUE" or name == "FALSE") {
+            self.tokens.push(literalToken(name, boolOperand(name == "TRUE")));
+        } else if (WORDS.contains(name)) {
+            self.tokens.push(wordToken(name));
+        } else if (RESERVED.contains(name.to_lowercase())) {
+            throw SqlError("{unsupported_identifier,\"" + name + "\"}");
+        } else {
+            self.tokens.push(SqlToken(T_NAME, name, unknown(), 0));
+        }
+    }
+    modifier func _field(section: string, name: string): void {
+        if (section == "application_properties" or section == "a") {
+            self.tokens.push(SqlToken(T_NAME, name, unknown(), 0));
+            return;
+        }
+        if ((section == "header" or section == "h") and name == "priority") {
+            self.tokens.push(SqlToken(T_FIELD, name, unknown(), PRIORITY));
+            return;
+        }
+        if (section == "properties" or section == "p") {
+            for ((i, f) in FIELD_NAMES.enumerate()) {
+                if (f == name) {
+                    self.tokens.push(SqlToken(T_FIELD, name, unknown(), FIELD_PLACES[i]));
+                    return;
+                }
+            }
+        }
+        throw SqlError("{unsupported_field_name,\"" + section + "." + name + "\"}");
+    }
+}
+
+# ---- the tree
+
+func checkCharacter(c: int): int {
+    if (c < 32 or c == 127) { throw SqlError("{illegal_control_character," + c.to_string() + "}"); }
+    return c;
+}
+## `escape` is -1 when there is none.
+pub func likePattern(pattern: list[int], escape: int): LikePattern {
+    var parts: list[int] = [];
+    var i = 0;
+    while (i < pattern.length()) {
+        let c = pattern[i];
+        if (c == escape) {
+            if (i + 1 >= pattern.length()) { throw SqlError("invalid_escape_at_end"); }
+            parts.push(checkCharacter(pattern[i + 1]));
+            i = i + 1;
+        } else if (c == 95) {
+            parts.push(ANY_ONE);
+        } else if (c == 37) {
+            parts.push(ANY_NUMBER);
+        } else {
+            parts.push(checkCharacter(c));
+        }
+        i = i + 1;
+    }
+    return LikePattern(parts);
+}
+
+let COMPARISONS: list[string] = ["=", "<>", ">", "<", ">=", "<="];
+let COMPARISON_KINDS: list[int] = [N_EQUAL, N_DIFFERENT, N_MORE, N_LESS, N_AT_LEAST, N_AT_MOST];
+
+class SqlParser {
+    let tokens: list[SqlToken];
+    var at: int;
+    pub func constructor(tokens: list[SqlToken]) {
+        self.tokens = tokens;
+        self.at = 0;
+    }
+    func _now(): SqlToken { return self.tokens[self.at]; }
+    func _is(word: string): bool { return self.tokens[self.at].kind == T_WORD and self.tokens[self.at].text == word; }
+    modifier func _next(): void { if (self.at + 1 < self.tokens.length()) { self.at = self.at + 1; } }
+    modifier func _take(word: string): bool {
+        if (not self._is(word)) { return false; }
+        self._next();
+        return true;
+    }
+    func _unexpected(): SqlError { return SqlError("syntax error before: '" + self.tokens[self.at].text + "'"); }
+    modifier func _need(word: string): void { if (not self._take(word)) { throw self._unexpected(); } }
+
+    pub modifier func all(): SqlNode {
+        let n = self._either();
+        if (self._now().kind != T_END) { throw self._unexpected(); }
+        return n;
+    }
+    modifier func _either(): SqlNode {
+        var left = self._both();
+        while (self._take("OR")) {
+            let right = self._both();
+            left = sqlNodeOf(N_OR, [left, right]);
+        }
+        return left;
+    }
+    modifier func _both(): SqlNode {
+        var left = self._negation();
+        while (self._take("AND")) {
+            let right = self._negation();
+            left = sqlNodeOf(N_AND, [left, right]);
+        }
+        return left;
+    }
+    modifier func _negation(): SqlNode {
+        if (self._take("NOT")) {
+            let n = self._negation();
+            return sqlNodeOf(N_NOT, [n]);
+        }
+        return self._comparison();
+    }
+    modifier func _comparison(): SqlNode {
+        let first = self._now();
+        let from_ = self.at;
+        let left = self._sum();
+        let t = self._now();
+        if (t.kind != T_WORD) { return left; }
+        for ((i, c) in COMPARISONS.enumerate()) {
+            if (t.text == c) {
+                self._next();
+                let right = self._sum();
+                return sqlNodeOf(COMPARISON_KINDS[i], [left, right]);
+            }
+        }
+        if (t.text == "IS") {
+            if (self.at != from_ + 1 or (first.kind != T_NAME and first.kind != T_FIELD)) { throw self._unexpected(); }
+            self._next();
+            let isNot = self._take("NOT");
+            self._need("NULL");
+            return self._maybeNot(isNot, sqlNodeOf(N_IS_NULL, [left]));
+        }
+        let isNot = self._take("NOT");
+        if (self._take("LIKE")) { return self._maybeNot(isNot, self._like(left)); }
+        if (self._take("IN")) {
+            self._need("(");
+            let parts = [left];
+            parts.push(self._sum());
+            while (self._take(",")) { parts.push(self._sum()); }
+            self._need(")");
+            return self._maybeNot(isNot, sqlNodeOf(N_IN, parts));
+        }
+        if (isNot) { throw self._unexpected(); }
+        return left;
+    }
+    func _maybeNot(isNot: bool, n: SqlNode): SqlNode {
+        if (isNot) { return sqlNodeOf(N_NOT, [n]); }
+        return n;
+    }
+    modifier func _like(left: SqlNode): SqlNode {
+        let p = self._now();
+        if (p.kind != T_STRING) { throw self._unexpected(); }
+        self._next();
+        var escape = -1;
+        if (self._take("ESCAPE")) {
+            let e = self._now();
+            if (e.kind != T_STRING) { throw self._unexpected(); }
+            let cs = characters(e.text);
+            if (cs.length() != 1) { throw SqlError("ESCAPE must be a single-character string literal"); }
+            escape = cs[0];
+            self._next();
+        }
+        return SqlNode(N_LIKE, unknown(), "", 0, [left], likePattern(characters(p.text), escape));
+    }
+    modifier func _sum(): SqlNode {
+        var left = self._product();
+        while (self._is("+") or self._is("-")) {
+            var kind = N_ADD;
+            if (self._is("-")) { kind = N_SUBTRACT; }
+            self._next();
+            let right = self._product();
+            left = sqlNodeOf(kind, [left, right]);
+        }
+        return left;
+    }
+    modifier func _product(): SqlNode {
+        var left = self._signed();
+        while (self._is("*") or self._is("/") or self._is("%")) {
+            var kind = N_MULTIPLY;
+            if (self._is("/")) { kind = N_DIVIDE; } else if (self._is("%")) { kind = N_REMAINDER; }
+            self._next();
+            let right = self._signed();
+            left = sqlNodeOf(kind, [left, right]);
+        }
+        return left;
+    }
+    modifier func _signed(): SqlNode {
+        if (self._take("+")) {
+            let n = self._primary();
+            return sqlNodeOf(N_PLUS_SIGN, [n]);
+        }
+        if (self._take("-")) {
+            let n = self._primary();
+            return sqlNodeOf(N_MINUS_SIGN, [n]);
+        }
+        return self._primary();
+    }
+    modifier func _primary(): SqlNode {
+        let t = self._now();
+        if (self._take("(")) {
+            let n = self._either();
+            self._need(")");
+            return n;
+        }
+        if (self._take("UTC")) {
+            self._need("(");
+            self._need(")");
+            return sqlNodeOf(N_UTC, noParts());
+        }
+        if (t.kind == T_LITERAL or t.kind == T_STRING) {
+            self._next();
+            return SqlNode(N_LITERAL, t.value, "", 0, noParts(), noPattern());
+        }
+        if (t.kind == T_NAME) {
+            self._next();
+            return SqlNode(N_NAME, unknown(), t.text, 0, noParts(), noPattern());
+        }
+        if (t.kind == T_FIELD) {
+            self._next();
+            return SqlNode(N_FIELD, unknown(), t.text, t.place, noParts(), noPattern());
+        }
+        throw self._unexpected();
+    }
+}
+
+## The tree of an expression; throws an `SqlError` that says what is wrong with it.
+pub safe func parseSql(s: string): SqlNode {
+    let lexer = SqlLexer(s);
+    lexer.run();
+    let n = lexer.tokens.length() - 1;
+    if (n > MAX_TOKENS) {
+        throw SqlError("SQL expression with " + n.to_string() + " tokens exceeds token limit " + MAX_TOKENS.to_string());
+    }
+    let p = SqlParser(lexer.tokens);
+    return p.all();
+}

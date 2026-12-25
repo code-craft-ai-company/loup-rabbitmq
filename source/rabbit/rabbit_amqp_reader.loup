@@ -1,0 +1,667 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_amqp_reader.erl
+# Ports: deps/rabbit/src/rabbit_amqp_writer.erl
+
+# A connection of a client that speaks AMQP 1.0: who it is, what was agreed on, and the frames of its sessions.
+# (rabbit_reader.loup sees the first eight bytes, by which it is known what a client speaks.)
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, WireError, WireReader);
+from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED);
+from rabbit_common.rabbit_misc import (AmqpError, SERVER_VERSION);
+from rabbit_common.terms import (ListOf, MapOf, intOf);
+from amqp10_common.amqp10_binary_generator import (AMQP_FRAME, SASL_FRAME, writeValue10);
+from amqp10_common.amqp10_binary_parser import (V_MAP, V_SYMBOL, V_UBYTE, V_USHORT, V_UTF8, Value10, array10, map10, noValues, null10, number10,
+    readValue10, symbol10, utf810);
+from amqp10_common.amqp10_framing import (BEGIN, CLOSE, E_DECODE, E_FRAMING, E_FRAME_SIZE_TOO_SMALL, E_INTERNAL, E_LIMIT, E_NOT_ALLOWED,
+    E_NOT_FOUND, E_UNAUTHORIZED, Error10, OPEN, OPEN_CHANNEL_MAX, OPEN_CONTAINER_ID, OPEN_HOSTNAME, OPEN_IDLE_TIME_OUT,
+    OPEN_MAX_FRAME_SIZE, OPEN_PROPERTIES, Performative, SASL_INIT, SASL_MECHANISMS, SASL_OUTCOME, SASL_RESPONSE, error10,
+    readPerformative, symbols10, uint10, writePerformative);
+from rabbit.mc_amqpl import (tableOf10);
+from rabbit.pid import (pidOfKey);
+from rabbit.protocol_connection import (Protocol, ProtocolConnection, ProtocolEntry, ProtocolHome);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_access_control import (User);
+from rabbit.rabbit_amqp_session import (Session10, SessionOwner);
+from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
+from rabbit.rabbit_reader import (COPYRIGHT, hostOf, portOf, saslLogin);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_stream_sac_coordinator import (SacNews);
+from rabbit.rabbit_vhost import (BrokerHost, VHost);
+from rabbit.rabbit_writer import (ConnOutput);
+
+const LEAST_FRAME: int = 512;
+const SILENT_CLOSE_MS: int = 3000;
+const CLOSING_MS: int = 30000;
+const LARGEST_UINT: int = 4294967295;
+const VHOST_PREFIX: string = "vhost:";
+
+const WAITING_INIT: int = 0;
+const SECURING: int = 1;
+const WAITING_HEADER: int = 2;
+const WAITING_OPEN: int = 3;
+const RUNNING: int = 4;
+# A close was sent; what else comes is ignored but for the client's own.
+const CLOSED: int = 5;
+# The client gets no answer any more; the socket closes in a moment.
+const DEAD: int = 6;
+let STATES: list[string] = ["waiting_sasl_init", "securing", "waiting_amqp0100", "waiting_open", "running", "closed", "closed"];
+
+const SASL_OK: int = 0;
+const SASL_AUTH: int = 1;
+
+# A session, by the number of its channel. (An object right in a dictionary's Option would do; it is read often.)
+class SessionSlot {
+    pub let session: Session10;
+    pub func constructor(session: Session10) { self.session = session; }
+}
+
+pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
+    let id: int;
+    let key: string;
+    let name: string;
+    let loopback: bool;
+    let home: ProtocolHome;
+    let host: BrokerHost;
+    let settings: Settings;
+    let out: ConnOutput;
+    let frame: WireWriter;
+    var state: int;
+    var mechanism: string;
+    var tried: string;
+    var user: User?;
+    var vhost: VHost?;
+    var vhostName: string;
+    var container: string;
+    var properties: list[Value10];
+    # 0 for no limit.
+    var frameMax: int;
+    var channelMax: int;
+    # In milliseconds: the client wants to hear from here that often.
+    var hears: int;
+    var sentAt: int;
+    var receivedAt: int;
+    let connectedAt: int;
+    var deadline: int;
+    var lastWords: BufferView;
+    var bytesIn: int;
+    var receives: int;
+    var isCounted: bool;
+    var done: bool;
+    # `goOn` will be called.
+    var isCalled: bool;
+    var sessions: dict[int, SessionSlot];
+    # Those that have something to send when all is read that came.
+    var busy: list[int];
+
+    pub safe func constructor(id: int, key: string, name: string, loopback: bool, home: ProtocolHome, host: BrokerHost, out: ConnOutput) {
+        self.id = id;
+        self.key = key;
+        self.name = name;
+        self.loopback = loopback;
+        self.home = home;
+        self.host = host;
+        self.out = out;
+        let settings = home.brokerSettings();
+        self.settings = settings;
+        self.frame = WireWriter(512);
+        self.state = WAITING_INIT;
+        self.mechanism = "";
+        self.tried = "";
+        self.user = None;
+        self.vhost = None;
+        self.vhostName = "";
+        self.container = "";
+        self.properties = noValues();
+        self.frameMax = 0;
+        self.channelMax = settings.sessionsPerConnection - 1;
+        self.hears = 0;
+        self.sentAt = host.nowMs();
+        self.receivedAt = host.nowMs();
+        self.connectedAt = host.wallMs();
+        self.deadline = -1;
+        if (settings.handshakeTimeout >= 0) { self.deadline = host.nowMs() + settings.handshakeTimeout; }
+        self.lastWords = emptyView();
+        self.bytesIn = 0;
+        self.receives = 0;
+        self.isCounted = false;
+        self.done = false;
+        self.isCalled = false;
+        self.sessions = {};
+        self.busy = [];
+    }
+
+    func _log(level: string, text: string): void { self.host.log(level, text); }
+    func _userName(): string {
+        match self.user {
+            Some(u) => { return u.name; }
+            None => { return ""; }
+        }
+    }
+    func _isSasl(): bool { return self.state <= SECURING; }
+
+    # ---- what goes out
+
+    safe func _send(kind: int, code: int, fields: list[Value10]): void {
+        let f = self.frame;
+        f.reset();
+        writePerformative(edits: f, code, fields);
+        let o = self.out;
+        let whole = f.view();
+        o.frame10(0, kind, whole, emptyView());
+    }
+    ## What the server says first.
+    pub safe func offerMechanisms(): void {
+        var names: list[string] = [];
+        for (m in self.settings.mechanisms) { if (self.settings.offers(m)) { names.push(m); } }
+        let items = noValues();
+        for (n in names) { items.push(symbol10(n)); }
+        let o = self.out;
+        o.raw("AMQP", [3, 1, 0, 0]);
+        self._send(SASL_FRAME, SASL_MECHANISMS, [array10(V_SYMBOL, items)]);
+    }
+
+    # ---- what comes in
+
+    ## Handles what is whole of `data`; how many of its bytes are done with.
+    pub safe modifier func feed(data: BufferView): int {
+        let n = data.length();
+        if (n > 0) { self.receivedAt = self.host.nowMs(); }
+        self.receives = self.receives + 1;
+        var at = 0;
+        while (not self.done and self.state != DEAD and n - at >= 8) {
+            if (self.state == WAITING_HEADER) {
+                self._header(data.slice(at, at + 8));
+                at = at + 8;
+            } else {
+                let used = self._frame(data, at, n);
+                if (used == 0) { break; }
+                at = at + used;
+            }
+        }
+        if (self.done or self.state == DEAD) { at = n; }
+        self.bytesIn = self.bytesIn + at;
+        self._flush();
+        return at;
+    }
+    safe modifier func _header(h: BufferView): void {
+        if (h.sliceText(0, 4) == "AMQP" and h.byteAt(4) == 0 and h.byteAt(5) == 1 and h.byteAt(6) == 0 and h.byteAt(7) == 0) {
+            let o = self.out;
+            o.raw("AMQP", [0, 1, 0, 0]);
+            self.state = WAITING_OPEN;
+            return;
+        }
+        self._log("error", "closing AMQP 1.0 connection " + self.name + ": the header after the login is not one of AMQP 1.0");
+        self._die();
+    }
+    # One frame at `at`; its length, or 0 when it is not all there.
+    safe modifier func _frame(data: BufferView, at: int, n: int): int {
+        let size = (((data.byteAt(at) as int) << 24) | ((data.byteAt(at + 1) as int) << 16)
+            | ((data.byteAt(at + 2) as int) << 8) | (data.byteAt(at + 3) as int));
+        let offset = data.byteAt(at + 4) as int;
+        let kind = data.byteAt(at + 5) as int;
+        let channel = ((data.byteAt(at + 6) as int) << 8) | (data.byteAt(at + 7) as int);
+        var expected = AMQP_FRAME;
+        var mode = "amqp";
+        if (self._isSasl()) {
+            expected = SASL_FRAME;
+            mode = "sasl";
+        }
+        let most = self.settings.frameMax;
+        var why = "";
+        if (size < 8) {
+            why = "frame size (" + size.to_string() + " bytes) < minimum frame size (8 bytes)";
+        } else if (most > 0 and size > most) {
+            why = "frame size (" + size.to_string() + " bytes) > maximum frame size (" + most.to_string() + " bytes)";
+        } else if (offset < 2) {
+            why = "data offset (" + offset.to_string() + ") < minimum data offset (2)";
+        } else if (offset * 4 > size) {
+            why = "data offset (" + (offset * 4).to_string() + " bytes) > frame size (" + size.to_string() + " bytes)";
+        } else if (kind != expected) {
+            why = "unexpected frame type " + kind.to_string() + " in " + mode + " mode (expected " + expected.to_string() + ")";
+        }
+        if (why != "") {
+            # what comes after it cannot be understood
+            self._fail(channel, E_FRAMING, why, why);
+            if (self.state != DEAD) {
+                self.deadline = self.host.nowMs() + SILENT_CLOSE_MS;
+                self.state = DEAD;
+            }
+            return n - at;
+        }
+        if (n - at < size) { return 0; }
+        if (size > offset * 4) { self._body(channel, data.slice(at + offset * 4, at + size)); }
+        return size;
+    }
+    safe modifier func _body(channel: int, body: BufferView): void {
+        try {
+            if (not self._isSasl() and channel > self.channelMax) {
+                throw Error10(E_FRAMING, "channel number (" + channel.to_string() + ") exceeds maximum channel number ("
+                    + self.channelMax.to_string() + ")");
+            }
+            let p = readPerformative(body);
+            if (self._isSasl()) {
+                self._sasl(p);
+            } else if (p.code == OPEN or p.code == CLOSE) {
+                self._connectionFrame(p);
+            } else if (self.state == RUNNING) {
+                self._sessionFrame(channel, p, body);
+            } else if (self.state == WAITING_OPEN) {
+                throw WireError("a frame of a session before the connection is open");
+            }
+        } catch (Error10 as e) {
+            self._fail(channel, e.condition, e.description, e.description);
+        } catch (AmqpError as e) {
+            self._fail(channel, E_INTERNAL, "internal error", e.explanation);
+        } catch (WireError as e) {
+            self._fail(channel, E_INTERNAL, "internal error", "Reader error: " + e.message);
+        }
+    }
+
+    # ---- who it is
+
+    safe modifier func _attempted(isIn: bool): void {
+        let metrics = self.home.coreMetrics();
+        let a = metrics.attempts;
+        a.add(hostOf(self.name.split(" -> ")[0]), self.tried, "amqp10", isIn);
+    }
+    safe modifier func _sasl(p: Performative): void {
+        if (p.code == SASL_INIT and self.state == WAITING_INIT) {
+            let m = p.word(0);
+            if (m != "PLAIN" and m != "AMQPLAIN" and m != "ANONYMOUS") {
+                throw Error10(E_NOT_FOUND, "unknown authentication mechanism '" + m + "'");
+            }
+            if (not self.settings.offers(m)) { throw Error10(E_NOT_FOUND, "invalid authentication mechanism '" + m + "'"); }
+            self.mechanism = m;
+            self.state = SECURING;
+            self._login(p.at(1).raw);
+        } else if (p.code == SASL_RESPONSE and self.state == SECURING) {
+            self._login(p.at(0).raw);
+        } else {
+            throw WireError("unexpected SASL frame");
+        }
+    }
+    safe modifier func _login(response: BufferView): void {
+        try {
+            let login = saslLogin(self.home.accessControl(), self.settings, self.mechanism, response.toBytes());
+            self.tried = login.name;
+            match login.outcome.user {
+                Some(u) => {
+                    self.user = Some(u);
+                    self._send(SASL_FRAME, SASL_OUTCOME, [number10(V_UBYTE, SASL_OK), null10()]);
+                    self.state = WAITING_HEADER;
+                }
+                None => {
+                    self._attempted(false);
+                    self._log("error", "Error on AMQP 1.0 connection " + self.name + ": " + self.mechanism + " login refused: "
+                        + login.outcome.refusal);
+                    # the client learns of it only after a while
+                    let w = WireWriter(64);
+                    writePerformative(edits: w, SASL_OUTCOME, [number10(V_UBYTE, SASL_AUTH), null10()]);
+                    self.lastWords = w.view();
+                    self._die();
+                }
+            }
+        } catch (AmqpError as e) {
+            self.tried = "";
+            self._attempted(false);
+            throw Error10(E_DECODE, e.explanation);
+        }
+    }
+
+    # ---- the connection opens
+
+    safe modifier func _connectionFrame(p: Performative): void {
+        if (p.code == CLOSE) {
+            if (self.state == CLOSED) {
+                # (it answers ours)
+                self._end();
+            } else if (self.state == RUNNING) {
+                self._close(null10());
+            } else {
+                throw WireError("a close before the connection is open");
+            }
+            return;
+        }
+        if (self.state == CLOSED) { return; }
+        if (self.state != WAITING_OPEN) { throw WireError("the connection is open already"); }
+        self._open(p);
+    }
+    safe modifier func _checkUser(u: User, vhost: string): void {
+        let h = self.home;
+        if (not h.accessControl().mayComeFrom(u.name, self.loopback)) {
+            self._attempted(false);
+            throw Error10(E_UNAUTHORIZED, "user '" + u.name + "' can only connect via localhost");
+        }
+        try { h.checkNodeLimit(); } catch (AmqpError as e) { throw Error10(E_LIMIT, e.explanation); }
+        if (h.vhostNamed(vhost) == None) {
+            self._attempted(false);
+            throw Error10(E_UNAUTHORIZED, "AMQP 1.0 connection failed: virtual host '" + vhost + "' does not exist");
+        }
+        if (not u.mayEnter(vhost)) {
+            throw Error10(E_UNAUTHORIZED, "Access for user '" + u.name + "' was refused: insufficient permissions");
+        }
+        try {
+            h.checkUserLimits(u, vhost);
+        } catch (AmqpError as e) {
+            throw Error10(E_LIMIT, e.explanation.replace("': connection limit (", "': vhost connection limit ("));
+        }
+    }
+    safe modifier func _open(p: Performative): void {
+        let name = p.at(OPEN_CONTAINER_ID);
+        if (name.kind != V_UTF8) { throw WireError("the container-id is not a string"); }
+        var vhost = self.settings.defaultVhost;
+        if (p.word(OPEN_HOSTNAME).startsWith(VHOST_PREFIX)) {
+            vhost = p.word(OPEN_HOSTNAME).substring(VHOST_PREFIX.length(), p.word(OPEN_HOSTNAME).length());
+        }
+        let u: User = self.user!;
+        self._checkUser(u, vhost);
+        self._attempted(true);
+        self._log("info", "Connection from AMQP 1.0 container '" + name.text + "': user '" + u.name
+            + "' authenticated using SASL mechanism " + self.mechanism + " and granted access to vhost '" + vhost + "'");
+        let most = p.number(OPEN_MAX_FRAME_SIZE);
+        if (most >= 0 and most < LEAST_FRAME) {
+            throw Error10(E_FRAME_SIZE_TOO_SMALL, "max_frame_size (" + most.to_string() + ") < minimum maximum frame size ("
+                + LEAST_FRAME.to_string() + ")");
+        }
+        let idle = p.number(OPEN_IDLE_TIME_OUT);
+        if (idle > 0 and idle < 1000) {
+            throw Error10(E_NOT_ALLOWED, "idle-time-out (" + idle.to_string() + " ms) < minimum idle-time-out (1000 ms)");
+        }
+        if (most > 0) { self.frameMax = most; }
+        if (idle > 0) { self.hears = idle; }
+        let channels = p.number(OPEN_CHANNEL_MAX);
+        if (channels >= 0 and channels < self.channelMax) { self.channelMax = channels; }
+        self.container = name.text;
+        # (its values are parts of what was read)
+        self.properties = keptValues(p.entries(OPEN_PROPERTIES));
+        self.vhostName = vhost;
+        self.vhost = self.home.vhostNamed(vhost);
+        self.state = RUNNING;
+        self.deadline = -1;
+        self.isCounted = true;
+        let n = self.home.coreMetrics();
+        n.count(CONNECTION_CREATED);
+        self._send(AMQP_FRAME, OPEN, [utf810(self.home.clusterName()), null10(), uint10(self.settings.frameMax),
+            number10(V_USHORT, self.channelMax), uint10(self.settings.heartbeat * 500), null10(), null10(), self._offered(), null10(),
+            map10(self._says())]);
+    }
+    func _offered(): Value10 { return symbols10(["LINK_PAIR_V1_0", "ANONYMOUS-RELAY", "DELAYED_DELIVERY", "SHARED-SUBS"]); }
+    func _says(): list[Value10] {
+        let out = noValues();
+        let names = ["node", "cluster_name", "copyright", "information", "platform", "product", "version"];
+        let values = [self.home.homeNode(), self.home.clusterName(), COPYRIGHT, "Licensed under the MPL 2.0. Website: https://rabbitmq.com",
+            "Loup", "RabbitMQ", SERVER_VERSION];
+        for ((i, x) in names.enumerate()) {
+            out.push(symbol10(x));
+            out.push(utf810(values[i]));
+        }
+        return out;
+    }
+
+    # ---- sessions
+
+    safe modifier func _sessionFrame(channel: int, p: Performative, body: BufferView): void {
+        match self.sessions.get(channel) {
+            Some(s) => {
+                let x = s.session;
+                x.take(p, body);
+                self._mark(channel);
+            }
+            None => {
+                if (p.code != BEGIN) { return; }
+                let v: VHost = self.vhost!;
+                let u: User = self.user!;
+                let x = Session10(channel, self.id, self.key, self.name, self, self.home, self.host, v, u, self.out, self.frameMax,
+                    self.container, self._isJms());
+                x.begin(p);
+                self.sessions[channel] = SessionSlot(x);
+            }
+        }
+    }
+    func _isJms(): bool {
+        for ((i, x) in self.properties.enumerate()) {
+            if (i % 2 == 1 and x.kind == V_UTF8 and self.properties[i - 1].text == "product") {
+                return x.text.to_lowercase().contains("jms");
+            }
+        }
+        return false;
+    }
+    safe modifier func _mark(channel: int): void { if (not self.busy.contains(channel)) { self.busy.push(channel); } }
+    ## A session has something to send, or ended.
+    pub safe modifier func sessionHasNews(channel: int): void {
+        self._mark(channel);
+        if (self.isCalled) { return; }
+        self.isCalled = true;
+        let h = self.home;
+        h.callSoon(self.id);
+    }
+    pub safe modifier func goOn(): void {
+        self.isCalled = false;
+        if (not self.done) { self._flush(); }
+    }
+    safe modifier func _flush(): void {
+        while (self.busy.length() > 0) {
+            let all = self.busy;
+            self.busy = [];
+            for (channel in all) {
+                match self.sessions.get(channel) {
+                    Some(s) => {
+                        let x = s.session;
+                        x.flush();
+                        if (x.isOver()) { let gone = self.sessions.remove(channel); }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    ## So much waits for what its sessions do that the client should.
+    pub func isHeld(): bool {
+        for (s in self.sessions.values()) { if (s.session.isCrowded()) { return true; } }
+        return false;
+    }
+    ## (alarms hold up sessions, not the connection)
+    pub func isBlocked(): bool { return false; }
+    pub safe modifier func alarmsChanged(): void {
+        let on = self.home.alarmed() != 0;
+        for (s in self.sessions.values()) {
+            let x = s.session;
+            x.alarm(on);
+        }
+    }
+    pub safe modifier func groupTells(n: SacNews): void {}
+
+    # ---- the end
+
+    safe modifier func _end(): void {
+        self.done = true;
+        let o = self.out;
+        o.nudge();
+    }
+    # The socket closes shortly, without another word.
+    safe modifier func _die(): void {
+        self.state = DEAD;
+        self.deadline = self.host.nowMs() + SILENT_CLOSE_MS;
+    }
+    safe modifier func _fail(channel: int, condition: string, description: string, detail: string): void {
+        self._log("error", "Error on AMQP 1.0 connection " + pidOfKey(self.key, 0) + " (" + STATES[self.state] + "), channel number "
+            + channel.to_string() + ":\n" + detail);
+        if (self.state == CLOSED or self.state == DEAD) { return; }
+        if (self.state == RUNNING) { self._close(error10(condition, description)); } else { self._die(); }
+    }
+    safe modifier func _shutDown(): void {
+        for (s in self.sessions.values()) {
+            let x = s.session;
+            x.release();
+        }
+        self.sessions = {};
+        self.busy = [];
+        match self.vhost {
+            Some(v) => {
+                if (v.hasExclusive(self.key)) {
+                    let h = self.home;
+                    let n = h.submit(ownerGoneOp(self.key, v.name), self);
+                }
+                v.settle();
+            }
+            None => {}
+        }
+    }
+    safe modifier func _close(error: Value10): void {
+        self._flush();
+        self._shutDown();
+        self._send(AMQP_FRAME, CLOSE, [error]);
+        self.state = CLOSED;
+        var wait = CLOSING_MS;
+        if (self.settings.heartbeat > 0 and self.settings.heartbeat * 1000 < wait) { wait = self.settings.heartbeat * 1000; }
+        self.deadline = self.host.nowMs() + wait;
+    }
+    ## Its exclusive queues are gone.
+    pub func opDone(number: int, name: string, explanation: string): void {}
+    pub safe modifier func terminate(why: string): void {
+        if (self.state != RUNNING) {
+            self._end();
+            return;
+        }
+        self._log("warning", "Closing AMQP 1.0 connection " + pidOfKey(self.key, 0) + ": " + why);
+        self._close(error10(E_INTERNAL, "Connection forced: \"" + why + "\""));
+    }
+    ## The socket is closed.
+    pub safe modifier func lost(): void {
+        if (self.state == RUNNING) { self._shutDown(); }
+        self.done = true;
+        self.state = CLOSED;
+        self.vhost = None;
+        self.user = None;
+        if (self.isCounted) {
+            self.isCounted = false;
+            let n = self.home.coreMetrics();
+            n.connectionClosed(self.id, self.vhostName, self.bytesIn, self.out.bytesOut);
+        }
+    }
+    ## What there was to send is sent.
+    pub safe modifier func drained(): void {
+        let o = self.out;
+        if (not o.stalled) { return; }
+        o.clearStalled();
+        for (channel in self.sessions.keys()) { self._mark(channel); }
+        self._flush();
+    }
+    ## Time passed.
+    pub safe modifier func tick(): void {
+        if (self.done) { return; }
+        let now = self.host.nowMs();
+        let o = self.out;
+        if (self.deadline >= 0 and now >= self.deadline) {
+            if (self.state == DEAD and self.lastWords.length() > 0) {
+                o.frame10(0, SASL_FRAME, self.lastWords, emptyView());
+            } else if (self.state < RUNNING) {
+                self._log("error", "closing AMQP 1.0 connection " + self.name + ": handshake timeout");
+            }
+            self._end();
+            return;
+        }
+        if (o.active) {
+            o.clearActive();
+            self.sentAt = now;
+        }
+        if (self.state != RUNNING) { return; }
+        for (s in self.sessions.values()) {
+            let x = s.session;
+            x.tick();
+        }
+        if (self.hears > 0 and now - self.sentAt >= self.hears / 2) { o.frame10(0, AMQP_FRAME, emptyView(), emptyView()); }
+        let most = self.settings.heartbeat;
+        if (most > 0 and not self.isHeld() and now - self.receivedAt >= most * 2000) {
+            let why = "no frame received from client within idle timeout threshold";
+            self._fail(0, E_LIMIT, why, why);
+        }
+    }
+
+    # ---- what is told about it
+
+    pub func protocolName(): string { return "amqp10"; }
+    pub func isOf(user: string, vhost: string): bool {
+        return self.state == RUNNING and (user == "" or self._userName() == user) and (vhost == "" or self.vhostName == vhost);
+    }
+    pub func openVhost(): string {
+        if (self.done or self.state != RUNNING) { return ""; }
+        return self.vhostName;
+    }
+    pub func isDone(): bool { return self.done; }
+    pub func bytesReceived(): int { return self.bytesIn; }
+    pub func bytesSent(): int { return self.out.bytesOut; }
+    ## By the names of `rabbitmqctl list_connections`.
+    pub safe func info(): FieldValue {
+        let m = MapOf();
+        m.atom("pid", pidOfKey(self.key, 0));
+        m.text("name", self.name);
+        let ends = self.name.split(" -> ");
+        if (ends.length() == 2) {
+            m.text("host", hostOf(ends[1]));
+            m.number("port", portOf(ends[1]));
+            m.text("peer_host", hostOf(ends[0]));
+            m.number("peer_port", portOf(ends[0]));
+        }
+        m.flag("ssl", false);
+        m.atom("state", STATES[self.state]);
+        m.number("channels", self.sessions.length());
+        let v = ListOf();
+        v.add(intOf(1));
+        v.add(intOf(0));
+        m.add("protocol", v.value());
+        m.text("auth_mechanism", self.mechanism);
+        m.text("user", self._userName());
+        m.text("vhost", self.vhostName);
+        m.number("timeout", self.settings.heartbeat);
+        var most = self.frameMax;
+        if (most == 0) { most = LARGEST_UINT; }
+        m.number("frame_max", most);
+        m.number("channel_max", self.channelMax);
+        m.text("container_id", self.container);
+        m.add("client_properties", FieldValue.table(tableOf10(self.properties)));
+        m.number("recv_oct", self.bytesIn);
+        m.number("recv_cnt", self.receives);
+        m.number("send_oct", self.out.bytesOut);
+        m.number("send_cnt", self.out.sends);
+        m.number("send_pend", self.out.length());
+        m.number("connected_at", self.connectedAt);
+        return m.value();
+    }
+    ## `sessions`.
+    pub safe func rows(what: string, to: ListOf): void {
+        let all = to;
+        if (what != "sessions") { return; }
+        for (s in self.sessions.values()) { all.add(s.session.info()); }
+    }
+}
+
+## The same values, apart from the buffer that they were read from.
+pub func keptValues(items: list[Value10]): list[Value10] {
+    let w = WireWriter(256);
+    writeValue10(edits: w, map10(items));
+    let again = readValue10(WireReader(w.view()));
+    return again.items;
+}
+
+pub class Amqp10Protocol implements Protocol {
+    let broker: Broker;
+    let host: BrokerHost;
+    pub func constructor(broker: Broker, host: BrokerHost) {
+        self.broker = broker;
+        self.host = host;
+    }
+    pub func protocolName(): string { return "amqp10"; }
+    pub safe func meet(id: int, key: string, name: string, loopback: bool, out: ConnOutput): ProtocolEntry {
+        let c = Connection10(id, key, name, loopback, self.broker, self.host, out);
+        c.offerMechanisms();
+        return ProtocolEntry(id, key, c);
+    }
+    ## (its clients come to the listeners of AMQP 0-9-1)
+    pub func listensAt(host: string, port: int): void {}
+}

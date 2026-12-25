@@ -1,0 +1,179 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_amqp_filter_sql.erl
+
+# Whether a message is one that a receiver's SQL expression asks for. As in SQL, a condition can be true, false or unknown.
+
+from amqp10_common.amqp10_binary_parser import (V_UTF8, Value10);
+from rabbit.mc import (Message);
+from rabbit.mc_amqp import (Message10);
+from rabbit.rabbit_amqp_filter import (Operand, T_BOOL, T_OTHER, T_TEXT, T_UNKNOWN, T_WHOLE, applicationProperty, boolOperand, isDescribedAs,
+    operandOf, sectionsIn, realOperand, unknown, wholeOperand);
+from rabbit.rabbit_amqp_sql_parser import (N_ADD, N_AND, N_AT_LEAST, N_AT_MOST, N_DIFFERENT, N_DIVIDE, N_EQUAL, N_FIELD, N_IN,
+    N_IS_NULL, N_LESS, N_LIKE, N_LITERAL, N_MINUS_SIGN, N_MORE, N_MULTIPLY, N_NAME, N_NOT, N_OR, N_PLUS_SIGN, N_REMAINDER, N_SUBTRACT, N_UTC,
+    PRIORITY, SqlError, SqlNode, characters, parseSql);
+from rabbit.rabbit_stream_client import (MessageFilter);
+
+const SQL_FILTER: string = "amqp:sql-filter";
+const SQL_FILTER_CODE: int = 288;
+const MAX_EXPRESSION_LENGTH: int = 4096;
+const MAX_LIKE_SUBJECT_LENGTH: int = 4096;
+const DEFAULT_PRIORITY: int = 4;
+
+func isTrue(v: Operand): bool { return v.kind == T_BOOL and v.num == 1; }
+func isFalse(v: Operand): bool { return v.kind == T_BOOL and v.num == 0; }
+
+func comparedTo(kind: int, a: Operand, b: Operand): Operand {
+    if (a.kind == T_UNKNOWN or b.kind == T_UNKNOWN) { return unknown(); }
+    if (kind == N_EQUAL) { return boolOperand(a.equals(b)); }
+    if (kind == N_DIFFERENT) { return boolOperand(not a.equals(b)); }
+    var less = false;
+    if (a.kind == T_TEXT and b.kind == T_TEXT) {
+        less = a.text < b.text;
+    } else if (a.kind == T_WHOLE and b.kind == T_WHOLE) {
+        less = a.num < b.num;
+    } else if (a.isNumber() and b.isNumber()) {
+        less = a.number() < b.number();
+    } else {
+        return boolOperand(false);
+    }
+    let same = a.equals(b);
+    if (kind == N_LESS) { return boolOperand(less); }
+    if (kind == N_AT_MOST) { return boolOperand(less or same); }
+    if (kind == N_MORE) { return boolOperand(not less and not same); }
+    return boolOperand(not less);
+}
+
+# (a number that is too large for one is not known)
+func finite(x: float): Operand {
+    if (x > 1.7976931348623157e308 or x < 0.0 - 1.7976931348623157e308 or x != x) { return unknown(); }
+    return realOperand(x);
+}
+# What an expression sees of a property that cannot be of that kind, or of a list: nothing.
+func seen(v: Value10, isField: bool): Operand {
+    let o = operandOf(v);
+    if (o.kind == T_OTHER or (isField and o.kind == T_BOOL)) { return unknown(); }
+    return o;
+}
+
+func calculated(kind: int, a: Operand, b: Operand): Operand {
+    if (not a.isNumber() or not b.isNumber()) { return unknown(); }
+    let whole = a.kind == T_WHOLE and b.kind == T_WHOLE;
+    if (kind == N_DIVIDE) {
+        if (b.number() == 0.0) { return unknown(); }
+        return finite(a.number() / b.number());
+    }
+    if (kind == N_REMAINDER) {
+        if (not whole or b.num == 0) { return unknown(); }
+        return wholeOperand(a.num % b.num);
+    }
+    if (whole) {
+        # (what does not fit any more goes on as a number that is about right)
+        let x = a.number();
+        let y = b.number();
+        var near = x + y;
+        if (kind == N_SUBTRACT) { near = x - y; } else if (kind == N_MULTIPLY) { near = x * y; }
+        if (near > 9000000000000000000.0 or near < 0.0 - 9000000000000000000.0) { return finite(near); }
+        if (kind == N_ADD) { return wholeOperand(a.num + b.num); }
+        if (kind == N_SUBTRACT) { return wholeOperand(a.num - b.num); }
+        return wholeOperand(a.num * b.num);
+    }
+    if (kind == N_ADD) { return finite(a.number() + b.number()); }
+    if (kind == N_SUBTRACT) { return finite(a.number() - b.number()); }
+    return finite(a.number() * b.number());
+}
+
+## The time by which UTC() goes.
+pub interface SqlClock {
+    func wallMs(): int;
+}
+
+pub class SqlFilter implements MessageFilter {
+    let tree: SqlNode;
+    let clock: SqlClock;
+    pub func constructor(tree: SqlNode, clock: SqlClock) {
+        self.tree = tree;
+        self.clock = clock;
+    }
+    pub safe func accepts(m: Message): bool {
+        let parts = sectionsIn(m);
+        return isTrue(self._value(self.tree, parts, m.parsed.priority));
+    }
+    func _value(n: SqlNode, m: Message10, priority: int): Operand {
+        let k = n.kind;
+        if (k == N_LITERAL) { return n.value; }
+        if (k == N_NAME) { return seen(applicationProperty(m, n.name), false); }
+        if (k == N_FIELD) {
+            if (n.place != PRIORITY) { return seen(m.property(n.place), true); }
+            if (priority < 0) { return wholeOperand(DEFAULT_PRIORITY); }
+            return wholeOperand(priority);
+        }
+        if (k == N_UTC) { return wholeOperand(self.clock.wallMs()); }
+        let a = self._value(n.parts[0], m, priority);
+        if (k == N_AND or k == N_OR) { return self._joined(k == N_AND, a, n.parts[1], m, priority); }
+        if (k == N_NOT) {
+            if (a.kind != T_BOOL) { return unknown(); }
+            return boolOperand(a.num == 0);
+        }
+        if (k == N_PLUS_SIGN or k == N_MINUS_SIGN) {
+            if (not a.isNumber()) { return unknown(); }
+            if (k == N_PLUS_SIGN) { return a; }
+            if (a.kind == T_WHOLE) { return wholeOperand(0 - a.num); }
+            return realOperand(0.0 - a.real);
+        }
+        if (k == N_IS_NULL) { return boolOperand(a.kind == T_UNKNOWN); }
+        if (k == N_LIKE) {
+            if (a.kind != T_TEXT) { return unknown(); }
+            if (a.isRaw()) { return boolOperand(false); }
+            if (n.pattern.isHard() and a.text.byteLength() > MAX_LIKE_SUBJECT_LENGTH) { return unknown(); }
+            return boolOperand(n.pattern.matches(a.text));
+        }
+        if (k == N_IN) {
+            if (a.kind == T_UNKNOWN) { return unknown(); }
+            for ((i, x) in n.parts.enumerate()) { if (i > 0 and self._value(x, m, priority).equals(a)) { return boolOperand(true); } }
+            return boolOperand(false);
+        }
+        let b = self._value(n.parts[1], m, priority);
+        if (k >= N_ADD) { return calculated(k, a, b); }
+        return comparedTo(k, a, b);
+    }
+    func _joined(isAnd: bool, a: Operand, right: SqlNode, m: Message10, priority: int): Operand {
+        if ((isAnd and isFalse(a)) or (not isAnd and isTrue(a))) { return a; }
+        let b = self._value(right, m, priority);
+        if (isAnd) {
+            if (isFalse(b)) { return b; }
+            if (isTrue(a) and isTrue(b)) { return b; }
+        } else {
+            if (isTrue(b)) { return b; }
+            if (isFalse(a) and isFalse(b)) { return b; }
+        }
+        return unknown();
+    }
+}
+
+## The filter in such a value; "" for `why` when it is no good one but there is nothing to be said about it.
+pub class ParsedSql {
+    pub let filter: SqlFilter?;
+    pub let why: string;
+    pub func constructor(filter: SqlFilter?, why: string) {
+        self.filter = filter;
+        self.why = why;
+    }
+}
+pub safe func parseSqlFilter(v: Value10, clock: SqlClock): ParsedSql {
+    if (not isDescribedAs(v, SQL_FILTER, SQL_FILTER_CODE)) { return ParsedSql(None, ""); }
+    let e = v.items[1];
+    if (e.kind != V_UTF8) { return ParsedSql(None, ""); }
+    let n = characters(e.text).length();
+    if (n > MAX_EXPRESSION_LENGTH) {
+        return ParsedSql(None, "SQL expression length " + n.to_string() + " exceeds maximum length " + MAX_EXPRESSION_LENGTH.to_string());
+    }
+    try {
+        let f = SqlFilter(parseSql(e.text), clock);
+        return ParsedSql(Some(f), "");
+    } catch (SqlError as x) {
+        return ParsedSql(None, "failed to parse SQL expression '" + e.text + "': " + x.text);
+    }
+}

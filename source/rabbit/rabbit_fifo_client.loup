@@ -23,6 +23,12 @@ from rabbit.rabbit_fifo_msg import (ASK_CHECKED_OUT, ASK_COUNTS, ASK_SEEN, CANCE
     ENDED, FAILED, FifoDelivery, FifoEvent, GOT, NEW_LEADER, NOT_LEADER, NOT_TAKEN, PURGE, REFUSED, REGISTER, RELEASED, RETURN,
     SETTLE, STATUS, TAKEN, cancelCommand, checkoutCommand, dequeueCommand, enqueueCommand, idsCommand, plainCommand);
 
+## Why a message is not in a queue.
+pub const FULL: int = 1;
+pub const NODE_DOWN: int = 2;
+pub const DELETED: int = 3;
+const TOOK: int = 0;
+
 ## A message that a publisher waits for, in however many queues it goes to.
 pub class Unconfirmed {
     pub let seq: int;
@@ -34,15 +40,33 @@ pub class Unconfirmed {
     pub var at: int;
     ## Where its confirm is counted.
     pub let counts: ExchangeCounts?;
-    pub func constructor(seq: int, left: int, at: int, counts: ExchangeCounts? = None) {
+    ## At least one queue has it.
+    pub var isKept: bool;
+    ## The queue that refused it, and why (FULL or NODE_DOWN).
+    pub var refusedBy: string;
+    pub var why: int;
+    ## Of AMQP 1.0: the number of the link that it came over, and whether the client does not wait for an answer.
+    pub let link: int;
+    pub let isSettled: bool;
+    pub func constructor(seq: int, left: int, at: int, counts: ExchangeCounts? = None, link: int = 0, isSettled: bool = false) {
         self.counts = counts;
         self.seq = seq;
         self.left = left;
         self.done = false;
         self.at = at;
+        self.isKept = false;
+        self.link = link;
+        self.isSettled = isSettled;
+        self.refusedBy = "";
+        self.why = TOOK;
     }
     pub modifier func took(): void { self.left = self.left - 1; }
     pub modifier func finish(): void { self.done = true; }
+    pub modifier func keep(): void { self.isKept = true; }
+    pub modifier func refuse(queue: string, why: int): void {
+        self.refusedBy = queue;
+        self.why = why;
+    }
 }
 
 ## Who uses the queue.
@@ -59,8 +83,8 @@ pub interface FifoUser {
     func fifoAnswers(c: FifoClient, number: int, e: FifoEvent): void;
     ## What came of `grant`: all messages that the queue sent before are delivered.
     func fifoCredits(c: FifoClient, to: FifoSubscription, r: CreditReply): void;
-    ## The consumer took too long to acknowledge what it has.
-    func fifoReleased(c: FifoClient, to: FifoSubscription): void;
+    ## The consumer took too long to acknowledge what it has: the messages in `ids` of the event.
+    func fifoReleased(c: FifoClient, to: FifoSubscription, e: FifoEvent): void;
     ## The queue is deleted.
     func fifoEnded(c: FifoClient): void;
     ## That was all for now.
@@ -243,6 +267,8 @@ pub class FifoClient {
     var searchAt: int;
     ## The queue is deleted, or everything about this client is over.
     pub var ended: bool;
+    ## It ended as the queue's node is down.
+    pub var isDown: bool;
 
     pub func constructor(name: string, queue: AmqQueue, user: FifoUser, post: FifoPost) {
         self.name = name;
@@ -275,6 +301,7 @@ pub class FifoClient {
         self.leaving = false;
         self.searchAt = 0;
         self.ended = false;
+        self.isDown = false;
     }
 
     ## Too much is on its way: the user should wait.
@@ -287,7 +314,7 @@ pub class FifoClient {
     ## Puts a message into the queue. `rejects`: it is a queue that refuses messages when it is full.
     pub safe modifier func enqueue(m: Message, due: int, rejects: bool, u: Unconfirmed?): void {
         if (self.ended) {
-            self._settled(u, true);
+            self._settled(u, DELETED);
             return;
         }
         if (self.status == UNKNOWN and rejects) {
@@ -297,7 +324,7 @@ pub class FifoClient {
         if (self.status == ASKED) {
             self.waiting.push(Waiting(m, due, u));
         } else if (self.status == REFUSES) {
-            self._settled(u, false);
+            self._settled(u, FULL);
         } else {
             self._enqueue(m, due, u);
         }
@@ -330,11 +357,11 @@ pub class FifoClient {
     }
     ## The queue did not take the consumer.
     pub safe modifier func forget(s: FifoSubscription): void { let gone = self.subscriptions.remove(s.wireTag); }
-    ## The consumer goes; what it has can still be settled.
-    pub safe modifier func unsubscribe(s: FifoSubscription): void {
+    ## The consumer goes; what it has can still be settled, or with `whole` goes back to the queue.
+    pub safe modifier func unsubscribe(s: FifoSubscription, whole: bool = false): void {
         self._settleHeld(s);
         let gone = self.subscriptions.remove(s.wireTag);
-        self._command(cancelCommand(self.name, self._nextCommand(), s.wireTag, false));
+        self._command(cancelCommand(self.name, self._nextCommand(), s.wireTag, whole));
     }
 
     ## Asks for one message; the command's number.
@@ -489,16 +516,16 @@ pub class FifoClient {
     }
 
     ## The queue is deleted.
-    pub safe modifier func end(): void { self._end(true, "ended"); }
-    # Or its node is down, and nobody knows what it `took`.
-    safe modifier func _end(took: bool, why: string): void {
+    pub safe modifier func end(): void { self._end(DELETED, "ended"); }
+    # Or its node is down, and nobody knows what it took.
+    safe modifier func _end(cause: int, why: string): void {
         if (self.ended) { return; }
         self.ended = true;
         for (var i = 0; i < self.messages.length(); i = i + 1) {
             let s = self.messages.item(i);
-            if (not s.done) { self._settled(s.unconfirmed, took); }
+            if (not s.done) { self._settled(s.unconfirmed, cause); }
         }
-        for (w in self.waiting) { self._settled(w.unconfirmed, took); }
+        for (w in self.waiting) { self._settled(w.unconfirmed, cause); }
         self.waiting = [];
         self.gathered = [];
         if (self.wants != 0) {
@@ -616,7 +643,10 @@ pub class FifoClient {
     pub safe modifier func nodeChanged(node: string, isUp: bool): void {
         if (self.ended) { return; }
         if (self.isClassic) {
-            if (node == self.leader and not isUp) { self._end(false, "down"); }
+            if (node == self.leader and not isUp) {
+                self.isDown = true;
+                self._end(NODE_DOWN, "down");
+            }
             return;
         }
         if (isUp) {
@@ -628,12 +658,13 @@ pub class FifoClient {
 
     # ---- what the queue says
 
-    safe func _settled(u: Unconfirmed?, taken: bool): void {
+    safe func _settled(u: Unconfirmed?, why: int): void {
         match u {
             Some(x) => {
                 x.took();
+                if (why == TOOK) { x.keep(); } else if (why != DELETED and x.refusedBy == "") { x.refuse(self.queue.name, why); }
                 let to = self.user;
-                if (not self.closing) { to.fifoSettled(x, taken); }
+                if (not self.closing) { to.fifoSettled(x, why == TOOK or why == DELETED); }
             }
             None => {}
         }
@@ -662,7 +693,7 @@ pub class FifoClient {
             # (the queue takes them in order, so it has all before these too)
             while (w.length() > 0 and w.item(0).number <= e.second) {
                 match w.take(w.item(0).number, now) {
-                    Some(s) => { self._settled(s.unconfirmed, true); }
+                    Some(s) => { self._settled(s.unconfirmed, TOOK); }
                     None => {}
                 }
             }
@@ -670,7 +701,7 @@ pub class FifoClient {
         } else if (k == REFUSED) {
             let w = self.messages;
             match w.take(e.number, now) {
-                Some(s) => { self._settled(s.unconfirmed, false); }
+                Some(s) => { self._settled(s.unconfirmed, FULL); }
                 None => {}
             }
             if (self.closing and not self.leaving and w.length() == 0) { self._leave(); }
@@ -705,7 +736,7 @@ pub class FifoClient {
             match self.subscriptions.get(e.tag) {
                 Some(s) => {
                     let u = self.user;
-                    u.fifoReleased(self, s);
+                    u.fifoReleased(self, s, e);
                 }
                 None => {}
             }
@@ -726,7 +757,7 @@ pub class FifoClient {
         if (open) { self.status = TAKES; } else { self.status = REFUSES; }
         let all = self.waiting;
         self.waiting = [];
-        for (w in all) { if (open) { self._enqueue(w.message, w.due, w.unconfirmed); } else { self._settled(w.unconfirmed, false); } }
+        for (w in all) { if (open) { self._enqueue(w.message, w.due, w.unconfirmed); } else { self._settled(w.unconfirmed, FULL); } }
     }
 
     safe modifier func _delivery(e: FifoEvent): void {

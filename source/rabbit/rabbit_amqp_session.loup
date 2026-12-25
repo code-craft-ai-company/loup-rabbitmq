@@ -1,0 +1,1739 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_amqp_session.erl (partial)
+
+# A session of a client that speaks AMQP 1.0: its links, the messages on their way, and who may send how much.
+#
+# What a queue is told of a link's credit is never more than QUEUE_CREDIT, so that no more than that waits here. It is told
+# again when that much was sent. Whatever happens, `flush` is what sends: it is called a moment later, by the connection.
+
+from io.buffer import (Buffer, BufferView);
+from amqp10_common.amqp10_binary_generator import (AMQP_FRAME, encodeValue10);
+from amqp10_common.amqp10_binary_parser import (V_ARRAY, V_BOOL, V_DESCRIBED, V_LIST, V_LONG, V_MAP, V_NULL, V_SYMBOL, V_UBYTE, V_UINT, V_ULONG, V_USHORT,
+    V_UTF8, Value10, bool10, described10, list10, map10, noValues, null10, number10, symbol10, utf810);
+from amqp10_common.amqp10_framing import (ACCEPTED, ATTACH, ATTACH_DESIRED, ATTACH_HANDLE, ATTACH_INITIAL_DELIVERY_COUNT, ATTACH_MAX_MESSAGE_SIZE,
+    ATTACH_NAME, ATTACH_OFFERED, ATTACH_PROPERTIES, ATTACH_RCV_SETTLE_MODE, ATTACH_ROLE, ATTACH_SND_SETTLE_MODE, ATTACH_SOURCE, ATTACH_TARGET,
+    ATTACH_UNSETTLED, BEGIN, BEGIN_HANDLE_MAX, BEGIN_INCOMING_WINDOW, BEGIN_NEXT_OUTGOING_ID, BEGIN_OUTGOING_WINDOW, COORDINATOR, DETACH,
+    DETACH_CLOSED, DETACH_HANDLE, DISPOSITION, DISPOSITION_FIRST, DISPOSITION_LAST, DISPOSITION_ROLE, DISPOSITION_SETTLED,
+    DISPOSITION_STATE, END, E_DECODE, E_FRAME_SIZE_TOO_SMALL, E_FRAMING, E_HANDLE_IN_USE, E_ILLEGAL_STATE, E_INTERNAL,
+    E_INVALID_FIELD, E_LIMIT, E_MESSAGE_SIZE, E_NOT_FOUND, E_NOT_IMPLEMENTED, E_PRECONDITION, E_RESOURCE_DELETED, E_RESOURCE_LOCKED,
+    E_TRANSFER_LIMIT, E_UNATTACHED_HANDLE, E_UNAUTHORIZED, E_WINDOW_VIOLATION, Error10, FLOW, FLOW_DELIVERY_COUNT, FLOW_DRAIN, FLOW_ECHO,
+    FLOW_HANDLE, FLOW_INCOMING_WINDOW, FLOW_LINK_CREDIT, FLOW_NEXT_INCOMING_ID, FLOW_NEXT_OUTGOING_ID, FLOW_OUTGOING_WINDOW,
+    FLOW_PROPERTIES, MODIFIED, MODIFIED_ANNOTATIONS, MODIFIED_FAILED, MODIFIED_NOT_HERE, Performative, RECEIVER, REJECTED, RELEASED, SENDER,
+    SOURCE, SOURCE_CAPABILITIES, SOURCE_DEFAULT_OUTCOME, SOURCE_DISTRIBUTION_MODE, SOURCE_FILTER, SOURCE_OUTCOMES, TARGET,
+    TARGET_CAPABILITIES, TERMINUS_ADDRESS, TERMINUS_DYNAMIC, TRANSFER, TRANSFER_DELIVERY_ID, TRANSFER_DELIVERY_TAG, TRANSFER_HANDLE,
+    TRANSFER_MORE, TRANSFER_RCV_SETTLE_MODE, TRANSFER_SETTLED, composite10, compositeOf, error10, namesOf, readPerformative, symbols10, uint10,
+    writePerformative, writeTransfer);
+from amqp10_common.serial_number import (linkCredit, serialAdd, serialRanges, serialSize);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireError);
+from rabbit_common.rabbit_misc import (AmqpError, lookupField, rsExchange, rsQueue);
+from rabbit_common.terms import (ListOf, MapOf);
+from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM, STREAM);
+from rabbit.mc import (Message);
+from rabbit.mc_amqp import (Message10, P_SUBJECT, P_TO, annotation, readMessage10);
+from rabbit.mc_convert import (message10, newMessage10);
+from rabbit.mc_amqpl import (to091);
+from rabbit.pid import (pidOfKey);
+from rabbit.protocol_connection import (ProtocolHome);
+from rabbit.rabbit_access_control import (CONFIGURE, READ, User, WRITE, checkResourceAccess, checkTopicAccess, checkUserId);
+from rabbit.rabbit_amqp_filter_sql import (SqlClock);
+from rabbit.rabbit_amqp_links import (AN_ANSWER, A_CREDIT_REPLY, A_FLOW, A_MESSAGE, CreditRequest, Ending, FROM_CLASSIC, FROM_FIFO, FROM_NOWHERE,
+    FROM_STREAM, MIXED, Outgoing, OutgoingList, RefusedMessage, SETTLED, SourceLink, TargetLink, UNSETTLED, Unsettled, creditOut, messageOut);
+from rabbit.rabbit_amqp_terminus import (LinkError10, MANAGEMENT_ADDRESS, TEMPORARY_QUEUE, VOLATILE_QUEUE, attachArguments, chooseFilters,
+    distributionMode, dynamicProperties, dynamicQueueName, isTopic, linkCapabilities, outcomesOf, parseTarget, queueAddress, refusedAttach,
+    releasedOutcome, sourceQueue, targetOf, term10, unsupported10, wantsVolatile);
+from rabbit.rabbit_amqqueue import (checkConsumeArguments, deliveryTime);
+from rabbit.rabbit_amqqueue_process import (ClassicQueue, Consumer, QueueClient, QueuedMessage);
+from rabbit.rabbit_fifo_client import (FULL, FifoClient, FifoSubscription, FifoUser, NODE_DOWN, Unconfirmed);
+from rabbit.rabbit_fifo_msg import (ConsumerSpec, CreditReply, DONE, FAILED, FifoDelivery, FifoEvent, Modification);
+from rabbit.rabbit_fifo_notes import (letterOf, writeNotes);
+from rabbit.rabbit_khepri import (OpWaiter, queueAddOp);
+from rabbit.rabbit_quorum_queue import (consumerTimeout, rejectsWhenFull);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_stream_client import (StreamConsumer, StreamUser, streamMatcher, streamStart);
+from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, newReplyName);
+from rabbit.rabbit_writer import (ConnOutput);
+
+const LARGEST_UINT: int = 4294967295;
+const LINK_CREDIT: int = 170;
+const QUEUE_CREDIT: int = 256;
+const INCOMING_WINDOW: int = 400;
+const MOST_TOKENS: int = 256;
+const LONGEST_TOKEN: int = 256;
+const MOST_KEYS: int = 64;
+# So many frames may wait while something is done before the client is held up.
+const MOST_HELD: int = 100;
+const FRAME_HEADER: int = 8;
+
+const WAITS_FOR_NOTHING: int = 0;
+# A queue of its own is made for the link whose attach is kept.
+const FOR_DECLARE: int = 1;
+# A queue on another node is to take the consumer.
+const FOR_CONSUMER: int = 2;
+
+## The connection that the session is of.
+pub interface SessionOwner {
+    ## It is to be flushed soon.
+    func sessionHasNews(channel: int): void;
+}
+
+class HostClock implements SqlClock {
+    let host: BrokerHost;
+    pub func constructor(host: BrokerHost) { self.host = host; }
+    pub func wallMs(): int { return self.host.wallMs(); }
+}
+
+# A frame that has to wait, apart from the buffer that it was read from.
+class HeldFrame {
+    pub let body: BufferView;
+    pub func constructor(body: BufferView) { self.body = body; }
+}
+safe func apart(v: BufferView): BufferView {
+    if (v.length() == 0) { return emptyView(); }
+    let b = Buffer.allocate(v.length());
+    b.append(v);
+    return b.filled();
+}
+
+# What becomes of messages that a client settles: of one link and all alike.
+class SettledTogether {
+    pub let link: SourceLink;
+    pub var items: list[Outgoing];
+    pub func constructor(link: SourceLink) {
+        self.link = link;
+        self.items = [];
+    }
+    pub modifier func add(x: Outgoing): void { self.items.push(x); }
+}
+class Outcome10 {
+    pub let code: int;
+    pub let how: Modification;
+    pub func constructor(code: int, how: Modification) {
+        self.code = code;
+        self.how = how;
+    }
+}
+# Where a client's message goes, or why it does not.
+class Destination {
+    pub let exchange: string;
+    pub let keys: list[string];
+    pub let error: Value10;
+    pub func constructor(exchange: string, keys: list[string], error: Value10) {
+        self.exchange = exchange;
+        self.keys = keys;
+        self.error = error;
+    }
+}
+func badDestination(condition: string, why: string): Destination {
+    let none: list[string] = [];
+    return Destination("", none, error10(condition, why));
+}
+
+safe func deliveryTag(n: int): BufferView {
+    let w = WireWriter(8);
+    if (n < 0) { return emptyView(); }
+    if (n <= LARGEST_UINT) { w.u32(n); } else { w.u64(n); }
+    return w.view();
+}
+func withFields(v: Performative, n: int): list[Value10] {
+    let out = noValues();
+    for (var i = 0; i < n; i = i + 1) { out.push(v.at(i)); }
+    return out;
+}
+# `amqp:not-found: "no queue 'a' in vhost '/'"`
+func errorText(v: Value10): string {
+    if (v.isNull()) { return "undefined"; }
+    let c = compositeOf(v);
+    let why = c.word(1);
+    if (why == "") { return c.word(0); }
+    return c.word(0) + ": " + why;
+}
+func conditionOf(name: string): string {
+    if (name == "precondition_failed") { return E_PRECONDITION; }
+    if (name == "not_implemented") { return E_NOT_IMPLEMENTED; }
+    if (name == "access_refused") { return E_UNAUTHORIZED; }
+    if (name == "resource_locked") { return E_RESOURCE_LOCKED; }
+    if (name == "not_found") { return E_NOT_FOUND; }
+    if (name == "decode_error") { return E_DECODE; }
+    return E_INTERNAL;
+}
+let MODES: list[string] = ["unsettled", "settled", "mixed"];
+
+pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, StreamUser {
+    let number: int;
+    let connectionId: int;
+    let key: string;
+    let connectionName: string;
+    let owner: SessionOwner;
+    let home: ProtocolHome;
+    let host: BrokerHost;
+    let settings: Settings;
+    let vhost: VHost;
+    let user: User;
+    let out: ConnOutput;
+    let frame: WireWriter;
+    # 0 for no limit.
+    let frameMax: int;
+    let container: string;
+    let isJms: bool;
+    var handleMax: int;
+    # The transfers of the client, of which each frame is one, and those to it.
+    var nextIncomingId: int;
+    var incomingWindow: int;
+    var margin: int;
+    var nextOutgoingId: int;
+    var remoteIncomingWindow: int;
+    var remoteOutgoingWindow: int;
+    var isAlarmed: bool;
+    var nextDeliveryId: int;
+    var sources: dict[int, SourceLink];
+    var byTag: dict[string, SourceLink];
+    var targets: dict[int, TargetLink];
+    var fifos: dict[int, FifoClient];
+    var linksMade: int;
+    let pending: OutgoingList;
+    let unsettled: Unsettled;
+    # What there is to tell the client.
+    var refused: list[RefusedMessage];
+    var accepted: list[int];
+    # The log has to be safe up to there before the client hears of those.
+    var acceptedAt: int;
+    var released: list[int];
+    var timedOut: list[int];
+    var endings: list[Ending];
+    var toGrant: list[int];
+    # What it is busy with, and what came since.
+    var waitsFor: int;
+    var askedFor: int;
+    var again: BufferView;
+    var declared: string;
+    var joining: SourceLink?;
+    var answer: list[Value10];
+    var held: list[HeldFrame];
+    var over: bool;
+
+    pub func constructor(number: int, connectionId: int, key: string, connectionName: string, owner: SessionOwner, home: ProtocolHome,
+            host: BrokerHost, vhost: VHost, user: User, out: ConnOutput, frameMax: int, container: string, isJms: bool) {
+        self.number = number;
+        self.connectionId = connectionId;
+        self.key = key;
+        self.connectionName = connectionName;
+        self.owner = owner;
+        self.home = home;
+        self.host = host;
+        let settings = home.brokerSettings();
+        self.settings = settings;
+        self.vhost = vhost;
+        self.user = user;
+        self.out = out;
+        self.frame = WireWriter(512);
+        self.frameMax = frameMax;
+        self.container = container;
+        self.isJms = isJms;
+        self.handleMax = settings.linksPerSession - 1;
+        self.nextIncomingId = 0;
+        self.incomingWindow = INCOMING_WINDOW;
+        self.margin = 0;
+        self.nextOutgoingId = 0;
+        self.remoteIncomingWindow = 0;
+        self.remoteOutgoingWindow = 0;
+        self.isAlarmed = home.alarmed() != 0;
+        self.nextDeliveryId = 0;
+        self.sources = {};
+        self.byTag = {};
+        self.targets = {};
+        self.fifos = {};
+        self.linksMade = 0;
+        self.pending = OutgoingList();
+        self.unsettled = Unsettled();
+        self.refused = [];
+        self.accepted = [];
+        self.acceptedAt = 0;
+        self.released = [];
+        self.timedOut = [];
+        self.endings = [];
+        self.toGrant = [];
+        self.waitsFor = WAITS_FOR_NOTHING;
+        self.askedFor = 0;
+        self.again = emptyView();
+        self.declared = "";
+        self.joining = None;
+        self.answer = noValues();
+        self.held = [];
+        self.over = false;
+    }
+
+    # ---- what goes out
+
+    safe func _send(code: int, fields: list[Value10]): void {
+        let f = self.frame;
+        f.reset();
+        writePerformative(edits: f, code, fields);
+        let o = self.out;
+        o.frame10(self.number, AMQP_FRAME, f.view(), emptyView());
+    }
+    # `available` -1: it is not told, nor whether this is about a drain.
+    safe func _flow(handle: int, count: int, credit: int, available: int, drain: bool, properties: Value10): void {
+        var window = self.incomingWindow;
+        if (window < 0) { window = 0; }
+        let fields = [uint10(self.nextIncomingId), uint10(window), uint10(self.nextOutgoingId), uint10(LARGEST_UINT)];
+        if (handle >= 0) {
+            fields.push(uint10(handle));
+            fields.push(uint10(count));
+            fields.push(uint10(credit));
+            if (available >= 0) {
+                fields.push(uint10(available));
+                fields.push(bool10(drain));
+                fields.push(bool10(false));
+                fields.push(properties);
+            }
+        }
+        self._send(FLOW, fields);
+    }
+    safe func _disposition(role: bool, first: int, last: int, settled: bool, state: Value10): void {
+        var until = null10();
+        if (last != first) { until = uint10(last); }
+        self._send(DISPOSITION, [bool10(role), uint10(first), until, bool10(settled), state]);
+    }
+    safe func _dispositions(ids: list[int], role: bool, settled: bool, state: Value10): void {
+        for (r in serialRanges(ids)) { self._disposition(role, r.first, r.last, settled, state); }
+    }
+    safe func _detach(handle: int, error: Value10): void {
+        self.host.log("warning", "Detaching link handle " + handle.to_string() + " due to error: " + errorText(error));
+        self._send(DETACH, [uint10(handle), bool10(true), error]);
+    }
+
+    # ---- the session
+
+    ## The client's first frame. Throws a `WireError` if it lacks what it must have.
+    pub safe modifier func begin(p: Performative): void {
+        if (p.has(0)) { throw Error10(E_FRAMING, "a client's begin has no remote-channel"); }
+        for (i in [BEGIN_NEXT_OUTGOING_ID, BEGIN_INCOMING_WINDOW, BEGIN_OUTGOING_WINDOW]) {
+            if (p.number(i) < 0) { throw Error10(E_DECODE, "field " + i.to_string() + " of begin is missing"); }
+        }
+        self.nextIncomingId = p.number(BEGIN_NEXT_OUTGOING_ID);
+        self.remoteIncomingWindow = p.number(BEGIN_INCOMING_WINDOW);
+        self.remoteOutgoingWindow = p.number(BEGIN_OUTGOING_WINDOW);
+        let most = p.number(BEGIN_HANDLE_MAX);
+        if (most >= 0 and most < self.handleMax) { self.handleMax = most; }
+        if (self.isAlarmed) { self.incomingWindow = 0; }
+        self._send(BEGIN, [number10(V_USHORT, self.number), uint10(0), uint10(self.incomingWindow), uint10(LARGEST_UINT),
+            uint10(self.handleMax)]);
+    }
+    ## Memory or disk ran short somewhere, or not any more.
+    pub safe modifier func alarm(on: bool): void {
+        if (on == self.isAlarmed or self.over) { return; }
+        self.isAlarmed = on;
+        if (on) {
+            self.incomingWindow = 0;
+            self.margin = INCOMING_WINDOW;
+        } else {
+            self.incomingWindow = INCOMING_WINDOW;
+            self.margin = 0;
+        }
+        self._flow(-1, 0, 0, -1, false, null10());
+    }
+    pub func isOver(): bool { return self.over; }
+    ## It is far behind with what the client sent.
+    pub func isCrowded(): bool {
+        if (self.held.length() > MOST_HELD) { return true; }
+        for (f in self.fifos.values()) { if (f.isCrowded()) { return true; } }
+        return false;
+    }
+
+    ## A frame of the client: `p`, which was read from `body`.
+    pub safe modifier func take(p: Performative, body: BufferView): void {
+        if (self.over) { return; }
+        if (self.waitsFor != WAITS_FOR_NOTHING or self.held.length() > 0) {
+            self.held.push(HeldFrame(apart(body)));
+            return;
+        }
+        self._try(p, body);
+    }
+    safe modifier func _try(p: Performative, body: BufferView): void {
+        var condition = "";
+        var why = "";
+        try {
+            self._handle(p, body);
+        } catch (Error10 as e) {
+            condition = e.condition;
+            why = e.description;
+        } catch (WireError as e) {
+            condition = E_DECODE;
+            why = e.message;
+        } catch (AmqpError as e) {
+            condition = E_INTERNAL;
+            why = "internal error";
+            self.host.log("warning", "AMQP 1.0 session on connection " + pidOfKey(self.key, 0) + ": " + e.explanation);
+        }
+        if (condition != "") { self._fail(condition, why); }
+    }
+    safe modifier func _fail(condition: string, why: string): void {
+        if (self.over) { return; }
+        self.host.log("warning", "Closing session for connection " + pidOfKey(self.key, 0) + ": " + why);
+        self._send(END, [error10(condition, why)]);
+        self.release();
+    }
+    # What had to wait is over.
+    safe modifier func _goOn(): void {
+        while (self.held.length() > 0 and self.waitsFor == WAITS_FOR_NOTHING and not self.over) {
+            let all = self.held;
+            self.held = [];
+            for ((i, h) in all.enumerate()) {
+                if (self.over) { break; }
+                if (self.waitsFor != WAITS_FOR_NOTHING) {
+                    self.held.push(HeldFrame(h.body));
+                } else {
+                    # (it was read once already)
+                    self._try(readPerformative(h.body), h.body);
+                }
+            }
+        }
+        self._news();
+    }
+    func _news(): void {
+        let o = self.owner;
+        safe { o.sessionHasNews(self.number); }
+    }
+
+    safe modifier func _handle(p: Performative, body: BufferView): void {
+        if (p.code == TRANSFER) {
+            self._transfer(p);
+        } else if (p.code == FLOW) {
+            self._flowed(p);
+        } else if (p.code == DISPOSITION and p.flag(DISPOSITION_ROLE) == RECEIVER) {
+            self._settle(p);
+        } else if (p.code == ATTACH) {
+            self._attach(p, body);
+        } else if (p.code == DETACH) {
+            self._detached(p);
+        } else if (p.code == END) {
+            self._sendChanges();
+            self._send(END, noValues());
+            self.release();
+        } else {
+            throw Error10(E_INTERNAL, "Unexpected frame " + term10(composite10(p.code, p.fields)));
+        }
+    }
+
+    ## It ends, by whomever: all that the client had goes back to where it was.
+    pub safe modifier func release(): void {
+        if (self.over) { return; }
+        self.over = true;
+        for (l in self.sources.values()) { self._leave(l); }
+        for (l in self.targets.values()) { if (l.isDynamic) { self._deleteDynamic(l.queueName); } }
+        for (f in self.fifos.values()) { f.close(); }
+        self.sources = {};
+        self.byTag = {};
+        self.targets = {};
+        self.fifos = {};
+        self.held = [];
+        self.joining = None;
+        self.waitsFor = WAITS_FOR_NOTHING;
+        let v = self.vhost;
+        v.settle();
+    }
+    safe func _deleteDynamic(name: string): void {
+        match self.vhost.queue(name) {
+            Some(q) => {
+                let h = self.home;
+                h.deleteQueue(q);
+            }
+            None => {}
+        }
+    }
+
+    # ---- checks
+
+    # Not being allowed something ends the session.
+    func _allow(what: int, kind: string, name: string): void {
+        try {
+            checkResourceAccess(self.user, what, kind, self.vhost.name, name);
+        } catch (AmqpError as e) {
+            throw Error10(E_UNAUTHORIZED, e.explanation);
+        }
+    }
+    func _allowTopics(exchange: string, keys: list[string]): void {
+        match self.vhost.exchange(exchange) {
+            Some(x) => {
+                if (x.kind != "topic") { return; }
+                try {
+                    for (k in keys) { checkTopicAccess(self.user, WRITE, self.vhost.name, exchange, k); }
+                } catch (AmqpError as e) {
+                    throw Error10(E_UNAUTHORIZED, e.explanation);
+                }
+            }
+            None => {}
+        }
+    }
+
+    # ---- links
+
+    safe modifier func _attach(p: Performative, body: BufferView): void {
+        let handle = p.number(ATTACH_HANDLE);
+        if (handle < 0) { throw Error10(E_DECODE, "attach without a handle"); }
+        if (handle > self.handleMax) {
+            throw Error10(E_FRAMING, "link handle value (" + handle.to_string() + ") exceeds maximum link handle value ("
+                + self.handleMax.to_string() + ")");
+        }
+        if (self.sources.contains(handle) or self.targets.contains(handle)) {
+            throw Error10(E_HANDLE_IN_USE, "handle " + handle.to_string() + " is already associated with a link");
+        }
+        self._check(p);
+        var condition = "";
+        var why = "";
+        try {
+            if (p.flag(ATTACH_ROLE) == SENDER) { self._attachTarget(p, handle, body); } else { self._attachSource(p, handle, body); }
+        } catch (LinkError10 as e) {
+            condition = e.condition;
+            why = e.description;
+        } catch (AmqpError as e) {
+            condition = conditionOf(e.name);
+            why = e.explanation;
+        }
+        if (condition != "") { self._refuse(p, condition, why); }
+    }
+    safe modifier func _refuse(p: Performative, condition: string, why: string): void {
+        self.host.log("warning", "refusing link '" + p.word(ATTACH_NAME) + "': " + condition + ": " + why);
+        self.declared = "";
+        let handle = p.at(ATTACH_HANDLE);
+        var source = p.at(ATTACH_SOURCE);
+        var target = p.at(ATTACH_TARGET);
+        var count = null10();
+        if (p.flag(ATTACH_ROLE) == SENDER) {
+            target = null10();
+        } else {
+            source = null10();
+            count = uint10(0);
+        }
+        self._send(ATTACH, [p.at(ATTACH_NAME), handle, bool10(not p.flag(ATTACH_ROLE)), p.at(ATTACH_SND_SETTLE_MODE),
+            p.at(ATTACH_RCV_SETTLE_MODE), source, target, null10(), null10(), count]);
+        self._send(DETACH, [handle, bool10(true), error10(condition, why)]);
+    }
+    func _check(p: Performative): void {
+        if (p.has(ATTACH_TARGET) and compositeOf(p.at(ATTACH_TARGET)).code == COORDINATOR) { throw unsupported10("Transactions not supported"); }
+        if (p.entries(ATTACH_UNSETTLED).length() > 0 or p.flag(ATTACH_UNSETTLED + 1)) { throw unsupported10("Link recovery not supported"); }
+        if (p.number(ATTACH_RCV_SETTLE_MODE) == 1 and p.number(ATTACH_SND_SETTLE_MODE) != 1) {
+            throw unsupported10("rcv-settle-mode second not supported");
+        }
+    }
+
+    # A link over which the client sends.
+    safe modifier func _attachTarget(p: Performative, handle: int, body: BufferView): void {
+        let wanted = compositeOf(p.at(ATTACH_TARGET));
+        let name = p.word(ATTACH_NAME);
+        if (wanted.code == 0) { throw refusedAttach("{bad_address,undefined}"); }
+        if (wanted.at(TERMINUS_ADDRESS).text == MANAGEMENT_ADDRESS) { throw unsupported10("management over AMQP 1.0 is not there yet"); }
+        var fields = withFields(wanted, 7);
+        var exchange = "";
+        var key = "";
+        var queue = "";
+        var queueId = 0;
+        let isDynamic = wanted.flag(TERMINUS_DYNAMIC);
+        let isAnonymous = not isDynamic and not wanted.has(TERMINUS_ADDRESS);
+        if (self.isJms and isTopic(wanted.at(TARGET_CAPABILITIES))) { throw unsupported10("JMS topic target requires rabbitmq_jms plugin"); }
+        if (isDynamic) {
+            if (wanted.has(TERMINUS_ADDRESS) or not namesOf(wanted.at(TARGET_CAPABILITIES)).contains(TEMPORARY_QUEUE)) {
+                throw unsupported10("Dynamic target not supported: " + term10(p.at(ATTACH_TARGET)));
+            }
+            if (self.declared == "") {
+                self._allow(WRITE, "exchange", "");
+                self._declare(name, body);
+                return;
+            }
+            queue = self.declared;
+            key = queue;
+            fields = [utf810(queueAddress(queue)), uint10(0), symbol10("link-detach"), uint10(0), bool10(true), dynamicProperties(),
+                symbols10([TEMPORARY_QUEUE])];
+        } else if (not isAnonymous) {
+            let to = targetOf(wanted.at(TERMINUS_ADDRESS));
+            exchange = to.exchange;
+            key = to.key;
+            queue = to.queue;
+        }
+        if (queue != "") {
+            match self.vhost.queue(queue) {
+                Some(q) => { queueId = q.id; }
+                None => { throw LinkError10(E_NOT_FOUND, "no " + rsQueue(self.vhost.name, queue)); }
+            }
+        }
+        if (not isAnonymous and not isDynamic) {
+            self._allow(WRITE, "exchange", exchange);
+            self._checkExchange(exchange);
+        }
+        let source = outcomesOf(p.at(ATTACH_SOURCE));
+        self.declared = "";
+        var mode = MIXED;
+        if (p.has(ATTACH_SND_SETTLE_MODE)) { mode = p.number(ATTACH_SND_SETTLE_MODE); }
+        if (mode < 0 or mode > MIXED) { throw Error10(E_DECODE, "bad snd-settle-mode"); }
+        var count = p.number(ATTACH_INITIAL_DELIVERY_COUNT);
+        if (count < 0) { count = 0; }
+        self.linksMade = self.linksMade + 1;
+        let most = self.settings.maxMessageSize;
+        self.targets[handle] = TargetLink(handle, name, self.linksMade, mode, fields[0].text, isAnonymous, exchange, key, queue, queueId,
+            isDynamic, most, count, LINK_CREDIT);
+        self._send(ATTACH, [p.at(ATTACH_NAME), p.at(ATTACH_HANDLE), bool10(RECEIVER), p.at(ATTACH_SND_SETTLE_MODE), number10(V_UBYTE, 0),
+            p.at(ATTACH_SOURCE), composite10(TARGET, fields), null10(), null10(), null10(), number10(V_ULONG, most)]);
+        self._flow(handle, count, LINK_CREDIT, -1, false, null10());
+    }
+    func _checkExchange(name: string): void {
+        match self.vhost.exchange(name) {
+            Some(x) => { if (x.internal) { throw LinkError10(E_UNAUTHORIZED, "forbidden to publish to internal " + x.rs()); } }
+            None => { throw LinkError10(E_NOT_FOUND, "no " + rsExchange(self.vhost.name, name)); }
+        }
+    }
+
+    # A queue that lives as long as the link; the attach goes on when it is there.
+    safe modifier func _declare(link: string, body: BufferView): void {
+        let v = self.vhost;
+        let name = dynamicQueueName(self.container, link, self.host.randomBytes(16));
+        self._allow(CONFIGURE, "queue", name);
+        if (self.settings.queueMax >= 0 and v.queueCount() >= self.settings.queueMax) {
+            throw LinkError10(E_LIMIT, "cannot declare queue '" + name + "': queue limit in cluster (" + self.settings.queueMax.to_string()
+                + ") is reached");
+        }
+        let args: list[TableEntry] = [];
+        let here = [self.home.homeNode()];
+        let q = AmqQueue(v.name, name, false, false, self.key, args, CLASSIC, 0, here);
+        q.by(self.user.name);
+        self.again = apart(body);
+        self.declared = name;
+        self.waitsFor = FOR_DECLARE;
+        let h = self.home;
+        self.askedFor = h.submit(queueAddOp(v.name, name, q.value()), self);
+    }
+    pub safe modifier func opDone(number: int, name: string, explanation: string): void {
+        if (self.over or self.waitsFor != FOR_DECLARE or number != self.askedFor) { return; }
+        self.waitsFor = WAITS_FOR_NOTHING;
+        let body = self.again;
+        self.again = emptyView();
+        if (name != "") {
+            self._fail(E_INTERNAL, "failed to declare queue '" + self.declared + "': " + name + " " + explanation);
+        } else {
+            self._try(readPerformative(body), body);
+        }
+        self._goOn();
+    }
+
+    # A link over which the client gets messages.
+    safe modifier func _attachSource(p: Performative, handle: int, body: BufferView): void {
+        let wanted = compositeOf(p.at(ATTACH_SOURCE));
+        let name = p.word(ATTACH_NAME);
+        if (wanted.code == 0) { throw refusedAttach("source_required"); }
+        if (wanted.at(TERMINUS_ADDRESS).text == MANAGEMENT_ADDRESS) { throw unsupported10("management over AMQP 1.0 is not there yet"); }
+        let isSettled = p.number(ATTACH_SND_SETTLE_MODE) == 1;
+        let capabilities = namesOf(wanted.at(SOURCE_CAPABILITIES));
+        if (self.isJms and isTopic(wanted.at(SOURCE_CAPABILITIES))) {
+            throw LinkError10(E_NOT_IMPLEMENTED, "JMS topic subscription requires rabbitmq_jms plugin");
+        }
+        var fields = withFields(wanted, 11);
+        var queue = "";
+        let isDynamic = wanted.flag(TERMINUS_DYNAMIC);
+        if (isDynamic) {
+            if (not wanted.has(TERMINUS_ADDRESS) and wantsVolatile(wanted, isSettled, capabilities)) {
+                self._attachVolatile(p, handle, wanted);
+                return;
+            }
+            if (wanted.has(TERMINUS_ADDRESS) or not capabilities.contains(TEMPORARY_QUEUE)) {
+                throw unsupported10("Dynamic source not supported: " + term10(p.at(ATTACH_SOURCE)));
+            }
+            if (self.declared == "") {
+                self._declare(name, body);
+                return;
+            }
+            queue = self.declared;
+            self.declared = "";
+            fields = [utf810(queueAddress(queue)), uint10(0), symbol10("link-detach"), uint10(0), bool10(true), dynamicProperties(), null10(),
+                null10(), releasedOutcome(), outcomesOf(p.at(ATTACH_SOURCE)), symbols10([TEMPORARY_QUEUE])];
+        } else {
+            fields[SOURCE_DEFAULT_OUTCOME] = releasedOutcome();
+            fields[SOURCE_OUTCOMES] = outcomesOf(p.at(ATTACH_SOURCE));
+            fields[SOURCE_CAPABILITIES] = null10();
+            queue = sourceQueue(wanted.at(TERMINUS_ADDRESS));
+        }
+        var found: AmqQueue? = self.vhost.queue(queue);
+        if (found == None) { throw LinkError10(E_NOT_FOUND, "no " + rsQueue(self.vhost.name, queue)); }
+        let q: AmqQueue = found!;
+        self._allow(READ, "queue", queue);
+        if (q.owner != "" and q.owner != self.key) {
+            throw LinkError10(E_RESOURCE_LOCKED, "cannot obtain exclusive access to locked " + q.rs());
+        }
+        let chosen = chooseFilters(fields[SOURCE_FILTER], HostClock(self.host));
+        for (w in chosen.warnings) { self.host.log("warning", w); }
+        fields[SOURCE_FILTER] = chosen.effective;
+        fields[SOURCE_DISTRIBUTION_MODE] = distributionMode(q.kind);
+        let args = attachArguments(p.entries(ATTACH_PROPERTIES));
+        for (a in chosen.args) { args.push(a); }
+        checkConsumeArguments(q.rs(), args, q.args);
+        var priority = 0;
+        match lookupField(args, "x-priority") {
+            Some(f) => { priority = f.num; }
+            None => {}
+        }
+        var most = p.number(ATTACH_MAX_MESSAGE_SIZE);
+        if (most < 0) { most = 0; }
+        var from_ = FROM_CLASSIC;
+        if (q.kind == STREAM) { from_ = FROM_STREAM; } else if (q.isApart()) { from_ = FROM_FIFO; }
+        var mode = 0;
+        if (isSettled) { mode = 1; }
+        let answer = [p.at(ATTACH_NAME), p.at(ATTACH_HANDLE), bool10(SENDER), number10(V_UBYTE, mode), p.at(ATTACH_RCV_SETTLE_MODE),
+            composite10(SOURCE, fields), p.at(ATTACH_TARGET), null10(), null10(), uint10(0), p.at(ATTACH_MAX_MESSAGE_SIZE),
+            linkCapabilities(q.kind)];
+        self.linksMade = self.linksMade + 1;
+        let tag = handle.to_string() + "." + self.linksMade.to_string();
+        let isSingle = q.kind != STREAM and self._isSingle(q);
+        let l = SourceLink(handle, name, fields[0].text, tag, from_, q.id, queue, isDynamic, isSettled, most, chosen.effective, isSingle);
+        if (from_ == FROM_CLASSIC) {
+            match q.classic {
+                Some(k) => {
+                    let c = Consumer(self, tag, not isSettled, 0, priority, false, args, 0);
+                    k.addConsumer(c);
+                    l.ofClassic(k, c);
+                }
+                None => { throw LinkError10(E_INTERNAL, "Could not operate on " + q.rs() + ": no process"); }
+            }
+        } else if (from_ == FROM_FIFO) {
+            let f = self._fifo(q);
+            let spec = ConsumerSpec(not isSettled, 0, priority, consumerTimeout(q, args, self.settings), false, self.user.name, args, 0);
+            l.ofFifo(f, f.subscribe(tag, spec));
+            if (q.kind != QUORUM) {
+                self.askedFor = f.awaitLast();
+                self.waitsFor = FOR_CONSUMER;
+                self.joining = Some(l);
+                self.again = apart(body);
+                return;
+            }
+        } else {
+            match self.home.streamMember(q.id) {
+                Some(m) => {
+                    let c = StreamConsumer(m, self, tag, 0, streamStart(args, self.host.wallMs()), streamMatcher(args), chosen.filter, 0);
+                    l.ofStream(c);
+                    c.begin();
+                    let about = MapOf();
+                    about.text("queue_name", q.name);
+                    about.atom("channel_pid", self.pid());
+                    about.text("consumer_tag", tag);
+                    about.flag("ack_required", not isSettled);
+                    about.number("prefetch_count", 0);
+                    about.flag("active", true);
+                    about.atom("activity_status", "up");
+                    about.add("arguments", FieldValue.table(args));
+                    about.flag("exclusive", false);
+                    m.describe(c.number, about.value());
+                }
+                None => { throw LinkError10(E_PRECONDITION, "stream " + q.rs() + " does not have a running replica on the local node"); }
+            }
+        }
+        self._stands(l);
+        self._send(ATTACH, answer);
+    }
+    func _isSingle(q: AmqQueue): bool {
+        match lookupField(q.args, "x-single-active-consumer") {
+            Some(f) => { return f.num != 0; }
+            None => { return false; }
+        }
+    }
+    safe modifier func _stands(l: SourceLink): void {
+        self.sources[l.handle] = l;
+        self.byTag[l.tag] = l;
+    }
+    # What comes for it is sent if the client gave credit, and is else lost.
+    safe modifier func _attachVolatile(p: Performative, handle: int, wanted: Performative): void {
+        let name = newReplyName(self.connectionId, self.number, self.home.homeNode(), self.host.randomBytes(16));
+        self._allow(READ, "queue", name);
+        let address = queueAddress(name);
+        var most = p.number(ATTACH_MAX_MESSAGE_SIZE);
+        if (most < 0) { most = 0; }
+        self.linksMade = self.linksMade + 1;
+        let l = SourceLink(handle, p.word(ATTACH_NAME), address, handle.to_string() + "." + self.linksMade.to_string(), FROM_NOWHERE, 0,
+            name, true, true, most, null10(), false);
+        let v = self.vhost;
+        v.addReplyClient(name, self);
+        self._stands(l);
+        let source = [utf810(address), wanted.at(1), wanted.at(2), uint10(0), bool10(true), dynamicProperties(), symbol10("move"), null10(),
+            null10(), null10(), symbols10([VOLATILE_QUEUE])];
+        self._send(ATTACH, [p.at(ATTACH_NAME), p.at(ATTACH_HANDLE), bool10(SENDER), number10(V_UBYTE, 1), p.at(ATTACH_RCV_SETTLE_MODE),
+            composite10(SOURCE, source), p.at(ATTACH_TARGET), null10(), null10(), uint10(0), p.at(ATTACH_MAX_MESSAGE_SIZE)]);
+    }
+
+    safe modifier func _detached(p: Performative): void {
+        let handle = p.number(DETACH_HANDLE);
+        var had = false;
+        match self.sources.get(handle) {
+            Some(l) => {
+                had = true;
+                self._drop(l);
+            }
+            None => {}
+        }
+        match self.targets.remove(handle) {
+            Some(l) => {
+                had = true;
+                if (l.isDynamic) { self._deleteDynamic(l.queueName); }
+            }
+            None => {}
+        }
+        if (had) { self._send(DETACH, [uint10(handle), p.at(DETACH_CLOSED), p.at(2)]); }
+    }
+    safe modifier func _drop(l: SourceLink): void {
+        let a = self.sources.remove(l.handle);
+        let b = self.byTag.remove(l.tag);
+        self._leave(l);
+    }
+    # The link takes no more, and what the client has of it goes back.
+    safe modifier func _leave(who: SourceLink): void {
+        let l = who;
+        let waiting = self.pending;
+        let has = self.unsettled;
+        let back: list[QueuedMessage] = [];
+        for (x in waiting.takeOf(Some(l))) { if (x.item != None and not l.isSettled) { back.push(x.item!); } }
+        for (x in has.takeOf(Some(l))) { if (x.item != None) { back.push(x.item!); } }
+        if (l.from_ == FROM_CLASSIC) {
+            let q: ClassicQueue = l.classic!;
+            let isLast = q.cancel(l.consumer!);
+            for (m in back) { m.fail(); }
+            if (back.length() > 0) { q.requeue(back); }
+            q.run();
+            if (isLast) { self._deleteDynamic(q.name); }
+        } else if (l.from_ == FROM_FIFO) {
+            let f: FifoClient = l.fifo!;
+            f.unsubscribe(l.to!, true);
+        } else if (l.from_ == FROM_STREAM) {
+            let c: StreamConsumer = l.stream!;
+            c.close();
+        } else {
+            let v = self.vhost;
+            v.dropReplyClient(l.queueName);
+        }
+        if (l.isDynamic and l.from_ != FROM_NOWHERE) { self._deleteDynamic(l.queueName); }
+        l.letGo();
+    }
+    # A link ends because of what became of its queue.
+    safe modifier func _endSource(l: SourceLink, condition: string): void {
+        self._drop(l);
+        self.endings.push(Ending(l.handle, error10(condition, "")));
+        self._news();
+    }
+
+    # ---- credit
+
+    safe modifier func _flowed(p: Performative): void {
+        let handle = p.number(FLOW_HANDLE);
+        var seen = p.number(FLOW_NEXT_INCOMING_ID);
+        if (seen < 0) { seen = 0; }
+        for (i in [FLOW_INCOMING_WINDOW, FLOW_NEXT_OUTGOING_ID, FLOW_OUTGOING_WINDOW]) {
+            if (p.number(i) < 0) { throw Error10(E_DECODE, "field " + i.to_string() + " of flow is missing"); }
+        }
+        let size = serialSize(seen, self.nextOutgoingId);
+        if (size < 0) {
+            throw Error10(E_WINDOW_VIOLATION, "next-incoming-id from FLOW (" + seen.to_string() + ") leads next-outgoing-id ("
+                + self.nextOutgoingId.to_string() + ")");
+        }
+        var window = p.number(FLOW_INCOMING_WINDOW) - (size - 1);
+        if (window < 0) { window = 0; }
+        self.nextIncomingId = p.number(FLOW_NEXT_OUTGOING_ID);
+        self.remoteOutgoingWindow = p.number(FLOW_OUTGOING_WINDOW);
+        self.remoteIncomingWindow = window;
+        if (handle < 0) { return; }
+        match self.sources.get(handle) {
+            Some(l) => { self._credited(l, p); }
+            None => {
+                if (not self.targets.contains(handle)) {
+                    self.host.log("warning", "Received Flow frame for unknown link handle: " + handle.to_string());
+                    throw Error10(E_UNATTACHED_HANDLE, "Unattached link handle: " + handle.to_string());
+                }
+            }
+        }
+    }
+    func _boolean(p: Performative, at: int, name: string): bool {
+        let v = p.at(at);
+        if (v.kind != V_NULL and v.kind != V_BOOL) { throw Error10(E_INVALID_FIELD, "invalid field '" + name + "': " + term10(v)); }
+        return v.num != 0;
+    }
+    # The tokens of put off messages that the client wants now.
+    func _tokensOf(p: Performative): list[string] {
+        let out: list[string] = [];
+        let about = p.entries(FLOW_PROPERTIES);
+        for ((i, k) in about.enumerate()) {
+            if (i % 2 == 0 and k.kind == V_SYMBOL and k.text == "rabbitmq:deferral-tokens") {
+                let v = about[i + 1];
+                if (v.kind != V_ARRAY or v.sub != V_UTF8) {
+                    throw Error10(E_INVALID_FIELD, "rabbitmq:deferral-tokens must be an array of AMQP type utf8, got: " + term10(v));
+                }
+                let n = v.items.length();
+                if (n > MOST_TOKENS) {
+                    throw Error10(E_INVALID_FIELD, "rabbitmq:deferral-tokens must contain at most " + MOST_TOKENS.to_string()
+                        + " tokens, got: " + n.to_string());
+                }
+                for (x in v.items) { out.push(checkedToken(x.text)); }
+            }
+        }
+        return out;
+    }
+    safe modifier func _credited(who: SourceLink, p: Performative): void {
+        let l = who;
+        var count = p.number(FLOW_DELIVERY_COUNT);
+        if (count < 0) { count = 0; }
+        let credit = p.number(FLOW_LINK_CREDIT);
+        if (credit < 0) { throw Error10(E_DECODE, "a link's flow without link-credit"); }
+        let drain = self._boolean(p, FLOW_DRAIN, "drain");
+        let echo = self._boolean(p, FLOW_ECHO, "echo");
+        let tokens = self._tokensOf(p);
+        if (not l.isAsking) {
+            self._ask(l, CreditRequest(count, credit, drain, echo, tokens));
+            return;
+        }
+        let all: list[string] = [];
+        match l.later {
+            Some(r) => { for (t in r.tokens) { all.push(t); } }
+            None => {}
+        }
+        for (t in tokens) { all.push(t); }
+        if (all.length() > MOST_TOKENS) {
+            throw Error10(E_INVALID_FIELD, "rabbitmq:deferral-tokens must contain at most " + MOST_TOKENS.to_string()
+                + " tokens across FLOW frames not yet processed, got: " + all.length().to_string());
+        }
+        l.setLater(Some(CreditRequest(count, credit, drain, echo, all)));
+    }
+    safe modifier func _ask(who: SourceLink, r: CreditRequest): void {
+        let l = who;
+        l.wants(linkCredit(r.count, r.credit, l.count), r.echo);
+        if (r.tokens.length() > 0) {
+            if (l.from_ != FROM_FIFO) {
+                throw Error10(E_NOT_IMPLEMENTED, "queue '" + l.queueName + "' does not support deferral tokens");
+            }
+            let f: FifoClient = l.fifo!;
+            f.claim(l.to!.wireTag, r.tokens);
+        }
+        self._grant(l, l.credit, r.drain);
+    }
+    # The queue is told, and answers when all is here that it sent before.
+    safe modifier func _grant(who: SourceLink, credit: int, drain: bool): void {
+        let l = who;
+        var n = credit;
+        if (n > QUEUE_CREDIT) { n = QUEUE_CREDIT; }
+        l.asks(n, drain);
+        if (l.from_ == FROM_CLASSIC) {
+            let q: ClassicQueue = l.classic!;
+            let c: Consumer = l.consumer!;
+            q.grant(c, l.queueCount, n, drain);
+            self._replied(l, CreditReply(c.deliveryCount, c.credit, q.messageCount(), drain, q.isActive(c), 0));
+        } else if (l.from_ == FROM_FIFO) {
+            let f: FifoClient = l.fifo!;
+            f.grant(l.to!.wireTag, l.queueCount, n, drain);
+        } else if (l.from_ == FROM_STREAM) {
+            let c: StreamConsumer = l.stream!;
+            c.grant(l.queueCount, n, drain);
+        } else {
+            let left = linkCredit(l.queueCount, n, l.ownCount);
+            if (drain) { l.ownIsAt(serialAdd(l.ownCount, left), 0); } else { l.ownIsAt(l.ownCount, left); }
+            self._replied(l, CreditReply(l.ownCount, l.ownCredit, 0, drain, true, 0));
+        }
+    }
+    safe func _replied(l: SourceLink, r: CreditReply): void {
+        let all = self.pending;
+        all.push(creditOut(l, r));
+    }
+    # Its turn came: all messages are sent that the queue sent before it.
+    safe modifier func _creditReply(who: SourceLink, r: CreditReply): void {
+        let l = who;
+        var active = 0;
+        if (r.active) { active = 1; }
+        let changed = l.saysActive and active != l.active;
+        var about = null10();
+        if (changed) { about = map10([symbol10("rabbitmq:active"), bool10(r.active)]); }
+        if (not r.drain) {
+            l.queueIsAt(r.deliveryCount);
+            match l.later {
+                Some(next) => {
+                    l.setLater(None);
+                    self._ask(l, next);
+                    return;
+                }
+                None => {}
+            }
+            if (r.credit == 0 and l.credit > 0) {
+                self._grant(l, l.credit, false);
+                return;
+            }
+            if (l.echo or changed) {
+                self._flow(l.handle, l.count, l.credit, r.available, false, about);
+                l.setActive(active);
+                l.wants(l.credit, false);
+            }
+            l.answered();
+            return;
+        }
+        if (r.deliveryCount == l.queueCount and l.credit > 0) {
+            self._grant(l, l.credit, true);
+            return;
+        }
+        l.isDrained(serialAdd(l.count, l.credit), r.deliveryCount);
+        self._flow(l.handle, l.count, 0, r.available, true, about);
+        l.setActive(active);
+        match l.later {
+            Some(next) => {
+                l.setLater(None);
+                self._ask(l, next);
+            }
+            None => {}
+        }
+    }
+
+    # ---- messages to the client
+
+    pub func isBlocked(): bool { return self.over; }
+    pub func fifoIsBlocked(): bool { return self.over; }
+    pub func streamIsBlocked(): bool { return self.over; }
+    pub func pid(): string { return pidOfKey(self.key, self.number + 1); }
+    pub func place(): string { return self.connectionId.to_string() + "." + (self.number + 1).to_string(); }
+    pub func tagOf(tag: string): string { return tag; }
+    pub func fifoHasNews(): void {}
+
+    safe modifier func _queue(l: SourceLink, payload: BufferView, number: int, item: QueuedMessage?): void {
+        let all = self.pending;
+        all.push(messageOut(l, self.nextDeliveryId, payload, number, item));
+        self.nextDeliveryId = serialAdd(self.nextDeliveryId, 1);
+        self._news();
+    }
+    pub safe modifier func deliver(c: Consumer, q: ClassicQueue, m: QueuedMessage): void {
+        match self.byTag.get(c.tag) {
+            Some(l) => { self._queue(l, emptyView(), m.seq, Some(m)); }
+            None => {}
+        }
+    }
+    pub safe modifier func fifoDelivers(c: FifoClient, to: FifoSubscription, d: FifoDelivery): void {
+        match self.byTag.get(to.tag) {
+            Some(l) => {
+                let more = noValues();
+                if (c.queue.kind == QUORUM) {
+                    if (d.acquired > 0) {
+                        more.push(symbol10("x-acquired-count"));
+                        more.push(number10(V_LONG, d.acquired));
+                    }
+                    if (d.failed > 0) {
+                        more.push(symbol10("x-delivery-count"));
+                        more.push(number10(V_LONG, d.failed));
+                    }
+                }
+                let m = letterOf(d);
+                let isFirst = d.acquired == 0 and d.failed == 0 and m.deaths.length() == 0;
+                self._queue(l, message10(m, isFirst, d.failed, more), d.id, None);
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func streamDelivers(c: StreamConsumer, offset: int, m: Message): void {
+        match self.byTag.get(c.tag) {
+            Some(l) => { self._queue(l, message10(m, true, 0, noValues()), offset, None); }
+            None => {}
+        }
+    }
+    ## For a queue that keeps nothing.
+    pub safe modifier func deliverReply(m: Message): void {
+        for (found in self.sources.values()) {
+            if (found.from_ == FROM_NOWHERE and (m.routingKeys.contains(found.queueName) or m.bccKeys.contains(found.queueName))) {
+                let l = found;
+                if (l.ownCredit > 0) {
+                    l.ownIsAt(serialAdd(l.ownCount, 1), l.ownCredit - 1);
+                    self._queue(l, message10(m, true, 0, noValues()), -1, None);
+                }
+            }
+        }
+    }
+    pub safe modifier func fifoCredits(c: FifoClient, to: FifoSubscription, r: CreditReply): void {
+        match self.byTag.get(to.tag) {
+            Some(l) => {
+                self._replied(l, r);
+                self._news();
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func streamCredits(c: StreamConsumer, r: CreditReply): void {
+        match self.byTag.get(c.tag) {
+            Some(l) => {
+                self._replied(l, r);
+                self._news();
+            }
+            None => {}
+        }
+    }
+
+    # As much of what waits as the client takes.
+    safe modifier func _sendPending(): void {
+        let all = self.pending;
+        let o = self.out;
+        while (not self.over) {
+            var next: Outgoing? = all.first;
+            if (next == None) { return; }
+            let x: Outgoing = next!;
+            if (x.kind == A_CREDIT_REPLY) {
+                all.pop();
+                self._creditReply(x.link!, x.reply!);
+            } else if (x.kind == A_FLOW) {
+                all.pop();
+                self._flow(x.handle, x.count, x.credit, -1, false, null10());
+            } else {
+                if (self.remoteIncomingWindow <= 0 or o.isFull()) { return; }
+                if (not self._sendPart(x)) { continue; }
+                all.pop();
+                self._sent(x);
+            }
+        }
+    }
+    # A frame of a message; whether that was the last.
+    safe modifier func _sendPart(one: Outgoing): bool {
+        let x = one;
+        var isSettled = true;
+        var number = -1;
+        match x.link {
+            Some(l) => {
+                isSettled = l.isSettled;
+                number = x.queueNumber;
+                if (x.at == 0) {
+                    match x.item {
+                        Some(m) => {
+                            let isFirst = not m.redelivered and m.failed == 0 and m.message.deaths.length() == 0;
+                            x.encoded(message10(m.message, isFirst, m.failed, noValues()));
+                        }
+                        None => {}
+                    }
+                    if (l.maxMessageSize > 0) { checkSize(x.payload.length(), l.maxMessageSize); }
+                }
+            }
+            None => {}
+        }
+        let tag = deliveryTag(number);
+        let f = self.frame;
+        f.reset();
+        writeTransfer(edits: f, x.handle, x.id, tag, isSettled, false);
+        let left = x.payload.length() - x.at;
+        var n = left;
+        if (self.frameMax > 0) {
+            let most = self.frameMax - FRAME_HEADER - f.length();
+            if (most <= 0) { throw Error10(E_FRAME_SIZE_TOO_SMALL, "Frame size is too small by " + (0 - most).to_string() + " bytes"); }
+            if (n > most) { n = most; }
+        }
+        if (n < left) {
+            f.reset();
+            writeTransfer(edits: f, x.handle, x.id, tag, isSettled, true);
+        }
+        let o = self.out;
+        o.frame10(self.number, AMQP_FRAME, f.view(), x.payload.slice(x.at, x.at + n));
+        self.remoteIncomingWindow = self.remoteIncomingWindow - 1;
+        self.nextOutgoingId = serialAdd(self.nextOutgoingId, 1);
+        x.sent(n);
+        return n == left;
+    }
+    safe modifier func _sent(one: Outgoing): void {
+        let x = one;
+        x.isSent();
+        if (x.kind != A_MESSAGE) { return; }
+        let l: SourceLink = x.link!;
+        l.sentOne(serialAdd(l.count, 1), serialAdd(l.queueCount, 1));
+        if (not l.isSettled) {
+            let has = self.unsettled;
+            has.push(x);
+        }
+        if (l.queueCredit == 0 and l.credit > 0 and not l.isAsking) { self._grant(l, l.credit, l.queueDrain); }
+    }
+
+    # ---- what the client says of them
+
+    safe modifier func _settle(p: Performative): void {
+        let first = p.number(DISPOSITION_FIRST);
+        if (first < 0) { throw Error10(E_DECODE, "disposition without first"); }
+        var last = p.number(DISPOSITION_LAST);
+        if (last < 0) { last = first; }
+        if (serialSize(first, last) < 0) {
+            throw Error10(E_INVALID_FIELD, "invalid disposition delivery ID range (first " + first.to_string() + ", last " + last.to_string()
+                + ")");
+        }
+        let has = self.unsettled;
+        if (has.length == 0) { return; }
+        let groups: dict[string, SettledTogether] = {};
+        for (x in has.take(first, last)) {
+            let l: SourceLink = x.link!;
+            if (not groups.contains(l.tag)) { groups[l.tag] = SettledTogether(l); }
+            let g = groups[l.tag];
+            g.add(x);
+        }
+        let outcome = self._outcomeOf(p.at(DISPOSITION_STATE));
+        for (g in groups.values()) { self._settleOf(g.link, g.items, outcome); }
+        if (not p.flag(DISPOSITION_SETTLED)) {
+            self._send(DISPOSITION, [bool10(SENDER), p.at(DISPOSITION_FIRST), p.at(DISPOSITION_LAST), bool10(true), p.at(DISPOSITION_STATE)]);
+        }
+    }
+    func _outcomeOf(v: Value10): Outcome10 {
+        let c = compositeOf(v);
+        var due = -1;
+        var token = "";
+        var notes = emptyView();
+        if (c.code == MODIFIED) {
+            let kept = noValues();
+            let all = c.entries(MODIFIED_ANNOTATIONS);
+            for ((i, k) in all.enumerate()) {
+                if (i % 2 == 1) { continue; }
+                let x = all[i + 1];
+                if (k.kind != V_SYMBOL or not k.text.startsWith("x-")) {
+                    throw Error10(E_INTERNAL, "bad message annotation " + term10(k) + " in modified outcome");
+                }
+                if (k.text == "x-opt-deferral-token") {
+                    if (x.kind != V_UTF8) {
+                        throw Error10(E_INVALID_FIELD, "x-opt-deferral-token must be of AMQP type utf8, got: " + term10(x));
+                    }
+                    token = checkedToken(x.text);
+                }
+                if (k.text == "x-opt-delivery-time" and x.isWhole()) {
+                    if (x.num > self.host.wallMs()) { due = x.num; }
+                }
+                kept.push(k);
+                kept.push(x);
+            }
+            if (kept.length() > 0) { safe { notes = writeNotes(kept); } }
+        } else if (c.code != ACCEPTED and c.code != REJECTED and c.code != RELEASED) {
+            throw Error10(E_INVALID_FIELD, "Unrecognised state: " + term10(v) + " in DISPOSITION");
+        }
+        return Outcome10(c.code, Modification(c.flag(MODIFIED_FAILED), c.flag(MODIFIED_NOT_HERE), notes, due, token));
+    }
+    safe modifier func _settleOf(l: SourceLink, items: list[Outgoing], how: Outcome10): void {
+        if (l.from_ == FROM_FIFO) {
+            let f: FifoClient = l.fifo!;
+            let tag = l.to!.wireTag;
+            if (how.code == MODIFIED) {
+                let ids: list[int] = [];
+                for (x in items) { ids.push(x.queueNumber); }
+                f.modifyAll(tag, ids, how.how);
+                return;
+            }
+            for (x in items) {
+                if (how.code == ACCEPTED) { f.settle(tag, x.queueNumber); } else if (how.code == RELEASED) {
+                    f.giveBack(tag, x.queueNumber);
+                } else { f.discard(tag, x.queueNumber); }
+            }
+            return;
+        }
+        # (a stream keeps its messages whatever becomes of them)
+        if (l.from_ != FROM_CLASSIC) { return; }
+        let q: ClassicQueue = l.classic!;
+        let back: list[QueuedMessage] = [];
+        for (x in items) {
+            let m: QueuedMessage = x.item!;
+            if (how.code == ACCEPTED) {
+                q.ack(m);
+            } else if (how.code == RELEASED) {
+                back.push(m);
+            } else {
+                if (how.code == REJECTED or how.how.failed) { m.fail(); }
+                if (how.code == REJECTED or how.how.notHere) { q.discard(m); } else { back.push(m); }
+            }
+        }
+        if (back.length() > 0) { q.requeue(back); }
+        q.run();
+        let v = self.vhost;
+        v.settle();
+    }
+
+    # ---- messages of the client
+
+    safe modifier func _transfer(p: Performative): void {
+        self.incomingWindow = self.incomingWindow - 1;
+        if (self.incomingWindow < 0 - self.margin) {
+            throw Error10(E_WINDOW_VIOLATION, "incoming window violation (tolerated excess tranfers: " + self.margin.to_string() + ")");
+        }
+        let isLow = self.incomingWindow <= INCOMING_WINDOW / 2 and not self.isAlarmed;
+        if (isLow) { self.incomingWindow = INCOMING_WINDOW; }
+        self.nextIncomingId = serialAdd(self.nextIncomingId, 1);
+        self.remoteOutgoingWindow = self.remoteOutgoingWindow - 1;
+        let handle = p.number(TRANSFER_HANDLE);
+        match self.targets.get(handle) {
+            Some(l) => {
+                var error = null10();
+                try {
+                    error = self._received(l, p);
+                } catch (LinkError10 as e) {
+                    error = error10(e.condition, e.description);
+                }
+                if (not error.isNull()) {
+                    self._endTarget(l);
+                    self._detach(handle, error);
+                }
+            }
+            None => { throw Error10(E_UNATTACHED_HANDLE, "Unknown link handle: " + handle.to_string()); }
+        }
+        if (isLow) { self._flow(-1, 0, 0, -1, false, null10()); }
+    }
+    safe modifier func _endTarget(l: TargetLink): void {
+        let gone = self.targets.remove(l.handle);
+        if (l.isDynamic) { self._deleteDynamic(l.queueName); }
+    }
+
+    # A frame of a message. What it gives back is why the link has to end, null if it has not.
+    safe modifier func _received(who: TargetLink, p: Performative): Value10 {
+        let l = who;
+        var id = p.number(TRANSFER_DELIVERY_ID);
+        var isSettled = p.flag(TRANSFER_SETTLED);
+        let more = p.flag(TRANSFER_MORE);
+        var payload = p.payload;
+        match l.parts {
+            Some(parts) => {
+                if (id >= 0 and id != l.partsId) {
+                    throw Error10(E_INVALID_FIELD, "delivery-id of continuation transfer (" + id.to_string()
+                        + ") differs from delivery-id on first transfer (" + l.partsId.to_string() + ")");
+                }
+                if (p.has(TRANSFER_SETTLED) and isSettled != l.partsSettled) {
+                    throw Error10(E_INVALID_FIELD, "field 'settled' of continuation transfer (" + flagText(isSettled)
+                        + ") differs from (interpreted) field 'settled' on first transfer (" + flagText(l.partsSettled) + ")");
+                }
+                checkSize(parts.length() + payload.length(), l.maxMessageSize);
+                parts.bytesOf(payload);
+                if (more) { return null10(); }
+                id = l.partsId;
+                isSettled = l.partsSettled;
+                payload = parts.view();
+            }
+            None => {
+                if (id < 0) { throw Error10(E_DECODE, "transfer without delivery-id"); }
+                if (more) {
+                    let parts = WireWriter(payload.length() * 2 + 64);
+                    parts.bytesOf(payload);
+                    l.gather(parts, id, isSettled);
+                    return null10();
+                }
+            }
+        }
+        if (l.credit <= 0) { return error10(E_TRANSFER_LIMIT, ""); }
+        if (l.settleMode != MIXED and (l.settleMode == SETTLED) != isSettled) {
+            throw Error10(E_INVALID_FIELD, "sender settle mode is '" + MODES[l.settleMode] + "' but transfer settled flag is interpreted as being '"
+                + flagText(isSettled) + "'");
+        }
+        if (p.number(TRANSFER_RCV_SETTLE_MODE) == 1 and not isSettled) { throw unsupported10("rcv-settle-mode second not supported"); }
+        checkSize(payload.length(), l.maxMessageSize);
+        l.gathered();
+        var m: Message10? = None;
+        try {
+            m = Some(readMessage10(apart(payload), true));
+        } catch (WireError as e) {
+            throw LinkError10(E_DECODE, "failed to parse message: " + e.message);
+        }
+        let ten: Message10 = m!;
+        let to = self._destination(l, ten);
+        if (not to.error.isNull()) {
+            if (not l.isAnonymous) {
+                if (not isSettled) { self._disposition(RECEIVER, id, id, true, composite10(RELEASED, noValues())); }
+                return to.error;
+            }
+            if (isSettled) {
+                let c = compositeOf(to.error);
+                return error10(c.word(0), c.word(1), [symbol10("delivery-tag"), p.at(TRANSFER_DELIVERY_TAG)]);
+            }
+            self._disposition(RECEIVER, id, id, true, composite10(REJECTED, [to.error]));
+            self._took(l);
+            return null10();
+        }
+        self._publish(l, newMessage10(ten, to.exchange, to.keys), id, isSettled);
+        self._took(l);
+        return null10();
+    }
+    safe modifier func _took(who: TargetLink): void {
+        let l = who;
+        l.took(serialAdd(l.count, 1));
+        self._mayGrant(l);
+    }
+    modifier func _mayGrant(l: TargetLink): void {
+        if (l.credit <= LINK_CREDIT / 2 and l.unconfirmed < LINK_CREDIT and not self.toGrant.contains(l.handle)) { self.toGrant.push(l.handle); }
+    }
+
+    func _destination(l: TargetLink, m: Message10): Destination {
+        var exchange = l.exchange;
+        var key = l.key;
+        if (l.isAnonymous) {
+            let to = m.property(P_TO);
+            if (to.kind != V_UTF8) { return badDestination(E_PRECONDITION, "anonymous terminus requires 'to' address to be set"); }
+            match parseTarget(to.text) {
+                Some(t) => {
+                    exchange = t.exchange;
+                    key = t.key;
+                }
+                None => { return badDestination(E_PRECONDITION, "bad 'to' address string: " + to.text); }
+            }
+            self._allow(WRITE, "exchange", exchange);
+            match self.vhost.exchange(exchange) {
+                Some(x) => { if (x.internal) { throw LinkError10(E_UNAUTHORIZED, "forbidden to publish to internal " + x.rs()); } }
+                None => {}
+            }
+        }
+        if (self.vhost.exchange(exchange) == None) { return badDestination(E_NOT_FOUND, "no " + rsExchange(self.vhost.name, exchange)); }
+        let keys = [key];
+        match annotation(m.annotations, "x-cc") {
+            Some(cc) => {
+                var isBad = cc.kind != V_LIST;
+                if (not isBad and cc.items.length() > MOST_KEYS) {
+                    return badDestination(E_INVALID_FIELD, "'x-cc' message-annotation has " + cc.items.length().to_string()
+                        + " entries, the limit is " + MOST_KEYS.to_string());
+                }
+                for (k in cc.items) { if (k.kind == V_UTF8) { keys.push(k.text); } else { isBad = true; } }
+                if (isBad) { return badDestination(E_INVALID_FIELD, "bad value for 'x-cc' message-annotation: " + term10(cc)); }
+            }
+            None => {}
+        }
+        return Destination(exchange, keys, null10());
+    }
+
+    safe modifier func _publish(who: TargetLink, m: Message, id: int, isSettled: bool): void {
+        let l = who;
+        if (m.parsed.hasUserId) {
+            try {
+                checkUserId(self.user, m.parsed.userId);
+            } catch (AmqpError as e) {
+                throw Error10(E_UNAUTHORIZED, e.explanation);
+            }
+        }
+        self._allowTopics(m.exchange, m.routingKeys);
+        let v = self.vhost;
+        let to = v.route(v.exchangeOrFail(m.exchange), m);
+        if (to.isEmpty()) {
+            v.deliveredNowhere();
+            if (not isSettled) { self._disposition(RECEIVER, id, id, true, composite10(RELEASED, noValues())); }
+            return;
+        }
+        let taken = v.deliver(m, to);
+        var away = 0;
+        for (q in to.queues) { if (q.isApart()) { away = away + 1; } }
+        if (away == 0) {
+            if (isSettled) { return; }
+            if (taken) { self._accept(id, v.deliveredAt); } else { self.refused.push(RefusedMessage(id, v.refusedBy, FULL)); }
+            return;
+        }
+        let u = Unconfirmed(id, away, v.deliveredAt, None, l.serial, isSettled);
+        l.waitFor(1);
+        if (not taken) { self._refusedBy(u, v.refusedBy, FULL); } else if (away < to.queues.length() or to.replies.length() > 0) { u.keep(); }
+        let due = deliveryTime(m);
+        for (q in to.queues) {
+            if (not q.isApart()) { continue; }
+            if (q.kind == CLASSIC and not self.home.isNodeUp(q.nodes[0])) {
+                u.took();
+                self._refusedBy(u, q.name, NODE_DOWN);
+            } else {
+                let f = self._fifo(q);
+                f.enqueue(m, due, q.kind == QUORUM and rejectsWhenFull(q), Some(u));
+            }
+        }
+    }
+    safe modifier func _fifo(q: AmqQueue): FifoClient {
+        match self.fifos.get(q.id) {
+            Some(f) => { return f; }
+            None => {}
+        }
+        let h = self.home;
+        let f = h.fifoOpen(q, self);
+        self.fifos[q.id] = f;
+        return f;
+    }
+    modifier func _accept(id: int, at: int): void {
+        if (at > self.acceptedAt) { self.acceptedAt = at; }
+        self.accepted.push(id);
+    }
+    safe modifier func _refusedBy(one: Unconfirmed, queue: string, why: int): void {
+        let u = one;
+        u.refuse(queue, why);
+        self.fifoSettled(u, false);
+    }
+    pub safe modifier func fifoSettled(one: Unconfirmed, taken: bool): void {
+        let u = one;
+        if (u.done or (taken and u.left > 0)) { return; }
+        u.finish();
+        for (found in self.targets.values()) {
+            if (found.serial == u.link) {
+                let l = found;
+                l.waitFor(-1);
+                self._mayGrant(l);
+                if (u.isSettled) { continue; }
+                if (not taken) { self.refused.push(RefusedMessage(u.seq, u.refusedBy, u.why)); } else if (u.isKept) {
+                    self._accept(u.seq, u.at);
+                } else { self.released.push(u.seq); }
+            }
+        }
+        self._news();
+    }
+
+    # ---- what else queues tell
+
+    pub safe modifier func fifoAnswers(c: FifoClient, number: int, e: FifoEvent): void {
+        if (self.over or self.waitsFor != FOR_CONSUMER or number != self.askedFor) { return; }
+        self.waitsFor = WAITS_FOR_NOTHING;
+        let l: SourceLink = self.joining!;
+        let body = self.again;
+        self.joining = None;
+        self.again = emptyView();
+        let p = readPerformative(body);
+        if (e.kind == DONE) {
+            self._stands(l);
+            self._sendAttached(p, l);
+        } else {
+            let f = c;
+            f.forget(l.to!);
+            let why = e.tag;
+            let i = why.indexOf(":");
+            if (i > 0) { self._refuse(p, conditionOf(why.substring(0, i)), why.substring(i + 1, why.length())); } else if (why == "ended") {
+                self._refuse(p, E_NOT_FOUND, "no " + c.queue.rs());
+            } else { self._refuse(p, E_INTERNAL, "Could not operate on " + c.queue.rs() + ": " + why); }
+        }
+        self._goOn();
+    }
+    # (for a queue on another node, when that took the consumer)
+    safe func _sendAttached(p: Performative, l: SourceLink): void {
+        let fields = withFields(compositeOf(p.at(ATTACH_SOURCE)), 11);
+        fields[SOURCE_DEFAULT_OUTCOME] = releasedOutcome();
+        fields[SOURCE_OUTCOMES] = outcomesOf(p.at(ATTACH_SOURCE));
+        fields[SOURCE_CAPABILITIES] = null10();
+        fields[SOURCE_FILTER] = l.filter;
+        fields[SOURCE_DISTRIBUTION_MODE] = distributionMode(CLASSIC);
+        var mode = 0;
+        if (l.isSettled) { mode = 1; }
+        self._send(ATTACH, [p.at(ATTACH_NAME), p.at(ATTACH_HANDLE), bool10(SENDER), number10(V_UBYTE, mode), p.at(ATTACH_RCV_SETTLE_MODE),
+            composite10(SOURCE, fields), p.at(ATTACH_TARGET), null10(), null10(), uint10(0), p.at(ATTACH_MAX_MESSAGE_SIZE)]);
+    }
+    pub safe modifier func fifoReleased(c: FifoClient, to: FifoSubscription, e: FifoEvent): void {
+        match self.byTag.get(to.tag) {
+            Some(found) => {
+                let l = found;
+                for (id in self.unsettled.idsOf(l, e.ids)) { self.timedOut.push(id); }
+                var level = "warning";
+                if (l.hasTimedOut) { level = "debug"; }
+                self.host.log(level, "released unsettled messages due to consumer timeout on connection '" + self.connectionName + "' for link '"
+                    + l.name + "' with handle " + l.handle.to_string() + " to AMQP container '" + self.container + "' consuming from " + c.queue.rs());
+                l.timedOut();
+                self._news();
+            }
+            None => {}
+        }
+    }
+    ## The queue is deleted, or was on a node that is gone.
+    pub safe modifier func fifoEnded(gone: FifoClient): void {
+        let last = self.fifos.remove(gone.queue.id);
+        var condition = E_RESOURCE_DELETED;
+        if (gone.isDown) { condition = E_ILLEGAL_STATE; }
+        for (l in self.sources.values()) { if (l.queueId == gone.queue.id) { self._endSource(l, condition); } }
+        if (not gone.isDown) { self._queueDeleted(gone.queue.id); }
+        let c = gone;
+        c.close();
+    }
+    pub safe modifier func streamEnded(c: StreamConsumer): void { self.consumerCancelled(c.tag); }
+    pub safe modifier func consumerCancelled(tag: string): void {
+        match self.byTag.get(tag) {
+            Some(l) => { self._endSource(l, E_RESOURCE_DELETED); }
+            None => {}
+        }
+    }
+    # Links for messages to it end too.
+    safe modifier func _queueDeleted(id: int): void {
+        for (l in self.targets.values()) {
+            if (l.queueId == id) {
+                let gone = self.targets.remove(l.handle);
+                self.endings.push(Ending(l.handle, error10(E_RESOURCE_DELETED, "")));
+                self._news();
+            }
+        }
+    }
+    ## Time passed.
+    pub safe modifier func tick(): void {
+        for (l in self.targets.values()) {
+            if (l.queueId != 0) {
+                var id = 0;
+                match self.vhost.queue(l.queueName) {
+                    Some(q) => { id = q.id; }
+                    None => {}
+                }
+                if (id != l.queueId) { self._queueDeleted(l.queueId); }
+            }
+        }
+    }
+
+    # ---- sending
+
+    # What became of the client's messages, of its links, and of its credit.
+    safe modifier func _sendChanges(): void {
+        for (f in self.fifos.values()) { f.flush(); }
+        if (self.refused.length() > 0) {
+            let all = self.refused;
+            self.refused = [];
+            let groups: dict[string, list[int]] = {};
+            for (r in all) {
+                let k = r.why.to_string() + r.queue;
+                if (not groups.contains(k)) { groups[k] = []; }
+                groups[k].push(r.id);
+            }
+            for (r in all) {
+                let k = r.why.to_string() + r.queue;
+                match groups.get(k) {
+                    Some(ids) => {
+                        self._dispositions(ids, RECEIVER, true, rejection(r.queue, r.why));
+                        let done = groups.remove(k);
+                    }
+                    None => {}
+                }
+            }
+        }
+        if (self.released.length() > 0) {
+            let ids = self.released;
+            self.released = [];
+            self._dispositions(ids, RECEIVER, true, composite10(RELEASED, noValues()));
+        }
+        if (self.accepted.length() > 0) {
+            let ids = self.accepted;
+            self.accepted = [];
+            let o = self.out;
+            o.hold(self.acceptedAt);
+            self._dispositions(ids, RECEIVER, true, composite10(ACCEPTED, noValues()));
+        }
+        if (self.timedOut.length() > 0) {
+            let ids = self.timedOut;
+            self.timedOut = [];
+            self._dispositions(ids, SENDER, false, composite10(RELEASED, noValues()));
+        }
+        let ends = self.endings;
+        self.endings = [];
+        for (e in ends) { self._detach(e.handle, e.error); }
+        let grants = self.toGrant;
+        self.toGrant = [];
+        for (h in grants) {
+            match self.targets.get(h) {
+                Some(l) => {
+                    if (l.credit <= LINK_CREDIT / 2 and l.unconfirmed < LINK_CREDIT) {
+                        l.grant(LINK_CREDIT);
+                        self._flow(h, l.count, LINK_CREDIT, -1, false, null10());
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    ## Sends all that it can.
+    pub safe modifier func flush(): void {
+        if (self.over) { return; }
+        var condition = "";
+        var why = "";
+        try {
+            self._sendChanges();
+            self._sendPending();
+            for (f in self.fifos.values()) { f.flush(); }
+        } catch (Error10 as e) {
+            condition = e.condition;
+            why = e.description;
+        }
+        if (condition != "") { self._fail(condition, why); }
+    }
+
+    # ---- what is told about it
+
+    pub safe func info(): FieldValue {
+        let m = MapOf();
+        m.number("channel_number", self.number);
+        m.number("handle_max", self.handleMax);
+        m.number("next_incoming_id", self.nextIncomingId);
+        m.number("incoming_window", self.incomingWindow);
+        m.number("next_outgoing_id", self.nextOutgoingId);
+        m.number("remote_incoming_window", self.remoteIncomingWindow);
+        m.number("remote_outgoing_window", self.remoteOutgoingWindow);
+        m.number("outgoing_unsettled_deliveries", self.unsettled.length);
+        let ins = ListOf();
+        for (l in self.targets.values()) {
+            let x = MapOf();
+            x.number("handle", l.handle);
+            x.text("link_name", l.name);
+            x.atom("snd_settle_mode", MODES[l.settleMode]);
+            if (l.isAnonymous) { x.atom("target_address", "null"); } else { x.text("target_address", l.address); }
+            x.number("max_message_size", l.maxMessageSize);
+            x.number("delivery_count", l.count);
+            x.number("credit", l.credit);
+            x.number("unconfirmed_messages", l.unconfirmed);
+            ins.add(x.value());
+        }
+        m.add("incoming_links", ins.value());
+        let outs = ListOf();
+        for (l in self.sources.values()) {
+            let x = MapOf();
+            x.number("handle", l.handle);
+            x.text("link_name", l.name);
+            x.text("source_address", l.address);
+            x.text("queue_name", l.queueName);
+            x.flag("send_settled", l.isSettled);
+            if (l.maxMessageSize == 0) { x.atom("max_message_size", "unlimited"); } else { x.number("max_message_size", l.maxMessageSize); }
+            x.add("filter", filterInfo(l.filter));
+            x.number("delivery_count", l.count);
+            x.number("credit", l.credit);
+            x.flag("consumer_timeout", l.hasTimedOut);
+            outs.add(x.value());
+        }
+        m.add("outgoing_links", outs.value());
+        return m.value();
+    }
+}
+
+func flagText(b: bool): string {
+    if (b) { return "true"; }
+    return "false";
+}
+func checkSize(n: int, most: int): void {
+    if (most > 0 and n > most) {
+        throw Error10(E_MESSAGE_SIZE, "message size (" + n.to_string() + " bytes) > maximum message size (" + most.to_string() + " bytes)");
+    }
+}
+func checkedToken(s: string): string {
+    let n = s.byteLength();
+    if (n > LONGEST_TOKEN) {
+        throw Error10(E_INVALID_FIELD, "deferral token must be at most " + LONGEST_TOKEN.to_string() + " bytes, got: " + n.to_string());
+    }
+    return s;
+}
+func rejection(queue: string, why: int): Value10 {
+    var condition = E_LIMIT;
+    var text = "queue '" + queue + "' exceeded maximum length";
+    var reason = "maxlen";
+    if (why == NODE_DOWN) {
+        condition = E_PRECONDITION;
+        text = "queue '" + queue + "' is unavailable";
+        reason = "unavailable";
+    }
+    return composite10(REJECTED, [error10(condition, text, [symbol10("queue"), utf810(queue), symbol10("reason"), symbol10(reason)])]);
+}
+safe func filterInfo(v: Value10): FieldValue {
+    let out = ListOf();
+    if (v.kind == V_MAP) {
+        for ((i, k) in v.items.enumerate()) {
+            if (i % 2 == 1) { continue; }
+            let d = v.items[i + 1];
+            let x = MapOf();
+            x.text("name", k.text);
+            x.add("descriptor", filterValue(d.items[0]));
+            x.add("value", filterValue(d.items[1]));
+            out.add(x.value());
+        }
+    }
+    return out.value();
+}
+safe func filterValue(v: Value10): FieldValue {
+    if (v.kind == V_LIST) {
+        let out = ListOf();
+        for (x in v.items) { out.add(filterValue(x)); }
+        return out.value();
+    }
+    if (v.kind == V_MAP) {
+        let out = ListOf();
+        for ((i, k) in v.items.enumerate()) {
+            if (i % 2 == 0 and k.isWord()) {
+                let x = MapOf();
+                x.text("key", k.text);
+                x.add("value", filterValue(v.items[i + 1]));
+                out.add(x.value());
+            }
+        }
+        return out.value();
+    }
+    return to091(v);
+}
