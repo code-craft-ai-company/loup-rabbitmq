@@ -21,4 +21,22 @@ ca=x509.load_pem_x509_certificate(open("ca.pem","rb").read()); k=s.load_pem_priv
 c=x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,"old")])).issuer_name(ca.subject).public_key(own.public_key()).serial_number(77).not_valid_before(datetime.datetime(2020,1,1)).not_valid_after(datetime.datetime(2021,1,1)).add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]),False).sign(k,hashes.SHA256())
 open("old.crt","wb").write(c.public_bytes(s.Encoding.PEM))
 P
+# who may not sign, signs all the same
+newkey fake p256; cp c_rsa.crt c_rsa.pem; cp c_rsa.crt c_rsa_ca.pem; openssl req -new -key fake.key -subj /CN=fake -out fake.csr 2>/dev/null; printf "$SAN" > fake.ext
+openssl x509 -req -in fake.csr -CA c_rsa.crt -CAkey c_rsa.key -CAcreateserial -days 365 -extfile fake.ext -out fake.crt 2>/dev/null; cat c_rsa.crt >> fake.crt; rm c_rsa.pem c_rsa_ca.pem
+# an authority whose own certificates may be only one step away, and one more step
+newkey near p256; openssl req -new -key near.key -subj "/CN=Near CA" -out near.csr 2>/dev/null; printf "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=keyCertSign" > near.ext; openssl x509 -req -in near.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 365 -extfile near.ext -out near.pem 2>/dev/null
+newkey next p256; openssl req -new -key next.key -subj "/CN=Next CA" -out next.csr 2>/dev/null; printf "basicConstraints=critical,CA:TRUE\nkeyUsage=keyCertSign" > next.ext; openssl x509 -req -in next.csr -CA near.pem -CAkey near.key -CAcreateserial -days 365 -extfile next.ext -out next.pem 2>/dev/null
+newkey far p256; sign far next "$SAN"; cat next.pem near.pem >> far.crt
+newkey close p256; sign close near "$SAN"; cat near.pem >> close.crt
+# one with another signature
+python3 - <<'P'
+import base64
+d=bytearray(base64.b64decode("".join(open("s_rsa.crt").read().split("\n")[1:-2]))); d[-9]^=1
+open("forged.crt","w").write("-----BEGIN CERTIFICATE-----\n"+base64.encodebytes(d).decode()+"-----END CERTIFICATE-----\n")
+P
+cp s_rsa.key forged.key
+# keys that a password protects
+for c in aes-128-cbc aes-192-cbc aes-256-cbc; do for h in hmacWithSHA1 hmacWithSHA256 hmacWithSHA512; do openssl pkcs8 -topk8 -in s_rsa.key -v2 $c -v2prf $h -passout pass:open-me -out locked_${c}_$h.key; done; openssl rsa -in s_rsa.key -traditional -$c -passout pass:open-me -out locked_${c}_old.key 2>/dev/null; done
+openssl ec -in s_p256.key -aes256 -passout pass:open-me -out locked_ec_old.key 2>/dev/null
 rm -f *.csr *.ext *.srl; ls | wc -l

@@ -5,7 +5,7 @@
 
 PROBE is the program built from tests/harness/tls_probe, DIRECTORY has what tls_pki.sh made; `word` picks the cases with it in their name.
 """
-import socket, ssl, subprocess, sys, threading, time
+import random, socket, ssl, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 PROBE, PKI = sys.argv[1], sys.argv[2]
@@ -264,6 +264,94 @@ def server_nonsense(name, data):
     assert len(said) == 1 and (said[0].startswith("problem ") and "internal" not in said[0]), said
 
 
+@case
+def server_locked(name, password, *want):
+    """Keys that a password protects."""
+    port = free_port()
+    p = subprocess.Popen([PROBE, "server", f"port={port}", f"clock={int(time.time())}", f"cert={PKI}/s_{'p256' if 'ec' in name.split('_') else 'rsa'}.crt",
+                          f"key={PKI}/{name}.key", f"password={password}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    first = p.stdout.readline()
+    if want:
+        assert want[0] in first + p.stdout.read(), first
+    else:
+        assert first == "listening\n", first + p.stdout.read()
+        out = openssl(port, [b"opened\n"], "-tls1_3"); assert "opened" in out, out[-500:]
+    p.kill()
+
+
+def first_flight(version):
+    """What a client says first."""
+    i, o = ssl.MemoryBIO(), ssl.MemoryBIO()
+    k = context(False, version=version).wrap_bio(i, o, server_hostname="localhost")
+    try: k.do_handshake()
+    except ssl.SSLWantReadError: pass
+    return o.read()
+
+
+@case
+def server_mangled(version, seed):
+    """Hellos with some bytes changed: refused or answered, and nothing breaks."""
+    r = random.Random(seed); n = 150
+    s = Server(*cert("s_p256"), f"times={n}")
+    for i in range(n):
+        d = bytearray(first_flight(version))
+        for _ in range(r.randint(1, 4)): d[r.randrange(5, len(d))] = r.choice([0, 1, 255, r.randrange(256)])
+        if i % 10 == 0: d = d[:r.randrange(6, len(d))]; d[3:5] = (len(d) - 5).to_bytes(2, "big")
+        with socket.create_connection(("127.0.0.1", s.port)) as k:
+            k.sendall(d); k.shutdown(socket.SHUT_WR); k.settimeout(5)
+            try:
+                while k.recv(5000): pass
+            except ConnectionResetError: pass
+    said = s.said()
+    assert len(said) == n and all(x.startswith("problem ") and "internal" not in x for x in said), [x for x in said if "problem " not in x or "internal" in x][:5]
+
+
+@case
+def meddled(side, version, seed):
+    """Somebody between the two changes one byte: no side takes it for good."""
+    r = random.Random(seed)
+    for _ in range(12):
+        s = Server(*cert("s_p256")) if side == "server" else None
+        e = Echo(context(True, "s_p256", version)) if side == "client" else None
+        l = socket.create_server(("127.0.0.1", 0)); port = l.getsockname()[1]
+        where = r.randrange(5, 700)
+
+        def between():
+            a, _ = l.accept(); b = socket.create_connection(("127.0.0.1", (s or e).port))
+
+            def pump(x, y, spoils):
+                seen = 0
+                try:
+                    while d := bytearray(x.recv(65536)):
+                        if spoils and seen <= where < seen + len(d): d[where - seen] ^= 1 << (where % 8)
+                        seen += len(d); y.sendall(d)
+                except OSError: pass
+                try: y.shutdown(socket.SHUT_WR)
+                except OSError: pass
+            t = threading.Thread(target=pump, args=(a, b, side == "server")); t.start(); pump(b, a, side == "client"); t.join(10); a.close(); b.close()
+        m = threading.Thread(target=between); m.start()
+        if side == "server":
+            try:
+                with context(False, version=version).wrap_socket(socket.create_connection(("127.0.0.1", port)), server_hostname="localhost") as k:
+                    k.sendall(b"x" * 1000); k.settimeout(10); got = 0
+                    while got < 1000 and (d := k.recv(5000)): got += len(d)
+                    assert got < 1000, where
+            except (ssl.SSLError, ConnectionError): pass
+            said = s.said()
+        else:
+            said = client(port); e.t.join(20)
+        m.join(10); l.close()
+        assert said and "got 1000" not in said and "hangs" not in said and "internal" not in str(said), (where, said)
+
+
+for c in ["aes-128-cbc", "aes-192-cbc", "aes-256-cbc"]:
+    for h in ["hmacWithSHA1", "hmacWithSHA256", "hmacWithSHA512", "old"]: server_locked(f"locked_{c}_{h}", "open-me")
+server_locked("locked_ec_old", "open-me")
+server_locked("locked_aes-256-cbc_hmacWithSHA256", "", "there is no password")
+for n in ("locked_aes-256-cbc_hmacWithSHA256", "locked_aes-256-cbc_old"): server_locked(n, "wrong", "DerError")
+for v in (12, 13):
+    for n in range(2): server_mangled(v, n)
+    for side in ("server", "client"): meddled(side, v, 5)
 for i, kind in enumerate(KINDS):
     for j, suite in enumerate(SUITES13):
         server_openssl(kind, 13, suite, list(GROUPS)[(i + j) % 4]); client_python(kind, 13, suite)
@@ -291,7 +379,9 @@ for n, t, h, w in [("s_rsa", "ca", "localhost", ""), ("s_rsa", "ca", "127.0.0.1"
                    ("s_rsa", "ca", "127.0.0.2", "hostname_check_failed"), ("named", "ca", "localhost", "hostname_check_failed"),
                    ("named", "ca", "named", "hostname_check_failed"), ("c_rsa", "ca", "c_rsa", "key_usage_mismatch"),
                    ("deep", "ca", "localhost", ""), ("bad", "ca", "localhost", "unknown_ca"), ("old", "ca", "localhost", "cert_expired"),
-                   ("s_rsa", None, "localhost", "")]:
+                   ("s_rsa", None, "localhost", ""), ("fake", "ca", "localhost", "missing_basic_constraint"),
+                   ("far", "ca", "localhost", "path_len_constraint_violated"), ("close", "ca", "localhost", ""),
+                   ("forged", "ca", "localhost", "invalid_signature")]:
     client_judges(n, t, h, w)
 client_openssl_update()
 server_nonsense("http", b"GET / HTTP/1.1\r\n\r\n".hex()); server_nonsense("short", "160301"); server_nonsense("long", "1603034900")

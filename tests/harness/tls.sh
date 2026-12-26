@@ -9,6 +9,9 @@ work=${TLS_WORK:-$(mktemp -d)}
 mkdir -p "$work/pki" "$work/source/rabbit_common" "$work/source/tls_probe"
 cp -r "$here/source/loup_tls" "$work/source/"
 cp "$here/source/rabbit_common/numbers.loup" "$work/source/rabbit_common/"
+mkdir -p "$work/source/rabbit" "$work/source/rabbitmq_web_dispatch"
+cp "$here/source/rabbit/rabbit_password_hashing_md5.loup" "$work/source/rabbit/"
+cp "$here/source/rabbitmq_web_dispatch/sha1.loup" "$work/source/rabbitmq_web_dispatch/"
 cp "$here/tests/harness/tls_probe/probe.loup" "$work/source/tls_probe/"
 sed 's#^entry.*#entry = "source/tls_probe/probe.loup"#' "$here/loup-rabbitmq.lppkg" > "$work/loup-rabbitmq.lppkg"
 [ -f "$work/pki/ca.pem" ] || bash "$here/tests/harness/tls_pki.sh" "$work/pki" > /dev/null
