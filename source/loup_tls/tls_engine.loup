@@ -1,0 +1,1260 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# One connection of TLS 1.3 (RFC 8446) or 1.2 (RFC 5246, with ECDHE and AEAD ciphers only), as either side, without the socket:
+# what comes goes into `raw`, `work` makes of it what the other side said, in `clear`, and what there is to send is in `out`.
+#
+# Not here: resumed sessions, early data, keys agreed before, and what is older than TLS 1.2. Nobody needs them to connect.
+
+from io.buffer import (Buffer, BufferView);
+from loup_tls.tls_aead import (RecordKey, TAG, hasAes);
+from loup_tls.tls_certificate import (Certificate, KEY_NONE, KEY_RSA, KEY_RSA_PSS, PrivateKey);
+from loup_tls.tls_der import (DerError);
+from loup_tls.tls_hash import (expandLabel, hmacOf, prf12, sameBytes, sha2Digest);
+from loup_tls.tls_kernels import (putWord, wordAt);
+from loup_tls.tls_messages import (ALERT_BAD_CERTIFICATE, ALERT_BAD_RECORD, ALERT_CANCELED, ALERT_CERTIFICATE_REQUIRED, ALERT_CLOSE,
+    ALERT_DECODE, ALERT_DECRYPT, ALERT_EXPIRED, ALERT_HANDSHAKE, ALERT_ILLEGAL, ALERT_INTERNAL, ALERT_MISSING_EXTENSION,
+    ALERT_NO_RENEGOTIATION, ALERT_OVERFLOW, ALERT_UNEXPECTED, ALERT_UNKNOWN_CA, ALERT_UNSUPPORTED_CERTIFICATE, ALERT_VERSION,
+        Octets,
+    SuiteFacts, TLS12, TLS13, TlsHello, TlsTrouble, X25519, alertName, octetsOf, suiteNumbered);
+from loup_tls.tls_names import (goesByName);
+from loup_tls.tls_numbers import (curve25519, curveBytes, curvePublic, curveShared, isScalar);
+from loup_tls.tls_signatures import (Certificates, FOR_CLIENTS, FOR_SERVERS, chainProblem, goesWith, isSignedBy, randomOctets,
+    signWith);
+
+const CHUNK: int = 16384;
+const MOST_HANDSHAKE: int = 262144;
+# So many records with one key, and then another.
+const RECORDS: int = 16777216;
+
+const CHANGE: int = 20;
+const ALERT: int = 21;
+const HANDSHAKE: int = 22;
+const DATA: int = 23;
+
+# What is waited for. Of servers, first in TLS 1.3 and then in 1.2:
+const S_HELLO: int = 1;
+const S_CERT: int = 2;
+const S_VERIFY: int = 3;
+const S_FINISHED: int = 4;
+const T_CERT: int = 12;
+const T_EXCHANGE: int = 13;
+const T_VERIFY: int = 14;
+const T_FINISHED: int = 15;
+# Of clients:
+const C_HELLO: int = 20;
+const C_MORE: int = 21;
+const C_ASKED: int = 22;
+const C_CERT: int = 23;
+const C_VERIFY: int = 24;
+const C_FINISHED: int = 25;
+const D_CERT: int = 31;
+const D_EXCHANGE: int = 32;
+const D_ASKED: int = 33;
+const D_DONE: int = 34;
+const D_FINISHED: int = 35;
+const OPEN: int = 40;
+const OVER: int = 41;
+
+## Somebody else who may trust a certificate that no authority vouches for, or refuse one.
+pub interface TlsJudge {
+    ## `problem` is what is wrong with it, "" if nothing is; the answer is the same, or another.
+    func judged(certificate: Certificate, problem: string): string;
+}
+class JudgeBox {
+    pub let judge: TlsJudge;
+    pub func constructor(judge: TlsJudge) { self.judge = judge; }
+}
+class KeyBox {
+    pub let key: PrivateKey;
+    pub func constructor(key: PrivateKey) { self.key = key; }
+}
+
+## What one side goes by, for any number of connections.
+pub class TlsContext {
+    pub let isServer: bool;
+    pub let chain: Certificates;
+    pub let trusted: Certificates;
+    var key: KeyBox?;
+    var judge: JudgeBox?;
+    pub var verifies: bool;
+    ## Whether a client without a certificate is turned away.
+    pub var needsPeer: bool;
+    pub var depth: int;
+    pub var has12: bool;
+    pub var has13: bool;
+    ## The suites, groups and schemes there are, the best first.
+    pub var suites: list[int];
+    pub var groups: list[int];
+    pub var schemes: list[int];
+    ## Whether this side's order of them counts, or the client's.
+    pub var ownOrder: bool;
+    pub func constructor(isServer: bool) {
+        self.isServer = isServer;
+        self.chain = Certificates();
+        self.trusted = Certificates();
+        self.key = None;
+        self.judge = None;
+        self.verifies = false;
+        self.needsPeer = false;
+        self.depth = 10;
+        self.has12 = true;
+        self.has13 = true;
+        self.suites = [];
+        self.groups = [X25519, 23, 24, 25];
+        self.schemes = [1027, 1283, 1539, 2055, 2052, 2053, 2054, 2057, 2058, 2059, 1025, 1281, 1537];
+        self.ownOrder = true;
+    }
+    pub modifier func own(key: PrivateKey): void { self.key = Some(KeyBox(key)); }
+    pub modifier func judgedBy(judge: TlsJudge): void { self.judge = Some(JudgeBox(judge)); }
+    pub modifier func allow(suite: int): void { self.suites.push(suite); }
+    pub func kind(): int {
+        match self.key { Some(k) => { return k.key.kind; } None => { return KEY_NONE; } }
+    }
+    pub func signs(scheme: int, data: list[int]): list[int] {
+        let k = self.key!;
+        return signWith(k.key, scheme, data);
+    }
+    pub func problemOf(chain: Certificates, now: int): string {
+        var purpose = FOR_SERVERS;
+        if (self.isServer) { purpose = FOR_CLIENTS; }
+        let problem = chainProblem(chain, self.trusted, self.depth, purpose, now);
+        match self.judge {
+            Some(j) => { if (chain.items.length() > 0) { return j.judge.judged(chain.items[0], problem); } }
+            None => {}
+        }
+        return problem;
+    }
+}
+
+func reversedNumber(n: int): int {
+    var out: wrapping int = 0;
+    for (i in 0..8) { out = (out << 8) | (((n >> (i * 8)) & 255) as wrapping int); }
+    return out as int;
+}
+func zerosOf(n: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..n) { out.push(0); }
+    return out;
+}
+# The random number of a ServerHello that asks for another ClientHello, and how one ends that could have done TLS 1.3.
+func retryRandom(): list[int] {
+    return [207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145, 194, 162, 17, 22, 122, 187, 140, 94, 7, 158,
+        9, 226,
+        200, 168, 51, 156];
+}
+func lowerRandom(): list[int] { return [68, 79, 87, 78, 71, 82, 68, 1]; }
+
+pub class TlsEngine {
+    pub let context: TlsContext;
+    ## The server's name, for clients: "" if it is not to be told or not to be looked at.
+    let name: string;
+    let isNameSaid: bool;
+    let clock: int;
+    var state: int;
+    pub var version: int;
+    pub var suite: int;
+    var hash: int;
+    pub var raw: Buffer;
+    pub var clear: Buffer;
+    pub var out: Buffer;
+    var opens: RecordKey?;
+    var seals: RecordKey?;
+    # of TLS 1.2: the key that counts from the next ChangeCipherSpec on
+    var later: RecordKey?;
+    var waiting: RecordKey?;
+    var isGcm: bool;
+    var readNumber: int;
+    var writeNumber: int;
+    let part: Octets;
+    let transcript: Octets;
+    let mine: Octets;
+    let random: Octets;
+    let theirRandom: Octets;
+    let session: Octets;
+    let readSecret: Octets;
+    let writeSecret: Octets;
+    let master: Octets;
+    let peerPoint: Octets;
+    var group: int;
+    var isSecondTime: bool;
+    var isExtended: bool;
+    var isAsked: bool;
+    var askedScheme: int;
+    var owesUpdate: bool;
+    ## The other side's certificates.
+    pub let peer: Certificates;
+    ## What is wrong, "" if nothing is; and whether that is the other side's word.
+    pub var problem: string;
+    pub var isTold: bool;
+
+    ## `clock` is the time, in seconds since 1970.
+    pub safe func constructor(context: TlsContext, name: string, isNameSaid: bool, clock: int) {
+        self.context = context;
+        self.name = name;
+        self.isNameSaid = isNameSaid;
+        self.clock = clock;
+        self.state = S_HELLO;
+        self.version = 0;
+        self.suite = 0;
+        self.hash = 32;
+        self.raw = Buffer.allocate(4096);
+        self.clear = Buffer.allocate(4096);
+        self.out = Buffer.allocate(4096);
+        self.opens = None;
+        self.seals = None;
+        self.later = None;
+        self.waiting = None;
+        self.isGcm = false;
+        self.readNumber = 0;
+        self.writeNumber = 0;
+        self.part = Octets();
+        self.transcript = Octets();
+        self.mine = Octets();
+        self.random = Octets();
+        self.theirRandom = Octets();
+        self.session = Octets();
+        self.readSecret = Octets();
+        self.writeSecret = Octets();
+        self.master = Octets();
+        self.peerPoint = Octets();
+        self.group = 0;
+        self.isSecondTime = false;
+        self.isExtended = false;
+        self.isAsked = false;
+        self.askedScheme = 0;
+        self.owesUpdate = false;
+        self.peer = Certificates();
+        self.problem = "";
+        self.isTold = false;
+        let random = randomOctets(32);
+        self.random.add(random);
+        if (not context.isServer) {
+            self.group = context.groups[0];
+            let session = randomOctets(32);
+            self.session.add(session);
+            self._makeKey();
+            self._sendHello([]);
+            self.state = C_HELLO;
+        }
+    }
+    pub func isOpen(): bool { return self.state == OPEN; }
+    ## Nothing more can be read or written.
+    pub func isOver(): bool { return self.state == OVER; }
+    pub func facts(): SuiteFacts { return suiteNumbered(self.suite)!; }
+
+    # ---- Records that go out ----
+    safe modifier func _room(n: int): void {
+        if (self.out._freeLength() >= n) { return; }
+        var size = self.out.capacity();
+        while (size < self.out.length() + n) { size = size * 2; }
+        let larger = Buffer.allocate(size);
+        larger.append(self.out.filled());
+        self.out = larger;
+    }
+    # Makes a record of the last `count` bytes in `out`, which were put behind room for its head.
+    safe modifier func _finish(kind: int, start: int, count: int): void {
+        let at = self.out._handle() + start;
+        match self.seals {
+            Some(k) => {
+                let n = self.writeNumber;
+                self.writeNumber = n + 1;
+                if (self.version == TLS13) {
+                    putWord(at + 5 + count, kind);
+                    let size = count + 1 + TAG;
+                    let head = DATA | (3 << 8) | (3 << 16) | ((size >> 8) << 24) | ((size & 255) << 32);
+                    putWord(at, (wordAt(at) & (255 << 56 | 255 << 48 | 255 << 40)) | head);
+                    k.numbered(n);
+                    k.along(head, 0, 5);
+                    k.crypt(at + 5, at + 5, count + 1, true);
+                    k.putTag(at + 6 + count);
+                    self.out._filledBy(1 + TAG);
+                } else {
+                    let own = self._ownNonce();
+                    let size = own + count + TAG;
+                    let head = kind | (3 << 8) | (3 << 16) | ((size >> 8) << 24) | ((size & 255) << 32);
+                    putWord(at, (wordAt(at) & (255 << 56 | 255 << 48 | 255 << 40)) | head);
+                    if (own > 0) {
+                        putWord(at + 5, reversedNumber(n));
+                        k.named(reversedNumber(n));
+                    } else { k.numbered(n); }
+                    k.along(reversedNumber(n), kind | (3 << 8) | (3 << 16) | ((count >> 8) << 24) | ((count & 255) << 32), 13);
+                    k.crypt(at + 5 + own, at + 5 + own, count, true);
+                    k.putTag(at + 5 + own + count);
+                    self.out._filledBy(TAG);
+                }
+            }
+            None => {
+                let head = kind | (3 << 8) | (3 << 16) | ((count >> 8) << 24) | ((count & 255) << 32);
+                putWord(at, (wordAt(at) & (255 << 56 | 255 << 48 | 255 << 40)) | head);
+            }
+        }
+    }
+    # How many bytes of a record are the sender's part of the nonce: 8 with AES in TLS 1.2.
+    func _ownNonce(): int {
+        if (self.version == TLS13 or not self.isGcm) { return 0; }
+        return 8;
+    }
+    # Room for a record's head; where the record starts.
+    safe modifier func _begin(count: int): int {
+        self._room(count + 64);
+        let start = self.out._freeStart();
+        var head = 5;
+        if (self.version != TLS13 and self.seals != None) { head = head + self._ownNonce(); }
+        self.out._filledBy(head);
+        return start;
+    }
+    safe modifier func _record(kind: int, data: list[int]): void {
+        var at = 0;
+        while (at < data.length()) {
+            var n = data.length() - at;
+            if (n > CHUNK) { n = CHUNK; }
+            let start = self._begin(n);
+            let to = self.out._handle() + self.out._freeStart();
+            var i = 0;
+            while (i < n) {
+                var w: wrapping int = 0;
+                for (k in 0..8) { if (i + k < n) { w = w | ((data[at + i + k] as wrapping int) << (k * 8)); } }
+                putWord(to + i, w as int);
+                i = i + 8;
+            }
+            self.out._filledBy(n);
+            self._finish(kind, start, n);
+            at = at + n;
+        }
+    }
+    ## Encrypts data to send, which goes to `out`: 16 KB of it at most.
+    pub safe modifier func seal(data: BufferView): void {
+        if (self.state != OPEN) { return; }
+        if (self.version == TLS13 and (self.owesUpdate or self.writeNumber > RECORDS)) {
+            self._record(HANDSHAKE, [24, 0, 0, 1, 0]);
+            self._writeWith(self._next(self.writeSecret.items));
+            self.owesUpdate = false;
+        }
+        let start = self._begin(data.length());
+        self.out.append(data);
+        self._finish(DATA, start, data.length());
+    }
+    # (their length does not fit in one record, so there may be several)
+    safe modifier func _send(message: Octets): void {
+        self.transcript.add(message.items);
+        self._record(HANDSHAKE, message.items);
+    }
+    # (for whoever looks on and knows no TLS 1.3; it is never encrypted)
+    safe modifier func _changeOpenly(): void {
+        self._room(16);
+        let at = self.out._handle() + self.out._freeStart();
+        putWord(at, CHANGE | (3 << 8) | (3 << 16) | (1 << 32) | (1 << 40));
+        self.out._filledBy(6);
+    }
+    safe modifier func _alert(level: int, what: int): void { self._record(ALERT, [level, what]); }
+    ## Says that nothing more comes.
+    pub safe modifier func close(): void {
+        if (self.state == OVER) { return; }
+        self._alert(1, ALERT_CLOSE);
+        self._end();
+    }
+    safe modifier func _end(): void {
+        self.state = OVER;
+        self.mine.wipe();
+        self.readSecret.wipe();
+        self.writeSecret.wipe();
+        self.master.wipe();
+        match self.opens { Some(k) => { k.wipe(); } None => {} }
+        match self.seals { Some(k) => { k.wipe(); } None => {} }
+    }
+    safe modifier func _fail(alert: int, text: string): void {
+        if (self.state == OVER) { return; }
+        self.problem = text;
+        # (a write may have the buffer; then the other side learns of it by the end of the connection)
+        if (not self.out._isLent()) { self._alert(2, alert); }
+        self._end();
+    }
+
+    # ---- Records that come ----
+    ## Room for more of what comes.
+    pub safe modifier func roomForMore(): Buffer {
+        if (self.raw._freeLength() == 0) {
+            var size = self.raw.capacity();
+            if (self.raw.length() * 2 > size) { size = size * 2; }
+            let other = Buffer.allocate(size);
+            other.append(self.raw.filled());
+            self.raw = other;
+        }
+        return self.raw;
+    }
+    ## Handles every whole record there is.
+    pub safe modifier func work(): void {
+        try {
+            while (self.state != OVER and self._one()) {}
+        } catch (TlsTrouble as e) { self._fail(e.alert, e.message); } catch (DerError as e) {
+            self._fail(ALERT_BAD_CERTIFICATE, "bad_certificate: " + e.message);
+        } catch (Exception as e) { self._fail(ALERT_INTERNAL, e.message); }
+    }
+    # The next record; false if it is not all there.
+    safe modifier func _one(): bool {
+        let have = self.raw.length();
+        if (have < 5) { return false; }
+        let head = self.raw.filled();
+        let at = self.raw._handle() + head.start;
+        let kind = head.byteAt(0) as int;
+        let size = (head.byteAt(3) as int) * 256 + (head.byteAt(4) as int);
+        if (kind < CHANGE or kind > DATA or (head.byteAt(1) as int) != 3) {
+            throw TlsTrouble(ALERT_UNEXPECTED, "not a record of TLS");
+        }
+        if (size > CHUNK + 2048 or (size > CHUNK + 256 and self.version == TLS13)) { throw TlsTrouble(ALERT_OVERFLOW,
+            "record_overflow"); }
+        if (have < 5 + size) { return false; }
+        var from_ = 5;
+        var count = size;
+        var what = kind;
+        # (who gives up before it has the keys says so in the open)
+        let isOpenly = kind == ALERT and size == 2 and self.version == TLS13 and self.state != OPEN and self.readNumber == 0;
+        match self.opens {
+            Some(k) => {
+                if (isOpenly) {
+                } else if (self.version == TLS13) {
+                    # (one that changes nothing may come at any time, in the open)
+                    if (kind == CHANGE and self.state != OPEN) {
+                        self.raw.discard(5 + size);
+                        return true;
+                    }
+                    if (kind != DATA or size < 1 + TAG) { throw TlsTrouble(ALERT_UNEXPECTED, "a record in the open"); }
+                    count = size - TAG;
+                    k.numbered(self.readNumber);
+                    k.along(wordAt(at) & 1099511627775, 0, 5);
+                    k.crypt(at + 5, at + 5, count, false);
+                    if (not k.isTag(at + 5 + count)) { throw TlsTrouble(ALERT_BAD_RECORD, "bad_record_mac"); }
+                    var i = count - 1;
+                    while (i >= 0 and (head.byteAt(5 + i) as int) == 0) { i = i - 1; }
+                    if (i < 0) { throw TlsTrouble(ALERT_UNEXPECTED, "an empty record"); }
+                    what = head.byteAt(5 + i) as int;
+                    count = i;
+                } else {
+                    let own = self._ownNonce();
+                    if (size < own + TAG) { throw TlsTrouble(ALERT_BAD_RECORD, "bad_record_mac"); }
+                    count = size - own - TAG;
+                    from_ = 5 + own;
+                    if (own > 0) { k.named(wordAt(at + 5)); } else { k.numbered(self.readNumber); }
+                    k.along(reversedNumber(self.readNumber),
+                        kind | (3 << 8) | (3 << 16) | ((count >> 8) << 24) | ((count & 255) << 32), 13);
+                    k.crypt(at + from_, at + from_, count, false);
+                    if (not k.isTag(at + from_ + count)) { throw TlsTrouble(ALERT_BAD_RECORD, "bad_record_mac"); }
+                }
+                self.readNumber = self.readNumber + 1;
+            }
+            None => {}
+        }
+        if (count > CHUNK) { throw TlsTrouble(ALERT_OVERFLOW, "record_overflow"); }
+        if (what == DATA) {
+            if (self.state != OPEN) { throw TlsTrouble(ALERT_UNEXPECTED, "data before its time"); }
+            if (self.clear._freeLength() < count) {
+                var n = self.clear.capacity();
+                while (n < self.clear.length() + count) { n = n * 2; }
+                let larger = Buffer.allocate(n);
+                larger.append(self.clear.filled());
+                self.clear = larger;
+            }
+            self.clear.append(head.slice(from_, from_ + count));
+            self.raw.discard(5 + size);
+            return true;
+        }
+        var data: list[int] = [];
+        for (i in 0..count) { data.push(head.byteAt(from_ + i) as int); }
+        self.raw.discard(5 + size);
+        if (what == ALERT) {
+            if (count != 2) { throw TlsTrouble(ALERT_DECODE, "not an alert"); }
+            self._told(data[0], data[1]);
+        } else if (what == CHANGE) {
+            if (count != 1 or data[0] != 1) { throw TlsTrouble(ALERT_UNEXPECTED, "not a change of ciphers"); }
+            self._changed();
+        } else if (what == HANDSHAKE) {
+            if (count == 0) { throw TlsTrouble(ALERT_UNEXPECTED, "an empty record"); }
+            self.part.add(data);
+            self._messages();
+        } else { throw TlsTrouble(ALERT_UNEXPECTED, "a record of a kind that is not known"); }
+        return true;
+    }
+    safe modifier func _told(level: int, what: int): void {
+        if (what == ALERT_CLOSE) {
+            if (self.state != OPEN) { self.problem = "closed"; } else if (not self.out._isLent()) { self._alert(1, ALERT_CLOSE); }
+            self._end();
+            return;
+        }
+        if (what == ALERT_CANCELED or (self.version == TLS12 and level == 1)) { return; }
+        self.problem = alertName(what);
+        self.isTold = true;
+        self._end();
+    }
+    safe modifier func _changed(): void {
+        if (self.version == TLS13 or (self.version == 0 and not self.context.isServer)) { return; }
+        # (a server that asked for a second hello may get one before that)
+        if (self.isSecondTime and self.state == S_HELLO) { return; }
+        if ((self.state != T_FINISHED and self.state != D_FINISHED) or self.part.length() > 0 or self.later == None) {
+            throw TlsTrouble(ALERT_UNEXPECTED, "a change of ciphers before its time");
+        }
+        self.opens = self.later;
+        self.later = None;
+        self.readNumber = 0;
+    }
+    safe modifier func _messages(): void {
+        while (self.state != OVER and self.part.length() >= 4) {
+            let all = self.part;
+            let size = all.items[1] * 65536 + all.items[2] * 256 + all.items[3];
+            if (size > MOST_HANDSHAKE) { throw TlsTrouble(ALERT_ILLEGAL, "a message that is too long"); }
+            if (all.length() < 4 + size) { return; }
+            let kind = all.items[0];
+            var body: list[int] = [];
+            for (i in 0..size) { body.push(all.items[4 + i]); }
+            var whole: list[int] = [];
+            for (i in 0..4 + size) { whole.push(all.items[i]); }
+            self.part.drop(4 + size);
+            self._message(kind, body, whole);
+        }
+    }
+    safe modifier func _message(kind: int, body: list[int], whole: list[int]): void {
+        let s = self.state;
+        if (s == OPEN) { self._afterwards(kind, body); return; }
+        if (kind == 1 and s == S_HELLO) { self._clientHello(body, whole); return; }
+        if (kind == 2 and s == C_HELLO) { self._serverHello(body, whole); return; }
+        # what is signed, and what the end vouches for, is all that came before
+        if (kind == 15) {
+            if (s != S_VERIFY and s != C_VERIFY and s != T_VERIFY) { throw TlsTrouble(ALERT_UNEXPECTED, "unexpected_message"); }
+            self._verify(body);
+            self.transcript.add(whole);
+            if (s == S_VERIFY) { self.state = S_FINISHED; }
+            if (s == C_VERIFY) { self.state = C_FINISHED; }
+            if (s == T_VERIFY) { self.state = T_FINISHED; }
+            return;
+        }
+        if (kind == 20) {
+            if (s == S_FINISHED or s == C_FINISHED) { self._finished13(body, whole); return; }
+            if ((s == T_FINISHED or s == D_FINISHED) and self.opens != None) { self._finished12(body, whole); return; }
+            throw TlsTrouble(ALERT_UNEXPECTED, "unexpected_message");
+        }
+        self.transcript.add(whole);
+        if (kind == 8 and s == C_MORE) { self.state = C_ASKED; return; }
+        if (kind == 13 and s == C_ASKED) { self._asked(body); self.state = C_CERT; return; }
+        if (kind == 11 and (s == C_ASKED or s == C_CERT)) { self._certificate(body, true); self.state = C_VERIFY; return; }
+        if (kind == 11 and s == S_CERT) {
+            self._certificate(body, true);
+            if (self.peer.items.length() == 0) { self.state = S_FINISHED; } else { self.state = S_VERIFY; }
+            return;
+        }
+        if (kind == 11 and s == T_CERT) { self._certificate(body, false); self.state = T_EXCHANGE; return; }
+        if (kind == 16 and s == T_EXCHANGE) { self._clientExchange(body); return; }
+        if (kind == 11 and s == D_CERT) { self._certificate(body, false); self.state = D_EXCHANGE; return; }
+        if (kind == 12 and s == D_EXCHANGE) { self._serverExchange(body); self.state = D_ASKED; return; }
+        if (kind == 13 and s == D_ASKED) { self._asked(body); self.state = D_DONE; return; }
+        if (kind == 14 and (s == D_ASKED or s == D_DONE) and body.length() == 0) { self._answer12(); return; }
+        throw TlsTrouble(ALERT_UNEXPECTED, "unexpected_message");
+    }
+    # Messages when all is agreed.
+    safe modifier func _afterwards(kind: int, body: list[int]): void {
+        if (self.version == TLS12) {
+            # (a server may ask for another handshake, and a client may ignore that)
+            if (kind == 0 and not self.context.isServer) { return; }
+            throw TlsTrouble(ALERT_NO_RENEGOTIATION, "no_renegotiation");
+        }
+        if (kind == 4 and not self.context.isServer) { return; }
+        if (kind == 24 and body.length() == 1 and body[0] < 2) {
+            if (self.part.length() > 0) { throw TlsTrouble(ALERT_UNEXPECTED, "unexpected_message"); }
+            let secret = self._next(self.readSecret.items);
+            self._readWith(secret);
+            if (body[0] == 1) { self.owesUpdate = true; }
+            return;
+        }
+        throw TlsTrouble(ALERT_UNEXPECTED, "unexpected_message");
+    }
+
+    # ---- Keys ----
+    func _next(secret: list[int]): list[int] { return expandLabel(self.hash, secret, "traffic upd", [], self.hash); }
+    func _keyFrom(secret: list[int]): RecordKey {
+        let f = self.facts();
+        let key = expandLabel(self.hash, secret, "key", [], f.keyBytes);
+        let iv = expandLabel(self.hash, secret, "iv", [], 12);
+        return RecordKey(f.isGcm, key, iv);
+    }
+    safe modifier func _readWith(secret: list[int]): void {
+        self.readSecret.become(secret);
+        let k = self._keyFrom(secret);
+        self.opens = Some(k);
+        self.readNumber = 0;
+    }
+    safe modifier func _writeWith(secret: list[int]): void {
+        self.writeSecret.become(secret);
+        let k = self._keyFrom(secret);
+        self.seals = Some(k);
+        self.writeNumber = 0;
+    }
+    func _soFar(): list[int] { return sha2Digest(self.hash, self.transcript.items); }
+    safe modifier func _choose(suite: int): void {
+        self.suite = suite;
+        let f = self.facts();
+        self.hash = f.hash;
+        self.isGcm = f.isGcm;
+    }
+    # A secret number of this side's own, for the group.
+    safe modifier func _makeKey(): void {
+        while (true) {
+            let size = self._groupBytes();
+            var own = randomOctets(size);
+            if (self.group == 25) { own[0] = own[0] & 1; }
+            if (self.group == X25519 or isScalar(self.group, own)) {
+                self.mine.become(own);
+                return;
+            }
+        }
+    }
+    func _groupBytes(): int {
+        if (self.group == X25519) { return 32; }
+        return curveBytes(self.group);
+    }
+    func _ownPoint(): list[int] {
+        if (self.group == X25519) {
+            var nine = zerosOf(32);
+            nine[0] = 9;
+            return curve25519(self.mine.items, nine);
+        }
+        return curvePublic(self.group, self.mine.items);
+    }
+    # What both know.
+    safe modifier func _agreed(theirs: list[int]): list[int] {
+        var out: list[int] = [];
+        if (self.group == X25519) {
+            if (theirs.length() != 32) { throw TlsTrouble(ALERT_ILLEGAL, "not a point"); }
+            let shared_ = curve25519(self.mine.items, theirs);
+            var all = 0;
+            for (b in shared_) { all = all | b; out.push(b); }
+            if (all == 0) { throw TlsTrouble(ALERT_ILLEGAL, "not a point"); }
+        } else {
+            let shared_ = curveShared(self.group, self.mine.items, theirs);
+            if (shared_.length() == 0) { throw TlsTrouble(ALERT_ILLEGAL, "not a point"); }
+            for (b in shared_) { out.push(b); }
+        }
+        self.mine.wipe();
+        return out;
+    }
+    # The secrets of the handshake in TLS 1.3, once both hellos are there; `master` is what comes after them.
+    safe modifier func _handshakeKeys(agreed: list[int]): void {
+        let h = self.hash;
+        let zeros = zerosOf(h);
+        let nothing = sha2Digest(h, []);
+        let early = hmacOf(h, zeros, zeros);
+        let first = expandLabel(h, early, "derived", nothing, h);
+        let secret = hmacOf(h, first, agreed);
+        let heard = self._soFar();
+        let ofClient = expandLabel(h, secret, "c hs traffic", heard, h);
+        let ofServer = expandLabel(h, secret, "s hs traffic", heard, h);
+        let second = expandLabel(h, secret, "derived", nothing, h);
+        let master = hmacOf(h, second, zeros);
+        self.master.become(master);
+        if (self.context.isServer) {
+            self._writeWith(ofServer);
+            self._readWith(ofClient);
+        } else {
+            self._writeWith(ofClient);
+            self._readWith(ofServer);
+        }
+    }
+    func _finishedCode(secret: list[int]): list[int] {
+        let key = expandLabel(self.hash, secret, "finished", [], self.hash);
+        let heard = self._soFar();
+        return hmacOf(self.hash, key, heard);
+    }
+    safe modifier func _sendFinished13(): void {
+        let code = self._finishedCode(self.writeSecret.items);
+        let m = Octets();
+        m.u8(20);
+        m.u24(code.length());
+        m.add(code);
+        self._send(m);
+    }
+
+    # ---- Certificates ----
+    safe modifier func _sendCertificate(isNew: bool): void {
+        let m = Octets();
+        m.u8(11);
+        let whole = m.open_(3);
+        if (isNew) { m.u8(0); }
+        let all = m.open_(3);
+        if (self.context.isServer or self._mayAnswer()) {
+            for (c in self.context.chain.items) {
+                let one = m.open_(3);
+                m.add(c.der);
+                m.close(one, 3);
+                if (isNew) { m.u16(0); }
+            }
+        }
+        m.close(all, 3);
+        m.close(whole, 3);
+        self._send(m);
+    }
+    # Whether this client has a certificate that the server can check.
+    func _mayAnswer(): bool { return self.context.chain.items.length() > 0 and self.askedScheme > 0; }
+    safe modifier func _sendVerify(scheme: int, isNew: bool): void {
+        let m = Octets();
+        m.u8(15);
+        let whole = m.open_(3);
+        m.u16(scheme);
+        var signature: list[int] = [];
+        if (isNew) {
+            let data = self._toSign(self.context.isServer);
+            let made = self.context.signs(scheme, data);
+            for (b in made) { signature.push(b); }
+        } else {
+            let made = self.context.signs(scheme, self.transcript.items);
+            for (b in made) { signature.push(b); }
+        }
+        m.u16(signature.length());
+        m.add(signature);
+        m.close(whole, 3);
+        self._send(m);
+    }
+    func _toSign(isServers: bool): list[int] {
+        let o = Octets();
+        safe {
+            for (i in 0..64) { o.u8(32); }
+            if (isServers) { o.text("TLS 1.3, server CertificateVerify"); } else { o.text("TLS 1.3, client CertificateVerify"); }
+            o.u8(0);
+            let heard = self._soFar();
+            o.add(heard);
+        }
+        return o.items;
+    }
+    func _schemeWith(theirs: list[int], isNew: bool): int {
+        for (s in self.context.schemes) { if (theirs.contains(s) and goesWith(s, self.context.kind(), isNew)) { return s; } }
+        return 0;
+    }
+    safe modifier func _asked(body: list[int]): void {
+        self.isAsked = true;
+        let r = octetsOf(body);
+        var schemes: list[int] = [];
+        if (self.version == TLS13) {
+            let context = r.counted(1);
+            let inner = r.counted(2);
+            let x = octetsOf(inner);
+            while (x.left() > 0) {
+                let kind = x.number(2);
+                let content = x.counted(2);
+                if (kind == 13) {
+                    let c = octetsOf(content);
+                    let n = c.number(2);
+                    while (c.left() > 0) { schemes.push(c.number(2)); }
+                }
+            }
+        } else {
+            let kinds = r.counted(1);
+            let listed = r.counted(2);
+            let l = octetsOf(listed);
+            while (l.left() > 0) { schemes.push(l.number(2)); }
+        }
+        self.askedScheme = self._schemeWith(schemes, self.version == TLS13);
+    }
+    safe modifier func _certificate(body: list[int], isNew: bool): void {
+        let r = octetsOf(body);
+        if (isNew) { let context = r.counted(1); }
+        let inner = r.counted(3);
+        let l = octetsOf(inner);
+        while (l.left() > 0) {
+            let der = l.counted(3);
+            if (isNew) { let more = l.counted(2); }
+            if (self.peer.items.length() > self.context.depth + 10) { throw TlsTrouble(ALERT_BAD_CERTIFICATE,
+                "too many certificates"); }
+            let c = Certificate(der);
+            self.peer.add(c);
+        }
+        let c = self.context;
+        if (self.peer.items.length() == 0) {
+            if (not c.isServer) { throw TlsTrouble(ALERT_DECODE, "no certificate"); }
+            if (c.verifies and c.needsPeer) {
+                if (isNew) { throw TlsTrouble(ALERT_CERTIFICATE_REQUIRED, "certificate_required"); }
+                throw TlsTrouble(ALERT_HANDSHAKE, "no_client_certificate_provided");
+            }
+            return;
+        }
+        if (not c.verifies) { return; }
+        let problem = c.problemOf(self.peer, self.clock);
+        if (problem != "") {
+            var alert = ALERT_BAD_CERTIFICATE;
+            if (problem == "unknown_ca" or problem == "selfsigned_peer") { alert = ALERT_UNKNOWN_CA; }
+            if (problem == "cert_expired") { alert = ALERT_EXPIRED; }
+            if (problem == "unsupported_certificate" or problem == "key_usage_mismatch") { alert = ALERT_UNSUPPORTED_CERTIFICATE; }
+            throw TlsTrouble(alert, problem);
+        }
+        if (not c.isServer and self.name != "" and not goesByName(self.peer.items[0], self.name)) {
+            throw TlsTrouble(ALERT_HANDSHAKE, "hostname_check_failed");
+        }
+    }
+    safe modifier func _verify(body: list[int]): void {
+        let r = octetsOf(body);
+        let scheme = r.number(2);
+        let signature = r.counted(2);
+        let isNew = self.version == TLS13;
+        let of = self.peer.items[0];
+        if (r.left() > 0 or not self.context.schemes.contains(scheme) or not goesWith(scheme, of.key, isNew)) {
+            throw TlsTrouble(ALERT_ILLEGAL, "a signature of another kind");
+        }
+        var good = false;
+        if (isNew) {
+            let data = self._toSign(not self.context.isServer);
+            good = isSignedBy(of, scheme, data, signature);
+        } else { good = isSignedBy(of, scheme, self.transcript.items, signature); }
+        if (not good) { throw TlsTrouble(ALERT_DECRYPT, "bad signature"); }
+    }
+
+    # ---- The server ----
+    func _suiteFor(hello: TlsHello, isNew: bool): int {
+        let c = self.context;
+        let kind = c.kind();
+        let isRsa = kind == KEY_RSA or kind == KEY_RSA_PSS;
+        for (i in 0..2) {
+            # (the second time around: whatever this side has, in the order that counts)
+            for (s in c.suites) {
+                if (i == 0 and not c.ownOrder) { continue; }
+                if (hello.suites.contains(s) and self._fits(s, isNew, isRsa)) { return s; }
+            }
+            for (s in hello.suites) { if (c.suites.contains(s) and self._fits(s, isNew, isRsa)) { return s; } }
+        }
+        return 0;
+    }
+    func _fits(suite: int, isNew: bool, isRsa: bool): bool {
+        match suiteNumbered(suite) {
+            Some(f) => {
+                if (f.isNew != isNew or (f.isGcm and not hasAes())) { return false; }
+                return isNew or (f.exchange == "ecdhe_rsa") == isRsa;
+            }
+            None => { return false; }
+        }
+    }
+    safe modifier func _clientHello(body: list[int], whole: list[int]): void {
+        let h = TlsHello();
+        h.read(body, false);
+        let c = self.context;
+        var isNew = false;
+        if (h.versions.contains(TLS13) and c.has13) { isNew = true; } else {
+            let is12 = h.versions.contains(TLS12) or (h.versions.length() == 0 and h.version >= TLS12);
+            if (not is12 or not c.has12) { throw TlsTrouble(ALERT_VERSION, "protocol_version"); }
+        }
+        if (self.isSecondTime and not isNew) { throw TlsTrouble(ALERT_ILLEGAL, "another version than before"); }
+        let suite = self._suiteFor(h, isNew);
+        if (suite == 0 or (self.isSecondTime and suite != self.suite)) { throw TlsTrouble(ALERT_HANDSHAKE, "no_suitable_ciphers"); }
+        self._choose(suite);
+        if (h.schemes.length() == 0) { throw TlsTrouble(ALERT_MISSING_EXTENSION, "no signature_algorithms"); }
+        let scheme = self._schemeWith(h.schemes, isNew);
+        if (scheme == 0) { throw TlsTrouble(ALERT_HANDSHAKE, "no_suitable_signature_algorithm"); }
+        self.theirRandom.become(h.random);
+        self.isExtended = h.isExtended;
+        if (not isNew) {
+            self.version = TLS12;
+            self.transcript.add(whole);
+            self._serve12(h, scheme);
+            return;
+        }
+        self.version = TLS13;
+        self.session.become(h.session);
+        var group = 0;
+        for (g in c.groups) { if (group == 0 and h.shareFor(g) != None and h.groups.contains(g)) { group = g; } }
+        if (group == 0) {
+            for (g in c.groups) { if (group == 0 and h.groups.contains(g)) { group = g; } }
+            if (group == 0 or self.isSecondTime) { throw TlsTrouble(ALERT_HANDSHAKE, "no_suitable_groups"); }
+            # asks for a hello with a key for that group
+            self.group = group;
+            self.isSecondTime = true;
+            let first = sha2Digest(self.hash, whole);
+            self.transcript.become([254, 0, 0, first.length()]);
+            self.transcript.add(first);
+            self._serverHello13(true);
+            return;
+        }
+        if (self.isSecondTime and group != self.group) { throw TlsTrouble(ALERT_ILLEGAL, "another group than asked for"); }
+        self.group = group;
+        self.transcript.add(whole);
+        self._makeKey();
+        let own = self._ownPoint();
+        self.peerPoint.become(own);
+        self._serverHello13(false);
+        let theirs = h.shareFor(group)!;
+        let agreed = self._agreed(theirs.data);
+        self._handshakeKeys(agreed);
+        let more = Octets();
+        more.add([8, 0, 0, 2, 0, 0]);
+        self._send(more);
+        if (c.verifies) {
+            let asks = Octets();
+            asks.u8(13);
+            let whole2 = asks.open_(3);
+            asks.u8(0);
+            let all = asks.open_(2);
+            self._putSchemes(asks);
+            asks.close(all, 2);
+            asks.close(whole2, 3);
+            self._send(asks);
+        }
+        self._sendCertificate(true);
+        self._sendVerify(scheme, true);
+        self._sendFinished13();
+        # what this side sends from here on has the keys for data; what the client sends has those of the handshake for a while
+        let heard = self._soFar();
+        let ofClient = expandLabel(self.hash, self.master.items, "c ap traffic", heard, self.hash);
+        let ofServer = expandLabel(self.hash, self.master.items, "s ap traffic", heard, self.hash);
+        self._writeWith(ofServer);
+        self.master.become(ofClient);
+        if (c.verifies) { self.state = S_CERT; } else { self.state = S_FINISHED; }
+    }
+    func _putSchemes(to: Octets): void {
+        let m = to;
+        safe {
+            m.u16(13);
+            let one = m.open_(2);
+            let l = m.open_(2);
+            for (s in self.context.schemes) { m.u16(s); }
+            m.close(l, 2);
+            m.close(one, 2);
+        }
+    }
+    safe modifier func _serverHello13(isRetry: bool): void {
+        let m = Octets();
+        m.u8(2);
+        let whole = m.open_(3);
+        m.u16(TLS12);
+        if (isRetry) { let r = retryRandom(); m.add(r); } else { m.add(self.random.items); }
+        m.u8(self.session.length());
+        m.add(self.session.items);
+        m.u16(self.suite);
+        m.u8(0);
+        let all = m.open_(2);
+        m.add([0, 43, 0, 2, 3, 4, 0, 51]);
+        let one = m.open_(2);
+        m.u16(self.group);
+        if (not isRetry) {
+            m.u16(self.peerPoint.length());
+            m.add(self.peerPoint.items);
+        }
+        m.close(one, 2);
+        m.close(all, 2);
+        m.close(whole, 3);
+        # (such a message goes in the open, whatever the version is called)
+        self._send(m);
+        if (self.session.length() > 0 and (isRetry or not self.isSecondTime)) { self._record(CHANGE, [1]); }
+    }
+    safe modifier func _finished13(body: list[int], whole: list[int]): void {
+        let want = self._finishedCode(self.readSecret.items);
+        if (not sameBytes(want, body)) { throw TlsTrouble(ALERT_DECRYPT, "decrypt_error"); }
+        if (self.part.length() > 0) { throw TlsTrouble(ALERT_UNEXPECTED, "unexpected_message"); }
+        self.transcript.add(whole);
+        if (self.context.isServer) {
+            var secret: list[int] = [];
+            for (b in self.master.items) { secret.push(b); }
+            self._readWith(secret);
+        } else {
+            let heard = self._soFar();
+            let ofClient = expandLabel(self.hash, self.master.items, "c ap traffic", heard, self.hash);
+            let ofServer = expandLabel(self.hash, self.master.items, "s ap traffic", heard, self.hash);
+            self._changeOpenly();
+            if (self.isAsked) {
+                self._sendCertificate(true);
+                if (self._mayAnswer()) { self._sendVerify(self.askedScheme, true); }
+            }
+            self._sendFinished13();
+            self._readWith(ofServer);
+            self._writeWith(ofClient);
+        }
+        self._opened();
+    }
+    safe modifier func _opened(): void {
+        self.state = OPEN;
+        self.master.wipe();
+        self.transcript.clear();
+        self.mine.wipe();
+    }
+
+    # ---- TLS 1.2 ----
+    safe modifier func _serve12(h: TlsHello, scheme: int): void {
+        let c = self.context;
+        self.group = 0;
+        for (g in c.groups) { if (self.group == 0 and h.groups.contains(g)) { self.group = g; } }
+        # (one that names no groups takes P-256)
+        if (h.groups.length() == 0) { self.group = 23; }
+        if (self.group == 0) { throw TlsTrouble(ALERT_HANDSHAKE, "no_suitable_groups"); }
+        if (c.has13) {
+            # tells a client that could do better that somebody meddled
+            let mark = lowerRandom();
+            for ((i, b) in mark.enumerate()) { self.random.items[24 + i] = b; }
+        }
+        let m = Octets();
+        m.u8(2);
+        let whole = m.open_(3);
+        m.u16(TLS12);
+        m.add(self.random.items);
+        m.u8(0);
+        m.u16(self.suite);
+        m.u8(0);
+        let all = m.open_(2);
+        m.add([255, 1, 0, 1, 0, 0, 11, 0, 2, 1, 0]);
+        if (self.isExtended) { m.add([0, 23, 0, 0]); }
+        m.close(all, 2);
+        m.close(whole, 3);
+        self._send(m);
+        self._sendCertificate(false);
+        self._makeKey();
+        let own = self._ownPoint();
+        let x = Octets();
+        x.u8(12);
+        let whole2 = x.open_(3);
+        let said = Octets();
+        said.u8(3);
+        said.u16(self.group);
+        said.u8(own.length());
+        said.add(own);
+        x.add(said.items);
+        let data = Octets();
+        data.add(self.theirRandom.items);
+        data.add(self.random.items);
+        data.add(said.items);
+        let signature = c.signs(scheme, data.items);
+        x.u16(scheme);
+        x.u16(signature.length());
+        x.add(signature);
+        x.close(whole2, 3);
+        self._send(x);
+        if (c.verifies) {
+            let asks = Octets();
+            asks.u8(13);
+            let w = asks.open_(3);
+            asks.add([2, 1, 64]);
+            let l = asks.open_(2);
+            for (s in c.schemes) { asks.u16(s); }
+            asks.close(l, 2);
+            asks.u16(0);
+            asks.close(w, 3);
+            self._send(asks);
+        }
+        let done = Octets();
+        done.add([14, 0, 0, 0]);
+        self._send(done);
+        if (c.verifies) { self.state = T_CERT; } else { self.state = T_EXCHANGE; }
+    }
+    safe modifier func _clientExchange(body: list[int]): void {
+        let r = octetsOf(body);
+        let point = r.counted(1);
+        if (r.left() > 0) { throw TlsTrouble(ALERT_DECODE, "more than a message"); }
+        let agreed = self._agreed(point);
+        self._keys12(agreed);
+        if (self.peer.items.length() > 0) { self.state = T_VERIFY; } else { self.state = T_FINISHED; }
+    }
+    # The secrets of TLS 1.2, once the client sent its point: `later` is the key to read with, `waiting` the one to write with.
+    safe modifier func _keys12(agreed: list[int]): void {
+        let h = self.hash;
+        let isServer = self.context.isServer;
+        if (self.isExtended) {
+            let heard = self._soFar();
+            let master = prf12(h, agreed, "extended master secret", heard, 48);
+            self.master.become(master);
+        } else {
+            let seed = Octets();
+            if (isServer) { seed.add(self.theirRandom.items); seed.add(self.random.items); }
+            if (not isServer) { seed.add(self.random.items); seed.add(self.theirRandom.items); }
+            let master = prf12(h, agreed, "master secret", seed.items, 48);
+            self.master.become(master);
+        }
+        let seed2 = Octets();
+        if (isServer) { seed2.add(self.random.items); seed2.add(self.theirRandom.items); }
+        if (not isServer) { seed2.add(self.theirRandom.items); seed2.add(self.random.items); }
+        let f = self.facts();
+        var ivBytes = 12;
+        if (f.isGcm) { ivBytes = 4; }
+        let block = prf12(h, self.master.items, "key expansion", seed2.items, (f.keyBytes + ivBytes) * 2);
+        var ofClient: list[int] = [];
+        var ofServer: list[int] = [];
+        var clientIv: list[int] = [];
+        var serverIv: list[int] = [];
+        for ((i, b) in block.enumerate()) {
+            let from_ = i - f.keyBytes * 2;
+            if (i < f.keyBytes) { ofClient.push(b); } else if (from_ < 0) { ofServer.push(b); }
+            if (from_ >= 0 and from_ < ivBytes) { clientIv.push(b); }
+            if (from_ >= ivBytes) { serverIv.push(b); }
+        }
+        while (clientIv.length() < 12) { clientIv.push(0); serverIv.push(0); }
+        let one = RecordKey(f.isGcm, ofClient, clientIv);
+        let two = RecordKey(f.isGcm, ofServer, serverIv);
+        if (isServer) {
+            self.later = Some(one);
+            self.waiting = Some(two);
+        } else {
+            self.later = Some(two);
+            self.waiting = Some(one);
+        }
+    }
+    func _code12(isServers: bool): list[int] {
+        let heard = self._soFar();
+        if (isServers) { return prf12(self.hash, self.master.items, "server finished", heard, 12); }
+        return prf12(self.hash, self.master.items, "client finished", heard, 12);
+    }
+    safe modifier func _sendFinished12(): void {
+        self._record(CHANGE, [1]);
+        self.seals = self.waiting;
+        self.waiting = None;
+        self.writeNumber = 0;
+        let code = self._code12(self.context.isServer);
+        let m = Octets();
+        m.add([20, 0, 0, 12]);
+        m.add(code);
+        self._send(m);
+    }
+    safe modifier func _finished12(body: list[int], whole: list[int]): void {
+        let want = self._code12(not self.context.isServer);
+        if (not sameBytes(want, body)) { throw TlsTrouble(ALERT_DECRYPT, "decrypt_error"); }
+        self.transcript.add(whole);
+        if (self.context.isServer) { self._sendFinished12(); }
+        self._opened();
+    }
+
+    # ---- The client ----
+    safe modifier func _sendHello(cookie: list[int]): void {
+        let c = self.context;
+        let m = Octets();
+        m.u8(1);
+        let whole = m.open_(3);
+        m.u16(TLS12);
+        m.add(self.random.items);
+        m.u8(self.session.length());
+        m.add(self.session.items);
+        let suites = m.open_(2);
+        for (s in c.suites) {
+            let f = suiteNumbered(s)!;
+            if (((f.isNew and c.has13) or (not f.isNew and c.has12)) and (hasAes() or not f.isGcm)) { m.u16(s); }
+        }
+        m.close(suites, 2);
+        m.add([1, 0]);
+        let all = m.open_(2);
+        if (self.isNameSaid) {
+            m.u16(0);
+            let one = m.open_(2);
+            let l = m.open_(2);
+            m.u8(0);
+            let n = m.open_(2);
+            m.text(self.name);
+            m.close(n, 2);
+            m.close(l, 2);
+            m.close(one, 2);
+        }
+        m.u16(10);
+        let one = m.open_(2);
+        let l = m.open_(2);
+        for (g in c.groups) { m.u16(g); }
+        m.close(l, 2);
+        m.close(one, 2);
+        self._putSchemes(m);
+        if (c.has12) { m.add([0, 11, 0, 2, 1, 0, 0, 23, 0, 0, 255, 1, 0, 1, 0]); }
+        if (c.has13) {
+            if (c.has12) { m.add([0, 43, 0, 5, 4, 3, 4, 3, 3]); } else { m.add([0, 43, 0, 3, 2, 3, 4]); }
+            m.u16(51);
+            let two = m.open_(2);
+            let l2 = m.open_(2);
+            m.u16(self.group);
+            let own = self._ownPoint();
+            m.u16(own.length());
+            m.add(own);
+            m.close(l2, 2);
+            m.close(two, 2);
+            if (cookie.length() > 0) {
+                m.u16(44);
+                m.u16(cookie.length() + 2);
+                m.u16(cookie.length());
+                m.add(cookie);
+            }
+        }
+        m.close(all, 2);
+        m.close(whole, 3);
+        self._send(m);
+    }
+    safe modifier func _serverHello(body: list[int], whole: list[int]): void {
+        let h = TlsHello();
+        h.read(body, true);
+        let c = self.context;
+        let isNew = h.versions.contains(TLS13);
+        if ((isNew and not c.has13) or (not isNew and (not c.has12 or h.version != TLS12))) {
+            throw TlsTrouble(ALERT_VERSION, "protocol_version");
+        }
+        let suite = h.suites[0];
+        if (not c.suites.contains(suite) or suiteNumbered(suite)!.isNew != isNew) { throw TlsTrouble(ALERT_ILLEGAL,
+            "another cipher suite"); }
+        let again = retryRandom();
+        let isRetry = isNew and sameBytes(again, h.random);
+        if (self.isSecondTime and (not isNew or isRetry or suite != self.suite)) { throw TlsTrouble(ALERT_UNEXPECTED,
+            "a second retry"); }
+        self._choose(suite);
+        self.theirRandom.become(h.random);
+        if (not isNew) {
+            let mark = lowerRandom();
+            var same = 0;
+            for ((i, b) in mark.enumerate()) { if (h.random[24 + i] == b) { same = same + 1; } }
+            if (c.has13 and same == 8) { throw TlsTrouble(ALERT_ILLEGAL, "somebody meddles with the versions"); }
+            self.version = TLS12;
+            self.isExtended = h.isExtended;
+            self.transcript.add(whole);
+            self.state = D_CERT;
+            return;
+        }
+        if (h.offered.length() != 1) { throw TlsTrouble(ALERT_MISSING_EXTENSION, "no key_share"); }
+        let theirs = h.offered[0];
+        if (isRetry) {
+            if (theirs.group == self.group or not c.groups.contains(theirs.group)) { throw TlsTrouble(ALERT_ILLEGAL,
+                "not a group to ask for"); }
+            let first = sha2Digest(self.hash, self.transcript.items);
+            self.transcript.become([254, 0, 0, first.length()]);
+            self.transcript.add(first);
+            self.transcript.add(whole);
+            self.group = theirs.group;
+            self.isSecondTime = true;
+            self._makeKey();
+            self._sendHello(h.cookie);
+            return;
+        }
+        if (theirs.group != self.group) { throw TlsTrouble(ALERT_ILLEGAL, "another group"); }
+        self.version = TLS13;
+        self.transcript.add(whole);
+        let agreed = self._agreed(theirs.data);
+        self._handshakeKeys(agreed);
+        self.state = C_MORE;
+    }
+    safe modifier func _serverExchange(body: list[int]): void {
+        let r = octetsOf(body);
+        if (r.number(1) != 3) { throw TlsTrouble(ALERT_ILLEGAL, "a curve without a name"); }
+        self.group = r.number(2);
+        if (not self.context.groups.contains(self.group)) { throw TlsTrouble(ALERT_ILLEGAL, "another group"); }
+        let point = r.counted(1);
+        let data = Octets();
+        data.add(self.random.items);
+        data.add(self.theirRandom.items);
+        for (i in 0..r.place()) { data.u8(body[i]); }
+        let scheme = r.number(2);
+        let signature = r.counted(2);
+        let of = self.peer.items[0];
+        let isRsa = of.key == KEY_RSA or of.key == KEY_RSA_PSS;
+        if (not self.context.schemes.contains(scheme) or not goesWith(scheme, of.key, false)
+                or (self.facts().exchange == "ecdhe_rsa") != isRsa) {
+            throw TlsTrouble(ALERT_ILLEGAL, "a signature of another kind");
+        }
+        if (not isSignedBy(of, scheme, data.items, signature)) { throw TlsTrouble(ALERT_DECRYPT, "bad signature"); }
+        self.peerPoint.become(point);
+    }
+    safe modifier func _answer12(): void {
+        if (self.isAsked) { self._sendCertificate(false); }
+        self._makeKey();
+        let own = self._ownPoint();
+        let m = Octets();
+        m.u8(16);
+        m.u24(own.length() + 1);
+        m.u8(own.length());
+        m.add(own);
+        self._send(m);
+        let agreed = self._agreed(self.peerPoint.items);
+        self._keys12(agreed);
+        if (self.isAsked and self._mayAnswer()) { self._sendVerify(self.askedScheme, false); }
+        self._sendFinished12();
+        self.state = D_FINISHED;
+    }
+}

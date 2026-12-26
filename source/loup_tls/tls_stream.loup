@@ -1,0 +1,111 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# A connection, with TLS or without: what reads and writes need not know which.
+
+from io.buffer import (Buffer, BufferView);
+from loup_tls.tls_engine import (TlsEngine);
+from net.tcp import (Stream);
+
+const PIECE: int = 16384;
+
+pub class Wire {
+    pub let stream: Stream;
+    pub let tls: TlsEngine?;
+    pub func constructor(stream: Stream, tls: TlsEngine?) { self.stream = stream; self.tls = tls; }
+
+    ## Agrees with the other side; what went wrong, "" if nothing did.
+    pub async func greet(): Task[string] {
+        match self.tls {
+            Some(t) => { return await greeted(self.stream, t); }
+            None => { return ""; }
+        }
+    }
+    ## Reads what there is into the free room, and answers how much; 0 at the end.
+    pub async func read(into: Buffer): Task[int] {
+        match self.tls {
+            Some(t) => { return await readSealed(self.stream, t, into); }
+            None => { return await self.stream.read(into); }
+        }
+    }
+    pub async func writeAll(parts: list[BufferView]): Task[void] {
+        match self.tls {
+            Some(t) => { for (p in parts) { await writeSealed(self.stream, t, p); } }
+            None => { await self.stream.writeAll(parts); }
+        }
+    }
+    ## Says goodbye, if nobody writes at the moment, and closes the socket.
+    pub async func close(): Task[void] {
+        match self.tls {
+            Some(t) => {
+                if (sayGoodbye(t)) {
+                    let o = t.out;
+                    try { let n = await self.stream.write(o.filled()); } catch (Exception as e) {}
+                }
+            }
+            None => {}
+        }
+        self.stream.close();
+    }
+}
+safe func sayGoodbye(engine: TlsEngine): bool {
+    let t = engine;
+    if (t.out._isLent() or not t.isOpen()) { return false; }
+    t.close();
+    return t.out.length() > 0;
+}
+safe func workOn(engine: TlsEngine): void { let t = engine; t.work(); }
+safe func moreRoom(engine: TlsEngine): Buffer { let t = engine; return t.roomForMore(); }
+safe func sealPart(engine: TlsEngine, part: BufferView): void { let t = engine; t.seal(part); }
+
+async func sendWhatIs(s: Stream, t: TlsEngine): Task[void] {
+    let o = t.out;
+    if (o.length() == 0) { return; }
+    let whole = o.filled();
+    let parts = [whole];
+    await s.writeAll(parts);
+    o.clear();
+}
+async func greeted(s: Stream, t: TlsEngine): Task[string] {
+    try {
+        await sendWhatIs(s, t);
+        while (not t.isOpen() and not t.isOver()) {
+            let room = moreRoom(t);
+            let n = await s.read(room);
+            if (n == 0) { return "closed"; }
+            workOn(t);
+            await sendWhatIs(s, t);
+        }
+    } catch (IoError as e) { return "closed"; }
+    if (t.isOver() and t.problem == "") { return "closed"; }
+    return t.problem;
+}
+async func readSealed(s: Stream, t: TlsEngine, into: Buffer): Task[int] {
+    while (t.clear.length() == 0) {
+        if (t.isOver()) { return 0; }
+        let room = moreRoom(t);
+        let n = await s.read(room);
+        if (n == 0) { return 0; }
+        workOn(t);
+        # (what is wrong with a record is told, if nobody writes at the moment)
+        if (t.isOver() and not t.out._isLent()) { try { await sendWhatIs(s, t); } catch (IoError as e) {} }
+    }
+    let have = t.clear;
+    var n = into._freeLength();
+    if (n > have.length()) { n = have.length(); }
+    into.append(have.view(0, n));
+    have.discard(n);
+    return n;
+}
+async func writeSealed(s: Stream, t: TlsEngine, part: BufferView): Task[void] {
+    var at = 0;
+    while (at < part.length()) {
+        var end = at + PIECE;
+        if (end > part.length()) { end = part.length(); }
+        if (t.isOver()) { return; }
+        sealPart(t, part.slice(at, end));
+        await sendWhatIs(s, t);
+        at = end;
+    }
+}

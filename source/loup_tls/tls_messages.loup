@@ -1,0 +1,308 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# The bytes of TLS's handshake messages (RFC 8446, 4; RFC 5246, 7.4), alerts, and the names of its cipher suites.
+
+pub const ALERT_CLOSE: int = 0;
+pub const ALERT_UNEXPECTED: int = 10;
+pub const ALERT_BAD_RECORD: int = 20;
+pub const ALERT_OVERFLOW: int = 22;
+pub const ALERT_HANDSHAKE: int = 40;
+pub const ALERT_BAD_CERTIFICATE: int = 42;
+pub const ALERT_UNSUPPORTED_CERTIFICATE: int = 43;
+pub const ALERT_EXPIRED: int = 45;
+pub const ALERT_UNKNOWN_CERTIFICATE: int = 46;
+pub const ALERT_ILLEGAL: int = 47;
+pub const ALERT_UNKNOWN_CA: int = 48;
+pub const ALERT_DECODE: int = 50;
+pub const ALERT_DECRYPT: int = 51;
+pub const ALERT_VERSION: int = 70;
+pub const ALERT_INTERNAL: int = 80;
+pub const ALERT_CANCELED: int = 90;
+pub const ALERT_NO_RENEGOTIATION: int = 100;
+pub const ALERT_MISSING_EXTENSION: int = 109;
+pub const ALERT_CERTIFICATE_REQUIRED: int = 116;
+
+## An alert as Erlang's `ssl` calls it.
+pub func alertName(n: int): string {
+    if (n == 0) { return "close_notify"; }
+    if (n == 10) { return "unexpected_message"; }
+    if (n == 20) { return "bad_record_mac"; }
+    if (n == 22) { return "record_overflow"; }
+    if (n == 40) { return "handshake_failure"; }
+    if (n == 42) { return "bad_certificate"; }
+    if (n == 43) { return "unsupported_certificate"; }
+    if (n == 44) { return "certificate_revoked"; }
+    if (n == 45) { return "certificate_expired"; }
+    if (n == 46) { return "certificate_unknown"; }
+    if (n == 47) { return "illegal_parameter"; }
+    if (n == 48) { return "unknown_ca"; }
+    if (n == 49) { return "access_denied"; }
+    if (n == 50) { return "decode_error"; }
+    if (n == 51) { return "decrypt_error"; }
+    if (n == 70) { return "protocol_version"; }
+    if (n == 71) { return "insufficient_security"; }
+    if (n == 80) { return "internal_error"; }
+    if (n == 86) { return "inappropriate_fallback"; }
+    if (n == 90) { return "user_canceled"; }
+    if (n == 100) { return "no_renegotiation"; }
+    if (n == 109) { return "missing_extension"; }
+    if (n == 110) { return "unsupported_extension"; }
+    if (n == 112) { return "unrecognized_name"; }
+    if (n == 116) { return "certificate_required"; }
+    if (n == 120) { return "no_application_protocol"; }
+    return "alert_" + n.to_string();
+}
+## What ends a connection: the alert the other side is told, and what is wrong.
+pub class TlsTrouble : Exception {
+    pub let alert: int;
+    pub func constructor(alert: int, text: string) { super(text); self.alert = alert; }
+}
+
+## Bytes that gather, or that are read one after the other.
+pub class Octets {
+    pub var items: list[int];
+    var at: int;
+    pub func constructor() { self.items = []; self.at = 0; }
+    pub modifier func u8(v: int): void { self.items.push(v & 255); }
+    pub modifier func u16(v: int): void { self.items.push((v >> 8) & 255); self.items.push(v & 255); }
+    pub modifier func u24(v: int): void { self.items.push((v >> 16) & 255); self.u16(v); }
+    pub modifier func add(data: list[int]): void { for (b in data) { self.items.push(b); } }
+    pub modifier func text(t: string): void { for (i in 0..t.byteLength()) { self.items.push(t.byteAt(i) as int); } }
+    ## Room for a length of `size` bytes; `close` with what this answers puts in how much came after it.
+    pub modifier func open_(size: int): int {
+        for (i in 0..size) { self.items.push(0); }
+        return self.items.length();
+    }
+    pub modifier func close(from_: int, size: int): void {
+        let n = self.items.length() - from_;
+        for (i in 0..size) { self.items[from_ - 1 - i] = (n >> (i * 8)) & 255; }
+    }
+    pub modifier func clear(): void { self.items.clear(); self.at = 0; }
+    ## Clears it, and what was there is overwritten first.
+    pub modifier func wipe(): void {
+        for (i in 0..self.items.length()) { self.items[i] = 0; }
+        self.items.clear();
+    }
+    pub modifier func become(data: list[int]): void { self.wipe(); self.at = 0; for (b in data) { self.items.push(b); } }
+    ## Forgets the first `n` bytes.
+    pub modifier func drop(n: int): void {
+        let left = self.items.length() - n;
+        for (i in 0..left) { self.items[i] = self.items[n + i]; }
+        while (self.items.length() > left) { let b = self.items.pop(); }
+    }
+
+    pub func length(): int { return self.items.length(); }
+    pub func left(): int { return self.items.length() - self.at; }
+    pub func place(): int { return self.at; }
+    pub modifier func number(size: int): int {
+        if (self.left() < size) { throw TlsTrouble(ALERT_DECODE, "a message is cut short"); }
+        var v = 0;
+        for (i in 0..size) { v = v * 256 + self.items[self.at + i]; }
+        self.at = self.at + size;
+        return v;
+    }
+    pub modifier func take(n: int): list[int] {
+        if (self.left() < n) { throw TlsTrouble(ALERT_DECODE, "a message is cut short"); }
+        var out: list[int] = [];
+        for (i in 0..n) { out.push(self.items[self.at + i]); }
+        self.at = self.at + n;
+        return out;
+    }
+    ## Bytes that come after their length, which has `size` bytes.
+    pub modifier func counted(size: int): list[int] {
+        let n = self.number(size);
+        return self.take(n);
+    }
+}
+## The same, over bytes there are already.
+pub func octetsOf(data: list[int]): Octets {
+    let o = Octets();
+    safe { o.add(data); }
+    return o;
+}
+
+pub const TLS12: int = 771;
+pub const TLS13: int = 772;
+pub const X25519: int = 29;
+
+pub const AES128_SHA256: int = 4865;
+pub const AES256_SHA384: int = 4866;
+pub const CHACHA20_SHA256: int = 4867;
+pub const ECDSA_AES128: int = 49195;
+pub const ECDSA_AES256: int = 49196;
+pub const RSA_AES128: int = 49199;
+pub const RSA_AES256: int = 49200;
+pub const RSA_CHACHA20: int = 52392;
+pub const ECDSA_CHACHA20: int = 52393;
+
+## A cipher suite: its number, its names, and what it is made of.
+pub class SuiteFacts {
+    pub let number: int;
+    ## As OpenSSL calls it, and as the standards do.
+    pub let name: string;
+    pub let standard: string;
+    pub let isNew: bool;
+    ## How it is told in lists of connections.
+    pub let exchange: string;
+    pub let cipher: string;
+    pub let hash: int;
+    pub let keyBytes: int;
+    pub let isGcm: bool;
+    pub func constructor(number: int, name: string, standard: string, exchange: string, cipher: string, hash: int) {
+        self.number = number;
+        self.name = name;
+        self.standard = standard;
+        self.isNew = exchange == "any";
+        self.exchange = exchange;
+        self.cipher = cipher;
+        self.hash = hash;
+        self.isGcm = cipher != "chacha20_poly1305";
+        if (cipher == "aes_128_gcm") { self.keyBytes = 16; } else { self.keyBytes = 32; }
+    }
+}
+## The suites there are, the best first (as Erlang's `ssl` orders them); the numbers from 0 on, `None` after the last.
+pub func suiteAt(i: int): SuiteFacts? {
+    if (i == 0) { return Some(SuiteFacts(AES256_SHA384, "TLS_AES_256_GCM_SHA384", "TLS_AES_256_GCM_SHA384", "any", "aes_256_gcm",
+        48)); }
+    if (i == 1) { return Some(SuiteFacts(AES128_SHA256, "TLS_AES_128_GCM_SHA256", "TLS_AES_128_GCM_SHA256", "any", "aes_128_gcm",
+        32)); }
+    if (i == 2) {
+        return Some(SuiteFacts(CHACHA20_SHA256, "TLS_CHACHA20_POLY1305_SHA256", "TLS_CHACHA20_POLY1305_SHA256", "any",
+            "chacha20_poly1305", 32));
+    }
+    if (i == 3) {
+        return Some(SuiteFacts(ECDSA_AES256, "ECDHE-ECDSA-AES256-GCM-SHA384", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "ecdhe_ecdsa", "aes_256_gcm", 48));
+    }
+    if (i == 4) {
+        return Some(SuiteFacts(RSA_AES256, "ECDHE-RSA-AES256-GCM-SHA384", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "ecdhe_rsa", "aes_256_gcm", 48));
+    }
+    if (i == 5) {
+        return Some(SuiteFacts(ECDSA_CHACHA20, "ECDHE-ECDSA-CHACHA20-POLY1305", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+            "ecdhe_ecdsa", "chacha20_poly1305", 32));
+    }
+    if (i == 6) {
+        return Some(SuiteFacts(RSA_CHACHA20, "ECDHE-RSA-CHACHA20-POLY1305", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+            "ecdhe_rsa", "chacha20_poly1305", 32));
+    }
+    if (i == 7) {
+        return Some(SuiteFacts(ECDSA_AES128, "ECDHE-ECDSA-AES128-GCM-SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "ecdhe_ecdsa", "aes_128_gcm", 32));
+    }
+    if (i == 8) {
+        return Some(SuiteFacts(RSA_AES128, "ECDHE-RSA-AES128-GCM-SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "ecdhe_rsa", "aes_128_gcm", 32));
+    }
+    return None;
+}
+pub const SUITES: int = 9;
+## The suite with that number.
+pub func suiteNumbered(number: int): SuiteFacts? {
+    for (i in 0..SUITES) {
+        let s = suiteAt(i)!;
+        if (s.number == number) { return Some(s); }
+    }
+    return None;
+}
+
+pub class SharedKey {
+    pub let group: int;
+    pub let data: list[int];
+    pub func constructor(group: int, data: list[int]) { self.group = group; self.data = data; }
+}
+## A ClientHello, or a ServerHello, which has one of each.
+pub class TlsHello {
+    pub var version: int;
+    pub var random: list[int];
+    pub var session: list[int];
+    pub var suites: list[int];
+    pub var versions: list[int];
+    pub var groups: list[int];
+    pub var offered: list[SharedKey];
+    pub var schemes: list[int];
+    pub var cookie: list[int];
+    pub var isExtended: bool;
+    pub var name: string;
+    pub func constructor() {
+        self.version = 0;
+        self.random = [];
+        self.session = [];
+        self.suites = [];
+        self.versions = [];
+        self.groups = [];
+        self.offered = [];
+        self.schemes = [];
+        self.cookie = [];
+        self.isExtended = false;
+        self.name = "";
+    }
+    safe modifier func _numbers(what: int, data: Octets): void {
+        let d = data;
+        while (d.left() > 0) {
+            let v = d.number(2);
+            if (what == 10) { self.groups.push(v); }
+            if (what == 13) { self.schemes.push(v); }
+            if (what == 43) { self.versions.push(v); }
+        }
+    }
+    pub safe modifier func read(data: list[int], isServers: bool): void {
+        let r = octetsOf(data);
+        self.version = r.number(2);
+        let random = r.take(32);
+        for (b in random) { self.random.push(b); }
+        let session = r.counted(1);
+        if (session.length() > 32) { throw TlsTrouble(ALERT_DECODE, "the session's name is too long"); }
+        for (b in session) { self.session.push(b); }
+        if (isServers) {
+            self.suites.push(r.number(2));
+            if (r.number(1) != 0) { throw TlsTrouble(ALERT_ILLEGAL, "compression"); }
+        } else {
+            let listed = r.counted(2);
+            let suites = octetsOf(listed);
+            while (suites.left() > 0) { self.suites.push(suites.number(2)); }
+            let packing = r.counted(1);
+            if (not packing.contains(0)) { throw TlsTrouble(ALERT_ILLEGAL, "compression"); }
+        }
+        if (r.left() == 0) { return; }
+        let extensions = r.counted(2);
+        if (r.left() > 0) { throw TlsTrouble(ALERT_DECODE, "more than a message"); }
+        let all = octetsOf(extensions);
+        var seen: list[int] = [];
+        while (all.left() > 0) {
+            let kind = all.number(2);
+            let content = all.counted(2);
+            if (seen.contains(kind)) { throw TlsTrouble(ALERT_ILLEGAL, "an extension twice"); }
+            seen.push(kind);
+            let x = octetsOf(content);
+            if (kind == 23) { self.isExtended = true; }
+            if (kind == 43 and isServers) { self.versions.push(x.number(2)); }
+            if (kind == 43 and not isServers) { let l = x.counted(1); self._numbers(43, octetsOf(l)); }
+            if ((kind == 10 or kind == 13) and not isServers) { let l = x.counted(2); self._numbers(kind, octetsOf(l)); }
+            if (kind == 44) { let c = x.counted(2); for (b in c) { self.cookie.push(b); } }
+            if (kind == 51 and isServers) {
+                let group = x.number(2);
+                var none: list[int] = [];
+                if (x.left() > 0) { let key = x.counted(2); for (b in key) { none.push(b); } }
+                let one = SharedKey(group, none);
+                self.offered.push(one);
+            }
+            if (kind == 51 and not isServers) {
+                let l = x.counted(2);
+                let offered = octetsOf(l);
+                while (offered.left() > 0) {
+                    let group = offered.number(2);
+                    let key = offered.counted(2);
+                    let one = SharedKey(group, key);
+                    self.offered.push(one);
+                }
+            }
+        }
+    }
+    pub func shareFor(group: int): SharedKey? {
+        for (s in self.offered) { if (s.group == group) { return Some(s); } }
+        return None;
+    }
+}

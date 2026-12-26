@@ -1,0 +1,788 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Large numbers modulo an odd one, and what TLS computes with them: RSA (RFC 8017), the exchange of keys on Curve25519
+# (RFC 7748) and on the curves P-256, P-384 and P-521, and signatures on these and with Ed25519 (FIPS 186-5).
+#
+# The numbers stand in one buffer, in slots of one width; an operation names the slots. What is computed with a secret takes
+# the same steps, and reads the same places, whatever the secret is.
+
+from io.buffer import (Buffer);
+from loup_tls.tls_hash import (HASH_512, sha2Digest);
+from loup_tls.tls_kernels import (addModulo, mulMont, pickEntry, putWord, subModulo, swapEntries, wordAt);
+
+const M: int = 0;
+# R modulo m, which is 1 in Montgomery's form, and R * R modulo m
+const ONE: int = 1;
+const SQUARE: int = 2;
+const PLAIN_ONE: int = 3;
+const ZERO: int = 4;
+const ROOM: int = 5;
+pub const FIRST_SLOT: int = 7;
+
+## Numbers of `bits` bits at most, modulo m.
+pub class Residues {
+    let mem: Buffer;
+    let base: int;
+    let words: int;
+    let bytes_: int;
+    let inverse: int;
+
+    ## `m` is odd, its first byte the highest; there are `slots` slots for the user, FIRST_SLOT and on.
+    pub safe func constructor(m: list[int], slots: int) {
+        var first = 0;
+        while (first < m.length() and m[first] == 0) { first = first + 1; }
+        let n = m.length() - first;
+        if (n < 1 or m[m.length() - 1] % 2 == 0) { throw ValueError("not an odd modulus"); }
+        self.words = (n + 7) / 8;
+        self.bytes_ = n;
+        let size = (FIRST_SLOT + slots) * self.words * 8;
+        self.mem = Buffer.allocate(size);
+        self.base = self.mem._handle();
+        for (var i = 0; i < size; i = i + 8) { putWord(self.base + i, 0); }
+        self.put(M, m);
+        # -1/m modulo 2^64, by Newton's way
+        let low = wordAt(self.base) as wrapping int;
+        var x: wrapping int = 1;
+        for (i in 0..6) { x = x * (2 - low * x); }
+        self.inverse = (0 - x) as int;
+        putWord(self.at(PLAIN_ONE), 1);
+        # R and R * R, by doubling: 1 doubled 64 times for each word, and again
+        putWord(self.at(ONE), 1);
+        if (n == 1 and m[m.length() - 1] == 1) { putWord(self.at(ONE), 0); }
+        for (i in 0..self.words * 64) { self.add(ONE, ONE, ONE); }
+        self.copy(SQUARE, ONE);
+        for (i in 0..self.words * 64) { self.add(SQUARE, SQUARE, SQUARE); }
+    }
+    func at(slot: int): int { return self.base + slot * self.words * 8; }
+    pub func size(): int { return self.bytes_; }
+    ## The number whose bytes these are; it has no more words than m.
+    pub func put(slot: int, data: list[int]): void {
+        let to = self.at(slot);
+        let n = data.length();
+        for (k in 0..self.words) {
+            var w: wrapping int = 0;
+            for (j in 0..8) {
+                let i = n - 1 - k * 8 - (7 - j);
+                var b = 0;
+                if (i >= 0) { b = data[i]; }
+                w = (w << 8) | (b as wrapping int);
+            }
+            putWord(to + k * 8, w as int);
+        }
+        for (var i = 0; i < n - self.words * 8; i = i + 1) { if (data[i] != 0) { throw ValueError("the number is too large"); } }
+    }
+    ## The number as `count` bytes.
+    pub func bytesOf(slot: int, count: int): list[int] {
+        let from_ = self.at(slot);
+        var out: list[int] = [];
+        for (i in 0..count) {
+            let k = count - 1 - i;
+            if (k >= self.words * 8) { out.push(0); } else { out.push((wordAt(from_ + k / 8 * 8) >> (k % 8 * 8)) & 255); }
+        }
+        return out;
+    }
+    pub func mul(r: int, a: int, b: int): void {
+        mulMont(self.at(r), self.at(a), self.at(b), self.base, self.inverse, self.words, self.at(ROOM));
+    }
+    pub func add(r: int, a: int, b: int): void {
+        addModulo(self.at(r), self.at(a), self.at(b), self.base, self.words, self.at(ROOM));
+    }
+    pub func sub(r: int, a: int, b: int): void { subModulo(self.at(r), self.at(a), self.at(b), self.base, self.words); }
+    pub func copy(r: int, a: int): void { for (k in 0..self.words) { putWord(self.at(r) + k * 8, wordAt(self.at(a) + k * 8)); } }
+    ## The entry `which` of the `entries` entries of `width` slots that begin at `table`, all of which are read.
+    pub func pick(r: int, table: int, which: int, entries: int, width: int): void {
+        pickEntry(self.at(r), self.at(table), which, entries, self.words * width);
+    }
+    pub func swap(a: int, b: int, which: int): void { swapEntries(self.at(a), self.at(b), which, self.words); }
+    ## Into Montgomery's form and out of it. What goes in may be as large as its words allow.
+    pub func enter(r: int, a: int): void { self.mul(r, a, SQUARE); }
+    pub func leave(r: int, a: int): void { self.mul(r, a, PLAIN_ONE); }
+    pub func isZero(a: int): bool {
+        var all = 0;
+        for (k in 0..self.words) { all = all | wordAt(self.at(a) + k * 8); }
+        return all == 0;
+    }
+    pub func isSame(a: int, b: int): bool {
+        var all = 0;
+        for (k in 0..self.words) { all = all | (wordAt(self.at(a) + k * 8) ^ wordAt(self.at(b) + k * 8)); }
+        return all == 0;
+    }
+    ## Whether the number is below m, as numbers from elsewhere must be.
+    pub func isBelow(a: int): bool {
+        let x = self.bytesOf(a, self.words * 8);
+        let m = self.bytesOf(M, self.words * 8);
+        for ((i, b) in x.enumerate()) { if (b != m[i]) { return b < m[i]; } }
+        return false;
+    }
+    ## r = a to the power whose bytes these are, both in Montgomery's form; sixteen slots from `table` are used, and r + 1 too.
+    pub func power(r: int, a: int, exponent: list[int], table: int): void {
+        self.copy(table, ONE);
+        for (i in 1..16) { self.mul(table + i, table + i - 1, a); }
+        self.copy(r, ONE);
+        for (b in exponent) {
+            for (half in [b >> 4, b & 15]) {
+                for (k in 0..4) { self.mul(r, r, r); }
+                self.pick(r + 1, table, half, 16, 1);
+                self.mul(r, r, r + 1);
+            }
+        }
+    }
+    ## The same for an exponent that everybody knows, without a table.
+    pub func openPower(r: int, a: int, exponent: list[int]): void {
+        self.copy(r, ONE);
+        for (b in exponent) {
+            for (var k = 7; k >= 0; k = k - 1) {
+                self.mul(r, r, r);
+                if ((b >> k) & 1 == 1) { self.mul(r, r, a); }
+            }
+        }
+    }
+    ## m less a small number, as bytes: the exponent of an inverse, if m is a prime number.
+    pub func below(small: int): list[int] {
+        let m = self.bytesOf(M, self.bytes_);
+        var out: list[int] = [];
+        for (x in m) { out.push(x); }
+        var k = out.length() - 1;
+        var d = small;
+        while (d > 0) {
+            if (out[k] >= d) { out[k] = out[k] - d; d = 0; } else { out[k] = out[k] + 256 - d; d = 1; k = k - 1; }
+        }
+        return out;
+    }
+    pub func one(): int { return ONE; }
+    pub func zero(): int { return ZERO; }
+}
+
+## data to the power e modulo n, as bytes of n's length: what anybody can do with an RSA key.
+pub func rsaOpen(n: list[int], e: list[int], data: list[int]): list[int] {
+    let m = Residues(n, 3);
+    let a = FIRST_SLOT;
+    m.put(a, data);
+    if (not m.isBelow(a)) { throw ValueError("the number is not below the modulus"); }
+    m.enter(a, a);
+    m.openPower(a + 1, a, e);
+    m.leave(a + 1, a + 1);
+    return m.bytesOf(a + 1, m.size());
+}
+## data to the power d modulo p * q, which is as long as n: what the owner of the key can do. The result is checked, as a wrong
+## one would give the key away.
+pub func rsaClose(n: list[int], e: list[int], p: list[int], q: list[int], dp: list[int], dq: list[int], qi: list[int],
+        data: list[int]): list[int] {
+    let half1 = rsaHalf(p, dp, data);
+    let half2 = rsaHalf(q, dq, data);
+    let a = FIRST_SLOT;
+    # m2 + q * ((m1 - m2) / q modulo p)
+    let mp = Residues(p, 8);
+    mp.put(a, half1);
+    rsaReduce(mp, a + 1, half2);
+    mp.sub(a, a, a + 1);
+    mp.put(a + 2, qi);
+    mp.enter(a + 2, a + 2);
+    mp.mul(a, a, a + 2);
+    let h = mp.bytesOf(a, mp.size());
+    let whole = Residues(n, 4);
+    whole.put(a, h);
+    whole.put(a + 1, q);
+    whole.enter(a, a);
+    whole.mul(a, a, a + 1);
+    whole.put(a + 1, half2);
+    whole.add(a, a, a + 1);
+    let out = whole.bytesOf(a, whole.size());
+    let back = rsaOpen(n, e, out);
+    let same = whole.size();
+    var i = 0;
+    for (b in back) {
+        let k = data.length() - same + i;
+        var d = 0;
+        if (k >= 0) { d = data[k]; }
+        if (b != d) { throw ValueError("the RSA key is not whole"); }
+        i = i + 1;
+    }
+    return out;
+}
+# data modulo m, whatever its length: its parts of m's words less one byte, from the first on.
+func rsaReduce(m: Residues, r: int, data: list[int]): void {
+    let step = m.size() / 2;
+    m.copy(r, m.zero());
+    # 256^step, in Montgomery's form
+    var shift: list[int] = [1];
+    for (i in 0..step) { shift.push(0); }
+    m.put(r + 1, shift);
+    m.enter(r + 1, r + 1);
+    var at = 0;
+    var first = data.length() % step;
+    if (first == 0) { first = step; }
+    while (at < data.length()) {
+        var part: list[int] = [];
+        for (i in 0..first) { part.push(data[at + i]); }
+        m.mul(r, r, r + 1);
+        m.put(r + 2, part);
+        m.add(r, r, r + 2);
+        at = at + first;
+        first = step;
+    }
+}
+func rsaHalf(p: list[int], d: list[int], data: list[int]): list[int] {
+    let a = FIRST_SLOT;
+    let m = Residues(p, 24);
+    rsaReduce(m, a, data);
+    m.enter(a, a);
+    m.power(a + 1, a, d, a + 4);
+    m.leave(a + 1, a + 1);
+    return m.bytesOf(a + 1, m.size());
+}
+
+## The product of a scalar and a point on Curve25519, 32 bytes each, the lowest first (RFC 7748, 5).
+pub func curve25519(scalar: list[int], point: list[int]): list[int] {
+    var p: list[int] = [127];
+    for (i in 0..30) { p.push(255); }
+    p.push(237);
+    let m = Residues(p, 16);
+    var u: list[int] = [];
+    for (i in 0..32) { if (i == 0) { u.push(point[31] & 127); } else { u.push(point[31 - i]); } }
+    var k: list[int] = [];
+    for (x in scalar) { k.push(x); }
+    k[0] = k[0] & 248;
+    k[31] = (k[31] & 127) | 64;
+    let x1 = FIRST_SLOT;
+    let x2 = x1 + 1; let z2 = x1 + 2; let x3 = x1 + 3; let z3 = x1 + 4;
+    let a = x1 + 5; let aa = x1 + 6; let b = x1 + 7; let bb = x1 + 8; let e = x1 + 9;
+    let c = x1 + 10; let d = x1 + 11; let factor = x1 + 12;
+    m.put(x1, u);
+    m.enter(x1, x1);
+    m.copy(x2, m.one());
+    m.copy(z2, m.zero());
+    m.copy(x3, x1);
+    m.copy(z3, m.one());
+    m.put(factor, [1, 219, 65]);
+    m.enter(factor, factor);
+    var last = 0;
+    for (var t = 254; t >= 0; t = t - 1) {
+        let bit = (k[t / 8] >> (t % 8)) & 1;
+        m.swap(x2, x3, last ^ bit);
+        m.swap(z2, z3, last ^ bit);
+        last = bit;
+        m.add(a, x2, z2);
+        m.mul(aa, a, a);
+        m.sub(b, x2, z2);
+        m.mul(bb, b, b);
+        m.sub(e, aa, bb);
+        m.add(c, x3, z3);
+        m.sub(d, x3, z3);
+        m.mul(d, d, a);
+        m.mul(c, c, b);
+        m.add(x3, d, c);
+        m.mul(x3, x3, x3);
+        m.sub(z3, d, c);
+        m.mul(z3, z3, z3);
+        m.mul(z3, z3, x1);
+        m.mul(x2, aa, bb);
+        m.mul(z2, e, factor);
+        m.add(z2, z2, aa);
+        m.mul(z2, z2, e);
+    }
+    m.swap(x2, x3, last);
+    m.swap(z2, z3, last);
+    let less = m.below(2);
+    m.openPower(a, z2, less);
+    m.mul(x2, x2, a);
+    m.leave(x2, x2);
+    let big = m.bytesOf(x2, 32);
+    var out: list[int] = [];
+    for (i in 0..32) { out.push(big[31 - i]); }
+    return out;
+}
+
+# ---- The curves of NIST: y^2 = x^3 - 3x + b ----
+
+pub const P256: int = 23;
+pub const P384: int = 24;
+pub const P521: int = 25;
+
+func hexBytes(text: string): list[int] {
+    var out: list[int] = [];
+    var high = -1;
+    for (i in 0..text.length()) {
+        let c = text.byteAt(i) as int;
+        var v = c - 48;
+        if (v > 9) { v = c - 87; }
+        if (high < 0) { high = v; } else { out.push(high * 16 + v); high = -1; }
+    }
+    return out;
+}
+## What makes a curve: `p`, `b`, `n`, `x`, `y`, by the number that TLS gives it.
+func curveNumber(curve: int, what: string): list[int] {
+    if (curve == P256) {
+        if (what == "p") { return hexBytes("ffffffff00000001000000000000000000000000ffffffff"
+            + "ffffffffffffffff"); }
+        if (what == "b") { return hexBytes("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f6"
+            + "3bce3c3e27d2604b"); }
+        if (what == "n") { return hexBytes("ffffffff00000000ffffffffffffffffbce6faada7179e84"
+            + "f3b9cac2fc632551"); }
+        if (what == "x") { return hexBytes("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0"
+            + "f4a13945d898c296"); }
+        return hexBytes("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ece"
+            + "cbb6406837bf51f5");
+    }
+    if (curve == P384) {
+        if (what == "p") { return hexBytes("ffffffffffffffffffffffffffffffffffffffffffffffff"
+            + "fffffffffffffffeffffffff0000000000000000ffffffff"); }
+        if (what == "b") { return hexBytes("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe814112"
+            + "0314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"); }
+        if (what == "n") { return hexBytes("ffffffffffffffffffffffffffffffffffffffffffffffff"
+            + "c7634d81f4372ddf581a0db248b0a77aecec196accc52973"); }
+        if (what == "x") { return hexBytes("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b98"
+            + "59f741e082542a385502f25dbf55296c3a545e3872760ab7"); }
+        return hexBytes("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147c"
+            + "e9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f");
+    }
+    if (what == "p") { return hexBytes("01ffffffffffffffffffffffffffffffffffffffffffffff"
+        + "ffffffffffffffffffffffffffffffffffffffffffffffff"
+        + "ffffffffffffffffffffffffffffffffffff"); }
+    if (what == "b") { return hexBytes("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b3"
+        + "15f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1"
+        + "bf073573df883d2c34f1ef451fd46b503f00"); }
+    if (what == "n") { return hexBytes("01ffffffffffffffffffffffffffffffffffffffffffffff"
+        + "fffffffffffffffffffa51868783bf2f966b7fcc0148f709"
+        + "a5d03bb5c9b8899c47aebb6fb71e91386409"); }
+    if (what == "x") { return hexBytes("00c6858e06b70404e9cd9e3ecb662395b4429c648139053f"
+        + "b521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ff"
+        + "a8de3348b3c1856a429bf97e7e31c2e5bd66"); }
+    return hexBytes("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b"
+        + "446817afbd17273e662c97ee72995ef42640c550b9013fad"
+        + "0761353c7086a272c24088be94769fd16650");
+}
+## How many bytes a coordinate has.
+pub func curveBytes(curve: int): int {
+    if (curve == P256) { return 32; }
+    if (curve == P384) { return 48; }
+    return 66;
+}
+
+# A point is three slots: X, Y and Z, of which X/Z and Y/Z are the coordinates; Z is 0 for the point at infinity.
+class CurvePoints {
+    pub let m: Residues;
+    let curve: int;
+    let b: int;
+    let t: int;
+    pub let base: int;
+    # P, Q and the table of 16 points
+    pub let first: int;
+    pub let second: int;
+    pub let table: int;
+    pub let sum: int;
+    pub let spare: int;
+    pub func constructor(curve: int) {
+        self.curve = curve;
+        let p = curveNumber(curve, "p");
+        self.m = Residues(p, 80);
+        self.b = FIRST_SLOT;
+        self.t = FIRST_SLOT + 1;
+        self.base = FIRST_SLOT + 9;
+        self.first = FIRST_SLOT + 12;
+        self.second = FIRST_SLOT + 15;
+        self.sum = FIRST_SLOT + 18;
+        self.spare = FIRST_SLOT + 21;
+        self.table = FIRST_SLOT + 24;
+        let b = curveNumber(curve, "b");
+        self.m.put(self.b, b);
+        self.m.enter(self.b, self.b);
+        let x = curveNumber(curve, "x");
+        let y = curveNumber(curve, "y");
+        let known = self.point(self.base, x, y);
+    }
+    ## Puts a point there; false if it is not on the curve.
+    pub func point(r: int, x: list[int], y: list[int]): bool {
+        let m = self.m;
+        let t = self.t;
+        m.put(r, x);
+        m.put(r + 1, y);
+        if (not m.isBelow(r) or not m.isBelow(r + 1)) { return false; }
+        m.enter(r, r);
+        m.enter(r + 1, r + 1);
+        m.copy(r + 2, m.one());
+        m.mul(t, r, r);
+        m.mul(t, t, r);
+        for (i in 0..3) { m.sub(t, t, r); }
+        m.add(t, t, self.b);
+        m.mul(t + 1, r + 1, r + 1);
+        return m.isSame(t, t + 1);
+    }
+    pub func none(r: int): void {
+        self.m.copy(r, self.m.zero());
+        self.m.copy(r + 1, self.m.one());
+        self.m.copy(r + 2, self.m.zero());
+    }
+    ## r = p + q, for any two points (Renes, Costello and Batina, "Complete addition formulas for prime order elliptic curves",
+    ## algorithm 4).
+    pub func plus(r: int, p: int, q: int): void {
+        let m = self.m;
+        let t0 = self.t; let t1 = t0 + 1; let t2 = t0 + 2; let t3 = t0 + 3; let t4 = t0 + 4;
+        let x3 = t0 + 5; let y3 = t0 + 6; let z3 = t0 + 7;
+        let b = self.b;
+        m.mul(t0, p, q); m.mul(t1, p + 1, q + 1); m.mul(t2, p + 2, q + 2);
+        m.add(t3, p, p + 1); m.add(t4, q, q + 1); m.mul(t3, t3, t4);
+        m.add(t4, t0, t1); m.sub(t3, t3, t4); m.add(t4, p + 1, p + 2);
+        m.add(x3, q + 1, q + 2); m.mul(t4, t4, x3); m.add(x3, t1, t2);
+        m.sub(t4, t4, x3); m.add(x3, p, p + 2); m.add(y3, q, q + 2);
+        m.mul(x3, x3, y3); m.add(y3, t0, t2); m.sub(y3, x3, y3);
+        m.mul(z3, b, t2); m.sub(x3, y3, z3); m.add(z3, x3, x3);
+        m.add(x3, x3, z3); m.sub(z3, t1, x3); m.add(x3, t1, x3);
+        m.mul(y3, b, y3); m.add(t1, t2, t2); m.add(t2, t1, t2);
+        m.sub(y3, y3, t2); m.sub(y3, y3, t0); m.add(t1, y3, y3);
+        m.add(y3, t1, y3); m.add(t1, t0, t0); m.add(t0, t1, t0);
+        m.sub(t0, t0, t2); m.mul(t1, t4, y3); m.mul(t2, t0, y3);
+        m.mul(y3, x3, z3); m.add(y3, y3, t2); m.mul(x3, t3, x3);
+        m.sub(x3, x3, t1); m.mul(z3, t4, z3); m.mul(t1, t3, t0);
+        m.add(z3, z3, t1);
+        m.copy(r, x3); m.copy(r + 1, y3); m.copy(r + 2, z3);
+    }
+    ## r = scalar * p; `r` is neither `p` nor `spare`.
+    pub func times(r: int, p: int, scalar: list[int]): void {
+        self.none(self.table);
+        for (i in 1..16) { self.plus(self.table + i * 3, self.table + i * 3 - 3, p); }
+        self.none(r);
+        for (b in scalar) {
+            for (half in [b >> 4, b & 15]) {
+                for (k in 0..4) { self.plus(r, r, r); }
+                self.m.pick(self.spare, self.table, half, 16, 3);
+                self.plus(r, r, self.spare);
+            }
+        }
+    }
+    ## A coordinate as bytes: 0 for x, 1 for y.
+    pub func coordinate(p: int, which: int): list[int] {
+        let m = self.m;
+        let less = m.below(2);
+        m.openPower(self.t, p + 2, less);
+        m.mul(self.t, self.t, p + which);
+        m.leave(self.t, self.t);
+        return m.bytesOf(self.t, curveBytes(self.curve));
+    }
+}
+func coordinateOf(point: list[int], size: int, which: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..size) { out.push(point[1 + which * size + i]); }
+    return out;
+}
+func isPointText(curve: int, point: list[int]): bool { return point.length() == 1 + 2 * curveBytes(curve) and point[0] == 4; }
+
+## Whether a scalar is what a key may be: neither 0 nor as large as the curve's order.
+pub func isScalar(curve: int, scalar: list[int]): bool {
+    let n = curveNumber(curve, "n");
+    let m = Residues(n, 1);
+    if (scalar.length() != curveBytes(curve)) { return false; }
+    m.put(FIRST_SLOT, scalar);
+    return m.isBelow(FIRST_SLOT) and not m.isZero(FIRST_SLOT);
+}
+## The point that belongs to a secret scalar: 4, x and y.
+pub func curvePublic(curve: int, scalar: list[int]): list[int] {
+    let c = CurvePoints(curve);
+    c.times(c.sum, c.base, scalar);
+    let x = c.coordinate(c.sum, 0);
+    let y = c.coordinate(c.sum, 1);
+    var out: list[int] = [4];
+    for (b in x) { out.push(b); }
+    for (b in y) { out.push(b); }
+    return out;
+}
+## What two who exchanged points both know: x of scalar * point. Empty if the point is none of the curve's.
+pub func curveShared(curve: int, scalar: list[int], point: list[int]): list[int] {
+    var none: list[int] = [];
+    if (not isPointText(curve, point)) { return none; }
+    let c = CurvePoints(curve);
+    let x = coordinateOf(point, curveBytes(curve), 0);
+    let y = coordinateOf(point, curveBytes(curve), 1);
+    if (not c.point(c.first, x, y)) { return none; }
+    c.times(c.sum, c.first, scalar);
+    return c.coordinate(c.sum, 0);
+}
+# As many of the hash's bits as the order has, modulo the order.
+func hashNumber(m: Residues, slot: int, curve: int, hash: list[int]): void {
+    let size = curveBytes(curve);
+    var out: list[int] = [];
+    for ((i, b) in hash.enumerate()) { if (i < size) { out.push(b); } }
+    m.put(slot, out);
+    m.enter(slot, slot);
+}
+## A signature, r and s, each as long as the curve's coordinates. `nonce` is a scalar nobody may ever know, and never used
+## again. Empty if another nonce is needed.
+pub func curveSign(curve: int, scalar: list[int], hash: list[int], nonce: list[int]): list[int] {
+    var none: list[int] = [];
+    let c = CurvePoints(curve);
+    c.times(c.sum, c.base, nonce);
+    let x = c.coordinate(c.sum, 0);
+    let order = curveNumber(curve, "n");
+    let n = Residues(order, 24);
+    let r = FIRST_SLOT; let z = r + 1; let d = r + 2; let k = r + 3; let s = r + 4;
+    n.put(r, x);
+    n.enter(r, r);
+    if (n.isZero(r)) { return none; }
+    hashNumber(n, z, curve, hash);
+    n.put(d, scalar);
+    n.enter(d, d);
+    n.mul(d, d, r);
+    n.add(z, z, d);
+    n.put(k, nonce);
+    n.enter(k, k);
+    let less = n.below(2);
+    n.openPower(s, k, less);
+    n.mul(s, s, z);
+    if (n.isZero(s)) { return none; }
+    n.leave(r, r);
+    n.leave(s, s);
+    let one = n.bytesOf(r, curveBytes(curve));
+    let two = n.bytesOf(s, curveBytes(curve));
+    var out: list[int] = [];
+    for (b in one) { out.push(b); }
+    for (b in two) { out.push(b); }
+    return out;
+}
+## Whether r and s, as `curveSign` gives them, are a signature of the hash by the owner of the point.
+pub func curveVerify(curve: int, point: list[int], hash: list[int], signature: list[int]): bool {
+    let size = curveBytes(curve);
+    if (not isPointText(curve, point) or signature.length() != size * 2) { return false; }
+    let c = CurvePoints(curve);
+    let px = coordinateOf(point, size, 0);
+    let py = coordinateOf(point, size, 1);
+    if (not c.point(c.first, px, py)) { return false; }
+    let order = curveNumber(curve, "n");
+    let n = Residues(order, 8);
+    var rs: list[int] = [];
+    var ss: list[int] = [];
+    for (i in 0..size) { rs.push(signature[i]); ss.push(signature[size + i]); }
+    let r = FIRST_SLOT; let s = r + 1; let z = r + 2; let w = r + 3; let u = r + 4;
+    n.put(r, rs);
+    n.put(s, ss);
+    if (n.isZero(r) or n.isZero(s) or not n.isBelow(r) or not n.isBelow(s)) { return false; }
+    n.enter(s, s);
+    let less = n.below(2);
+    n.openPower(w, s, less);
+    hashNumber(n, z, curve, hash);
+    n.mul(u, z, w);
+    n.leave(u, u);
+    let u1 = n.bytesOf(u, size);
+    n.enter(u, r);
+    n.mul(u, u, w);
+    n.leave(u, u);
+    let u2 = n.bytesOf(u, size);
+    c.times(c.sum, c.base, u1);
+    c.times(c.second, c.first, u2);
+    c.plus(c.sum, c.sum, c.second);
+    if (c.m.isZero(c.sum + 2)) { return false; }
+    let x = c.coordinate(c.sum, 0);
+    n.put(z, x);
+    # (x may be as large as the field, which is a little larger than the order: once in and out makes it smaller)
+    n.enter(z, z);
+    n.leave(z, z);
+    return n.isSame(z, r);
+}
+
+# ---- Ed25519 (RFC 8032): -x^2 + y^2 = 1 + d x^2 y^2 ----
+
+func upsideDown(data: list[int]): list[int] {
+    var out: list[int] = [];
+    for (i in 0..data.length()) { out.push(data[data.length() - 1 - i]); }
+    return out;
+}
+# A point is four slots: X, Y, Z and T, where T is X * Y / Z.
+class EdwardsPoints {
+    pub let m: Residues;
+    let d: int;
+    let t: int;
+    let root: int;
+    pub let base: int;
+    pub let first: int;
+    pub let second: int;
+    pub let sum: int;
+    let spare: int;
+    let table: int;
+    pub func constructor() {
+        self.m = Residues(hexBytes("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"), 104);
+        self.d = FIRST_SLOT;
+        self.root = FIRST_SLOT + 1;
+        self.t = FIRST_SLOT + 2;
+        self.base = FIRST_SLOT + 14;
+        self.first = FIRST_SLOT + 18;
+        self.second = FIRST_SLOT + 22;
+        self.sum = FIRST_SLOT + 26;
+        self.spare = FIRST_SLOT + 30;
+        self.table = FIRST_SLOT + 36;
+        let m = self.m;
+        # d = -121665 / 121666; the square root of -1 is 2 to the power (p - 1) / 4
+        let t = self.t;
+        m.put(t, [1, 219, 65]);
+        m.enter(t, t);
+        m.put(t + 1, [1, 219, 66]);
+        m.enter(t + 1, t + 1);
+        let less = m.below(2);
+        m.openPower(t + 2, t + 1, less);
+        m.mul(t, t, t + 2);
+        m.sub(self.d, m.zero(), t);
+        m.add(t, m.one(), m.one());
+        m.openPower(self.root, t, hexBytes("1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb"));
+        let known = self.unpack(self.base,
+            upsideDown(hexBytes("6666666666666666666666666666666666666666666666666666666666666658")));
+    }
+    ## The point whose 32 bytes these are; false if there is none.
+    pub func unpack(r: int, packed: list[int]): bool {
+        let m = self.m;
+        let t = self.t;
+        if (packed.length() != 32) { return false; }
+        var y = upsideDown(packed);
+        let sign = y[0] >> 7;
+        y[0] = y[0] & 127;
+        m.put(r + 1, y);
+        if (not m.isBelow(r + 1)) { return false; }
+        m.enter(r + 1, r + 1);
+        m.mul(t, r + 1, r + 1);
+        m.mul(t + 1, t, self.d);
+        m.sub(t, t, m.one());
+        m.add(t + 1, t + 1, m.one());
+        # x = u v^3 (u v^7)^((p - 5) / 8), and perhaps times the root of -1
+        m.mul(t + 2, t + 1, t + 1);
+        m.mul(t + 2, t + 2, t + 1);
+        m.mul(t + 3, t + 2, t + 2);
+        m.mul(t + 3, t + 3, t + 1);
+        m.mul(t + 3, t + 3, t);
+        m.openPower(t + 4, t + 3, hexBytes("0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd"));
+        m.mul(r, t, t + 2);
+        m.mul(r, r, t + 4);
+        m.mul(t + 5, r, r);
+        m.mul(t + 5, t + 5, t + 1);
+        if (not m.isSame(t + 5, t)) {
+            m.sub(t, m.zero(), t);
+            if (not m.isSame(t + 5, t)) { return false; }
+            m.mul(r, r, self.root);
+        }
+        m.leave(t, r);
+        let x = m.bytesOf(t, 32);
+        if (m.isZero(r) and sign == 1) { return false; }
+        if (x[31] % 2 != sign) { m.sub(r, m.zero(), r); }
+        m.copy(r + 2, m.one());
+        m.mul(r + 3, r, r + 1);
+        return true;
+    }
+    pub func pack(p: int): list[int] {
+        let m = self.m;
+        let t = self.t;
+        let less = m.below(2);
+        m.openPower(t, p + 2, less);
+        m.mul(t + 1, p + 1, t);
+        m.mul(t, p, t);
+        m.leave(t, t);
+        m.leave(t + 1, t + 1);
+        let x = m.bytesOf(t, 32);
+        let y = m.bytesOf(t + 1, 32);
+        var out = upsideDown(y);
+        out[31] = out[31] | ((x[31] & 1) << 7);
+        return out;
+    }
+    pub func none(r: int): void {
+        self.m.copy(r, self.m.zero());
+        self.m.copy(r + 1, self.m.one());
+        self.m.copy(r + 2, self.m.one());
+        self.m.copy(r + 3, self.m.zero());
+    }
+    pub func plus(r: int, p: int, q: int): void {
+        let m = self.m;
+        let a = self.t; let b = a + 1; let c = a + 2; let d = a + 3; let e = a + 4; let f = a + 5; let g = a + 6; let h = a + 7;
+        m.sub(a, p + 1, p); m.sub(b, q + 1, q); m.mul(a, a, b);
+        m.add(b, p + 1, p); m.add(c, q + 1, q); m.mul(b, b, c);
+        m.mul(c, p + 3, q + 3); m.mul(c, c, self.d); m.add(c, c, c);
+        m.mul(d, p + 2, q + 2); m.add(d, d, d);
+        m.sub(e, b, a); m.sub(f, d, c); m.add(g, d, c); m.add(h, b, a);
+        m.mul(r, e, f); m.mul(r + 1, g, h); m.mul(r + 3, e, h); m.mul(r + 2, f, g);
+    }
+    ## r = scalar * p, the scalar's highest byte first.
+    pub func times(r: int, p: int, scalar: list[int]): void {
+        self.none(self.table);
+        for (i in 1..16) { self.plus(self.table + i * 4, self.table + i * 4 - 4, p); }
+        self.none(r);
+        for (b in scalar) {
+            for (half in [b >> 4, b & 15]) {
+                for (k in 0..4) { self.plus(r, r, r); }
+                self.m.pick(self.spare, self.table, half, 16, 4);
+                self.plus(r, r, self.spare);
+            }
+        }
+    }
+}
+func edwardsOrder(): list[int] { return hexBytes("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"); }
+# The hash of all the parts, modulo the order.
+func edwardsHash(data: list[int]): list[int] {
+    let h = sha2Digest(HASH_512, data);
+    let order = edwardsOrder();
+    let n = Residues(order, 5);
+    rsaReduce(n, FIRST_SLOT, upsideDown(h));
+    return n.bytesOf(FIRST_SLOT, 32);
+}
+func edwardsScalar(half: list[int]): list[int] {
+    var k: list[int] = [];
+    for (i in 0..32) { k.push(half[i]); }
+    k[0] = k[0] & 248;
+    k[31] = (k[31] & 127) | 64;
+    return upsideDown(k);
+}
+pub func ed25519Public(seed: list[int]): list[int] {
+    let h = sha2Digest(HASH_512, seed);
+    let c = EdwardsPoints();
+    let a = edwardsScalar(h);
+    c.times(c.sum, c.base, a);
+    return c.pack(c.sum);
+}
+pub func ed25519Sign(seed: list[int], data: list[int]): list[int] {
+    let h = sha2Digest(HASH_512, seed);
+    let a = edwardsScalar(h);
+    let point = ed25519Public(seed);
+    var text: list[int] = [];
+    for (i in 32..64) { text.push(h[i]); }
+    for (b in data) { text.push(b); }
+    let r = edwardsHash(text);
+    let c = EdwardsPoints();
+    c.times(c.sum, c.base, r);
+    var out = c.pack(c.sum);
+    var second: list[int] = [];
+    for (b in out) { second.push(b); }
+    for (b in point) { second.push(b); }
+    for (b in data) { second.push(b); }
+    let k = edwardsHash(second);
+    let order = edwardsOrder();
+    let n = Residues(order, 4);
+    let x = FIRST_SLOT;
+    n.put(x, k);
+    n.enter(x, x);
+    n.put(x + 1, a);
+    n.mul(x, x, x + 1);
+    n.put(x + 1, r);
+    n.add(x, x, x + 1);
+    let s = n.bytesOf(x, 32);
+    for (b in upsideDown(s)) { out.push(b); }
+    return out;
+}
+pub func ed25519Verify(point: list[int], data: list[int], signature: list[int]): bool {
+    if (signature.length() != 64) { return false; }
+    let c = EdwardsPoints();
+    if (not c.unpack(c.first, point)) { return false; }
+    var text: list[int] = [];
+    var s: list[int] = [];
+    for (i in 0..32) { text.push(signature[i]); s.push(signature[63 - i]); }
+    let order = edwardsOrder();
+    let n = Residues(order, 1);
+    n.put(FIRST_SLOT, s);
+    if (not n.isBelow(FIRST_SLOT)) { return false; }
+    for (b in point) { text.push(b); }
+    for (b in data) { text.push(b); }
+    let k = edwardsHash(text);
+    # R = s * B - k * A
+    c.m.sub(c.first, c.m.zero(), c.first);
+    c.m.sub(c.first + 3, c.m.zero(), c.first + 3);
+    c.times(c.sum, c.base, s);
+    c.times(c.second, c.first, k);
+    c.plus(c.sum, c.sum, c.second);
+    let made = c.pack(c.sum);
+    for (i in 0..32) { if (made[i] != signature[i]) { return false; } }
+    return true;
+}

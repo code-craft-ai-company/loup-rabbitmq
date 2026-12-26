@@ -1,0 +1,287 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Signatures as TLS makes and checks them (RFC 8446, 4.2.3; RFC 8017, 8 and 9), and chains of certificates (RFC 5280, 6).
+
+from loup_tls.tls_certificate import (Certificate, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512, ED25519, KEY_ED25519, KEY_NONE,
+    KEY_P256,
+    KEY_P384, KEY_P521, KEY_RSA, KEY_RSA_PSS, PSS_PSS_SHA256, PSS_PSS_SHA384, PSS_PSS_SHA512, PSS_SHA256, PSS_SHA384, PSS_SHA512,
+    PrivateKey, RSA_SHA256, RSA_SHA384, RSA_SHA512);
+from loup_tls.tls_der import (DER_INT, DER_LIST, derNeeded, derNumber, derSlice);
+from loup_tls.tls_hash import (HASH_256, HASH_384, HASH_512, hmacOf, sameBytes, sha2Digest);
+from loup_tls.tls_numbers import (curveBytes, curveSign, curveVerify, ed25519Sign, ed25519Verify, isScalar, rsaClose, rsaOpen);
+
+pub func randomOctets(n: int): list[int] {
+    let raw = runtime.entropy().bytes(n);
+    var out: list[int] = [];
+    for (i in 0..n) { out.push(raw[i] as int); }
+    return out;
+}
+func schemeHash(scheme: int): int {
+    if (scheme == RSA_SHA256 or scheme == PSS_SHA256 or scheme == PSS_PSS_SHA256 or scheme == ECDSA_SHA256) { return HASH_256; }
+    if (scheme == RSA_SHA384 or scheme == PSS_SHA384 or scheme == PSS_PSS_SHA384 or scheme == ECDSA_SHA384) { return HASH_384; }
+    return HASH_512;
+}
+func isPss(scheme: int): bool { return scheme >= PSS_SHA256 and scheme <= PSS_PSS_SHA512 and scheme != ED25519 and scheme != 2056; }
+func isPkcs1(scheme: int): bool { return scheme == RSA_SHA256 or scheme == RSA_SHA384 or scheme == RSA_SHA512; }
+
+## Whether a key of that kind can sign so. In TLS 1.3 each curve goes with one hash, and RSA has only PSS.
+pub func goesWith(scheme: int, kind: int, isNew: bool): bool {
+    if (kind == KEY_RSA) { return (scheme >= PSS_SHA256 and scheme <= PSS_SHA512) or (isPkcs1(scheme) and not isNew); }
+    if (kind == KEY_RSA_PSS) { return scheme >= PSS_PSS_SHA256 and scheme <= PSS_PSS_SHA512; }
+    if (kind == KEY_ED25519) { return scheme == ED25519; }
+    let isEcdsa = scheme == ECDSA_SHA256 or scheme == ECDSA_SHA384 or scheme == ECDSA_SHA512;
+    if (not isEcdsa or kind == KEY_NONE) { return false; }
+    if (not isNew) { return true; }
+    return (kind == KEY_P256 and scheme == ECDSA_SHA256) or (kind == KEY_P384 and scheme == ECDSA_SHA384)
+        or (kind == KEY_P521 and scheme == ECDSA_SHA512);
+}
+
+func masked(size: int, seed: list[int], count: int): list[int] {
+    var out: list[int] = [];
+    var n = 0;
+    while (out.length() < count) {
+        var data: list[int] = [];
+        for (b in seed) { data.push(b); }
+        data.push(0); data.push(0); data.push(n >> 8); data.push(n & 255);
+        let part = sha2Digest(size, data);
+        for (b in part) { if (out.length() < count) { out.push(b); } }
+        n = n + 1;
+    }
+    return out;
+}
+func pssHash(size: int, digest: list[int], salt: list[int]): list[int] {
+    var data: list[int] = [0, 0, 0, 0, 0, 0, 0, 0];
+    for (b in digest) { data.push(b); }
+    for (b in salt) { data.push(b); }
+    return sha2Digest(size, data);
+}
+# How many bits a modulus has beyond whole bytes, and its length.
+func topBits(n: list[int]): int {
+    var bits = 0;
+    var x = n[0];
+    while (x > 0) { bits = bits + 1; x = x >> 1; }
+    return bits;
+}
+func pssEncoded(size: int, digest: list[int], salt: list[int], n: list[int]): list[int] {
+    # as many bits as the modulus has, less one
+    let bits = topBits(n) - 1;
+    var length = n.length();
+    if (bits == 0) { length = length - 1; }
+    let h = pssHash(size, digest, salt);
+    let dbLength = length - size - 1;
+    if (dbLength < salt.length() + 1) { throw ValueError("the RSA key is too short"); }
+    let mask = masked(size, h, dbLength);
+    var out: list[int] = [];
+    if (bits == 0) { out.push(0); }
+    for (i in 0..dbLength) {
+        var b = 0;
+        let at = i - (dbLength - salt.length());
+        if (at == -1) { b = 1; }
+        if (at >= 0) { b = salt[at]; }
+        b = b ^ mask[i];
+        if (i == 0 and bits > 0) { b = b & ((1 << bits) - 1); }
+        out.push(b);
+    }
+    for (b in h) { out.push(b); }
+    out.push(188);
+    return out;
+}
+func isPssOf(size: int, digest: list[int], n: list[int], whole: list[int]): bool {
+    let bits = topBits(n) - 1;
+    var em: list[int] = [];
+    for ((i, b) in whole.enumerate()) { if (i > 0 or bits > 0) { em.push(b); } else if (b != 0) { return false; } }
+    let length = em.length();
+    let dbLength = length - size - 1;
+    if (dbLength < 1 or em[length - 1] != 188) { return false; }
+    if (bits > 0 and em[0] >> bits != 0) { return false; }
+    let h = derSlice(em, dbLength, dbLength + size);
+    let mask = masked(size, h, dbLength);
+    var db: list[int] = [];
+    for (i in 0..dbLength) { db.push(em[i] ^ mask[i]); }
+    if (bits > 0) { db[0] = db[0] & ((1 << bits) - 1); }
+    var at = 0;
+    while (at < dbLength and db[at] == 0) { at = at + 1; }
+    if (at == dbLength or db[at] != 1) { return false; }
+    let salt = derSlice(db, at + 1, dbLength);
+    let want = pssHash(size, digest, salt);
+    return sameBytes(h, want);
+}
+func pkcs1Encoded(size: int, digest: list[int], length: int): list[int] {
+    # DigestInfo: SHA-256, SHA-384 and SHA-512 end in 1, 2 and 3
+    var last = 1;
+    if (size == HASH_384) { last = 2; }
+    if (size == HASH_512) { last = 3; }
+    let info: list[int] = [48, 17 + size, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, last, 5, 0, 4, size];
+    let rest = length - info.length() - size - 3;
+    if (rest < 8) { throw ValueError("the RSA key is too short"); }
+    var out: list[int] = [0, 1];
+    for (i in 0..rest) { out.push(255); }
+    out.push(0);
+    for (b in info) { out.push(b); }
+    for (b in digest) { out.push(b); }
+    return out;
+}
+
+func derNumberOf(out0: list[int], number: list[int]): list[int] {
+    var out: list[int] = [];
+    for (b in out0) { out.push(b); }
+    var from_ = 0;
+    while (from_ < number.length() - 1 and number[from_] == 0) { from_ = from_ + 1; }
+    let n = number.length() - from_;
+    out.push(DER_INT);
+    if (number[from_] > 127) { out.push(n + 1); out.push(0); } else { out.push(n); }
+    for (i in from_..number.length()) { out.push(number[i]); }
+    return out;
+}
+# A scalar that nobody can guess, even if the source of random bytes is a poor one.
+func freshScalar(curve: int, secret: list[int], digest: list[int]): list[int] {
+    let size = curveBytes(curve);
+    while (true) {
+        var data: list[int] = [];
+        for (b in digest) { data.push(b); }
+        let dice = randomOctets(32);
+        for (b in dice) { data.push(b); }
+        let one = hmacOf(HASH_512, secret, data);
+        data.push(1);
+        let two = hmacOf(HASH_512, secret, data);
+        var out: list[int] = [];
+        for (b in one) { if (out.length() < size) { out.push(b); } }
+        for (b in two) { if (out.length() < size) { out.push(b); } }
+        if (curve == KEY_P521) { out[0] = out[0] & 1; }
+        if (isScalar(curve, out)) { return out; }
+    }
+    return digest;
+}
+## Signs `data`.
+pub func signWith(key: PrivateKey, scheme: int, data: list[int]): list[int] {
+    if (key.kind == KEY_ED25519) { return ed25519Sign(key.secret, data); }
+    let size = schemeHash(scheme);
+    let digest = sha2Digest(size, data);
+    if (key.kind == KEY_RSA or key.kind == KEY_RSA_PSS) {
+        var em: list[int] = [];
+        if (isPss(scheme)) {
+            let salt = randomOctets(size);
+            let made = pssEncoded(size, digest, salt, key.n);
+            for (b in made) { em.push(b); }
+        } else {
+            let made = pkcs1Encoded(size, digest, key.n.length());
+            for (b in made) { em.push(b); }
+        }
+        return rsaClose(key.n, key.e, key.p, key.q, key.dp, key.dq, key.qi, em);
+    }
+    while (true) {
+        let nonce = freshScalar(key.kind, key.secret, digest);
+        let pair = curveSign(key.kind, key.secret, digest, nonce);
+        if (pair.length() > 0) {
+            let half = pair.length() / 2;
+            let r = derSlice(pair, 0, half);
+            let s = derSlice(pair, half, pair.length());
+            let nothing: list[int] = [];
+            let first = derNumberOf(nothing, r);
+            let both = derNumberOf(first, s);
+            var out: list[int] = [DER_LIST];
+            if (both.length() > 127) { out.push(129); }
+            out.push(both.length());
+            for (b in both) { out.push(b); }
+            return out;
+        }
+    }
+    return digest;
+}
+func fromEcdsa(signature: list[int], size: int): list[int] {
+    let all = derNeeded(signature, 0, signature.length(), DER_LIST);
+    let r = derNeeded(signature, all.from_, all.end, DER_INT);
+    let s = derNeeded(signature, r.end, all.end, DER_INT);
+    var out: list[int] = [];
+    let one = derNumber(signature, r);
+    let two = derNumber(signature, s);
+    if (s.end != all.end or all.end != signature.length() or one.length() > size or two.length() > size) { return out; }
+    for (i in one.length()..size) { out.push(0); }
+    for (b in one) { out.push(b); }
+    for (i in two.length()..size) { out.push(0); }
+    for (b in two) { out.push(b); }
+    return out;
+}
+## Whether the owner of the certificate signed `data`.
+pub func isSignedBy(of: Certificate, scheme: int, data: list[int], signature: list[int]): bool {
+    if (scheme == ED25519) { return of.key == KEY_ED25519 and ed25519Verify(of.keyFirst, data, signature); }
+    let size = schemeHash(scheme);
+    let digest = sha2Digest(size, data);
+    try {
+        if (isPss(scheme) or isPkcs1(scheme)) {
+            if (of.key != KEY_RSA and of.key != KEY_RSA_PSS) { return false; }
+            if (of.key == KEY_RSA_PSS and not isPss(scheme)) { return false; }
+            # (longer keys than anybody has would keep the broker busy)
+            if (of.keyFirst.length() < 64 or of.keyFirst.length() > 1024 or of.keySecond.length() > 8) { return false; }
+            if (signature.length() != of.keyFirst.length()) { return false; }
+            let em = rsaOpen(of.keyFirst, of.keySecond, signature);
+            if (isPss(scheme)) { return isPssOf(size, digest, of.keyFirst, em); }
+            let want = pkcs1Encoded(size, digest, em.length());
+            return sameBytes(em, want);
+        }
+        if (of.key != KEY_P256 and of.key != KEY_P384 and of.key != KEY_P521) { return false; }
+        let pair = fromEcdsa(signature, curveBytes(of.key));
+        return pair.length() > 0 and curveVerify(of.key, of.keyFirst, digest, pair);
+    } catch (Exception as e) {}
+    return false;
+}
+
+## Certificates in a list that objects may share.
+pub class Certificates {
+    pub var items: list[Certificate];
+    pub func constructor() { self.items = []; }
+    pub modifier func add(c: Certificate): void { self.items.push(c); }
+}
+pub const FOR_SERVERS: string = "1.3.6.1.5.5.7.3.1";
+pub const FOR_CLIENTS: string = "1.3.6.1.5.5.7.3.2";
+
+func isIssuer(of: Certificate, by: Certificate): bool {
+    if (not of.isIssuedBy(by) or of.scheme == 0) { return false; }
+    let data = derSlice(of.der, of.signed.start, of.signed.end);
+    return isSignedBy(by, of.scheme, data, of.signature);
+}
+## What is wrong with the chain that a peer sent, its own certificate first; "" if nothing is, else what Erlang's `ssl` calls it.
+## `depth` is how many certificates may stand between the peer's and the authority's.
+pub func chainProblem(chain: Certificates, trusted: Certificates, depth: int, purpose: string, now: int): string {
+    if (chain.items.length() == 0) { return "no_peercert"; }
+    var at = chain.items[0];
+    if (not at.mayServe(purpose)) { return "key_usage_mismatch"; }
+    if (at.usage >= 0 and at.usage & 1 == 0) { return "key_usage_mismatch"; }
+    var between = 0;
+    var next = 1;
+    while (true) {
+        let when = at.inTime(now);
+        if (when != 0) { return "cert_expired"; }
+        if (at.isStrange) { return "unsupported_certificate"; }
+        # a trusted one has the last word
+        for (t in trusted.items) {
+            if (t.isSame(at)) { return ""; }
+            if (isIssuer(at, t)) {
+                if (t.inTime(now) != 0) { return "cert_expired"; }
+                if (t.pathLength >= 0 and t.pathLength < between) { return "path_len_constraint_violated"; }
+                if (t.usage >= 0 and (t.usage >> 5) & 1 == 0) { return "key_usage_mismatch"; }
+                return "";
+            }
+        }
+        var found = -1;
+        for (i in next..chain.items.length()) {
+            if (found < 0 and at.isIssuedBy(chain.items[i])) { found = i; }
+        }
+        if (found < 0 or at.isOwnIssuer()) {
+            if (at.isOwnIssuer() and next == 1) { return "selfsigned_peer"; }
+            return "unknown_ca";
+        }
+        let by = chain.items[found];
+        if (not isIssuer(at, by)) { return "invalid_signature"; }
+        if (not by.isAuthority) { return "missing_basic_constraint"; }
+        if (by.usage >= 0 and (by.usage >> 5) & 1 == 0) { return "key_usage_mismatch"; }
+        if (by.pathLength >= 0 and by.pathLength < between) { return "path_len_constraint_violated"; }
+        between = between + 1;
+        if (between > depth) { return "max_path_length_reached"; }
+        at = by;
+        next = found + 1;
+    }
+    return "unknown_ca";
+}

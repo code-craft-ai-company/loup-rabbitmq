@@ -1,0 +1,151 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# A server that sends back what it gets, and a client of such a server, for tests/harness/tls_interop.py:
+#   probe server port=N clock=SECONDS word=value…     probe client port=N clock=SECONDS word=value…
+
+from core.time import (Duration, sleep);
+from io.buffer import (Buffer);
+from io.fs import (readText);
+from loup_tls.tls_engine import (TlsContext, TlsEngine);
+from loup_tls.tls_files import (CertificateFile, keyInFile);
+from loup_tls.tls_messages import (SUITES, suiteAt);
+from loup_tls.tls_stream import (Wire);
+from net.addressing import (IpAddr, SocketAddr);
+from net.tcp import (Endpoint, ListenOptions, Listener, Stream, connectTo, listenAt);
+from rabbit_common.numbers import (parseInt);
+
+class Words {
+    pub let items: list[string];
+    pub func constructor(items: list[string]) { self.items = items; }
+    pub func get(key: string): string {
+        for (i in self.items) { if (i.startsWith(key + "=")) { return i.substring(key.length() + 1, i.length()); } }
+        return "";
+    }
+    pub func number(key: string, usual: int): int {
+        match parseInt(self.get(key)) { Ok(n) => { return n; } Err(e) => { return usual; } }
+    }
+}
+safe func contextFrom(w: Words, isServer: bool): TlsContext {
+    let c = TlsContext(isServer);
+    if (w.get("cert") != "") {
+        let own = CertificateFile(readText(w.get("cert")));
+        while (true) { match own.take() { Some(one) => { c.chain.add(one); } None => { break; } } }
+        let key = keyInFile(readText(w.get("key")));
+        c.own(key);
+    }
+    if (w.get("trust") != "") {
+        let all = CertificateFile(readText(w.get("trust")));
+        while (true) { match all.take() { Some(one) => { c.trusted.add(one); } None => { break; } } }
+        c.verifies = true;
+    }
+    c.needsPeer = w.get("need") == "1";
+    c.depth = w.number("depth", 10);
+    if (w.get("version") == "12") { c.has13 = false; }
+    if (w.get("version") == "13") { c.has12 = false; }
+    let asked = w.get("suite");
+    for (i in 0..SUITES) {
+        let s = suiteAt(i)!;
+        if (asked == "" or asked == s.name) { c.allow(s.number); }
+    }
+    if (w.get("group") != "") {
+        c.groups.clear();
+        for (g in w.get("group").split(",")) { match parseInt(g) { Ok(n) => { c.groups.push(n); } Err(e) => {} } }
+    }
+    return c;
+}
+func told(t: TlsEngine): void {
+    if (t.problem != "") { println("problem " + t.problem); return; }
+    println("agreed " + t.version.to_string() + " " + t.facts().name + " " + t.peer.items.length().to_string());
+}
+safe func engineOf(c: TlsContext, name: string, clock: int): TlsEngine { return TlsEngine(c, name, name != "", clock); }
+
+async func echo(s: Stream, c: TlsContext, clock: int): Task[void] {
+    let t = engineOf(c, "", clock);
+    let line = Wire(s, Some(t));
+    let problem = await line.greet();
+    if (problem != "") { println("problem " + problem); s.close(); return; }
+    told(t);
+    let room = Buffer.allocate(65536);
+    try {
+        var on = true;
+        while (on) {
+            let n = await line.read(room);
+            if (n == 0) { on = false; } else {
+                let whole = room.filled();
+                let parts = [whole];
+                await line.writeAll(parts);
+                room.clear();
+            }
+        }
+    } catch (IoError as e) {}
+    if (t.problem != "") { println("problem " + t.problem); } else { println("ended"); }
+    await line.close();
+}
+async func give(line: Wire, bytes: int, piece: int): Task[void] {
+    var at = 0;
+    let room = Buffer.allocate(65536);
+    while (at < bytes) {
+        var n = bytes - at;
+        if (n > piece) { n = piece; }
+        room.clear();
+        while (room.length() + 32 <= n) { room.appendText("abcdefghijklmnopqrstuvwxyz012345"); }
+        while (room.length() < n) { room.appendText("-"); }
+        let whole = room.filled();
+        let parts = [whole];
+        await line.writeAll(parts);
+        at = at + n;
+    }
+}
+async func get(line: Wire, bytes: int): Task[void] {
+    var have = 0;
+    let room = Buffer.allocate(65536);
+    var on = true;
+    while (on and have < bytes) {
+        let n = await line.read(room);
+        if (n == 0) { on = false; }
+        have = have + n;
+        room.clear();
+    }
+    println("got " + have.to_string());
+}
+async func ask(port: int, w: Words, c: TlsContext, clock: int): Task[void] {
+    let s = await connectTo(Endpoint.Tcp(SocketAddr(IpAddr.v4(127, 0, 0, 1), port)));
+    let t = engineOf(c, w.get("name"), clock);
+    let line = Wire(s, Some(t));
+    let problem = await line.greet();
+    if (problem != "") { println("problem " + problem); s.close(); return; }
+    told(t);
+    let bytes = w.number("bytes", 1000);
+    let piece = w.number("piece", 1000);
+    try {
+        await group {
+            spawn give(line, bytes, piece);
+            spawn get(line, bytes);
+        }
+    } catch (IoError as e) { println("broken"); }
+    if (t.problem != "") { println("problem " + t.problem); }
+    await line.close();
+}
+async func serveAll(port: int, w: Words, c: TlsContext, clock: int): Task[void] {
+    let l = listenAt(Endpoint.Tcp(SocketAddr(IpAddr.v4(127, 0, 0, 1), port)), ListenOptions());
+    println("listening");
+    await group {
+        for (i in 0..w.number("times", 1)) {
+            let s = await l.accept();
+            spawn echo(s, c, clock);
+        }
+    }
+    l.close();
+}
+async func main(): Task[void] {
+    let given = args();
+    let w = Words(given);
+    let isServer = given[0] == "server";
+    let c = contextFrom(w, isServer);
+    let port = w.number("port", 0);
+    let clock = w.number("clock", 0);
+    if (isServer) { await serveAll(port, w, c, clock); return; }
+    for (i in 0..w.number("times", 1)) { await ask(port, w, c, clock); }
+}

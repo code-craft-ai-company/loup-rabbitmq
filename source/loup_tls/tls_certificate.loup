@@ -1,0 +1,380 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# What a certificate says (RFC 5280), and what a private key is (RFC 8017, RFC 5915, RFC 5208 and RFC 8410).
+
+from loup_tls.tls_der import (DER_BITS, DER_CHOICE, DER_INT, DER_LIST, DER_NAME, DER_OCTETS, DerError, DerPart, derAscii, derBits,
+    derName, derNeeded, derNumber, derPart, derSlice, derTime, secondsOfDate);
+
+# Kinds of keys. (Those of curves have the numbers that TLS gives the curves.)
+pub const KEY_NONE: int = 0;
+pub const KEY_RSA: int = 1;
+pub const KEY_RSA_PSS: int = 2;
+pub const KEY_ED25519: int = 7;
+pub const KEY_P256: int = 23;
+pub const KEY_P384: int = 24;
+pub const KEY_P521: int = 25;
+
+## A name a certificate gives its owner beside the subject; `kind` is as Erlang calls it.
+pub class AltName {
+    pub let kind: string;
+    pub let text: string;
+    # an address's bytes, and the DER of what has no text
+    pub let data: list[int];
+    pub func constructor(kind: string, text: string, data: list[int]) {
+        self.kind = kind;
+        self.text = text;
+        self.data = data;
+    }
+}
+func curveNamed(name: string): int {
+    if (name == "1.2.840.10045.3.1.7") { return KEY_P256; }
+    if (name == "1.3.132.0.34") { return KEY_P384; }
+    if (name == "1.3.132.0.35") { return KEY_P521; }
+    return KEY_NONE;
+}
+
+pub class Certificate {
+    pub let der: list[int];
+    ## What is signed.
+    pub let signed: DerPart;
+    ## The number in hexadecimal digits, as Erlang writes it.
+    pub let serial: string;
+    pub let issuer: DerPart;
+    pub let subject: DerPart;
+    pub let from_: string;
+    pub let until: string;
+    pub var key: int;
+    ## n and e of an RSA key; the point of another one, and nothing.
+    pub var keyFirst: list[int];
+    pub var keySecond: list[int];
+    ## The scheme it is signed with, by the number that TLS gives it; 0 for one that is not known.
+    pub let scheme: int;
+    pub let signature: list[int];
+    pub var isAuthority: bool;
+    pub var pathLength: int;
+    ## Bits of keyUsage, the first one the lowest; -1 if nothing is said.
+    pub var usage: int;
+    ## What the key may be used for: identifiers.
+    pub var purposes: list[string];
+    pub var names: list[AltName];
+    ## Whether there is something in it that must not be passed over and is not known here.
+    pub var isStrange: bool;
+
+    pub safe func constructor(der: list[int]) {
+        self.der = der;
+        self.key = KEY_NONE;
+        self.keyFirst = [];
+        self.keySecond = [];
+        self.isAuthority = false;
+        self.pathLength = -1;
+        self.usage = -1;
+        self.purposes = [];
+        self.names = [];
+        self.isStrange = false;
+        let whole = derNeeded(der, 0, der.length(), DER_LIST);
+        let body = derNeeded(der, whole.from_, whole.end, DER_LIST);
+        self.signed = body;
+        let how = derNeeded(der, body.end, whole.end, DER_LIST);
+        self.scheme = schemeOf(der, how);
+        let bits = derNeeded(der, how.end, whole.end, DER_BITS);
+        self.signature = derBits(der, bits);
+        var p = derPart(der, body.from_, body.end);
+        if (p.tag == DER_CHOICE) { p = derPart(der, p.end, body.end); }
+        if (p.tag != DER_INT) { throw DerError("no serial number"); }
+        self.serial = numberInHex(der, p);
+        let inner = derNeeded(der, p.end, body.end, DER_LIST);
+        let issuer = derNeeded(der, inner.end, body.end, DER_LIST);
+        self.issuer = issuer;
+        let time = derNeeded(der, issuer.end, body.end, DER_LIST);
+        let first = derPart(der, time.from_, time.end);
+        let second = derPart(der, first.end, time.end);
+        self.from_ = derTime(der, first);
+        self.until = derTime(der, second);
+        let subject = derNeeded(der, time.end, body.end, DER_LIST);
+        self.subject = subject;
+        let info = derNeeded(der, subject.end, body.end, DER_LIST);
+        self._readKey(info);
+        var at = info.end;
+        while (at < body.end) {
+            let q = derPart(der, at, body.end);
+            if (q.tag == 163) { self._readExtensions(q); }
+            at = q.end;
+        }
+    }
+    modifier func _readKey(info: DerPart): void {
+        let d = self.der;
+        let how = derNeeded(d, info.from_, info.end, DER_LIST);
+        let name = derNeeded(d, how.from_, how.end, DER_NAME);
+        let kind = derName(d, name);
+        let bits = derNeeded(d, how.end, info.end, DER_BITS);
+        if (kind == "1.2.840.113549.1.1.1" or kind == "1.2.840.113549.1.1.10") {
+            let pair = derNeeded(d, bits.from_ + 1, bits.end, DER_LIST);
+            let n = derNeeded(d, pair.from_, pair.end, DER_INT);
+            let e = derNeeded(d, n.end, pair.end, DER_INT);
+            for (b in derNumber(d, n)) { self.keyFirst.push(b); }
+            for (b in derNumber(d, e)) { self.keySecond.push(b); }
+            self.key = KEY_RSA;
+            if (kind.endsWith(".10")) { self.key = KEY_RSA_PSS; }
+        } else if (kind == "1.2.840.10045.2.1") {
+            let curve = derNeeded(d, name.end, how.end, DER_NAME);
+            self.key = curveNamed(derName(d, curve));
+            for (b in derBits(d, bits)) { self.keyFirst.push(b); }
+        } else if (kind == "1.3.101.112") {
+            self.key = KEY_ED25519;
+            for (b in derBits(d, bits)) { self.keyFirst.push(b); }
+        }
+    }
+    modifier func _readExtensions(q: DerPart): void {
+        let d = self.der;
+        let all = derNeeded(d, q.from_, q.end, DER_LIST);
+        var at = all.from_;
+        while (at < all.end) {
+            let one = derNeeded(d, at, all.end, DER_LIST);
+            at = one.end;
+            let name = derNeeded(d, one.from_, one.end, DER_NAME);
+            var v = derPart(d, name.end, one.end);
+            var isCritical = false;
+            if (v.tag == 1) {
+                isCritical = v.length() == 1 and d[v.from_] != 0;
+                v = derPart(d, v.end, one.end);
+            }
+            if (v.tag != DER_OCTETS) { throw DerError("an extension without a value"); }
+            let what = derName(d, name);
+            if (what == "2.5.29.19") {
+                let s = derNeeded(d, v.from_, v.end, DER_LIST);
+                var i = s.from_;
+                while (i < s.end) {
+                    let x = derPart(d, i, s.end);
+                    if (x.tag == 1 and x.length() == 1) { self.isAuthority = d[x.from_] != 0; }
+                    if (x.tag == DER_INT and x.length() < 4) {
+                        var n = 0;
+                        for (k in x.from_..x.end) { n = n * 256 + d[k]; }
+                        self.pathLength = n;
+                    }
+                    i = x.end;
+                }
+            } else if (what == "2.5.29.15") {
+                let s = derNeeded(d, v.from_, v.end, DER_BITS);
+                var n = 0;
+                for (k in s.from_ + 1..s.end) {
+                    for (b in 0..8) { if ((d[k] >> (7 - b)) & 1 == 1) { n = n | (1 << ((k - s.from_ - 1) * 8 + b)); } }
+                }
+                self.usage = n;
+            } else if (what == "2.5.29.37") {
+                let s = derNeeded(d, v.from_, v.end, DER_LIST);
+                var i = s.from_;
+                while (i < s.end) {
+                    let x = derNeeded(d, i, s.end, DER_NAME);
+                    self.purposes.push(derName(d, x));
+                    i = x.end;
+                }
+            } else if (what == "2.5.29.17") {
+                let s = derNeeded(d, v.from_, v.end, DER_LIST);
+                var i = s.from_;
+                while (i < s.end) {
+                    let x = derPart(d, i, s.end);
+                    self._addName(x);
+                    i = x.end;
+                }
+            } else if (isCritical) { self.isStrange = true; }
+        }
+    }
+    modifier func _addName(x: DerPart): void {
+        let d = self.der;
+        let data = derSlice(d, x.from_, x.end);
+        var kind = "";
+        var text = "";
+        if (x.tag == 129) { kind = "rfc822Name"; }
+        if (x.tag == 130) { kind = "dNSName"; }
+        if (x.tag == 134) { kind = "uniformResourceIdentifier"; }
+        if (kind != "") { text = derAscii(d, x); }
+        if (x.tag == 135) { kind = "iPAddress"; }
+        if (x.tag == 136) { kind = "registeredID"; text = derName(d, x); }
+        if (x.tag == 164) { kind = "directoryName"; }
+        if (x.tag == 160) { kind = "otherName"; }
+        let one = AltName(kind, text, data);
+        self.names.push(one);
+    }
+    ## Whether that is the name of who signed this one.
+    pub func isIssuedBy(other: Certificate): bool {
+        return sameRange(self.der, self.issuer, other.der, other.subject);
+    }
+    pub func isOwnIssuer(): bool { return sameRange(self.der, self.issuer, self.der, self.subject); }
+    ## Whether it is good at that time, in seconds since 1970: 0, or 1 if it is over and -1 if it has not begun.
+    pub func inTime(now: int): int {
+        if (now < secondsOfDate(self.from_)) { return -1; }
+        if (now > secondsOfDate(self.until)) { return 1; }
+        return 0;
+    }
+    pub func isSame(other: Certificate): bool {
+        if (self.der.length() != other.der.length()) { return false; }
+        for ((i, b) in self.der.enumerate()) { if (b != other.der[i]) { return false; } }
+        return true;
+    }
+    ## Whether the key may be used so: identifiers end in 1 for servers and in 2 for clients.
+    pub func mayServe(purpose: string): bool {
+        if (self.purposes.length() == 0) { return true; }
+        for (p in self.purposes) { if (p == purpose or p == "2.5.29.37.0") { return true; } }
+        return false;
+    }
+}
+func sameRange(a: list[int], p: DerPart, b: list[int], q: DerPart): bool {
+    if (p.length() != q.length()) { return false; }
+    for (i in 0..p.length()) { if (a[p.from_ + i] != b[q.from_ + i]) { return false; } }
+    return true;
+}
+func numberInHex(d: list[int], p: DerPart): string {
+    let digits = "0123456789ABCDEF";
+    var out: list[string] = [];
+    var data = derNumber(d, p);
+    var sign = "";
+    if (p.length() > 0 and d[p.from_] > 127) {
+        # below 0
+        sign = "-";
+        var carry = 1;
+        for (k in 0..data.length()) {
+            let i = data.length() - 1 - k;
+            let v = 255 - data[i] + carry;
+            data[i] = v & 255;
+            carry = v >> 8;
+        }
+    }
+    for (b in data) {
+        if (out.length() > 0 or b >= 16) { out.push(digits.substring(b / 16, b / 16 + 1)); }
+        if (out.length() > 0 or b > 0) { out.push(digits.substring(b % 16, b % 16 + 1)); }
+    }
+    if (out.length() == 0) { return "0"; }
+    return sign + out.join("");
+}
+
+pub const RSA_SHA256: int = 1025;
+pub const RSA_SHA384: int = 1281;
+pub const RSA_SHA512: int = 1537;
+pub const PSS_SHA256: int = 2052;
+pub const PSS_SHA384: int = 2053;
+pub const PSS_SHA512: int = 2054;
+pub const PSS_PSS_SHA256: int = 2057;
+pub const PSS_PSS_SHA384: int = 2058;
+pub const PSS_PSS_SHA512: int = 2059;
+pub const ECDSA_SHA256: int = 1027;
+pub const ECDSA_SHA384: int = 1283;
+pub const ECDSA_SHA512: int = 1539;
+pub const ED25519: int = 2055;
+
+## The scheme that an AlgorithmIdentifier names. (Those with MD5 and SHA-1 are not known: nobody is to trust them.)
+pub func schemeOf(d: list[int], how: DerPart): int {
+    let name = derNeeded(d, how.from_, how.end, DER_NAME);
+    let n = derName(d, name);
+    if (n == "1.2.840.113549.1.1.11") { return RSA_SHA256; }
+    if (n == "1.2.840.113549.1.1.12") { return RSA_SHA384; }
+    if (n == "1.2.840.113549.1.1.13") { return RSA_SHA512; }
+    if (n == "1.2.840.10045.4.3.2") { return ECDSA_SHA256; }
+    if (n == "1.2.840.10045.4.3.3") { return ECDSA_SHA384; }
+    if (n == "1.2.840.10045.4.3.4") { return ECDSA_SHA512; }
+    if (n == "1.3.101.112") { return ED25519; }
+    if (n == "1.2.840.113549.1.1.10" and name.end < how.end) {
+        # the hash is the first of the parameters
+        let all = derNeeded(d, name.end, how.end, DER_LIST);
+        if (all.length() == 0) { return 0; }
+        let first = derPart(d, all.from_, all.end);
+        if (first.tag != DER_CHOICE) { return 0; }
+        let which = derNeeded(d, first.from_, first.end, DER_LIST);
+        let hash = derNeeded(d, which.from_, which.end, DER_NAME);
+        let h = derName(d, hash);
+        if (h == "2.16.840.1.101.3.4.2.1") { return PSS_SHA256; }
+        if (h == "2.16.840.1.101.3.4.2.2") { return PSS_SHA384; }
+        if (h == "2.16.840.1.101.3.4.2.3") { return PSS_SHA512; }
+    }
+    return 0;
+}
+
+## A private key: its kind, and for RSA n, e, p, q, dP, dQ and 1/q modulo p, for others the secret number alone.
+pub class PrivateKey {
+    pub let kind: int;
+    pub let n: list[int];
+    pub let e: list[int];
+    pub let p: list[int];
+    pub let q: list[int];
+    pub let dp: list[int];
+    pub let dq: list[int];
+    pub let qi: list[int];
+    pub let secret: list[int];
+    pub func constructor(kind: int, n: list[int], e: list[int], p: list[int], q: list[int], dp: list[int], dq: list[int],
+            qi: list[int], secret: list[int]) {
+        self.kind = kind;
+        self.n = n;
+        self.e = e;
+        self.p = p;
+        self.q = q;
+        self.dp = dp;
+        self.dq = dq;
+        self.qi = qi;
+        self.secret = secret;
+    }
+}
+func rsaKey(d: list[int], from_: int, end: int, kind: int): PrivateKey {
+    let all = derNeeded(d, from_, end, DER_LIST);
+    let version = derNeeded(d, all.from_, all.end, DER_INT);
+    let p1 = derNeeded(d, version.end, all.end, DER_INT);
+    let p2 = derNeeded(d, p1.end, all.end, DER_INT);
+    let p3 = derNeeded(d, p2.end, all.end, DER_INT);
+    let p4 = derNeeded(d, p3.end, all.end, DER_INT);
+    let p5 = derNeeded(d, p4.end, all.end, DER_INT);
+    let p6 = derNeeded(d, p5.end, all.end, DER_INT);
+    let p7 = derNeeded(d, p6.end, all.end, DER_INT);
+    let p8 = derNeeded(d, p7.end, all.end, DER_INT);
+    let n = derNumber(d, p1); let e = derNumber(d, p2); let p = derNumber(d, p4); let q = derNumber(d, p5);
+    let dp = derNumber(d, p6); let dq = derNumber(d, p7); let qi = derNumber(d, p8);
+    let none: list[int] = [];
+    return PrivateKey(kind, n, e, p, q, dp, dq, qi, none);
+}
+func scalarKey(kind: int, d: list[int], p: DerPart): PrivateKey {
+    var size = 32;
+    if (kind == KEY_P384) { size = 48; }
+    if (kind == KEY_P521) { size = 66; }
+    var secret: list[int] = [];
+    for (i in p.length()..size) { secret.push(0); }
+    for (i in p.from_..p.end) { secret.push(d[i]); }
+    if (kind == KEY_NONE or secret.length() != size) { throw DerError("a key of a kind that is not known"); }
+    let none: list[int] = [];
+    return PrivateKey(kind, none, none, none, none, none, none, none, secret);
+}
+func curveKey(d: list[int], from_: int, end: int, curve: int): PrivateKey {
+    let all = derNeeded(d, from_, end, DER_LIST);
+    let version = derNeeded(d, all.from_, all.end, DER_INT);
+    let secret = derNeeded(d, version.end, all.end, DER_OCTETS);
+    var kind = curve;
+    if (secret.end < all.end) {
+        let next = derPart(d, secret.end, all.end);
+        if (next.tag == DER_CHOICE) {
+            let name = derNeeded(d, next.from_, next.end, DER_NAME);
+            kind = curveNamed(derName(d, name));
+        }
+    }
+    return scalarKey(kind, d, secret);
+}
+## The key in a PEM block of that name; a DerError if there is none that can be used.
+pub func privateKeyOf(label: string, d: list[int]): PrivateKey {
+    if (label == "RSA PRIVATE KEY") { return rsaKey(d, 0, d.length(), KEY_RSA); }
+    if (label == "EC PRIVATE KEY") { return curveKey(d, 0, d.length(), KEY_NONE); }
+    if (label != "PRIVATE KEY") { throw DerError("a key of a kind that is not known"); }
+    let all = derNeeded(d, 0, d.length(), DER_LIST);
+    let version = derNeeded(d, all.from_, all.end, DER_INT);
+    let how = derNeeded(d, version.end, all.end, DER_LIST);
+    let name = derNeeded(d, how.from_, how.end, DER_NAME);
+    let inner = derNeeded(d, how.end, all.end, DER_OCTETS);
+    let n = derName(d, name);
+    if (n == "1.2.840.113549.1.1.1") { return rsaKey(d, inner.from_, inner.end, KEY_RSA); }
+    if (n == "1.2.840.113549.1.1.10") { return rsaKey(d, inner.from_, inner.end, KEY_RSA_PSS); }
+    if (n == "1.2.840.10045.2.1") {
+        let curve = derNeeded(d, name.end, how.end, DER_NAME);
+        return curveKey(d, inner.from_, inner.end, curveNamed(derName(d, curve)));
+    }
+    if (n == "1.3.101.112") {
+        let secret = derNeeded(d, inner.from_, inner.end, DER_OCTETS);
+        return scalarKey(KEY_ED25519, d, secret);
+    }
+    throw DerError("a key of a kind that is not known");
+}
