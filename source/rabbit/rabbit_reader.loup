@@ -280,6 +280,11 @@ pub class Connection implements ChannelHome, OpWaiter {
     # A channel that published more to quorum queues than they have taken yet.
     var crowded: Channel?;
     var heldBytes: int;
+    # Until when the client that is leaving waits for what its channels still have to do; -1 if none is.
+    var leavesBy: int;
+    # The method of the connection that came now has to wait for an answer. (Not told by an exception all the way: what was decoded
+    # would not be let go of in natively compiled Loup 1.36.1.)
+    var comesAgain: bool;
     # What the auth backends were asked about its user.
     let book: AskBook;
     # The client wants to go, but its exclusive queues are still there.
@@ -302,6 +307,8 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.id = id;
         self.key = key;
         self.heldBytes = 0;
+        self.leavesBy = -1;
+        self.comesAgain = false;
         self.book = AskBook();
         self.closeOkWaits = false;
         self.closeOkOwed = false;
@@ -441,7 +448,11 @@ pub class Connection implements ChannelHome, OpWaiter {
                 }
             } else {
                 # (it comes once more when the answers are there)
-                try { used = self._frame(data, at, n); } catch (NotYet as e) { used = 0; }
+                used = self._frame(data, at, n);
+                if (self.comesAgain) {
+                    self.comesAgain = false;
+                    used = 0;
+                }
             }
             at = at + used;
             on = used > 0 and at < n;
@@ -778,6 +789,17 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.saidBlocked = false;
     }
 
+    pub func isLeaving(): bool { return self.leavesBy >= 0; }
+    ## The client is gone or wants to go: whether what it sent before is still to be done. Not for ever.
+    pub modifier func lingers(): bool {
+        if (self.state != RUNNING or self.done) { return false; }
+        var some = false;
+        for (s in self.slots.values()) { if (s.held.length() > 0) { some = true; } }
+        if (not some) { return false; }
+        let now = self.host.nowMs();
+        if (self.leavesBy < 0) { self.leavesBy = now + CLOSING_TIMEOUT * 1000; }
+        return now < self.leavesBy;
+    }
     ## So much waits for channels that the client should.
     pub func isHeld(): bool {
         if (self.book.isWaiting()) { return true; }
@@ -1055,7 +1077,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         match m {
             AmqpMethod.ConnectionStartOk(x) => {
                 if (self.state == STARTING) {
-                    self._startOk(x);
+                    try { self._startOk(x); } catch (NotYet as e) { self.comesAgain = true; }
                     return;
                 }
             }
@@ -1067,12 +1089,17 @@ pub class Connection implements ChannelHome, OpWaiter {
             }
             AmqpMethod.ConnectionOpen(x) => {
                 if (self.state == OPENING) {
-                    self._open(x.virtualHost);
+                    try { self._open(x.virtualHost); } catch (NotYet as e) { self.comesAgain = true; }
                     return;
                 }
             }
             AmqpMethod.ConnectionClose(x) => {
                 if (self.state == RUNNING) {
+                    # (it comes once more)
+                    if (self.lingers()) {
+                        self.comesAgain = true;
+                        return;
+                    }
                     self._shutDown();
                     if (self.closeOkWaits) { self.closeOkOwed = true; } else { o.method(0, ConnectionCloseOk()); }
                     return;

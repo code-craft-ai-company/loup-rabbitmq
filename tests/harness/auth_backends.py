@@ -394,6 +394,38 @@ def shovels():
         c.close()
 
 
+@test
+def goes_at_once():
+    """Who sends messages and leaves in the same breath has them all delivered, though the broker still has to ask."""
+    from pika import frame, spec
+    m = lambda ch, x: frame.Method(ch, x).marshal()
+    for says_goodbye in True, False:
+        with AuthServer(everything, delay=0.2) as a, node(a) as b:
+            c = amqp(b)
+            q = c.channel()
+            q.queue_declare("q", durable=True)
+            s = socket.create_connection(("127.0.0.1", b.port), 10)
+            s.sendall(b"AMQP\0\0\x09\x01")
+            for hears, says in (b"PLAIN", m(0, spec.Connection.StartOk({}, "PLAIN", "\0bob\0secret", "en_US"))), \
+                    (b"\0\x0a\0\x1e", m(0, spec.Connection.TuneOk(256, 131072, 0)) + m(0, spec.Connection.Open("/"))), \
+                    (b"\0\x0a\0\x29", m(1, spec.Channel.Open())), (b"\0\x14\0\x0b", b""):
+                got = b""
+                while hears not in got:
+                    more = s.recv(65536)
+                    assert more, got
+                    got += more
+                s.sendall(says)
+            blob = b"".join(m(1, spec.Basic.Publish(exchange="", routing_key="q")) + frame.Header(1, 2, spec.BasicProperties()).marshal()
+                + frame.Body(1, b"%02d" % i).marshal() for i in range(50))
+            s.sendall(blob + (m(0, spec.Connection.Close(200, "", 0, 0)) if says_goodbye else b""))
+            if says_goodbye: assert b"\0\x0a\0\x33" in s.recv(65536)
+            else: s.shutdown(socket.SHUT_WR)
+            until(lambda: q.queue_declare("q", passive=True).method.message_count == 50)
+            assert [q.basic_get("q", auto_ack=True)[2] for i in range(50)] == [b"%02d" % i for i in range(50)]
+            s.close()
+            c.close()
+
+
 def main():
     global LOGS
     *wanted, LOGS = sys.argv[1:]

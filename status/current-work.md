@@ -202,6 +202,7 @@ links inside the broker. There are `internal`, `http`, `ldap`, `cache` and `inte
   Queries can also be written in `advanced.config`.
 - A user that only another server knows and who changes something with the management API is logged in once more on the node that makes the
   change, if that is another one: their password goes there over the connection between the nodes, which has no TLS yet.
+- A login that another server is asked about leaves 1 to 4 KB behind, with LDAP 6 KB, and one with a certificate about 1 KB.
 - `tests/harness/auth_backends.py` has the cases of upstream's suites of the other backends.
 
 ## Shovels
@@ -312,6 +313,9 @@ Each of these leaks memory; the code works around them.
 - `io.fs.exists` (198 bytes each time); on paths that are taken often, open the file and look why only if that fails.
 - An object made inside a closure and put into a list of an object that the closure captured (268 bytes each time).
 - Not worked around: a `bytes` value that passes through two returns (about 170 bytes for each connection of a client, 330 for each run of a tool).
+
+- An exception that goes through a function: what the function had in hand is not let go of, such as a method or frame just
+  decoded. So a connection notes that it waits for an answer (`comesAgain`) instead of throwing `NotYet` all the way.
 
 One crashes:
 

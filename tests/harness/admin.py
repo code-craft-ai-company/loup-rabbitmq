@@ -394,7 +394,7 @@ default_users.extra.vhost_pattern = ^st
 default_users.extra.password = $(EXTRA_PASSWORD)
 default_users.extra.tags = policymaker,monitoring
 vm_memory_high_watermark.relative = 0.4
-auth_ldap.port = 389
+auth_oauth2.resource_server_id = rabbit
 """
 
 
@@ -446,7 +446,7 @@ def test_configuration():
         c.close()
         log = open(s.log).read()
         assert "vm_memory_high_watermark" not in log, log
-        assert "auth_ldap.port is for a plugin" in log, log
+        assert "auth_oauth2.resource_server_id is for a plugin" in log, log
         assert "se#cret" not in log and "from-outside" not in log
 
 
@@ -488,7 +488,7 @@ def test_refused_to_start():
         ("conf", "heartbeat = soon", 'Error transforming datatype for: heartbeat\n"soon" cannot be converted to an integer'),
         ("conf", "just words", "line 1 is not of the form"),
         ("conf", "listeners.ssl.default = 5671\nssl_options.certfile = /nowhere.pem", "ssl_options.certfile invalid, PEM file does not exist"),
-        ("conf", "auth_backends.1 = ldap", "only the internal authentication backend"),
+        ("conf", "auth_backends.1 = ldap", "`rabbitmq_auth_backend_ldap` plugin must be enabled"),
         ("conf", "load_definitions = /nowhere/x.json", "file does not exist"),
         ("json", "[1,", "not_json"),
         ("json", '{"users": [{"name": "a"}]}', "tags_not_present"),
