@@ -99,7 +99,8 @@ class Node(Broker):
 
     def environment(self):
         e = dict(os.environ)
-        e.update(RABBITMQ_NODENAME=self.name, RABBITMQ_DIST_PORT=str(self.node_port), RABBITMQ_ERLANG_COOKIE=self.cluster.cookie)
+        e.update(RABBITMQ_NODENAME=self.name, RABBITMQ_DIST_PORT=str(self.node_port), RABBITMQ_ERLANG_COOKIE=self.cluster.cookie,
+                 RABBITMQ_ADVANCED_CONFIG_FILE=os.path.join(self.home, "advanced.config"))
         plugins = ["rabbitmq_management"] * self.cluster.management + ["rabbitmq_stream"] * self.cluster.streams + self.cluster.plugins
         if plugins:
             e["RABBITMQ_ENABLED_PLUGINS"] = ",".join(plugins)

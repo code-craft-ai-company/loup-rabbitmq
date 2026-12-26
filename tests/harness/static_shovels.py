@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+"""Shovels that a node has from its advanced.config, after upstream's amqp091_static_SUITE, amqp10_static_SUITE and local_static_SUITE.
+
+    static_shovels.py all|<test,...> <directory for logs>"""
+import json, os, subprocess, sys, time, traceback
+
+import shovel as S
+from broker import Broker
+from ports import free_port
+from shovel import Amqp, api, ctl, rows, state, status, until, uri
+
+TESTS = []
+
+
+def test(f):
+    TESTS.append(f)
+    return f
+
+
+def advanced(text):
+    with open(os.path.join(S.B.home, "advanced.config"), "w") as f: f.write(text)
+
+
+def shovels(more="", **all):
+    """The node starts again with these."""
+    advanced("[{rabbitmq_shovel, [{shovels, [%s]}%s]}]." % (", ".join("{%s, [%s]}" % kv for kv in all.items()), more))
+    S.B.restart()
+
+
+def legacy(source="", dest="", queue="src", more=""):
+    return ('{sources, [{broker, "%s"}%s]}, {destinations, [{broker, "%s"}%s]}, {queue, <<"%s">>}%s'
+            % (uri(), source, uri(), dest, queue, more))
+
+
+def now(a="amqp091", b="amqp091", source="", dest="", more=""):
+    u = lambda k: uri("ten" if k == "amqp10" else "local" if k == "local" else "net")
+    return ('{source, [{protocol, %s}, {uris, ["%s"]}%s]}, {destination, [{protocol, %s}, {uris, ["%s"]}%s]}%s'
+            % (a, u(a), source, b, u(b), dest, more))
+
+
+def runs(name="test"):
+    until(lambda: state(name) == "running")
+    return status(name)
+
+
+def log(): return open(S.B.log.name).read()
+
+
+DECLARED = (", {declarations, [{'exchange.declare', [{exchange, <<\"sx\">>}, {type, <<\"direct\">>}, durable]}, "
+            "{'queue.declare', [{queue, <<\"src\">>}, durable]}, "
+            "{'queue.bind', [{exchange, <<\"sx\">>}, {queue, <<\"src\">>}, {routing_key, <<\"k\">>}]}]}")
+DECLARED_THERE = (", {declarations, [{'queue.declare', [{queue, <<\"dst\">>}, {arguments, [{<<\"x-queue-type\">>, longstr, "
+                  "<<\"quorum\">>}]}]}, {'queue.bind', [{exchange, <<\"amq.direct\">>}, {queue, <<\"dst\">>}, {routing_key, <<\"out\">>}]}]}")
+
+
+@test
+def as_before():
+    """What it declares, what it changes of a message, and what is said of it."""
+    shovels(test=legacy(DECLARED, DECLARED_THERE, more=", {publish_fields, [{exchange, <<\"amq.direct\">>}, {routing_key, <<\"out\">>}]}, "
+                        "{publish_properties, [{delivery_mode, 2}, {cluster_id, <<\"mine\">>}, {content_type, <<\"text/x\">>}]}, "
+                        "{add_forward_headers, true}, {add_timestamp_header, true}, {ack_mode, on_confirm}"))
+    r = runs()
+    assert r["type"] == "static" and "vhost" not in r and r["source_protocol"] == "amqp091", r
+    with Amqp() as q:
+        q.publish("k", "one", x="sx", content_type="other", headers={"a": 1})
+        m, p, b = q.take("dst")
+        assert (b, p.content_type, p.delivery_mode, p.cluster_id, p.headers["a"]) == (b"one", "text/x", 2, "mine", 1), p
+        [h] = p.headers["x-shovelled"]
+        assert h == {"shovelled-by": "rabbit@localhost", "shovel-type": "static", "shovel-name": "test",
+                     "src-uri": "amqp://127.0.0.1:%d" % S.B.port, "dest-uri": "amqp://127.0.0.1:%d" % S.B.port}, h
+        assert abs(p.headers["x-shovelled-timestamp"] - time.time()) < 5
+        until(lambda: status()["forwarded"] == 1)
+
+
+@test
+def queue_named_by_the_server():
+    d = (", {declarations, [{'queue.declare', [exclusive, auto_delete]}, "
+         "{'queue.bind', [{exchange, <<\"amq.fanout\">>}, {queue, <<>>}]}]}")
+    for a, b in ("amqp091", "amqp091"), ("local", "amqp091"):
+        shovels(test=now(a, b, d + ", {queue, <<>>}", ", {declarations, [{'queue.declare', [{queue, <<\"dst\">>}]}]}, "
+                         "{publish_fields, [{exchange, <<>>}, {routing_key, <<\"dst\">>}]}", ", {ack_mode, on_confirm}"))
+        runs()
+        with Amqp() as q:
+            q.publish("", "hi", x="amq.fanout")
+            assert q.bodies("dst", 1) == ["hi"]
+
+
+@test
+def between_kinds():
+    kinds = "amqp091", "amqp10", "local"
+    source = {"amqp10": ', {source_address, <<"/queues/src">>}'}
+    dest = {"amqp10": ', {target_address, <<"/queues/dst">>}', "local": ', {dest_exchange, <<>>}, {dest_routing_key, <<"dst">>}',
+            "amqp091": ', {publish_fields, [{exchange, <<>>}, {routing_key, <<"dst">>}]}'}
+    with Amqp() as q:
+        q.queue("src")
+        q.queue("dst")
+    shovels(test=now(source=', {queue, <<"src">>}', dest=dest["amqp091"]))
+    runs()
+    for a in kinds:
+        for b in kinds:
+            for mode in "no_ack", "on_publish", "on_confirm":
+                if mode != "on_confirm" and a != b: continue
+                shovels(test=now(a, b, source.get(a, ', {queue, <<"src">>}'), dest[b] + ", {add_forward_headers, true}",
+                                 ", {ack_mode, %s}" % mode))
+                r = runs()
+                assert (r["source_protocol"], r["destination_protocol"], r["type"]) == (a, b, "static"), r
+                with Amqp() as q:
+                    q.publish("src", *["%d" % i for i in range(50)])
+                    got = [q.take("dst") for i in range(50)]
+                    assert [int(x[2]) for x in got] == list(range(50))
+                    if b != "amqp091": assert got[0][1].headers["x-opt-shovel-type"] == "static", got[0][1]
+                    until(lambda: status()["forwarded"] == 50)
+                    until(lambda: q.count("src") == 0)
+
+
+@test
+def predeclared():
+    """The queue has to be there; it is looked for again and again."""
+    shovels(", {topology, [{predeclared, true}]}", test=now(source=', {queue, <<"src">>}', more=", {reconnect_delay, 1}"))
+    until(lambda: "Shovel 'test'" in log())
+    until(lambda: state() in ("terminated", "starting"))
+    with Amqp() as q: q.queue("src")
+    runs()
+
+
+@test
+def not_predeclared():
+    """Nothing is declared for it either."""
+    shovels(test=now(source=', {queue, <<"src">>}', more=", {reconnect_delay, 1}"))
+    time.sleep(1)
+    assert state() != "running"
+    with Amqp() as q:
+        assert "src" not in ctl("list_queues", "-q", "name")
+        q.queue("src")
+    runs()
+
+
+@test
+def deletes_itself():
+    """It ends when it has moved what was there, and then it begins again."""
+    with Amqp() as q:
+        q.queue("src")
+        q.queue("dst")
+        q.publish("src", *"abc", delivery_mode=2)
+        until(lambda: q.count("src") == 3)
+    shovels(test=now(source=', {queue, <<"src">>}, {delete_after, \'queue-length\'}',
+                     dest=', {publish_fields, [{exchange, <<>>}, {routing_key, <<"dst">>}]}',
+                     more=", {ack_mode, on_confirm}, {reconnect_delay, 0}"))
+    with Amqp() as q:
+        until(lambda: state() == "terminated")
+        assert q.count("dst") == 3
+        assert "Shovel 'test' is stopping: autodelete" in log()
+        time.sleep(1.5)
+        assert state() == "terminated"
+
+
+@test
+def beside_others():
+    """With dynamic ones of the same name."""
+    with Amqp() as q:
+        q.queue("src")
+        q.queue("dst")
+    shovels(test=now(source=', {queue, <<"src">>}', dest=', {publish_fields, [{exchange, <<>>}, {routing_key, <<"dst">>}]}'))
+    runs()
+    S.set_(S.shovel("net", "src2", "dst2"), "test")
+    until(lambda: sorted((r["type"], r["state"], r.get("vhost")) for r in rows()) ==
+          [("dynamic", "running", "/"), ("static", "running", None)])
+    ctl("clear_parameter", "shovel", "test")
+    until(lambda: [r["type"] for r in rows()] == ["static"])
+    assert S.B.tool("delete_shovel", "test")[0] != 0
+    assert [r["type"] for r in rows()] == ["static"]
+
+
+@test
+def pages():
+    with Amqp() as q: q.queue("static")
+    shovels(**{"'my-static'": now(source=', {queue, <<"static">>}', dest=', {publish_fields, [{exchange, <<>>}, {routing_key, <<"static2">>}]}')})
+    runs("my-static")
+    code, all = api("GET", "/shovels")
+    assert code == 200 and [(r["name"], r["type"], r["state"], "vhost" in r) for r in all] == [("my-static", "static", "running", False)], all
+    assert all[0]["src_queue"] == "static" and "dest_exchange" not in all[0], all
+    assert api("GET", "/shovels/%2f")[1] == []
+    assert api("GET", "/shovels/vhost/%2f/my-static")[0] == 404
+    # (whether there was one makes no difference)
+    assert api("DELETE", "/shovels/vhost/%2f/my-static")[0] == 204
+    assert api("DELETE", "/shovels/vhost/%2f/my-static/restart")[0] == 404
+    assert state("my-static") == "running"
+    names = {c["client_properties"].get("connection_name") for c in until(lambda: api("GET", "/connections")[1])}
+    assert names == {"Shovel my-static"}, names
+    ctl("add_user", "watcher", "watcher")
+    ctl("set_user_tags", "watcher", "monitoring")
+    ctl("set_permissions", "watcher", ".*", ".*", ".*")
+    assert api("GET", "/shovels", user="watcher")[1] == []
+    import urllib.request
+    t = urllib.request.urlopen("http://127.0.0.1:%d/metrics" % S.B.prometheus_port).read().decode()
+    assert 'rabbitmq_shovel_static{status="running"} 1' in t and "rabbitmq_shovel_dynamic{" not in t
+    assert "advanced.config" in ctl("status")
+
+
+@test
+def plugin_turned_on_later():
+    with Amqp() as q: q.queue("src")
+    shovels(test=now(source=', {queue, <<"src">>}'))
+    runs()
+    ctl_plugins("disable", "rabbitmq_shovel")
+    ctl_plugins("enable", "rabbitmq_shovel_management", "rabbitmq_shovel_prometheus")
+    runs()
+    ctl("stop_app")
+    ctl("start_app")
+    runs()
+
+
+def ctl_plugins(*a):
+    code, out, err = S.B.tool(*a, script="rabbitmq-plugins")
+    assert code == 0, (out, err)
+
+
+@test
+def wrong():
+    """The node doesn't start, and says why."""
+    good = open(os.path.join(S.B.home, "advanced.config")).read()
+    S.B.kill()
+    for text, why in (
+            ("[{rabbitmq_shovel, [{shovels, [{a, []}]}]}].", "{invalid_shovel_configuration,a,{missing_parameter,sources}}"),
+            ("[{rabbitmq_shovel, [{shovels, invalid}]}].", "require_list_of_shovel_configurations"),
+            ("[{rabbit, [{tcp_listeners, []}]}].", "rabbit: tcp_listeners is not ported"),
+            ("[{rabbit, [", "advanced.config")):
+        advanced(text)
+        r = subprocess.run(S.B.command(), env=S.B.environment(), capture_output=True, text=True, timeout=20)
+        assert r.returncode != 0 and why in r.stdout + r.stderr, (text, r)
+    advanced(good)
+    S.B.start()
+
+
+def cleanup():
+    advanced("[].")
+    S.B.restart()
+    until(lambda: not rows())
+    S.cleanup()
+    with Amqp() as q: q.ch.exchange_delete("sx")
+
+
+def main():
+    want, logs = sys.argv[1], sys.argv[2]
+    os.makedirs(logs, exist_ok=True)
+    metrics, bad = free_port(), 0
+    with Broker(logs + "/static-shovels.log", plugins=["rabbitmq_shovel_management", "rabbitmq_shovel_prometheus"],
+                config="prometheus.tcp.port = %d\n" % metrics) as S.B:
+        S.B.prometheus_port = metrics
+        for f in TESTS:
+            if want != "all" and f.__name__ not in want.split(","): continue
+            t = time.time()
+            try:
+                f()
+                said = "ok"
+            except Exception:
+                traceback.print_exc()
+                said, bad = "FAILED", bad + 1
+            print("%-30s %s %.1f s" % (f.__name__, said, time.time() - t), flush=True)
+            cleanup()
+    print("%d failed" % bad)
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__": main()

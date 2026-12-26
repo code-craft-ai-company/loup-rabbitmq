@@ -168,6 +168,36 @@ def one_node_runs_it(c):
     for n in c.nodes: until(lambda: rows(n) == [])
 
 
+@test
+def static_ones(c):
+    """One node of those that have it runs it; a node that hasn't never does."""
+    a, b, other = c.nodes
+    with On(a) as ch: ch.queue_declare("src", durable=True, arguments={"x-queue-type": "quorum"})
+    with On(a) as ch: ch.queue_declare("dst", durable=True, arguments={"x-queue-type": "quorum"})
+    names = ["s%d" % i for i in range(4)]
+    one = ('{%s, [{source, [{uris, ["amqp://"]}, {queue, <<"src">>}]}, {destination, [{uris, ["amqp://"]}, '
+           '{publish_fields, [{exchange, <<>>}, {routing_key, <<"dst">>}]}]}, {ack_mode, on_confirm}, {reconnect_delay, 1}]}')
+    for n in (a, b):
+        with open(n.home + "/advanced.config", "w") as f:
+            f.write("[{rabbitmq_shovel, [{shovels, [%s]}]}]." % ", ".join(one % s for s in names))
+        n.kill()
+        n.start()
+        n.wait()
+    at = lambda: {r["name"]: r["node"] for r in rows(other) if r["state"] == "running"}
+    until(lambda: len(at()) == 4, 40)
+    time.sleep(3)
+    print("      ", at())
+    assert len(rows(other)) == 4 and set(at().values()) <= {a.name, b.name}, rows(other)
+    fill(other, "src")
+    until(lambda: counts(other) == {"src": 0, "dst": 10}, 20)
+    a.kill()
+    until(lambda: set(at().values()) == {b.name} and len(at()) == 4, 30)
+    b.kill()
+    a.start()
+    a.wait()
+    until(lambda: set(at().values()) == {a.name} and len(at()) == 4, 40)
+
+
 def main():
     want = sys.argv[2:]
     if len(sys.argv) > 1: cluster.LOGS = sys.argv[1]

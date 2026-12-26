@@ -47,7 +47,8 @@ class Broker:
     def environment(self):
         e = {k: v for k, v in os.environ.items() if not k.startswith("RABBITMQ_")}
         e.update(HOME=self.home, RABBITMQ_DIST_PORT=str(self.node_port),
-                 RABBITMQ_ENABLED_PLUGINS_FILE=self.plugins_file)
+                 RABBITMQ_ENABLED_PLUGINS_FILE=self.plugins_file,
+                 RABBITMQ_ADVANCED_CONFIG_FILE=os.path.join(self.home, "advanced.config"))
         return e
 
     def tool(self, *args, script="rabbitmqctl", input=None, timeout=20):

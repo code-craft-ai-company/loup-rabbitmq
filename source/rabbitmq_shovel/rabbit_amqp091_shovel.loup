@@ -17,6 +17,7 @@ from rabbit.mc_convert import (NoteList, annotated);
 from rabbit.outgoing import (OutgoingLine);
 from rabbit.rabbit_basic import (FieldSet, encodeProperties);
 from rabbit.uri_check import (localCredentials);
+from rabbit_common.erlang_terms import (atomShown);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicAck, BasicConsume, BasicPublish, BasicQos,
     BasicReject, ConfirmSelect, MethodRecord, QueueBind, QueueDeclare);
@@ -43,6 +44,8 @@ const TO_CONFIRM: int = 5;
 const TO_LIMIT: int = 6;
 const TO_COUNT: int = 7;
 const TO_CONSUME: int = 8;
+const TO_DECLARE: int = 11;
+const TO_CHECK: int = 12;
 const AT_WORK: int = 9;
 const AT_AN_END: int = 10;
 
@@ -81,6 +84,8 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     var phase: int;
     # What the source consumes from, "" for the queue it declared last.
     var queue: string;
+    # How many of its declarations a static shovel has begun.
+    var declared: int;
     var remaining: int;
     # What was published and is not confirmed: the source's tag of each number.
     var unconfirmed: dict[int, int];
@@ -105,6 +110,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         self.connection = 0;
         self.phase = TO_CONNECT;
         self.queue = config.source.queue;
+        self.declared = 0;
         self.remaining = UNLIMITED;
         self.unconfirmed = {};
         self.oldest = 1;
@@ -116,6 +122,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         return withoutCredentials(self.current);
     }
     pub func line(): int { return self.connection; }
+    pub func queueName(): string { return self.queue; }
 
     # ---- connecting
 
@@ -123,8 +130,8 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         let c = self.config;
         if (self.uris.length() == 0) {
             if (not self.isLocal) {
-                self.home.log("warning", "Shovel '" + c.name + "' in vhost '" + c.vhost
-                    + "' has no more URIs to try for connection");
+                self.home.log("warning", "Shovel " + c.called("vhost")
+                    + " has no more URIs to try for connection");
             }
             self.phase = AT_AN_END;
             let e = self.events;
@@ -140,20 +147,26 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             let p = parseAmqpUri(self.current);
             if (self.isLocal) {
                 let who = localCredentials(p);
-                self.connection = o.open(p.within(who.user, who.password), "Shovel", self, true);
+                self.connection = o.open(p.within(who.user, who.password), c.connectionName(), self, true);
             } else {
-                self.connection = o.open(p, "Shovel", self, false);
+                self.connection = o.open(p, c.connectionName(), self, false);
             }
         } catch (AmqpUriError as e) { why = e.message; }
         if (why != "") { self._unreachable(why); }
     }
+    func _user(): string {
+        try {
+            let who = localCredentials(parseAmqpUri(self.current));
+            return who.user;
+        } catch (AmqpUriError as e) { return ""; }
+    }
     safe modifier func _unreachable(why: string): void {
         let c = self.config;
         if (self.isLocal) {
-            self.home.log("error", "Local shovel user was refused access: " + connectionError(why));
+            self.home.log("error", "Local shovel user " + self._user() + " was refused access");
             self.uris.clear();
         } else {
-            self.home.log("warning", "Shovel '" + c.name + "' in vhost '" + c.vhost + "' failed to connect (URI: "
+            self.home.log("warning", "Shovel " + c.called("vhost") + " failed to connect (URI: "
                 + withoutCredentials(self.current) + "): " + connectionError(why));
             var others: list[string] = [];
             for (u in self.uris) { if (u != self.current) { others.push(u); } }
@@ -185,6 +198,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     pub safe modifier func setUp(): void {
         let s = self.config.source;
         let d = self.config.dest;
+        if (self.config.fixed.isStatic) { self._declareNext(); return; }
         if (self.isSource and s.queue == "") {
             self.phase = TO_MAKE;
             let none: list[TableEntry] = [];
@@ -202,6 +216,22 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             }
             let none: list[TableEntry] = [];
             self._cast(LOOK, QueueDeclare(0, self._queueName(), true, false, false, false, false, none));
+        } else { self._thereIsQueue(); }
+    }
+    # A static shovel: everything that its configuration names, one after the other on its channel.
+    safe modifier func _declareNext(): void {
+        let f = self.config.fixed;
+        var all = f.dest;
+        if (self.isSource) { all = f.source; }
+        if (self.declared < all.length()) {
+            self.phase = TO_DECLARE;
+            let d = all[self.declared];
+            self.declared = self.declared + 1;
+            self._cast(MAIN, d.record);
+        } else if (self.isSource and self.config.source.predeclared and all.length() == 0) {
+            self.phase = TO_CHECK;
+            let none: list[TableEntry] = [];
+            self._cast(MAIN, QueueDeclare(0, self.queue, true, false, false, false, false, none));
         } else { self._thereIsQueue(); }
     }
     func _queueName(): string {
@@ -265,6 +295,12 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
                 let e = self.events;
                 e.endOpened(self.number, self.isSource);
             }
+        } else if (self.phase == TO_DECLARE) {
+            # (what follows may mean the last queue, and what is inside the broker has to know its name)
+            if (self.isLocal and self.config.source.queue == "" and what.queue != "") { self.queue = what.queue; }
+            self._declareNext();
+        } else if (self.phase == TO_CHECK) {
+            self._thereIsQueue();
         } else if (what.name == "queue.declare_ok") {
             self._declared(channel, what.messages);
         } else if (what.name == "queue.bind_ok") {
@@ -322,8 +358,9 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         self.phase = AT_AN_END;
         let e = self.events;
         if (self.isLocal) { e.endClosed(self.number, true, termReason("queue_deleted")); return; }
-        self.home.log("warning", "Shovel {<<\"" + self.config.vhost + "\">>,<<\"" + self.config.name
-            + "\">>} received a 'basic.cancel' from the server");
+        var shown = "{<<\"" + self.config.vhost + "\">>,<<\"" + self.config.name + "\">>}";
+        if (self.config.fixed.isStatic) { shown = atomShown(self.config.name); }
+        self.home.log("warning", "Shovel " + shown + " received a 'basic.cancel' from the server");
         e.endClosed(self.number, true, termReason("needed a restart"));
     }
     pub safe modifier func connectionEnded(why: string): void {
@@ -374,11 +411,15 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         if (not d.addsHeaders) { return; }
         let m = MapOf();
         m.text("shovelled-by", self.home.clusterName());
-        m.text("shovel-type", "dynamic");
+        m.text("shovel-type", c.kind());
         m.text("shovel-name", c.name);
-        m.text("shovel-vhost", c.vhost);
+        if (not c.fixed.isStatic) { m.text("shovel-vhost", c.vhost); }
         m.text("src-uri", source);
         m.text("dest-uri", self.uri());
+        if (c.fixed.isStatic) {
+            self.shovelled = m.value();
+            return;
+        }
         if (s.queue != "") { m.text("src-queue", s.queue); } else {
             m.text("src-exchange", s.exchange);
             m.text("src-exchange-key", s.key);
@@ -413,7 +454,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         if (d.addsTimestamp) { out.add("x-opt-shovelled-timestamp", number10(V_LONG, self.home.wallMs())); }
         if (d.addsHeaders) {
             out.add("x-opt-shovelled-by", utf810(self.home.clusterName()));
-            out.add("x-opt-shovel-type", utf810("dynamic"));
+            out.add("x-opt-shovel-type", utf810(self.config.kind()));
             out.add("x-opt-shovel-name", utf810(self.config.name));
         }
         return out;

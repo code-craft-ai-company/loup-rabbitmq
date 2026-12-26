@@ -9,9 +9,8 @@ import functools, json, os, socket, struct, sys, threading, time, traceback, url
 import pika
 from broker import Broker
 from mqtt_client import (CONNACK, CONNECT, DISCONNECT, PINGRESP, PUBLISH, PUBACK, SUBSCRIBE, UNSUBSCRIBE, Gone, Mqtt, Refused,
+                         packet, props, text, varint)
 from ports import free_port
-    packet,
-                         props, text, varint)
 
 TESTS = []
 OVER_WEB = sys.argv[3:] == ["web"]

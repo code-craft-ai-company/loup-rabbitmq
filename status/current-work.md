@@ -198,8 +198,8 @@ links inside the broker. There are `internal`, `http`, `ldap`, `cache` and `inte
   same one here.
 - `rabbitmq_auth_backend_ldap`: `auth_ldap.*` with all queries, StartTLS and TLS, on a client of our own (`ldap_client.loup`). It is
   checked against OpenLDAP (`tests/harness/ldap.py`), not against Active Directory. Names of hosts in certificates may always have
-  wildcards (`hostname_verification`), what `log = network` writes has its own words, referrals are not followed, and `anon_auth`, which only
-  `advanced.config` can set, stays off.
+  wildcards (`hostname_verification`), what `log = network` writes has its own words, referrals are not followed, and `anon_auth` stays off.
+  Queries can also be written in `advanced.config`.
 - A user that only another server knows and who changes something with the management API is logged in once more on the node that makes the
   change, if that is another one: their password goes there over the connection between the nodes, which has no TLS yet.
 - `tests/harness/auth_backends.py` has the cases of upstream's suites of the other backends.
@@ -211,9 +211,17 @@ parameters, with `src-protocol` and `dest-protocol` `amqp091`, `amqp10` or `loca
 host; not for `amqp10`).
 Each runs on one node of a cluster and moves to another if that one goes. `shovel_status`, `restart_shovel` and `delete_shovel`, the
 management API and its pages (which are not yet tested in a browser), and the metrics are there. `source/amqp_client`, `source/amqp10_client`
-and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`). Missing, and refused:
+and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`,
+`static_shovels.py`).
 
-- Static shovels: there is no `advanced.config` yet.
+Static shovels are written in `advanced.config` (`/etc/rabbitmq/advanced.config` or `RABBITMQ_ADVANCED_CONFIG_FILE`), as upstream has them
+now and as before 3.7. One of the nodes that have a shovel of that name runs it. Of that file only `rabbitmq_shovel` (`shovels` and
+`topology.predeclared`) and the queries of `rabbitmq_auth_backend_ldap` are ported; a node does not start with anything else in it.
+
+Missing, and refused:
+
+- `mandatory` and `immediate` in the `publish_fields` of a static shovel; methods other than those of exchanges and queues in its
+  `declarations`.
 - The connections of shovels within the broker are not in the lists of connections, and the status `flow` is only
   reported for a destination over AMQP 1.0.
 - A shovel from `amqp10` to `amqp091` or `local` that is not told an exchange or a queue to send to ends with
@@ -242,7 +250,7 @@ browser), the metrics and the events are there. Cases of upstream's suites were 
 ## Does not work yet
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
-- No consumer timeouts of classic queues, `advanced.config` or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
+- No consumer timeouts of classic queues or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.

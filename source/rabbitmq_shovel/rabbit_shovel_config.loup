@@ -1,0 +1,494 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_config.erl
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_sup.erl (partial)
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_util.erl (partial)
+
+# Shovels that the node has from its own `advanced.config`, not from a parameter of a virtual host: `{shovels, [{name, [...]}]}` of
+# `rabbitmq_shovel`, as written now (`source` and `destination`) and as before 3.7 (`sources` and `destinations`).
+
+from amqp_client.amqp_uri import (AmqpUriError, parseAmqpUri);
+from rabbit_common.erlang_terms import (ATOM, BINARY, LIST, NUMBER, STRING, TUPLE, Term, propIn);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_BINARY, TAG_BYTE, TAG_LONG, TAG_SHORT, TAG_SIGNEDINT,
+    TAG_TIMESTAMP, TAG_UNSIGNEDBYTE, TAG_UNSIGNEDINT, TAG_UNSIGNEDSHORT, TAG_VOID);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (ExchangeBind, ExchangeDeclare, ExchangeDelete, ExchangeUnbind, QueueBind,
+    QueueDeclare, QueueDelete, QueuePurge, QueueUnbind);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit_common.terms import (ListOf, MapOf, boolOf, intOf, textOf);
+from rabbitmq_shovel.rabbit_shovel_parameters import (AMQP091, AMQP10, Declaration, FixedParts, LOCAL, ShovelConfig);
+from rabbitmq_shovel.rabbit_shovel_settings import (ShovelSettings);
+
+# What each method that may be declared has.
+const DECLARED: list[string] = [
+    "exchange.declare ticket exchange type passive durable auto_delete internal nowait arguments",
+    "exchange.delete ticket exchange if_unused nowait",
+    "exchange.bind ticket destination source routing_key nowait arguments",
+    "exchange.unbind ticket destination source routing_key nowait arguments",
+    "queue.declare ticket queue passive durable exclusive auto_delete nowait arguments",
+    "queue.bind ticket queue exchange routing_key nowait arguments",
+    "queue.unbind ticket queue exchange routing_key arguments",
+    "queue.purge ticket queue nowait",
+    "queue.delete ticket queue if_unused if_empty nowait"];
+const PUBLISH_FIELDS: string = "ticket exchange routing_key mandatory immediate";
+const PUBLISH_PROPERTIES: string = "content_type content_encoding headers delivery_mode priority correlation_id reply_to expiration "
+    + "message_id timestamp type user_id app_id cluster_id";
+const NUMBERED: list[string] = ["delivery_mode", "priority", "timestamp"];
+
+func badShovel(term: string): AdminError { return AdminError(term); }
+func wrongValueOf(key: string, why: string): AdminError { return AdminError("{invalid_parameter_value," + key + "," + why + "}"); }
+
+# ---- terms
+
+func isTrueTerm(t: Term?): bool {
+    match t {
+        Some(x) => { return x.kind == ATOM and x.text == "true"; }
+        None => { return false; }
+    }
+}
+func wholeTerm(t: Term): int? {
+    if (t.kind != NUMBER) { return None; }
+    match parseInt(t.text) {
+        Ok(n) => { return Some(n); }
+        Err(e) => { return None; }
+    }
+}
+func needed(all: Term, key: string): Term {
+    match propIn(all, key) {
+        Some(x) => { return x; }
+        None => { throw badShovel("{missing_parameter," + key + "}"); }
+    }
+}
+func shownKeys(keys: list[string]): string { return "[" + keys.join(",") + "]"; }
+
+# Pairs, each key once.
+func checkPairs(all: Term): void {
+    if (not all.isList()) { throw badShovel("{require_list," + all.shown() + "}"); }
+    var invalid: list[string] = [];
+    var seen: list[string] = [];
+    var twice: list[string] = [];
+    for (t in all.items) {
+        if (t.kind != TUPLE or t.length() != 2) { invalid.push(t.shown()); } else {
+            let key = t.at(0).shown();
+            if (not seen.contains(key)) { seen.push(key); } else if (not twice.contains(key)) { twice.push(key); }
+        }
+    }
+    if (invalid.length() > 0) { throw badShovel("{invalid_parameters," + shownKeys(invalid) + "}"); }
+    if (twice.length() > 0) { throw badShovel("{duplicate_parameters," + shownKeys(twice) + "}"); }
+}
+func keyOfProp(t: Term): string {
+    if (t.kind == TUPLE and t.length() > 0) { return t.at(0).shown(); }
+    return t.shown();
+}
+# The keys of `all` that are not among `known`.
+func unknownKeys(all: Term, known: list[string]): list[string] {
+    var out: list[string] = [];
+    for (t in all.items) {
+        let key = keyOfProp(t);
+        if (not known.contains(key) and not out.contains(key)) { out.push(key); }
+    }
+    return out;
+}
+
+const NUMBER_TYPES: list[string] = ["signedint", "long", "short", "byte", "unsignedbyte", "unsignedshort", "unsignedint",
+    "timestamp"];
+const NUMBER_TAGS: list[int] = [TAG_SIGNEDINT, TAG_LONG, TAG_SHORT, TAG_BYTE, TAG_UNSIGNEDBYTE, TAG_UNSIGNEDSHORT, TAG_UNSIGNEDINT,
+    TAG_TIMESTAMP];
+safe func fieldOfTerm(kind: string, t: Term): FieldValue {
+    if (kind == "longstr" and (t.kind == BINARY or t.kind == STRING)) { return textOf(t.text); }
+    if (kind == "bool" and t.kind == ATOM) { return boolOf(t.text == "true"); }
+    if (kind == "void") { return FieldValue.number(TAG_VOID, 0); }
+    if (kind == "table") { return FieldValue.table(tableOfTerm(t)); }
+    if (kind == "array") {
+        let l = ListOf();
+        for (x in t.items) {
+            if (x.kind != TUPLE or x.length() != 2) { throw badShovel("{invalid_table_field," + x.shown() + "}"); }
+            let v = fieldOfTerm(x.at(0).text, x.at(1));
+            l.add(v);
+        }
+        return l.value();
+    }
+    var at = -1;
+    for ((i, name) in NUMBER_TYPES.enumerate()) { if (name == kind) { at = i; } }
+    match wholeTerm(t) {
+        Some(n) => { if (at >= 0) { return FieldValue.number(NUMBER_TAGS[at], n); } }
+        None => {}
+    }
+    throw badShovel("{invalid_table_field,{" + kind + "," + t.shown() + "}}");
+}
+## A table of AMQP 0-9-1 as Erlang has it: a list of `{<<"name">>, type, value}`.
+pub safe func tableOfTerm(all: Term): list[TableEntry] {
+    if (not all.isList()) { throw badShovel("{require_list," + all.shown() + "}"); }
+    var out: list[TableEntry] = [];
+    for (t in all.items) {
+        if (t.kind != TUPLE or t.length() != 3) { throw badShovel("{invalid_table_field," + t.shown() + "}"); }
+        out.push(TableEntry(t.at(0).text, fieldOfTerm(t.at(1).text, t.at(2))));
+    }
+    return out;
+}
+
+# ---- declarations
+
+# The fields that one of them was given.
+class Given091 {
+    let method: string;
+    let props: Term;
+    pub func constructor(method: string, props: Term) {
+        self.method = method;
+        self.props = props;
+    }
+    pub func on(key: string): bool { return isTrueTerm(propIn(self.props, key)); }
+    pub func text(key: string, otherwise: string): string {
+        match propIn(self.props, key) {
+            Some(x) => {
+                if (x.kind == BINARY) { return x.text; }
+                throw badShovel("{invalid_field," + self.method + "," + key + "," + x.shown() + "}");
+            }
+            None => { return otherwise; }
+        }
+    }
+    pub safe func table(): list[TableEntry] {
+        match propIn(self.props, "arguments") {
+            Some(x) => { return tableOfTerm(x); }
+            None => { return []; }
+        }
+    }
+}
+# (`nowait` changes nothing: whoever asks waits for the answer all the same.)
+safe func declarationOf(method: string, g: Given091): Declaration {
+    let args = g.table();
+    let queue = g.text("queue", "");
+    let exchange = g.text("exchange", "");
+    let key = g.text("routing_key", "");
+    let to = g.text("destination", "");
+    let from_ = g.text("source", "");
+    let reply = method + "_ok";
+    if (method == "'exchange.declare'") {
+        return Declaration(ExchangeDeclare(0, exchange, g.text("type", "direct"), g.on("passive"), g.on("durable"),
+            g.on("auto_delete"),
+            g.on("internal"), false, args));
+    }
+    if (method == "'exchange.delete'") { return Declaration(ExchangeDelete(0, exchange, g.on("if_unused"), false)); }
+    if (method == "'exchange.bind'") { return Declaration(ExchangeBind(0, to, from_, key, false, args)); }
+    if (method == "'exchange.unbind'") { return Declaration(ExchangeUnbind(0, to, from_, key, false, args)); }
+    if (method == "'queue.bind'") { return Declaration(QueueBind(0, queue, exchange, key, false, args)); }
+    if (method == "'queue.unbind'") { return Declaration(QueueUnbind(0, queue, exchange, key, args)); }
+    if (method == "'queue.purge'") { return Declaration(QueuePurge(0, queue, false)); }
+    if (method == "'queue.delete'") { return Declaration(QueueDelete(0, queue, g.on("if_unused"), g.on("if_empty"), false)); }
+    # A queue that others can use, too, outlives a restart.
+    let isDurable = g.on("durable") or not g.on("exclusive");
+    return Declaration(QueueDeclare(0, queue, g.on("passive"), isDurable, g.on("exclusive"), g.on("auto_delete"), false, args));
+}
+safe func declarationsIn(endpoint: Term): list[Declaration] {
+    var out: list[Declaration] = [];
+    match propIn(endpoint, "declarations") {
+        Some(all) => {
+            if (not all.isList()) { throw badShovel("{require_list," + all.shown() + "}"); }
+            for (t in all.items) {
+                var method = t.shown();
+                var props = Term(LIST, "");
+                if (t.kind == TUPLE and t.length() == 2) {
+                    method = t.at(0).shown();
+                    props = t.at(1);
+                }
+                var known: list[string] = [];
+                for (d in DECLARED) {
+                    let words = d.split(" ");
+                    if ("'" + words[0] + "'" == method) { for (w in words) { known.push(w); } }
+                }
+                if (known.length() == 0) { throw badShovel("{unknown_method_name," + method + "}"); }
+                if (not props.isList()) {
+                    throw badShovel("{expected_method_field_list," + method + "," + props.shown() + "}");
+                }
+                let unknown = unknownKeys(props, known);
+                if (unknown.length() > 0) {
+                    throw badShovel("{unknown_fields," + method + "," + shownKeys(unknown) + "}");
+                }
+                let d = declarationOf(method, Given091(method, props));
+                out.push(d);
+            }
+        }
+        None => {}
+    }
+    return out;
+}
+
+# ---- the two ends
+
+func binaryAt(endpoint: Term, key: string, called: string): string {
+    var shown = "undefined";
+    match propIn(endpoint, key) {
+        Some(x) => {
+            if (x.kind == BINARY) { return x.text; }
+            shown = x.shown();
+        }
+        None => {}
+    }
+    throw wrongValueOf(called, "{require_binary," + shown + "}");
+}
+safe func urisIn(to: MapOf, key: string, endpoint: Term): void {
+    let all = needed(endpoint, "uris");
+    if (not all.isList() or all.length() == 0) { throw badShovel("{expected_non_empty_list,uris}"); }
+    let l = ListOf();
+    for (u in all.items) {
+        if (u.kind != STRING and u.kind != BINARY) { throw badShovel("expected_string_uri"); }
+        l.text(u.text);
+    }
+    let m = to;
+    m.add(key, l.value());
+}
+func protocolOfEnd(endpoint: Term): string {
+    match propIn(endpoint, "protocol") {
+        Some(p) => {
+            if (p.kind == ATOM and [AMQP091, AMQP10, LOCAL].contains(p.text)) { return p.text; }
+            throw wrongValueOf("protocol", p.shown());
+        }
+        None => { return AMQP091; }
+    }
+}
+safe func flagIn(to: MapOf, name: string, endpoint: Term, key: string): void {
+    let m = to;
+    match propIn(endpoint, key) {
+        Some(x) => {
+            if (x.kind != ATOM or (x.text != "true" and x.text != "false")) { throw wrongValueOf(key, x.shown()); }
+            m.flag(name, x.text == "true");
+        }
+        None => {}
+    }
+}
+
+safe func sourceIn(to: MapOf, s: Term): void {
+    let m = to;
+    let protocol = protocolOfEnd(s);
+    m.text("src-protocol", protocol);
+    if (protocol == AMQP10) {
+        m.text("src-address", binaryAt(s, "source_address", "source_address"));
+    } else {
+        m.text("src-queue", binaryAt(s, "queue", "queue"));
+    }
+    if (protocol != LOCAL) {
+        match propIn(s, "prefetch_count") {
+            Some(x) => {
+                let n = wholeTerm(x);
+                if (n == None or n! < 0) { throw wrongValueOf("prefetch_count", "{require_non_negative_integer," + x.shown()
+                    + "}"); }
+                m.number("src-prefetch-count", n!);
+            }
+            None => {}
+        }
+    }
+    match propIn(s, "consumer_args") {
+        Some(x) => { m.add("src-consumer-args", FieldValue.table(tableOfTerm(x))); }
+        None => {}
+    }
+    if (propIn(s, "consumer_name") != None) { m.text("src-consumer-name", binaryAt(s, "consumer_name", "consumer_name")); }
+    match propIn(s, "delete_after") {
+        Some(x) => {
+            let n = wholeTerm(x);
+            if (n != None and n! >= 0) { m.number("src-delete-after", n!); } else if (x.kind == ATOM and (x.text == "never"
+                or (x.text == "queue-length" and protocol != AMQP10))) { m.text("src-delete-after", x.text); } else {
+                throw wrongValueOf("delete_after", x.shown());
+            }
+        }
+        None => {}
+    }
+    match propIn(s, "delete_after_duration") {
+        Some(x) => {
+            let n = wholeTerm(x);
+            if (n != None and n! > 0) { m.number("src-delete-after-duration", n!); } else if (x.shown() != "undefined") {
+                throw wrongValueOf("delete_after_duration", x.shown());
+            }
+        }
+        None => {}
+    }
+}
+func fieldsIn(endpoint: Term, key: string, known: string): Term {
+    var all = Term(LIST, "");
+    match propIn(endpoint, key) {
+        Some(x) => { all = x; }
+        None => {}
+    }
+    if (not all.isList()) { throw wrongValueOf("publish_properties", "{require_list," + all.shown() + "}"); }
+    let names = known.split(" ");
+    let unexpected = unknownKeys(all, names);
+    if (unexpected.length() > 0) {
+        throw wrongValueOf("publish_properties", "{unexpected_fields," + shownKeys(unexpected) + "," + shownKeys(names) + "}");
+    }
+    return all;
+}
+safe func propertiesOf(all: Term): FieldValue {
+    let m = MapOf();
+    for (key in PUBLISH_PROPERTIES.split(" ")) {
+        match propIn(all, key) {
+            Some(x) => {
+                if (key == "headers") { m.add(key, FieldValue.table(tableOfTerm(x))); } else if (NUMBERED.contains(key)) {
+                    let n = wholeTerm(x);
+                    if (n == None or n! < 0) { throw wrongValueOf("publish_properties", "{" + key + "," + x.shown() + "}"); }
+                    m.add(key, intOf(n!));
+                } else if (x.kind == BINARY) { m.text(key, x.text); } else if (x.shown() != "undefined") {
+                    throw wrongValueOf("publish_properties", "{" + key + "," + x.shown() + "}");
+                }
+            }
+            None => {}
+        }
+    }
+    return m.value();
+}
+# (`properties` and the annotations for an address of AMQP 1.0 are read and then left alone, as upstream does.)
+safe func destIn(to: MapOf, d: Term): void {
+    let m = to;
+    let protocol = protocolOfEnd(d);
+    m.text("dest-protocol", protocol);
+    if (protocol == AMQP10) {
+        m.text("dest-address", binaryAt(d, "target_address", "target_address"));
+    } else if (protocol == LOCAL) {
+        if (propIn(d, "dest_exchange") != None) { m.text("dest-exchange", binaryAt(d, "dest_exchange", "dest_exchange")); }
+        if (propIn(d, "dest_routing_key") != None) {
+            m.text("dest-exchange-key", binaryAt(d, "dest_routing_key", "dest_exchange_key"));
+        }
+    } else {
+        let props = fieldsIn(d, "publish_properties", PUBLISH_PROPERTIES);
+        m.add("dest-publish-properties", propertiesOf(props));
+        let fields = fieldsIn(d, "publish_fields", PUBLISH_FIELDS);
+        if (propIn(fields, "exchange") != None) { m.text("dest-exchange", binaryAt(fields, "exchange", "publish_fields")); }
+        if (propIn(fields, "routing_key") != None) { m.text("dest-exchange-key", binaryAt(fields, "routing_key",
+            "publish_fields")); }
+        for (key in ["mandatory", "immediate"]) {
+            if (isTrueTerm(propIn(fields, key))) { throw wrongValueOf("publish_fields", key + "_is_not_ported"); }
+        }
+    }
+    flagIn(m, "dest-add-forward-headers", d, "add_forward_headers");
+    flagIn(m, "dest-add-timestamp-header", d, "add_timestamp_header");
+}
+
+# ---- the form that it had before 3.7
+
+func brokersIn(all: Term): list[Term] {
+    var out: list[Term] = [];
+    match propIn(all, "brokers") {
+        Some(x) => {
+            if (not x.isList()) { throw badShovel("{require_list,brokers," + x.shown() + "}"); }
+            for (u in x.items) { out.push(u); }
+        }
+        None => { out.push(needed(all, "broker")); }
+    }
+    if (out.length() == 0) { throw badShovel("{expected_non_empty_list,brokers}"); }
+    for (u in out) {
+        if (u.kind != STRING and u.kind != BINARY) { throw badShovel("expected_string_uri"); }
+        try { let p = parseAmqpUri(u.text); } catch (AmqpUriError as e) { throw badShovel(e.message); }
+    }
+    return out;
+}
+safe func keyedTerm(key: string, value: Term): Term {
+    let t = Term(TUPLE, "");
+    t.add(Term(ATOM, key));
+    t.add(value);
+    return t;
+}
+safe func endOfLegacy(all: Term, whole: Term, keys: list[string]): Term {
+    let uris = Term(LIST, "");
+    for (u in brokersIn(all)) { uris.add(u); }
+    let out = Term(LIST, "");
+    out.add(keyedTerm("uris", uris));
+    match propIn(all, "declarations") {
+        Some(x) => { out.add(keyedTerm("declarations", x)); }
+        None => {}
+    }
+    for (k in keys) {
+        match propIn(whole, k) {
+            Some(x) => { out.add(keyedTerm(k, x)); }
+            None => {}
+        }
+    }
+    return out;
+}
+
+# ---- a shovel
+
+func ackModeIn(all: Term, otherwise: string): string {
+    match propIn(all, "ack_mode") {
+        Some(x) => {
+            if (x.kind == ATOM and ["no_ack", "on_publish", "on_confirm"].contains(x.text)) { return x.text.replace("_", "-"); }
+            throw wrongValueOf("ack_mode",
+                "{ack_mode_value_requires_one_of,{no_ack,on_publish,on_confirm}," + x.shown() + "}");
+        }
+        None => { return otherwise; }
+    }
+}
+## The shovel `name`; an AdminError says what is wrong with it.
+pub safe func staticShovel(name: string, all: Term, settings: ShovelSettings): ShovelConfig {
+    checkPairs(all);
+    var source = Term(LIST, "");
+    var dest = Term(LIST, "");
+    var otherwise = "no-ack";
+    if (propIn(all, "source") == None) {
+        let from_ = needed(all, "sources");
+        checkPairs(from_);
+        let uris = brokersIn(from_);
+        let to = needed(all, "destinations");
+        checkPairs(to);
+        dest = endOfLegacy(to, all, ["publish_properties", "publish_fields", "add_forward_headers", "add_timestamp_header"]);
+        let queue = needed(all, "queue");
+        otherwise = "on-confirm";
+        source = endOfLegacy(from_, all, ["queue", "delete_after", "delete_after_duration", "prefetch_count"]);
+    } else {
+        source = needed(all, "source");
+        dest = needed(all, "destination");
+        checkPairs(source);
+        checkPairs(dest);
+    }
+    let mode = ackModeIn(all, otherwise);
+    let def = MapOf();
+    def.text("ack-mode", mode);
+    match propIn(all, "reconnect_delay") {
+        Some(x) => {
+            var n = 0;
+            match wholeTerm(x) {
+                Some(k) => { n = k; }
+                None => {}
+            }
+            def.number("reconnect-delay", n);
+        }
+        None => {}
+    }
+    let from091 = declarationsIn(source);
+    let to091 = declarationsIn(dest);
+    sourceIn(def, source);
+    destIn(def, dest);
+    urisIn(def, "src-uri", source);
+    urisIn(def, "dest-uri", dest);
+    let parts = FixedParts(true, from091, to091);
+    let c = ShovelConfig("", name, def.value(), settings, parts);
+    if (c.source.protocol != AMQP10 and settings.predeclared and from091.length() == 0 and c.source.queue == "") {
+        throw wrongValueOf("declarations", "{require_non_empty}");
+    }
+    return c;
+}
+## All of them.
+pub safe func staticShovels(settings: ShovelSettings): list[ShovelConfig] {
+    var out: list[ShovelConfig] = [];
+    match settings.shovels {
+        Some(all) => {
+            var names: list[string] = [];
+            if (not all.isList()) { throw badShovel("require_list_of_shovel_configurations"); }
+            for (t in all.items) {
+                if (t.kind != TUPLE or t.length() != 2 or t.at(0).kind != ATOM or not t.at(1).isList()) {
+                    throw badShovel("require_list_of_shovel_configurations");
+                }
+                let name = t.at(0).text;
+                if (names.contains(name)) { throw badShovel("{duplicate_shovel_definition," + t.at(0).shown() + "}"); }
+                names.push(name);
+                var why = "";
+                try {
+                    let c = staticShovel(name, t.at(1), settings);
+                    out.push(c);
+                } catch (AdminError as e) { why = e.message; }
+                if (why != "") { throw badShovel("{invalid_shovel_configuration," + t.at(0).shown() + "," + why + "}"); }
+            }
+        }
+        None => {}
+    }
+    return out;
+}

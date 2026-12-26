@@ -105,9 +105,9 @@ def who_asks():
 def groups():
     of = lambda n: '"cn=%s,%s"' % (n, GROUPS)
     where = {"group_lookup_base": GROUPS}
-    for query, alice, bob in ("{in_group, %s}" % of("wheel"), True, False), ("{in_group_nested, %s}" % of("admins"), True, True), \
-            ("{'and', [{in_group_nested, %s, \"member\", onelevel}]}" % of("admins"), True, True), ("{in_group_nested, %s}" % of("staff"), False, False), \
-            ("{in_group_nested, %s}" % of("round"), True, False), \
+    for query, alice, bob in ("{in_group, %s}" % of("wheel"), True, False), ("{'and', [{in_group_nested, %s}]}" % of("admins"), True, True), \
+            ("{'and', [{in_group_nested, %s, \"member\", onelevel}]}" % of("admins"), True, True), ("{'and', [{in_group_nested, %s}]}" % of("staff"), False, False), \
+            ("{'and', [{in_group_nested, %s}]}" % of("round"), True, False), \
             ("{'or', [{in_group, %s}, {in_group, %s}, {in_group, %s}]}" % (of("bananas"), of("apples"), of("wheel")), True, False), \
             ("{'and', [{in_group, %s}, {in_group, %s}]}" % (of("bananas"), of("wheel")), False, False):
         with node({**where, "queries.vhost_access": query}) as b:

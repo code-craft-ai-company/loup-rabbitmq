@@ -15,11 +15,12 @@ from rabbit.rabbit import (Broker, BrokerPart);
 from rabbit.rabbit_ctl import (Request);
 from rabbit.rabbit_realm import (AdminWork, Realm);
 from rabbit_common.rabbit_binary_parser import (FieldValue);
-from rabbit_common.rabbit_misc import (sameField);
+from rabbit_common.rabbit_misc import (AdminError, sameField);
 from rabbit_common.terms import (ListOf, MapOf);
 from rabbitmq_shovel.rabbit_shovel_behaviour import (ShovelMessage, EndReason, ShovelEvents, ShovelHome, TagList);
-from rabbitmq_shovel.rabbit_shovel_parameters import (SHOVEL, SHOVEL_USER, ShovelConfig);
-from rabbitmq_shovel.rabbit_shovel_status import (ShovelReport);
+from rabbitmq_shovel.rabbit_shovel_config import (staticShovels);
+from rabbitmq_shovel.rabbit_shovel_parameters import (SHOVEL, SHOVEL_USER, ShovelConfig, noFixedParts);
+from rabbitmq_shovel.rabbit_shovel_status import (ShovelReport, nameFields);
 from rabbitmq_shovel.rabbit_shovel_worker import (ShovelWorker);
 
 pub const SHOVEL_PLUGIN: string = "rabbitmq_shovel";
@@ -46,7 +47,7 @@ class KeptShovel {
         self.name = name;
         self.value = value;
         self.config = config;
-        self.report = ShovelReport(vhost, name, wall);
+        self.report = ShovelReport(vhost, name, config.kind(), wall);
         self.worker = 0;
         self.restarts = 0;
         self.startAt = startAt;
@@ -90,6 +91,8 @@ class ClearShovel implements AdminWork {
 }
 
 func shovelKey(vhost: string, name: string): string { return vhost + "\n" + name; }
+# As the nodes tell each other which static shovels they have.
+func sharedShovel(name: string): string { return "static_shovel:" + name.replace(" ", "\n"); }
 func mixed(s: string): int {
     var h = 5381;
     let n: int = s.byteLength();
@@ -122,6 +125,9 @@ pub class ShovelSupervisor implements BrokerPart, ShovelHome, ShovelEvents {
     var nodes: string;
     var lookAt: int;
     var began: int;
+    # The shovels of this node's own configuration, once it was asked for them.
+    var fixed: list[ShovelConfig];
+    var hasFixed: bool;
     pub func constructor(broker: Broker, lines: OutgoingLines) {
         self.broker = broker;
         self.lines = lines;
@@ -132,6 +138,8 @@ pub class ShovelSupervisor implements BrokerPart, ShovelHome, ShovelEvents {
         self.nodes = "";
         self.lookAt = 0;
         self.began = -1;
+        self.fixed = [];
+        self.hasFixed = false;
     }
 
     # ---- for the shovels
@@ -169,7 +177,7 @@ pub class ShovelSupervisor implements BrokerPart, ShovelHome, ShovelEvents {
 
     func _wants(): bool {
         let b = self.broker;
-        if (not b.isReady or not b.realm.hasPlugin(SHOVEL_PLUGIN) or not b.realm.settings.shovel.isStandard) { return false; }
+        if (not b.isReady or not b.hasOpened or not b.realm.hasPlugin(SHOVEL_PLUGIN) or not b.realm.settings.shovel.isStandard) { return false; }
         return b.seesMost();
     }
     pub safe modifier func tick(now: int): void {
@@ -204,6 +212,14 @@ pub class ShovelSupervisor implements BrokerPart, ShovelHome, ShovelEvents {
                     }
                 }
             }
+            self._readFixed();
+            for (c in self.fixed) {
+                let there = self.broker.nodesWith(sharedShovel(c.name));
+                if (chosenNode(there, shovelKey("", c.name)) == self.broker.nodeName) {
+                    wanted[shovelKey("", c.name)] = true;
+                    self._wantFixed(c, now, there.length() > 1);
+                }
+            }
         }
         for (key in self.kept.keys()) { if (not wanted.contains(key)) { self._drop(key, now); } }
     }
@@ -219,8 +235,28 @@ pub class ShovelSupervisor implements BrokerPart, ShovelHome, ShovelEvents {
             }
             None => {}
         }
-        let config = ShovelConfig(vhost, name, value, self.broker.realm.settings.shovel);
+        let config = ShovelConfig(vhost, name, value, self.broker.realm.settings.shovel, noFixedParts());
         self.kept[key] = KeptShovel(vhost, name, value, config, at, self.wallMs());
+    }
+    # What is wrong with them is known since the node started, unless the plugin was not on then.
+    safe modifier func _readFixed(): void {
+        if (self.hasFixed) { return; }
+        self.hasFixed = true;
+        try {
+            for (c in staticShovels(self.broker.realm.settings.shovel)) { self.fixed.push(c); }
+        } catch (AdminError as e) { self.log("error", "Static shovels cannot be started: " + e.message); }
+        var told: list[string] = [];
+        for (c in self.fixed) { told.push(sharedShovel(c.name)); }
+        let b = self.broker;
+        b.share(told);
+    }
+    safe modifier func _wantFixed(c: ShovelConfig, now: int, hasOthers: bool): void {
+        let key = shovelKey("", c.name);
+        if (self.kept.contains(key)) { return; }
+        var at = now;
+        if (hasOthers) { at = now + MOVE_MS; }
+        let nothing = MapOf();
+        self.kept[key] = KeptShovel("", c.name, nothing.value(), c, at, self.wallMs());
     }
     safe modifier func _drop(key: string, now: int): void {
         match self.kept.remove(key) {
@@ -229,9 +265,7 @@ pub class ShovelSupervisor implements BrokerPart, ShovelHome, ShovelEvents {
                     Some(w) => { w.stop(); }
                     None => {}
                 }
-                let m = MapOf();
-                m.text("name", k.name);
-                m.text("vhost", k.vhost);
+                let m = nameFields(k.vhost, k.name, k.config.kind());
                 let b = self.broker;
                 let e = b.coreMetrics().events;
                 e.happened("shovel_worker_removed", m);
@@ -317,6 +351,11 @@ pub class ShovelSupervisor implements BrokerPart, ShovelHome, ShovelEvents {
         for (w in self.workers.values()) { w.stop(); }
         self.workers.clear();
         self.kept.clear();
+        self.fixed.clear();
+        self.hasFixed = false;
+        let none: list[string] = [];
+        let b = self.broker;
+        b.share(none);
     }
 
     # ---- what the ends say
