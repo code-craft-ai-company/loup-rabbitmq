@@ -490,7 +490,7 @@ def test_refused_to_start():
         ("conf", "nonsense.key = 1", "You've tried to set nonsense.key, but there is no setting with that name."),
         ("conf", "heartbeat = soon", 'Error transforming datatype for: heartbeat\n"soon" cannot be converted to an integer'),
         ("conf", "just words", "line 1 is not of the form"),
-        ("conf", "listeners.ssl.default = 5671", "TLS is not ported"),
+        ("conf", "listeners.ssl.default = 5671\nssl_options.certfile = /nowhere.pem", "ssl_options.certfile invalid, PEM file does not exist"),
         ("conf", "auth_backends.1 = ldap", "only the internal authentication backend"),
         ("conf", "load_definitions = /nowhere/x.json", "file does not exist"),
         ("json", "[1,", "not_json"),

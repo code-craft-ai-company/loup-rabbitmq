@@ -3,8 +3,8 @@
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
 streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP, Web STOMP,
-MQTT, Web MQTT, shovels and federation are done, but for what belongs to later parts. Next come authentication
-backends and TLS, then the rest.
+MQTT, Web MQTT, shovels, federation and TLS are done, but for what belongs to later parts. Next come the other
+authentication backends and OAuth 2, then the rest.
 
 ## Works
 
@@ -36,8 +36,9 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
   `queue_leader_locator` and `x-queue-leader-locator` say.
 - Definition files (`load_definitions`, a file or a directory), as RabbitMQ exports them.
 - `rabbitmq.conf` (`--config` or `RABBITMQ_CONFIG_FILE`; a file or a directory of `.conf` files). All of upstream's keys are
-  known. One that does nothing here yet is logged as a warning; TLS, other authentication backends and what else would
+  known. One that does nothing here yet is logged as a warning; other authentication backends and what else would
   leave a node less safe than it looks stop the start.
+- TLS 1.3 and 1.2 for the clients of every protocol, and for shovels and federation upstreams: see below.
 - The management interface (`rabbitmq-plugins enable rabbitmq_management`): see below.
 - `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-queues`, `rabbitmq-streams`, `rabbitmq-upgrade` and `rabbitmq-plugins` (`build/`, links to the broker's own program): see below.
 - Memory and disk alarms: publishers of every node are held back while one is short, and told with `connection.blocked`.
@@ -112,7 +113,7 @@ The API listens on port 15672 with upstream's paths, status codes, columns, pagi
 has most cases of upstream's own suite), and serves upstream's web pages; `tests/harness/web_ui.py` walks through them in a browser.
 Different or missing, each refused if it is configured or asked for:
 
-- TLS, OAuth 2 logins, and `management.credential_encryption_secret`.
+- OAuth 2 logins, and `management.credential_encryption_secret`.
 - `rabbitmqadmin` for download. The version of Erlang is shown as `none`, the threads of the program as its processes.
 - The memory of a quorum queue is not known and shows as `?`.
 
@@ -132,19 +133,19 @@ Different or missing, each refused if it is configured or asked for:
 - Metrics of the Erlang machine (`erlang_vm_...`, `erlang_mnesia_...`), and of Ra's files (segments, mem tables, `rabbitmq_raft_wal_...`):
   there is nothing of the kind. In `rabbitmq_build_info` the version of Erlang and of the client library are `none`.
 - What only an Erlang node counts is 0: reductions, garbage collections, reads and writes of files.
-- Answers are not compressed (`prometheus.tcp.compress` is taken and does nothing), and there is no TLS.
+- Answers are not compressed (`prometheus.tcp.compress` is taken and does nothing).
 - A bad `queue` filter is told in the words of our library for regular expressions.
 
 ## STOMP
 
 `rabbitmq-plugins enable rabbitmq_stomp`: port 61613, STOMP 1.0, 1.1 and 1.2, with upstream's destinations, headers, errors, `stomp.*`
 settings and `list_stomp_connections`. Upstream's own Python suite passes (`tests/harness/stomp_python.py`), and the cases of its
-`system_SUITE` were written again (`tests/harness/stomp_suite.py`). There is no TLS (so no `stomp.ssl_cert_login`) and no proxy
-protocol; both are refused if they are configured.
+`system_SUITE` were written again (`tests/harness/stomp_suite.py`). There is no
+proxy protocol yet; it is refused if it is configured.
 
 `rabbitmq_web_stomp` has the same by WebSockets, on port 15674 at `/ws`, with `web_stomp.*`: origins, HTTP authentication, compression,
 limits and close codes as upstream has them (`tests/harness/web_stomp.py`). A compressed message stands by itself
-(`no_context_takeover`), HTTP/2 comes with TLS, and settings for the number of acceptors, the backlog and the lengths of headers are
+(`no_context_takeover`), there is no HTTP/2, and settings for the number of acceptors, the backlog and the lengths of headers are
 taken with a warning and do nothing. `rabbitmq_web_stomp_examples` serves upstream's pages on port 15670.
 
 ## MQTT
@@ -156,8 +157,33 @@ as upstream converts them. Of 5.0 there are session and message expiry, topic al
 properties, flow control, delayed wills and reason codes; as with upstream, no shared subscriptions, and QoS 2 is taken as QoS 1. Retained
 messages are, as upstream has it, only known to the node they were published at and only found by a filter without wildcards.
 `rabbitmq_web_mqtt` has the same by WebSockets, on port 15675 at `/ws`. The cases of upstream's suites were written again
-(`tests/harness/mqtt_suite.py`, also by WebSockets, and `mqtt_cluster.py`). There is no TLS (so no `mqtt.ssl_cert_login`), no proxy protocol, no
+(`tests/harness/mqtt_suite.py`, also by WebSockets, and `mqtt_cluster.py`). There is no proxy protocol, no
 message interceptor, and no tracing yet.
+
+## TLS
+
+`source/loup_tls/` is a library of our own, as Loup has none: TLS 1.3 and 1.2, both sides, with X.509. It was checked against OpenSSL and Python
+(`tests/harness/tls.sh`), with known answers for all of its arithmetic, and with broken input; **nobody else has reviewed it**, which counts for more here
+than in the rest. `tests/harness/broker_tls.py` checks the broker with it.
+
+- `listeners.ssl.*` and `ssl_options.*`, those of MQTT, STOMP, the stream protocol, management, Prometheus and the web plugins,
+  `amqp_client.ssl_options.*` and `amqp10_client.ssl_options.*`, and the parameters of `amqps://` URIs. Certificate files are read again every two minutes.
+- Suites: AES-GCM and ChaCha20-Poly1305, with ECDHE over X25519, P-256, P-384 and P-521; certificates with RSA, ECDSA and Ed25519 keys. AES is only offered on
+  processors with instructions for it, as anything else would tell of the key by its time.
+- Not there, and refused if it is configured: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman, lists of revoked certificates, pre-shared keys. Also not
+  there: resumed sessions (every connection makes a whole handshake), name constraints, keys that 3DES protects.
+- Not yet: TLS between nodes, `definitions.tls.*`, `log.syslog.ssl_options.*`, encrypted passwords of keys.
+
+### Logins by certificate, and the trust store
+
+- `rabbitmq_auth_mechanism_ssl`: the mechanism EXTERNAL for AMQP 0-9-1, AMQP 1.0 and the stream protocol, by `ssl_cert_login_from`; offered on
+  connections with TLS only. `mqtt.ssl_cert_login`, `stomp.ssl_cert_login` and `mqtt.ssl_cert_client_id_from` do the same for those protocols, also by
+  WebSockets. Shovels and federation links can log in that way (`auth_mechanism=external`, `sasl=external`).
+- `rabbitmq_trust_store`: certificates of clients that are good without an authority, from the files of a directory or from a web server, with
+  `list_trust_store_certificates` and `refresh_trust_store`. As the listeners start, the files are read already, but what the web server has may still
+  be on its way. Providers that are modules of Erlang are told of in the log and do nothing.
+- The web server is asked by an HTTP client of our own (`rabbit_common/rabbit_httpc.loup`): one connection for each question, no redirects.
+- `tests/harness/certificates.py` has upstream's cases of both plugins and those of `auth_SUITE` of MQTT about certificates.
 
 ## Shovels
 
@@ -168,7 +194,6 @@ Each runs on one node of a cluster and moves to another if that one goes. `shove
 management API and its pages (which are not yet tested in a browser), and the metrics are there. `source/amqp_client`, `source/amqp10_client`
 and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`). Missing, and refused:
 
-- `amqps://`, until there is TLS.
 - Static shovels: there is no `advanced.config` yet.
 - The connections of shovels within the broker are not in the lists of connections, and the status `flow` is only
   reported for a destination over AMQP 1.0.
@@ -188,7 +213,6 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 browser), the metrics and the events are there. Cases of upstream's suites were written again (`tests/harness/federation.py`,
 `federation_cluster.py`). What to know:
 
-- `amqps://` upstreams are refused until there is TLS.
 - As upstream, the queue that a link keeps there has the cluster's name in it, and before `set_cluster_name` each node has another one: a
   link that moves then begins a new queue, and what is left in the old one stays there.
 - As upstream, exported definitions of a broker that others federate from have bindings whose exchanges are not in the file; importing them
@@ -199,7 +223,7 @@ browser), the metrics and the events are there. Cases of upstream's suites were 
 ## Does not work yet
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
-- No TLS, consumer timeouts of classic queues, `advanced.config` or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
+- No consumer timeouts of classic queues, `advanced.config` or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
@@ -219,7 +243,7 @@ browser), the metrics and the events are there. Cases of upstream's suites were 
 
 - As upstream's, a stream's files are written but not synced before a message is confirmed: what protects it is that most
   members have it. The files have a format of their own.
-- There is no TLS listener and no PROXY protocol for them yet.
+- There is no PROXY protocol for them yet.
 - Compressed batches go to clients of the stream protocol as they are; consumers over AMQP do not get them, as upstream.
 
 ## Loup 1.36.1 pitfalls met here (natively compiled code)

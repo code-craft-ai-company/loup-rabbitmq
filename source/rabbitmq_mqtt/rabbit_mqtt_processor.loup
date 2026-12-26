@@ -50,6 +50,7 @@ from rabbitmq_mqtt.rabbit_mqtt_packet import (CONNACK, CONNECT, ConnectPacket, D
         writeUnsuback);
 from rabbitmq_mqtt.rabbit_mqtt_retainer import (retain, retainedAt, startRetainer);
 from rabbitmq_mqtt.rabbit_mqtt_util import (amqpToMqtt, filterTakes, mqttQueueName, mqttToAmqp, willQueueName);
+from rabbit.rabbit_ssl import (Caller, CertificateLogin, CertificateName, TlsFacts, UNSAFE_LOGIN);
 
 # How long who may not come in waits for the answer.
 const SILENT_CLOSE_MS: int = 3000;
@@ -212,6 +213,7 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
     let key: string;
     pub let name: string;
     let loopback: bool;
+    pub let tls: TlsFacts;
     let home: ProtocolHome;
     let host: BrokerHost;
     pub let out: ConnOutput;
@@ -223,6 +225,7 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
     pub var done: bool;
     var user: User?;
     var tried: string;
+    var certifiedName: string;
     var vhost: VHost?;
     var vhostName: string;
     ## 0 as long as there was no CONNECT.
@@ -288,13 +291,14 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
     var closeCode: int;
     var closeReason: string;
 
-    pub safe func constructor(id: int, key: string, name: string, loopback: bool, home: ProtocolHome, host: BrokerHost,
+    pub safe func constructor(id: int, key: string, who: Caller, home: ProtocolHome, host: BrokerHost,
         out: ConnOutput,
             settings: MqttSettings) {
         self.id = id;
         self.key = key;
-        self.name = name;
-        self.loopback = loopback;
+        self.name = who.name;
+        self.loopback = who.loopback;
+        self.tls = who.tls;
         self.home = home;
         self.host = host;
         self.out = out;
@@ -305,6 +309,7 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         self.done = false;
         self.user = None;
         self.tried = "";
+        self.certifiedName = "";
         self.vhost = None;
         self.vhostName = "";
         self.version = 0;
@@ -1036,6 +1041,16 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
             None => {}
         }
         self.clientId = c.clientId;
+        let ids = self.settings.clientIds;
+        if (ids.from_ != "") {
+            let wanted = self._certified(ids);
+            if (wanted.isFound and wanted.name != c.clientId) {
+                self._log("error", "MQTT login failed: client_id in the certificate (" + asErlangText(wanted.name)
+                    + ") does not match the client-provided ID (" + asErlangText(c.clientId) + ")");
+                self._reject(RC_CLIENT_IDENTIFIER_NOT_VALID, false);
+                return;
+            }
+        }
         if (c.clientId == "") {
             if (not c.isClean and c.version < 5) {
                 self._log("error", "MQTT client ID must be provided for non-clean session in MQTT v" + c.version.to_string());
@@ -1054,11 +1069,24 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         if (most >= 0 and seconds > most) { return most; }
         return seconds;
     }
+    safe func _certified(how: CertificateLogin): CertificateName {
+        let h = self.home;
+        let tls = self.tls;
+        let rest = CertificateLogin();
+        rest.say(how.from_, how.kind, how.index);
+        rest.trust(h.brokerSettings().certificates.isSane);
+        let n = tls.loginName(rest);
+        if (n.isUnsafe) { self._log("warning", UNSAFE_LOGIN); }
+        return n;
+    }
     safe modifier func _login(c: ConnectPacket): void {
         let h = self.home;
         var name = "";
         var password = "";
-        if (c.user == None and c.password == None) {
+        let certified = self._certified(h.brokerSettings().certificates);
+        self.certifiedName = certified.name;
+        let isCertified = certified.isFound and self.settings.takesCertificates and c.user == None and c.password == None;
+        if (isCertified) { name = certified.name; } else if (c.user == None and c.password == None) {
             name = h.brokerSettings().anonymousUser;
             password = h.brokerSettings().anonymousPassword;
             if (not self.settings.allowsAnonymous or name == "") {
@@ -1087,20 +1115,39 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
             }
         }
         self.vhostName = self.settings.vhost;
+        var isMapped = false;
         let port = portOf(self.name.split(" -> ")[1]).to_string();
         # (what stands before the last colon of the name goes before this)
         let mapped = h.globalParameter("mqtt_port_to_vhost_mapping");
         match mapped {
             Some(m) => {
                 match lookupField(m.items, port) {
-                    Some(v) => { self.vhostName = v.text; }
+                    Some(v) => {
+                        self.vhostName = v.text;
+                        isMapped = certified.isFound;
+                    }
                     None => {}
                 }
             }
             None => {}
         }
+        if (certified.isFound) {
+            match h.globalParameter("mqtt_default_vhosts") {
+                Some(m) => {
+                    match lookupField(m.items, certified.name) {
+                        Some(v) => {
+                            self.vhostName = v.text;
+                            isMapped = true;
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
         let colon = name.lastIndexOf(":");
-        if (colon >= 0) {
+        # (a certificate is told apart by what is said of it or of the port, and only then by the name)
+        if (colon >= 0 and not isCertified and not isMapped) {
             self.vhostName = name.substring(0, colon);
             name = name.substring(colon + 1, name.length());
         }
@@ -1118,7 +1165,7 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
             return;
         }
         let access = h.accessControl();
-        let outcome = access.checkLogin(name, password);
+        let outcome = access.checkEither(name, password, isCertified);
         match outcome.user {
             Some(u) => { self._enter(c, u, v!); }
             None => {
@@ -1755,7 +1802,8 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
             m.text("peer_host", hostOf(ends[0]));
             m.number("peer_port", portOf(ends[0]));
         }
-        m.flag("ssl", false);
+        let tls = self.tls;
+        tls.tell(m);
         m.text("vhost", self.vhostName);
         m.text("user", self._userName());
         m.text("name", self.name);
@@ -1771,7 +1819,7 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         m.atom("connection_state", state);
         m.atom("state", state);
         m.atom("connection", pidOfKey(self.key, 0));
-        m.atom("ssl_login_name", "none");
+        if (self.certifiedName == "") { m.atom("ssl_login_name", "none"); } else { m.text("ssl_login_name", self.certifiedName); }
         m.number("recv_cnt", self.receives);
         m.number("recv_oct", self.bytesIn);
         m.number("send_cnt", self.out.sends);

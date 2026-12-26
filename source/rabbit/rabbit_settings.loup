@@ -24,10 +24,13 @@ from rabbitmq_event_exchange.event_settings import (EventSettings);
 from rabbitmq_prometheus.prometheus_settings import (PrometheusSettings);
 from rabbitmq_mqtt.mqtt_settings import (MqttSettings);
 from rabbitmq_federation_common.rabbit_federation_settings import (FederationSettings);
+from rabbitmq_trust_store.rabbit_trust_store import (TrustStore);
 from rabbitmq_shovel.rabbit_shovel_settings import (ShovelSettings);
 from rabbitmq_stomp.stomp_settings import (StompSettings);
 from rabbitmq_web_dispatch.web_settings import (WebSettings);
 from rabbitmq_stream.stream_settings import (StreamSettings);
+from rabbit.rabbit_ssl import (CertificateLogin, TlsFacts);
+from rabbit.tls_options import (TlsOptions);
 from rabbit.rabbit_schema import (coreKeys, pluginKeys);
 
 const ACCEPT_EVERYTHING: string = "rabbit_credential_validator_accept_everything";
@@ -165,8 +168,18 @@ class Mechanism {
 }
 
 ## Without a limit, a limit is -1.
+const SAN_TYPES: list[string] = ["dns", "ip", "email", "uri", "other_name"];
+const LOGIN_NAMES: list[string] = ["distinguished_name", "common_name", "subject_alternative_name", "subject_alt_name"];
+
 pub class Settings {
     pub var listeners: list[ListenAddress];
+    pub var tlsListeners: list[ListenAddress];
+    ## For listeners, and for connections that the broker opens itself: with AMQP 0-9-1, and with AMQP 1.0.
+    pub let tls: TlsOptions;
+    pub let clientTls: TlsOptions;
+    pub let client10Tls: TlsOptions;
+    pub var tlsHandshakeMs: int;
+    pub let certificates: CertificateLogin;
     pub var frameMax: int;
     pub var channelMax: int;
     pub var heartbeat: int;
@@ -224,6 +237,8 @@ pub class Settings {
     pub let stream: StreamSettings;
     pub let stomp: StompSettings;
     pub let shovel: ShovelSettings;
+    ## The settings of the plugin, and the certificates.
+    pub let trust: TrustStore;
     pub let exchangeFederation: FederationSettings;
     pub let queueFederation: FederationSettings;
     pub let webStomp: WebSettings;
@@ -254,6 +269,12 @@ pub class Settings {
 
     pub func constructor() {
         self.listeners = [];
+        self.tlsListeners = [];
+        self.tls = TlsOptions("ssl_options");
+        self.clientTls = TlsOptions("amqp_client.ssl_options");
+        self.client10Tls = TlsOptions("amqp10_client.ssl_options");
+        self.tlsHandshakeMs = 5000;
+        self.certificates = CertificateLogin();
         self.frameMax = 131072;
         self.channelMax = 256;
         self.heartbeat = 60;
@@ -302,11 +323,12 @@ pub class Settings {
         self.stream = StreamSettings();
         self.stomp = StompSettings();
         self.shovel = ShovelSettings();
+        self.trust = TrustStore();
         self.exchangeFederation = FederationSettings();
         self.queueFederation = FederationSettings();
-        self.webStomp = WebSettings(15674, false);
+        self.webStomp = WebSettings(15674, false, "web_stomp.ssl");
         self.mqtt = MqttSettings();
-        self.webMqtt = WebSettings(15675, true);
+        self.webMqtt = WebSettings(15675, true, "web_mqtt.ssl");
         self.prometheus = PrometheusSettings();
         self.eventExchange = EventSettings();
         self.clusterNodes = [];
@@ -343,9 +365,14 @@ pub class Settings {
     }
 
     pub func logs(level: string): bool { return levelOf(level) >= self.logLevel; }
-    pub func offers(mechanism: string): bool {
-        for (m in self.mechanisms) { if (m == mechanism) { return m != "ANONYMOUS" or self.anonymousUser != ""; } }
-        return false;
+    ## Whether clients may log in with it that came in that way.
+    pub func offers(mechanism: string, tls: TlsFacts): bool {
+        if (not self.mechanisms.contains(mechanism)) { return false; }
+        if (mechanism == "EXTERNAL") {
+            let m = self.management;
+            return tls.isOn and m.isOn("rabbitmq_auth_mechanism_ssl");
+        }
+        return mechanism != "ANONYMOUS" or self.anonymousUser != "";
     }
 
     ## Takes what the configuration says. Later settings win over earlier ones.
@@ -372,12 +399,36 @@ pub class Settings {
                 self._set(s, w);
             }
         }
+        if (self.tls.verify != "") { self.certificates.trust(self.tls.verify == "verify_peer"); }
         if (tcp and self.listeners.length() == 0) { self.listeners.push(ListenAddress("", 5672)); }
         if (self._mechanisms.length() > 0) { self._orderMechanisms(); }
+        let web = self.webStomp.tlsPlaces().length() + self.webMqtt.tlsPlaces().length();
+        if (self.management.leavesLegacy()) {
+            self.warnings.push("Management plugin: TCP, TLS and a legacy (management.listener.*) listener are all configured. "
+                + "Only two listeners at a time are supported. Ignoring the legacy listener");
+        }
     }
 
     ## Takes the place of all listeners there are.
     pub safe modifier func listenOn(port: int): void { self.listeners = [ListenAddress("", port)]; }
+
+    safe modifier func _tls(of: TlsOptions, s: Setting, what: string): void {
+        let o = of;
+        if (not o.set(s, what)) { throw AdminError(s.key + " is not ported to loup-rabbitmq yet"); }
+    }
+    safe modifier func _certificateLogin(s: Setting, k: string): void {
+        let c = self.certificates;
+        let v = s.value;
+        if (k == "ssl_cert_login_san_index") { c.say(c.from_, c.kind, integerOf(s)); } else if (k == "ssl_cert_login_san_type") {
+            if (not SAN_TYPES.contains(v)) { throw AdminError(k + " must be one of dns, email, ip, other_name, uri"); }
+            c.say(c.from_, v, c.index);
+        } else {
+            if (not LOGIN_NAMES.contains(v)) {
+                throw AdminError(k + " must be one of common_name, distinguished_name, subject_alternative_name, subject_alt_name");
+            }
+            c.say(v, c.kind, c.index);
+        }
+    }
 
     safe modifier func _orderMechanisms(): void {
         var out: list[string] = [];
@@ -398,9 +449,21 @@ pub class Settings {
         let first = w[0];
         if (k == "listeners.tcp") {
             if (s.value != "none") { throw AdminError("listeners.tcp can only be none"); }
-        } else if ((k == "listeners.ssl" or k == "ssl_options") and s.value == "none") {
-        } else if (first == "ssl_options" or (first == "listeners" and w[1] == "ssl")) {
-            throw AdminError(k + ": TLS is not ported to loup-rabbitmq yet");
+        } else if (k == "listeners.ssl" or k == "ssl_options") {
+            if (s.value != "none") { throw AdminError(k + " can only be none"); }
+        } else if (first == "listeners" and w[1] == "ssl") {
+            self.tlsListeners.push(listenAddress(s));
+        } else if (first == "ssl_options" and isAmong(coreKeys(), w)) {
+            self._tls(self.tls, s, w[1]);
+        } else if ((first == "amqp_client" or first == "amqp10_client") and w.length() > 2 and isAmong(coreKeys(), w)) {
+            var o = self.clientTls;
+            if (first == "amqp10_client") { o = self.client10Tls; }
+            self._tls(o, s, w[2]);
+        } else if (k == "ssl_handshake_timeout") {
+            self.tlsHandshakeMs = integerOf(s);
+            if (self.tlsHandshakeMs < 1) { throw AdminError(k + " must be greater than 0"); }
+        } else if (first == "ssl_cert_login_from" or first == "ssl_cert_login_san_type" or first == "ssl_cert_login_san_index") {
+            self._certificateLogin(s, k);
         } else if (first == "auth_backends") {
             if (s.value != "internal" and s.value != "rabbit_auth_backend_internal") {
                 throw AdminError(k + ": only the internal authentication backend is ported to loup-rabbitmq yet");
@@ -414,7 +477,7 @@ pub class Settings {
         } else if (first == "node_tags" and w.length() == 2) {
             self.nodeTags.push(TableEntry(w[1], FieldValue.longstr(s.value)));
         } else if (first == "auth_mechanisms" and w.length() == 2) {
-            if (s.value != "PLAIN" and s.value != "AMQPLAIN" and s.value != "ANONYMOUS") {
+            if (s.value != "PLAIN" and s.value != "AMQPLAIN" and s.value != "ANONYMOUS" and s.value != "EXTERNAL") {
                 throw AdminError(k + ": the mechanism " + s.value + " is not ported to loup-rabbitmq yet");
             }
             self._mechanisms.push(Mechanism(w[1], s.value));
@@ -584,6 +647,9 @@ pub class Settings {
             m.set(s, w);
         } else if (first == "shovel" and isAmong(pluginKeys(), w)) {
             let m = self.shovel;
+            m.set(s, w);
+        } else if (first == "trust_store" and isAmong(pluginKeys(), w)) {
+            let m = self.trust.settings;
             m.set(s, w);
         } else if (first == "prometheus" and isAmong(pluginKeys(), w)) {
             let m = self.prometheus;

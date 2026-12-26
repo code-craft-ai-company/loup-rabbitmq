@@ -1,0 +1,344 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_httpc.erl (partial)
+
+# One request to a web server and what it answers: a client of a line (line_client.loup), over which whoever has the sockets moves
+# the bytes. The connection is of use once.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.line_client import (ClientWaker, LineClient);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (codesOf, stripCrLf);
+
+const MOST_OF_A_HEAD: int = 65536;
+const MOST_OF_A_BODY: int = 16777216;
+const MOST_HEADERS: int = 256;
+
+## Where a URL leads.
+pub class HttpTarget {
+    pub let isTls: bool;
+    pub let host: string;
+    pub let port: int;
+    ## With what comes after the question mark.
+    pub let path: string;
+    ## "" if it is a URL of the web.
+    pub let problem: string;
+    pub func constructor(isTls: bool, host: string, port: int, path: string, problem: string) {
+        self.isTls = isTls;
+        self.host = host;
+        self.port = port;
+        self.path = path;
+        self.problem = problem;
+    }
+    pub func hostLine(): string {
+        var h = self.host;
+        if (h.contains(":")) { h = "[" + h + "]"; }
+        if ((self.isTls and self.port == 443) or (not self.isTls and self.port == 80)) { return h; }
+        return h + ":" + self.port.to_string();
+    }
+}
+func noTarget(url: string): HttpTarget { return HttpTarget(false, "", 0, "", "no URL of the web: " + url); }
+pub func httpTarget(url: string): HttpTarget {
+    for (c in codesOf(url)) { if (c <= 32 or c == 127) { return noTarget(url); } }
+    let low = url.to_lowercase();
+    let isTls = low.startsWith("https://");
+    if (not isTls and not low.startsWith("http://")) { return noTarget(url); }
+    var rest = url.substring(7, url.length());
+    var port = 80;
+    if (isTls) {
+        rest = url.substring(8, url.length());
+        port = 443;
+    }
+    let hash = rest.indexOf("#");
+    if (hash >= 0) { rest = rest.substring(0, hash); }
+    var end = rest.length();
+    for (mark in ["/", "?"]) {
+        let at = rest.indexOf(mark);
+        if (at >= 0 and at < end) { end = at; }
+    }
+    var path = rest.substring(end, rest.length());
+    if (not path.startsWith("/")) { path = "/" + path; }
+    var host = rest.substring(0, end);
+    let user = host.lastIndexOf("@");
+    if (user >= 0) { host = host.substring(user + 1, host.length()); }
+    let bracket = host.lastIndexOf("]");
+    let colon = host.lastIndexOf(":");
+    if (colon > bracket) {
+        match parseInt(host.substring(colon + 1, host.length())) {
+            Ok(n) => { port = n; }
+            Err(e) => { return noTarget(url); }
+        }
+        if (port < 1 or port > 65535) { return noTarget(url); }
+        host = host.substring(0, colon);
+    }
+    if (host.startsWith("[") and host.endsWith("]")) { host = host.substring(1, host.length() - 1); }
+    if (host == "") { return noTarget(url); }
+    return HttpTarget(isTls, host, port, path, "");
+}
+
+pub class HttpHeader {
+    ## In small letters where it came from a server.
+    pub let name: string;
+    pub let value: string;
+    pub func constructor(name: string, value: string) {
+        self.name = name;
+        self.value = value;
+    }
+}
+pub class HttpAsk {
+    pub let method: string;
+    pub let target: HttpTarget;
+    pub var headers: list[HttpHeader];
+    pub var body: string;
+    pub func constructor(method: string, target: HttpTarget) {
+        self.method = method;
+        self.target = target;
+        self.headers = [];
+        self.body = "";
+    }
+    ## Whatever would end the line is left out.
+    pub modifier func with_(name: string, value: string): void {
+        self.headers.push(HttpHeader(stripCrLf(name), stripCrLf(value)));
+    }
+    pub modifier func sends(contentType: string, body: string): void {
+        self.with_("Content-Type", contentType);
+        self.body = body;
+    }
+    pub safe func writeTo(out: WireWriter): void {
+        let w = out;
+        w.text(self.method + " " + self.target.path + " HTTP/1.1\r\n");
+        w.text("Host: " + self.target.hostLine() + "\r\nConnection: close\r\n");
+        for (h in self.headers) { w.text(h.name + ": " + h.value + "\r\n"); }
+        let n: int = self.body.byteLength();
+        if (n > 0 or self.method == "POST" or self.method == "PUT") { w.text("Content-Length: " + n.to_string() + "\r\n"); }
+        w.text("\r\n");
+        w.text(self.body);
+    }
+}
+pub class WebAnswer {
+    ## 0 if none came.
+    pub var status: int;
+    pub var headers: list[HttpHeader];
+    pub var body: string;
+    ## Why there is none.
+    pub var problem: string;
+    pub func constructor() {
+        self.status = 0;
+        self.headers = [];
+        self.body = "";
+        self.problem = "";
+    }
+    ## "" if it is not there.
+    pub func header(name: string): string {
+        for (h in self.headers) { if (h.name == name) { return h.value; } }
+        return "";
+    }
+    modifier func begins(status: int): void {
+        self.status = status;
+        self.headers.clear();
+    }
+    modifier func fails(why: string): void {
+        self.status = 0;
+        self.problem = why;
+    }
+    modifier func has(body: string): void { self.body = body; }
+    modifier func add(h: HttpHeader): void { self.headers.push(h); }
+}
+## Who asked. Called once for each request.
+pub interface HttpUser {
+    func answered(id: int, answer: WebAnswer): void;
+}
+
+# Where in an answer the reader is.
+const HEAD: int = 0;
+const COUNTED: int = 1;
+const CHUNK_SIZE: int = 2;
+const CHUNK: int = 3;
+const CHUNK_END: int = 4;
+const TRAILER: int = 5;
+const TO_THE_END: int = 6;
+const DONE: int = 7;
+
+func hexIn(text: string): int {
+    var out = 0;
+    var n = 0;
+    for (c in codesOf(text)) {
+        var d = -1;
+        if (c >= 48 and c <= 57) { d = c - 48; }
+        if (c >= 97 and c <= 102) { d = c - 87; }
+        if (c >= 65 and c <= 70) { d = c - 55; }
+        if (d < 0) { return -1; }
+        n = n + 1;
+        if (n > 8) { return -1; }
+        out = out * 16 + d;
+    }
+    if (n == 0) { return -1; }
+    return out;
+}
+
+pub class HttpCall implements LineClient {
+    let id: int;
+    let user: HttpUser;
+    let bell: ClientWaker;
+    let answer: WebAnswer;
+    let isHead: bool;
+    var out: WireWriter;
+    var body: WireWriter;
+    var state: int;
+    var left: int;
+    var isConnected: bool;
+    var isEnded: bool;
+    # In milliseconds, for the whole of it; and when that is over.
+    let timeout: int;
+    var until: int;
+    pub safe func constructor(id: int, asks: HttpAsk, user: HttpUser, bell: ClientWaker, timeout: int) {
+        self.id = id;
+        self.user = user;
+        self.bell = bell;
+        self.answer = WebAnswer();
+        self.isHead = asks.method == "HEAD";
+        self.out = WireWriter(512);
+        self.body = WireWriter(256);
+        self.state = HEAD;
+        self.left = 0;
+        self.isConnected = false;
+        self.isEnded = false;
+        self.timeout = timeout;
+        self.until = -1;
+        let w = self.out;
+        asks.writeTo(w);
+    }
+    pub func length(): int { return self.out.length(); }
+    pub safe modifier func take(spare: Buffer): Buffer {
+        let w = self.out;
+        return w.exchange(spare);
+    }
+    pub safe modifier func connected(): void {
+        self.isConnected = true;
+        self.bell.wakeClient();
+    }
+    pub safe modifier func failed(why: string): void { self._end(why); }
+    pub safe modifier func lost(): void {
+        if (self.state == TO_THE_END) { self._whole(); } else { self._end("socket_closed_remotely"); }
+    }
+    pub safe modifier func tick(now: int): void {
+        if (self.until < 0) { self.until = now + self.timeout; }
+        if (self.timeout > 0 and now >= self.until) { self._end("timeout"); }
+    }
+    pub func excused(): void {}
+    ## Nobody wants to know any more.
+    pub safe modifier func close(): void {
+        self.isEnded = true;
+        self.bell.wakeClient();
+    }
+    pub func isConnecting(): bool { return not self.isConnected and not self.isEnded; }
+    pub func isOver(): bool { return self.isEnded; }
+
+    safe modifier func _end(why: string): void {
+        if (self.isEnded) { return; }
+        self.isEnded = true;
+        let a = self.answer;
+        if (why != "") { a.fails(why); }
+        self.user.answered(self.id, a);
+        self.bell.wakeClient();
+    }
+    safe modifier func _whole(): void {
+        self.state = DONE;
+        let a = self.answer;
+        try {
+            let text = self.body.view().toText();
+            a.has(text);
+        } catch (Exception as e) {
+            self._end("the answer is no text");
+            return;
+        }
+        self._end("");
+    }
+    pub safe modifier func feed(data: BufferView): int {
+        var at = 0;
+        var isMore = true;
+        while (isMore and not self.isEnded) {
+            let used = self._step(data.slice(at, data.length()));
+            at = at + used;
+            isMore = used > 0;
+        }
+        if (self.isEnded) { return data.length(); }
+        return at;
+    }
+    # How many bytes that took: none if there are not enough.
+    safe modifier func _step(d: BufferView): int {
+        if (d.length() == 0) { return 0; }
+        if (self.state == COUNTED or self.state == CHUNK or self.state == TO_THE_END) {
+            var n = d.length();
+            if (self.state != TO_THE_END and n > self.left) { n = self.left; }
+            let b = self.body;
+            if (b.length() + n > MOST_OF_A_BODY) {
+                self._end("the answer is too large");
+                return n;
+            }
+            b.bytesOf(d.slice(0, n));
+            self.left = self.left - n;
+            if (self.state != TO_THE_END and self.left == 0) {
+                if (self.state == COUNTED) { self._whole(); } else { self.state = CHUNK_END; }
+            }
+            return n;
+        }
+        var end = -1;
+        for (i in 0..d.length()) {
+            if (d.byteAt(i) as int == 10) {
+                end = i;
+                break;
+            }
+        }
+        if (end < 0) {
+            if (d.length() > MOST_OF_A_HEAD) { self._end("a line is too long"); }
+            return 0;
+        }
+        var line = "";
+        try { line = d.sliceText(0, end).trim(); } catch (Exception as e) { line = "?"; }
+        self._line(line);
+        return end + 1;
+    }
+    safe modifier func _line(line: string): void {
+        let a = self.answer;
+        if (self.state == CHUNK_END) { self.state = CHUNK_SIZE; } else if (self.state == CHUNK_SIZE) {
+            let n = hexIn(line.split(";")[0].trim());
+            if (n < 0) { self._end("a chunk without its size"); return; }
+            self.left = n;
+            self.state = CHUNK;
+            if (n == 0) { self.state = TRAILER; }
+        } else if (self.state == TRAILER) {
+            if (line == "") { self._whole(); }
+        } else if (a.status == 0) {
+            if (line == "") { return; }
+            let words = line.split(" ");
+            if (words.length() < 2 or not words[0].startsWith("HTTP/1.")) { self._end("could_not_parse_as_http"); return; }
+            match parseInt(words[1]) {
+                Ok(n) => { a.begins(n); }
+                Err(e) => { self._end("could_not_parse_as_http"); }
+            }
+        } else if (line != "") {
+            let at = line.indexOf(":");
+            if (at < 1 or a.headers.length() >= MOST_HEADERS) { self._end("could_not_parse_as_http"); return; }
+            a.add(HttpHeader(line.substring(0, at).trim().to_lowercase(), line.substring(at + 1, line.length()).trim()));
+        } else if (a.status < 200) { a.begins(0); } else { self._body(); }
+    }
+    # All that comes before it is there.
+    safe modifier func _body(): void {
+        let a = self.answer;
+        if (self.isHead or a.status == 204 or a.status == 304) { self._whole(); return; }
+        if (a.header("transfer-encoding").to_lowercase().endsWith("chunked")) { self.state = CHUNK_SIZE; return; }
+        let count = a.header("content-length");
+        if (count == "") { self.state = TO_THE_END; return; }
+        match parseInt(count) {
+            Ok(n) => { self.left = n; }
+            Err(e) => { self.left = -1; }
+        }
+        if (self.left < 0) { self._end("could_not_parse_as_http"); return; }
+        self.state = COUNTED;
+        if (self.left == 0) { self._whole(); }
+    }
+}

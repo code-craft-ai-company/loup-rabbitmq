@@ -13,11 +13,13 @@ from rabbit.client_streams import (Door, addressOf);
 from rabbit.node_facts import (Machinery);
 from rabbit.node_streams import (FIRST_ROOM);
 from rabbit.protocol_connection import (Protocol);
-from rabbit.protocol_serving import (ProtocolBox, Sockets, callerOf, serveAs);
+from rabbit.protocol_serving import (ProtocolBox, Sockets, callerOf, peerOf, serveAs);
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_cuttlefish import (ListenAddress);
 from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.socket_options import (sendAtOnce);
+from rabbit.tls_desk import (TlsGate, factsOf, passGate, plainGate);
+from loup_tls.tls_stream import (Wire);
 
 const LOOK_MS: int = 20;
 
@@ -33,13 +35,21 @@ class Crowd {
     pub func isFull(): bool { return self.most >= 0 and self.n >= self.most; }
 }
 
-async func serveClient(s: Stream, of: ProtocolBox, broker: Broker, sockets: Sockets, port: int, among: Crowd): Task[void] {
+async func serveClient(s: Stream, gate: TlsGate, of: ProtocolBox, broker: Broker, sockets: Sockets, port: int,
+    among: Crowd): Task[void] {
     let crowd = among;
-    let who = callerOf(s, port);
-    await serveAs(s, of, broker, sockets, who.name, who.loopback, Buffer.allocate(FIRST_ROOM));
+    let g = gate;
+    var made: Wire? = None;
+    safe { made = Some(g.wireFor(s)); }
+    let w: Wire = made!;
+    if (await passGate(gate, w, peerOf(s))) {
+        let who = callerOf(s, port, factsOf(w));
+        await serveAs(w, of, broker, sockets, who, Buffer.allocate(FIRST_ROOM));
+    }
     safe { crowd.add(-1); }
 }
-async func acceptClients(l: Listener, of: ProtocolBox, broker: Broker, sockets: Sockets, port: int, among: Crowd, door: Door): Task[void] {
+async func acceptClients(l: Listener, gate: TlsGate, of: ProtocolBox, broker: Broker, sockets: Sockets, port: int, among: Crowd,
+    door: Door): Task[void] {
     let crowd = among;
     await group {
         try {
@@ -47,58 +57,85 @@ async func acceptClients(l: Listener, of: ProtocolBox, broker: Broker, sockets: 
                 let s = await l.accept();
                 sendAtOnce(s);
                 safe { crowd.add(1); }
-                spawn serveClient(s, of, broker, sockets, port, crowd);
+                spawn serveClient(s, gate, of, broker, sockets, port, crowd);
                 while (crowd.isFull() and door.isOpen()) { await sleep(Duration.milliseconds(LOOK_MS)); }
             }
         } catch (IoError as e) {}
     }
 }
-async func stopListening(listeners: list[Listener], door: Door, of: ProtocolBox, machine: Machinery, broker: Broker,
+async func stopListening(listeners: list[Listener], gate: TlsGate, door: Door, of: ProtocolBox, machine: Machinery, broker: Broker,
         host: BrokerHost): Task[void] {
     let facts = machine;
     let p = of.protocol;
     let b = broker;
     let name = p.protocolName();
-    while (door.isOpen() and not door.isOver()) { await sleep(Duration.milliseconds(LOOK_MS)); }
+    let g = gate;
+    while (door.isOpen() and not door.isOver()) {
+        await sleep(Duration.milliseconds(LOOK_MS));
+        safe { g.passes(LOOK_MS); }
+    }
     for (l in listeners) { l.close(); }
     safe {
         facts.listensNoMore(name);
-        p.listensAt("", 0);
+        facts.listensNoMore(gate.protocol);
+        p.listensAt("", 0, false);
+        p.listensAt("", 0, true);
         b.closeProtocol(name, "the plugin or the node stops");
     }
     host.log("info", "closed the listeners of the " + name + " protocol");
 }
 ## Listens for clients whenever the door is open, and lets no more than `most` of them in at a time (-1: any number); what is wrong if that cannot be, "" when it is over.
 pub async func letProtocolIn(door: Door, protocol: Protocol, places: list[ListenAddress], broker: Broker, sockets: Sockets,
-        host: BrokerHost, of: Machinery, most: int): Task[string] {
+        host: BrokerHost, of: Machinery, most: int, tlsPlaces: list[ListenAddress], gate: TlsGate): Task[string] {
     let facts = of;
     let p = ProtocolBox(protocol);
     let its = p.protocol;
     let name = its.protocolName();
+    let open_ = plainGate(name, host);
     while (not door.isOver()) {
-        if (door.isOpen() and places.length() > 0) {
+        if (door.isOpen() and places.length() + tlsPlaces.length() > 0) {
             var listeners: list[Listener] = [];
-            for (a in places) {
+            var ports: list[int] = [];
+            let nTcp = places.length();
+            for (i in 0..nTcp + tlsPlaces.length()) {
+                let isTls = i >= nTcp;
+                var a = ListenAddress("", 0);
+                if (isTls) { a = tlsPlaces[i - nTcp]; } else { a = places[i]; }
+                var as_ = name;
+                var kind = "TCP";
+                if (isTls) {
+                    as_ = gate.protocol;
+                    kind = "TLS";
+                }
                 try {
                     let at = addressOf(a);
                     listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
+                    ports.push(a.port);
                     var where_ = at.ip.toString();
                     if (where_.indexOf(":") >= 0) { where_ = "[" + where_ + "]"; }
                     safe {
-                        facts.listens(where_, a.port, name);
-                        its.listensAt(where_, a.port);
+                        facts.listens(where_, a.port, as_);
+                        if (isTls) { facts.hasFiles(gate.place(where_, a.port)); }
+                        its.listensAt(where_, a.port, isTls);
                     }
-                    host.log("info", "started TCP listener for the " + name + " protocol on " + at.toString());
+                    host.log("info", "started " + kind + " listener for the " + name + " protocol on " + at.toString());
                 } catch (Exception as e) {
                     for (l in listeners) { l.close(); }
-                    safe { facts.listensNoMore(name); }
+                    safe {
+                        facts.listensNoMore(name);
+                        facts.listensNoMore(gate.protocol);
+                    }
                     return "cannot listen on " + a.host + ":" + a.port.to_string() + ": " + e.message;
                 }
             }
             let crowd = Crowd(most);
             await group {
-                for ((i, l) in listeners.enumerate()) { spawn acceptClients(l, p, broker, sockets, places[i].port, crowd, door); }
-                spawn stopListening(listeners, door, p, facts, broker, host);
+                for ((i, l) in listeners.enumerate()) {
+                    if (i < nTcp) { spawn acceptClients(l, open_, p, broker, sockets, ports[i], crowd, door); } else {
+                        spawn acceptClients(l, gate, p, broker, sockets, ports[i], crowd, door);
+                    }
+                }
+                spawn stopListening(listeners, gate, door, p, facts, broker, host);
             }
         }
         await sleep(Duration.milliseconds(LOOK_MS));

@@ -1,0 +1,284 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_ssl_options.erl (partial)
+
+# Certificates and keys from their files, for listeners and for connections to elsewhere, and the greetings of TLS that are under way.
+
+from io.fs import (exists, isDir, readText);
+from loup_tls.tls_certificate import (Certificates);
+from loup_tls.tls_engine import (TlsContext, TlsEngine);
+from loup_tls.tls_files import (CertificateFile, keyInFile);
+from loup_tls.tls_stream import (Wire);
+from net.tcp import (Stream);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit.protocol_serving import (shut);
+from rabbit.rabbit_ssl import (TlsFacts, tlsFacts, withoutTls);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.tls_report import (TlsPlace);
+from rabbit.tls_options import (TlsOptions);
+from rabbitmq_trust_store.rabbit_trust_store import (TrustStore);
+
+const BAD_PEM: string = " invalid, PEM file does not exist, cannot be read, or does not contain valid PEM-encoded X.509 certificate "
+    + "or private key data";
+# How long the files are taken as they were: Erlang forgets them as often.
+const FRESH_MS: int = 120000;
+const LARGEST_FILE: int = 4194304;
+const SYSTEM_FILES: list[string] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem", "/usr/local/share/certs/ca-root-nss.crt"];
+
+func fileText(key: string, path: string): string {
+    try {
+        if (path != "" and exists(path) and not isDir(path)) {
+            let text = readText(path);
+            if (text.byteLength() <= LARGEST_FILE and text.contains("-----BEGIN ")) { return text; }
+        }
+    } catch (Exception as e) {}
+    throw AdminError(key + BAD_PEM);
+}
+safe func addAll(to: Certificates, text: string, isStrict: bool, key: string): void {
+    let all = to;
+    let file = CertificateFile(text);
+    var on = true;
+    while (on) {
+        try {
+            match file.take() {
+                Some(c) => { all.add(c); }
+                None => { on = false; }
+            }
+        } catch (Exception as e) { if (isStrict) { throw AdminError(key + BAD_PEM); } }
+    }
+    if (isStrict and all.items.length() == 0) { throw AdminError(key + BAD_PEM); }
+}
+# Whoever vouches for the last one in the chain, as far as such are among the trusted ones and not the root.
+safe func completeChain(of: TlsContext): void {
+    let c = of;
+    var more = true;
+    while (more and c.chain.items.length() > 0 and c.chain.items.length() < 10) {
+        more = false;
+        let last = c.chain.items[c.chain.items.length() - 1];
+        if (last.isOwnIssuer()) { return; }
+        for (t in c.trusted.items) {
+            if (not more and last.isIssuedBy(t) and not t.isOwnIssuer()) {
+                c.chain.add(t);
+                more = true;
+            }
+        }
+    }
+}
+## What TLS goes by with those options; an AdminError if it cannot be.
+pub safe func tlsContext(o: TlsOptions, isServer: bool, trust: TrustStore, isJudged: bool): TlsContext {
+    let c = TlsContext(isServer);
+    if (o.certfile != "") {
+        addAll(c.chain, fileText(o.prefix + ".certfile", o.certfile), true, o.prefix + ".certfile");
+        var keyName = o.prefix + ".keyfile";
+        var path = o.keyfile;
+        if (path == "") { keyName = o.prefix + ".certfile"; path = o.certfile; }
+        let text = fileText(keyName, path);
+        try {
+            let key = keyInFile(text, o.password);
+            c.own(key);
+        } catch (Exception as e) { throw AdminError(keyName + ": " + e.message); }
+    }
+    if (o.cacertfile != "") {
+        addAll(c.trusted, fileText(o.prefix + ".cacertfile", o.cacertfile), true, o.prefix + ".cacertfile");
+    } else if (not isServer and o.verify != "verify_none") {
+        for (f in SYSTEM_FILES) {
+            if (c.trusted.items.length() == 0 and exists(f)) { addAll(c.trusted, readText(f), false, f); }
+        }
+    }
+    completeChain(c);
+    if (isServer) { c.verifies = o.verify == "verify_peer"; } else { c.verifies = o.verify != "verify_none"; }
+    if (isServer and o.isTrusting) { c.verifies = true; }
+    if (isJudged) { c.judgedBy(trust); }
+    if (isServer and c.verifies and o.cacertfile == "" and not o.isTrusting) {
+        throw AdminError(o.prefix + ".verify = verify_peer needs " + o.prefix + ".cacertfile");
+    }
+    c.needsPeer = o.needsClients();
+    if (o.depth >= 0) { c.depth = o.depth; }
+    c.has12 = o.allows("tlsv1.2");
+    c.has13 = o.allows("tlsv1.3");
+    if (not c.has12 and not c.has13) { throw AdminError(o.prefix + ".versions: none of these is ported to loup-rabbitmq"); }
+    c.ownOrder = o.ownOrder;
+    for (n in o.suites()) { c.allow(n); }
+    if (c.suites.length() == 0) { throw AdminError(o.prefix + ".ciphers: none of these is ported to loup-rabbitmq"); }
+    c.groups.clear();
+    for (n in o.groupNumbers()) { c.groups.push(n); }
+    return c;
+}
+
+## The options and what became of them, looked at anew now and then: certificates are renewed while the node runs.
+pub class TlsSource {
+    pub let options: TlsOptions;
+    let host: BrokerHost;
+    let isServer: bool;
+    let trust: TrustStore;
+    let isJudged: bool;
+    var context: TlsContext;
+    var at: int;
+    ## Why there is nothing to go by, "" if there is.
+    pub var problem: string;
+    ## `trust` has a say in what clients show, if it is on.
+    pub safe func constructor(options: TlsOptions, host: BrokerHost, isServer: bool, trust: TrustStore) {
+        self.options = options;
+        self.host = host;
+        self.isServer = isServer;
+        self.trust = trust;
+        self.isJudged = isServer and trust.isOn;
+        self.context = TlsContext(isServer);
+        self.problem = "";
+        self.at = host.nowMs();
+        try { self.context = tlsContext(options, isServer, trust, self.isJudged); } catch (Exception as e) {
+            self.problem = e.message;
+            return;
+        }
+        for (c in options.strangeCiphers()) {
+            host.log("warning", options.prefix + ".ciphers: " + c + " is not ported to loup-rabbitmq and is left out");
+        }
+        if (isServer and self.context.chain.items.length() == 0) {
+            host.log("warning", "TLS listeners go by " + options.prefix + ", which carries no certificate. Handshakes will fail.");
+        }
+    }
+    pub safe modifier func now(): TlsContext {
+        if (self.host.nowMs() - self.at > FRESH_MS) {
+            self.at = self.host.nowMs();
+            try { self.context = tlsContext(self.options, self.isServer, self.trust, self.isJudged); } catch (Exception as e) {
+                self.host.log("error", "the files of " + self.options.prefix + " cannot be read again, the old ones stay: "
+                    + e.message);
+            }
+        }
+        return self.context;
+    }
+}
+class SourceBox {
+    pub let source: TlsSource;
+    pub func constructor(source: TlsSource) { self.source = source; }
+}
+
+const MOST_SOURCES: int = 64;
+## What connections to elsewhere go by, as their URIs and the configuration have it.
+pub class ClientSources {
+    let host: BrokerHost;
+    let all: dict[string, SourceBox];
+    let nobody: TrustStore;
+    pub func constructor(host: BrokerHost) {
+        self.host = host;
+        self.all = {};
+        self.nobody = TrustStore();
+    }
+    ## An AdminError if files cannot be read. `name` is what the certificate is to be of, "" for no matter; `isSaid`: the other side is told
+    ## whom it is asked for.
+    pub safe modifier func engineFor(o: TlsOptions, name: string, isSaid: bool): TlsEngine {
+        let k = o.key();
+        if (not self.all.contains_key(k)) {
+            if (self.all.length() >= MOST_SOURCES) { self.all.clear(); }
+            let made = TlsSource(o, self.host, false, self.nobody);
+            if (made.problem != "") { throw AdminError(made.problem); }
+            self.all[k] = SourceBox(made);
+        }
+        let b = self.all[k];
+        let from_ = b.source;
+        return TlsEngine(from_.now(), name, isSaid, self.host.wallMs() / 1000);
+    }
+}
+
+class Greeting {
+    pub let stream: Stream;
+    pub var left: int;
+    pub func constructor(stream: Stream, left: int) { self.stream = stream; self.left = left; }
+    pub modifier func passes(ms: int): bool {
+        let before = self.left;
+        self.left = self.left - ms;
+        return before > 0 and self.left <= 0;
+    }
+}
+## What a client passes on the way in: with TLS, both sides have to agree first, in due time.
+pub class TlsGate {
+    ## As listeners have it: `amqp/ssl`.
+    pub let protocol: string;
+    pub let isOn: bool;
+    var source: SourceBox?;
+    let host: BrokerHost;
+    let timeout: int;
+    var open_: dict[int, Greeting];
+    var last: int;
+    pub func constructor(protocol: string, source: SourceBox?, host: BrokerHost, timeout: int) {
+        self.protocol = protocol;
+        self.isOn = source != None;
+        self.source = source;
+        self.host = host;
+        self.timeout = timeout;
+        self.open_ = {};
+        self.last = 0;
+    }
+    ## An AdminError if it cannot be listened there, for want of a certificate.
+    pub safe func place(interface_: string, port: int): TlsPlace {
+        var certfile = "";
+        var cacertfile = "";
+        match self.source {
+            Some(b) => {
+                if (b.source.problem != "") { throw AdminError(b.source.problem); }
+                certfile = b.source.options.certfile;
+                cacertfile = b.source.options.cacertfile;
+            }
+            None => {}
+        }
+        return TlsPlace(interface_, port, self.protocol, certfile, cacertfile);
+    }
+    pub safe modifier func wireFor(s: Stream): Wire {
+        match self.source {
+            Some(b) => {
+                let from_ = b.source;
+                let engine = TlsEngine(from_.now(), "", false, self.host.wallMs() / 1000);
+                return Wire(s, Some(engine));
+            }
+            None => { return Wire(s, None); }
+        }
+    }
+    pub safe modifier func begins(s: Stream): int {
+        self.last = self.last + 1;
+        self.open_[self.last] = Greeting(s, self.timeout);
+        return self.last;
+    }
+    pub safe modifier func ends(id: int): void { let gone = self.open_.remove(id); }
+    ## So much time is over.
+    pub safe modifier func passes(ms: int): void {
+        for (g in self.open_.values()) { if (g.passes(ms)) { shut(g.stream); } }
+    }
+    pub safe func failed(why: string, peer: string, isTold: bool): void {
+        if (why == "closed") { return; }
+        if (why == "not a record of TLS") {
+            self.host.log("warning", peer + " is connecting to the '" + self.protocol + "' listener without using TLS");
+            return;
+        }
+        var by = "generated by this node";
+        if (isTold) { by = "received from the client"; }
+        self.host.log("error", "{tls_alert,{" + why + "," + by + "}} error during handshake for protocol '" + self.protocol
+            + "' and peer " + peer);
+    }
+}
+pub func plainGate(protocol: string, host: BrokerHost): TlsGate { return TlsGate(protocol, None, host, 0); }
+pub func tlsGate(protocol: string, source: TlsSource, host: BrokerHost, timeout: int): TlsGate {
+    return TlsGate(protocol, Some(SourceBox(source)), host, timeout);
+}
+## Whether the client may go on.
+pub async func passGate(gate: TlsGate, w: Wire, peer: string): Task[bool] {
+    if (not gate.isOn) { return true; }
+    let g = gate;
+    var id = 0;
+    safe { id = g.begins(w.stream); }
+    let why = await w.greet();
+    safe { g.ends(id); }
+    if (why == "") { return true; }
+    g.failed(why, peer, w.tls!.isTold);
+    try { w.stream.close(); } catch (IoError as e) {}
+    return false;
+}
+pub func factsOf(w: Wire): TlsFacts {
+    match w.tls {
+        Some(t) => { return tlsFacts(t.version, t.facts(), t.peer); }
+        None => { return withoutTls(); }
+    }
+}

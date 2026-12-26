@@ -38,6 +38,7 @@ from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
 from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_vhost import (BrokerHost, VHost);
 from rabbit.rabbit_writer import (ConnOutput);
+from rabbit.rabbit_ssl import (Caller, TlsFacts);
 
 pub const COPYRIGHT: string = "Copyright (c) 2007-2026 Broadcom Inc and/or its subsidiaries";
 
@@ -221,6 +222,7 @@ pub class Connection implements ChannelHome, OpWaiter {
     ## `127.0.0.1:50000 -> 127.0.0.1:5672`
     pub let name: string;
     let loopback: bool;
+    pub let tls: TlsFacts;
     let home: ConnectionHome;
     let settings: Settings;
     let host: BrokerHost;
@@ -265,7 +267,7 @@ pub class Connection implements ChannelHome, OpWaiter {
     # When the socket closes whatever the client does; -1 for no such time.
     var deadline: int;
 
-    pub func constructor(id: int, key: string, name: string, loopback: bool, home: ConnectionHome, host: BrokerHost,
+    pub func constructor(id: int, key: string, who: Caller, home: ConnectionHome, host: BrokerHost,
         out: ConnOutput) {
         self.id = id;
         self.key = key;
@@ -274,8 +276,9 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.closeOkOwed = false;
         self.blocked = false;
         self.saidBlocked = false;
-        self.name = name;
-        self.loopback = loopback;
+        self.name = who.name;
+        self.loopback = who.loopback;
+        self.tls = who.tls;
         self.home = home;
         self.host = host;
         self.out = out;
@@ -329,7 +332,8 @@ pub class Connection implements ChannelHome, OpWaiter {
             m.text("peer_host", hostOf(ends[0]));
             m.number("peer_port", portOf(ends[0]));
         }
-        m.flag("ssl", false);
+        let tls = self.tls;
+        tls.tell(m);
         var state = stateName(self.state);
         if (self.blocked) {
             state = "blocked";
@@ -477,7 +481,7 @@ pub class Connection implements ChannelHome, OpWaiter {
 
     func _offered(): string {
         var out: list[string] = [];
-        for (m in self.settings.mechanisms) { if (self.settings.offers(m)) { out.push(m); } }
+        for (m in self.settings.mechanisms) { if (self.settings.offers(m, self.tls)) { out.push(m); } }
         return out.join(" ");
     }
 
@@ -1032,10 +1036,14 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.mechanism = x.mechanism;
         self.state = SECURING;
         let access = self.home.accessControl();
-        if (not self.settings.offers(x.mechanism)) {
-            throw AmqpError("command_invalid", "unknown authentication mechanism '" + x.mechanism + "'");
+        if (not self.settings.offers(x.mechanism, self.tls)) {
+            var what = "unknown";
+            let known = " PLAIN AMQPLAIN ANONYMOUS RABBIT-CR-DEMO ";
+            if (known.contains(" " + x.mechanism + " ")
+                or (x.mechanism == "EXTERNAL" and self.settings.management.isOn("rabbitmq_auth_mechanism_ssl"))) { what = "invalid"; }
+            throw AmqpError("command_invalid", what + " authentication mechanism '" + x.mechanism + "'");
         }
-        let login = saslLogin(access, self.settings, x.mechanism, x.response);
+        let login = saslLogin(access, self.settings, x.mechanism, x.response, self.tls);
         self.tried = login.name;
         let outcome = login.outcome;
         match outcome.user {
@@ -1165,8 +1173,19 @@ pub class SaslLogin {
         self.outcome = outcome;
     }
 }
+# By the client's certificate, as rabbit_auth_mechanism_ssl has it.
+func externalLogin(access: AccessControl, settings: Settings, tls: TlsFacts): SaslLogin {
+    var why = "";
+    let n = tls.loginName(settings.certificates);
+    if (tls.peer.items.length() == 0) { why = "connection peer presented no TLS (x.509) certificate"; } else if (n.isUnsafe) {
+        why = "TLS configuration is unsafe";
+    } else if (not n.isFound) { why = "no name found"; }
+    if (why != "") { return SaslLogin("", LoginOutcome(None, why)); }
+    return SaslLogin(n.name, access.checkLoginWithout(n.name));
+}
 ## Throws an `AmqpError` if the response is not what the mechanism wants.
-pub safe func saslLogin(access: AccessControl, settings: Settings, mechanism: string, response: bytes): SaslLogin {
+pub safe func saslLogin(access: AccessControl, settings: Settings, mechanism: string, response: bytes, tls: TlsFacts): SaslLogin {
+    if (mechanism == "EXTERNAL") { return externalLogin(access, settings, tls); }
     if (mechanism == "PLAIN") {
         let parts = plainParts(response);
         return SaslLogin(parts[0], access.checkLogin(parts[0], parts[1]));

@@ -12,7 +12,7 @@ from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
 from rabbit.node_facts import (Machinery);
 from rabbit.node_streams import (FIRST_ROOM, KEPT, TaskWaker);
 from rabbit.protocol_connection import (Protocol);
-from rabbit.protocol_serving import (ProtocolBox, Sockets, callerOf, serveAs);
+from rabbit.protocol_serving import (ProtocolBox, Sockets, callerOf, peerOf, serveAs);
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_reader import (Connection);
 from rabbit.rabbit_cuttlefish import (ListenAddress);
@@ -21,6 +21,8 @@ from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.rabbit_writer import (ConnOutput);
 from rabbit.signal import (Signal, nextCall);
 from rabbit.socket_options import (sendAtOnce);
+from rabbit.tls_desk import (TlsGate, factsOf, passGate, plainGate);
+from loup_tls.tls_stream import (Wire);
 
 const LOOK_MS: int = 20;
 
@@ -31,7 +33,8 @@ safe func takeFrom(of: ConnOutput, spare: Buffer): Buffer {
 }
 
 # Sends what gathers for a client, and closes the socket when the connection is done.
-async func sendAll(s: Stream, of: Connection, signal: Signal): Task[void] {
+async func sendAll(w: Wire, of: Connection, signal: Signal): Task[void] {
+    let s = w.stream;
     let c = of;
     var spare = Buffer.allocate(4096);
     var on = true;
@@ -44,7 +47,7 @@ async func sendAll(s: Stream, of: Connection, signal: Signal): Task[void] {
                 # (bound first: a list literal of a new object given straight to a call leaks in Loup 1.36.1)
                 let whole = full.filled();
                 let parts = [whole];
-                await s.writeAll(parts);
+                if (w.isPlain) { await s.writeAll(parts); } else { await w.writeAll(parts); }
                 if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
                 safe { c.drained(); }
             }
@@ -56,20 +59,21 @@ async func sendAll(s: Stream, of: Connection, signal: Signal): Task[void] {
     try { s.shutdownRead(); } catch (IoError as e) {}
 }
 
-async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
+async func serve(w: Wire, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
+    let s = w.stream;
     let signal = Signal();
     let waker = TaskWaker(signal);
-    let who = callerOf(s, port);
+    let who = callerOf(s, port, factsOf(w));
     let b = broker;
     var made: Connection? = None;
-    safe { made = Some(b.connect(who.name, who.loopback, waker)); }
+    safe { made = Some(b.connect(who, waker)); }
     let c: Connection = made!;
     let open = sockets;
     safe { open.add(c.id, s); }
     let rest = Unread();
     await group {
-        spawn sendAll(s, c, signal);
-        spawn receiveAll(s, c, waker, broker, rest);
+        spawn sendAll(w, c, signal);
+        spawn receiveAll(w, c, waker, broker, rest);
     }
     safe {
         open.drop(c.id);
@@ -78,10 +82,17 @@ async func serve(s: Stream, broker: Broker, sockets: Sockets, port: int, newer: 
     if (c.isNewer) {
         let first = Buffer.allocate(FIRST_ROOM);
         first.append(rest.data.filled());
-        await serveAs(s, newer, broker, sockets, who.name, who.loopback, first);
+        await serveAs(w, newer, broker, sockets, who, first);
         return;
     }
-    try { s.close(); } catch (IoError as e) {}
+    try { await w.close(); } catch (IoError as e) {}
+}
+async func serveWithTls(s: Stream, gate: TlsGate, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
+    let g = gate;
+    var made: Wire? = None;
+    safe { made = Some(g.wireFor(s)); }
+    let w: Wire = made!;
+    if (await passGate(gate, w, peerOf(s))) { await serve(w, broker, sockets, port, newer); }
 }
 # What a client sent that its connection did not take.
 class Unread {
@@ -90,7 +101,8 @@ class Unread {
     pub modifier func keep(b: Buffer): void { self.data = b; }
 }
 
-async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broker, rest: Unread): Task[void] {
+async func receiveAll(w: Wire, of: Connection, waker: TaskWaker, broker: Broker, rest: Unread): Task[void] {
+    let s = w.stream;
     let c = of;
     let left = rest;
     var room = Buffer.allocate(FIRST_ROOM);
@@ -107,7 +119,7 @@ async func receiveAll(s: Stream, of: Connection, waker: TaskWaker, broker: Broke
             while (broker.isBehind() or c.isHeld() or c.isBlocked()) { await sleep(Duration.milliseconds(5)); }
             # (after a break, first what had been read before it)
             var n = 1;
-            if (not again) { n = await s.read(room); }
+            if (not again) { if (w.isPlain) { n = await s.read(room); } else { n = await w.read(room); } }
             if (n == 0) {
                 on = false;
             } else {
@@ -139,49 +151,81 @@ pub interface Door {
     func isOver(): bool;
 }
 
-async func acceptAll(l: Listener, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
+async func acceptAll(l: Listener, gate: TlsGate, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
     await group {
         try {
             while (true) {
                 let s = await l.accept();
                 sendAtOnce(s);
-                spawn serve(s, broker, sockets, port, newer);
+                if (gate.isOn) { spawn serveWithTls(s, gate, broker, sockets, port, newer); } else {
+                    let w = Wire(s, None);
+                    spawn serve(w, broker, sockets, port, newer);
+                }
             }
         } catch (IoError as e) {}
     }
 }
-async func closeWhenTold(listeners: list[Listener], door: Door, of: Machinery, host: BrokerHost): Task[void] {
+async func closeWhenTold(listeners: list[Listener], gate: TlsGate, door: Door, of: Machinery, host: BrokerHost): Task[void] {
     let facts = of;
-    while (door.isOpen() and not door.isOver()) { await sleep(Duration.milliseconds(LOOK_MS)); }
+    let g = gate;
+    while (door.isOpen() and not door.isOver()) {
+        await sleep(Duration.milliseconds(LOOK_MS));
+        safe { g.passes(LOOK_MS); }
+    }
     for (l in listeners) { l.close(); }
-    safe { facts.listensNoMore("amqp"); }
+    safe {
+        facts.listensNoMore("amqp");
+        facts.listensNoMore("amqp/ssl");
+    }
     host.log("info", "closed the TCP listeners for clients");
 }
 ## Listens whenever clients may come (`newer`: for those that speak AMQP 1.0); what is wrong if that cannot be, "" when it is over.
 pub async func letClientsIn(door: Door, broker: Broker, sockets: Sockets, settings: Settings, host: BrokerHost,
-        of: Machinery, newer: Protocol): Task[string] {
+        of: Machinery, newer: Protocol, gate: TlsGate): Task[string] {
     let facts = of;
     let box = ProtocolBox(newer);
+    let open_ = plainGate("amqp", host);
     while (not door.isOver()) {
         if (door.isOpen()) {
             var listeners: list[Listener] = [];
-            for (a in settings.listeners) {
+            var ports: list[int] = [];
+            let places = settings.listeners;
+            let nTcp = places.length();
+            for (i in 0..nTcp + settings.tlsListeners.length()) {
+                let isTls = i >= nTcp;
+                var a = ListenAddress("", 0);
+                if (isTls) { a = settings.tlsListeners[i - nTcp]; } else { a = places[i]; }
+                var its = "amqp";
+                var title = "TCP listener";
+                if (isTls) {
+                    its = "amqp/ssl";
+                    title = "TLS (SSL) listener";
+                }
                 try {
                     let at = addressOf(a);
                     listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
+                    ports.push(a.port);
                     var where_ = at.ip.toString();
                     if (where_.indexOf(":") >= 0) { where_ = "[" + where_ + "]"; }
-                    safe { facts.listens(where_, a.port, "amqp"); }
-                    host.log("info", "started TCP listener on " + at.toString());
+                    safe { facts.listens(where_, a.port, its);
+                        if (isTls) { facts.hasFiles(gate.place(where_, a.port)); } }
+                    host.log("info", "started " + title + " on " + at.toString());
                 } catch (Exception as e) {
                     for (l in listeners) { l.close(); }
-                    safe { facts.listensNoMore("amqp"); }
+                    safe {
+                        facts.listensNoMore("amqp");
+                        facts.listensNoMore("amqp/ssl");
+                    }
                     return "cannot listen on " + a.host + ":" + a.port.to_string() + ": " + e.message;
                 }
             }
             await group {
-                for ((i, l) in listeners.enumerate()) { spawn acceptAll(l, broker, sockets, settings.listeners[i].port, box); }
-                spawn closeWhenTold(listeners, door, facts, host);
+                for ((i, l) in listeners.enumerate()) {
+                    if (i < nTcp) { spawn acceptAll(l, open_, broker, sockets, ports[i], box); } else {
+                        spawn acceptAll(l, gate, broker, sockets, ports[i], box);
+                    }
+                }
+                spawn closeWhenTold(listeners, gate, door, facts, host);
             }
         }
         await sleep(Duration.milliseconds(LOOK_MS));

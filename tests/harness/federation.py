@@ -820,14 +820,17 @@ def validation():
 
 @test
 def invalid_uri():
-    """One that gets by the checks because it is for TLS, which is not there yet."""
+    """What cannot be used is refused, and certificates that are not there are an error of the link."""
     with Amqp() as d:
         d.exchange()
         policy(federation_upstream="up")
-        code, out, err = B.tool("set_parameter", "federation-upstream", "up", '{"uri":"amqps://127.0.0.1"}')
-        if code == 0:
-            r = until(lambda: [x for x in rows() if x["status"] == "invalid_upstream_uri"])[0]
-            assert "tls" in r["error"], r
+        code, out, err = B.tool("set_parameter", "federation-upstream", "up", '{"uri":"http://127.0.0.1"}')
+        assert code != 0 and "Validation failed" in out + err, (code, out, err)
+        code, out, err = B.tool("set_parameter", "federation-upstream", "up",
+            '{"uri":"amqps://127.0.0.1:%d?cacertfile=/not/there.pem"}' % B.port)
+        assert code == 0, (out, err)
+        r = until(lambda: [x for x in rows() if x["status"] == "error"])[0]
+        assert "amqp_client.ssl_options.cacertfile invalid" in r["error"], r
 
 
 @test

@@ -381,8 +381,8 @@ def no_access(k):
     time.sleep(1.5)
     all_ = {r["name"]: r for r in rows()}
     for n in ("vhost", "password", "read"): assert all_[n]["state"] in ("terminated", "starting"), all_
-    until(lambda: status("vhost")["state"] == "terminated")
-    assert "failed to connect to source" in status("vhost")["termination_reason"]
+    # (of one answer: it tries again at once after the first time)
+    until(lambda: status("vhost")["termination_reason"] == '"failed to connect to source"')
 
 
 @each

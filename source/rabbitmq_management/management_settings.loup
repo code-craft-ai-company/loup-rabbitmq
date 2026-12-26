@@ -10,6 +10,7 @@
 from rabbit_common.numbers import (parseInt);
 from rabbit_common.rabbit_misc import (AdminError);
 from rabbit.rabbit_cuttlefish import (Setting, bytesOf, flagOf, integerOf);
+from rabbit.tls_options import (TlsOptions);
 from rabbitmq_web_dispatch.http_listener import (HttpListener, notNegative, portIn);
 
 ## For so many seconds a sample every so many.
@@ -83,6 +84,7 @@ pub class ManagementSettings {
     let detailed: RetentionPolicies;
     var legacy: HttpListener?;
     var tcp: HttpListener?;
+    var ssl: HttpListener?;
     var more: list[HttpListener];
 
     pub func constructor() {
@@ -117,6 +119,7 @@ pub class ManagementSettings {
         self.detailed = RetentionPolicies();
         self.legacy = None;
         self.tcp = None;
+        self.ssl = None;
         self.more = [];
     }
 
@@ -127,21 +130,20 @@ pub class ManagementSettings {
     pub safe modifier func set(s: Setting, w: list[string]): bool {
         let k = s.key;
         let what = w[1];
-        if (what == "ssl" or k.startsWith("management.listeners.ssl.") or k.startsWith("management.listener.ssl_opts.")
-                or (k == "management.listener.ssl" and flagOf(s))) {
-            throw AdminError(k + ": TLS is not ported to loup-rabbitmq yet");
-        }
         # (without it browsers would keep the password as it is)
         if (what == "credential_encryption_secret") { throw AdminError(k + ": this is not ported to loup-rabbitmq yet"); }
-        if (k == "management.listener.ssl" or k == "management.listener.ssl_opts") { return true; }
+        if (k == "management.listener.ssl_opts") {
+            if (s.value != "none") { throw AdminError("Invalid management.listener.ssl_opts"); }
+            return true;
+        }
         if (k == "management.oauth_enabled") {
             if (flagOf(s)) { throw AdminError(k + ": OAuth 2 is not ported to loup-rabbitmq yet"); }
             return true;
         }
-        if (what == "listener" or what == "tcp") {
+        if (what == "listener" or what == "tcp" or what == "ssl") {
             self._listener(s, w);
         } else if (what == "listeners") {
-            self._listen(s);
+            self._listen(s, w[2] == "ssl");
         } else if (what == "sample_retention_policies") {
             self._retain(s, w);
         } else if (what == "cors" and w.length() == 4) {
@@ -217,19 +219,39 @@ pub class ManagementSettings {
     }
     safe modifier func _listener(s: Setting, w: list[string]): void {
         let isLegacy = w[1] == "listener";
-        if (isLegacy and self.legacy == None) { self.legacy = Some(HttpListener("", 15672)); }
+        if (isLegacy and self.legacy == None) {
+            let first = HttpListener("", 15672);
+            first.withTls(TlsOptions("management.listener.ssl_opts"));
+            first.isWithTls(false);
+            self.legacy = Some(first);
+        }
+        if (w[1] == "ssl") {
+            if (self.ssl == None) {
+                let first = HttpListener("", 15671);
+                first.withTls(TlsOptions("management.ssl"));
+                self.ssl = Some(first);
+            }
+            let t: HttpListener = self.ssl!;
+            t.setWithTls(s, w[2]);
+            return;
+        }
         if (not isLegacy and self.tcp == None) { self.tcp = Some(HttpListener("", 15672)); }
         var of = self.tcp;
         if (isLegacy) { of = self.legacy; }
         let l: HttpListener = of!;
-        l.set(s, w[w.length() - 1]);
+        if (isLegacy and w[2] == "ssl") { l.isWithTls(flagOf(s)); } else if (isLegacy and w[2] == "ssl_opts") {
+            let o = l.tls;
+            if (not o.set(s, w[3])) { throw AdminError(s.key + " is not ported to loup-rabbitmq yet"); }
+        } else { l.set(s, w[w.length() - 1]); }
     }
     # `management.listeners.tcp.<name>`: a port, or an address and a port.
-    safe modifier func _listen(s: Setting): void {
+    safe modifier func _listen(s: Setting, isTls: bool): void {
         let at = s.value.lastIndexOf(":");
         var host = "";
         if (at >= 0) { host = s.value.substring(0, at); }
-        self.more.push(HttpListener(host, portIn(s, s.value.substring(at + 1, s.value.length()))));
+        let l = HttpListener(host, portIn(s, s.value.substring(at + 1, s.value.length())));
+        l.isWithTls(isTls);
+        self.more.push(l);
     }
     safe modifier func _retain(s: Setting, w: list[string]): void {
         let g = self.global_;
@@ -244,10 +266,12 @@ pub class ManagementSettings {
         }
     }
 
+    ## There are two at most.
+    pub func leavesLegacy(): bool { return self.legacy != None and self.tcp != None and self.ssl != None; }
     pub safe func listeners(): list[HttpListener] {
         var out: list[HttpListener] = [];
         match self.legacy {
-            Some(l) => { out.push(l); }
+            Some(l) => { if (not self.leavesLegacy()) { out.push(l); } }
             None => {}
         }
         var like = HttpListener("", 15672);
@@ -256,9 +280,18 @@ pub class ManagementSettings {
                 out.push(l);
                 like = l;
             }
-            None => { if (out.length() == 0) { out.push(like); } }
+            None => { if (out.length() == 0 and self.ssl == None) { out.push(like); } }
         }
-        for (l in self.more) { out.push(like.at(l.host, l.port)); }
+        var likeTls = HttpListener("", 15671);
+        likeTls.isWithTls(true);
+        match self.ssl {
+            Some(l) => {
+                out.push(l);
+                likeTls = l;
+            }
+            None => {}
+        }
+        for (l in self.more) { if (l.isTls) { out.push(likeTls.at(l.host, l.port)); } else { out.push(like.at(l.host, l.port)); } }
         return out;
     }
 

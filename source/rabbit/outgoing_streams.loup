@@ -14,6 +14,13 @@ from net.addressing import (IpAddr, SocketAddr);
 from rabbit.node_names import (KnownHosts, askedAddress);
 from rabbit.node_streams import (FIRST_ROOM, KEPT, broke);
 from rabbit.outgoing import (LineSocket, OutgoingLines, OutgoingLine);
+from rabbit.protocol_serving import (shut);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.tls_desk import (ClientSources);
+from loup_tls.tls_names import (addressBytes);
+from loup_tls.tls_stream import (Wire);
+from rabbit.tls_options import (TlsOptions);
 from rabbit.signal import (Signal, nextCall);
 from rabbit.socket_options import (sendAtOnce);
 from rabbit_common.line_client import (LineClient);
@@ -41,7 +48,8 @@ safe func takeFromLine(of: LineClient, spare: Buffer): Buffer {
     let c = of;
     return c.take(spare);
 }
-async func sendOnLine(s: Stream, of: OutgoingLine, all: OutgoingLines, signal: Signal): Task[void] {
+async func sendOnLine(w: Wire, of: OutgoingLine, all: OutgoingLines, signal: Signal): Task[void] {
+    let s = w.stream;
     let c = of.client;
     let lines = all;
     var spare = Buffer.allocate(4096);
@@ -53,7 +61,7 @@ async func sendOnLine(s: Stream, of: OutgoingLine, all: OutgoingLines, signal: S
                 let full = takeFromLine(c, spare);
                 let whole = full.filled();
                 let parts = [whole];
-                await s.writeAll(parts);
+                if (w.isPlain) { await s.writeAll(parts); } else { await w.writeAll(parts); }
                 if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
                 safe { lines.drained(of); }
             }
@@ -62,7 +70,8 @@ async func sendOnLine(s: Stream, of: OutgoingLine, all: OutgoingLines, signal: S
     } catch (IoError as e) {}
     try { s.shutdownRead(); } catch (IoError as e) {}
 }
-async func receiveOnLine(s: Stream, of: OutgoingLine, all: OutgoingLines, socket: SignalSocket): Task[void] {
+async func receiveOnLine(w: Wire, of: OutgoingLine, all: OutgoingLines, socket: SignalSocket): Task[void] {
+    let s = w.stream;
     let c = of.client;
     let lines = all;
     var room = Buffer.allocate(FIRST_ROOM);
@@ -78,7 +87,8 @@ async func receiveOnLine(s: Stream, of: OutgoingLine, all: OutgoingLines, socket
                 larger.append(room.filled());
                 room = larger;
             }
-            let n = await s.read(room);
+            var n = 0;
+            if (w.isPlain) { n = await s.read(room); } else { n = await w.read(room); }
             if (n == 0) {
                 on = false;
             } else {
@@ -92,7 +102,56 @@ async func receiveOnLine(s: Stream, of: OutgoingLine, all: OutgoingLines, socket
     try { safe { lines.gone(of); } } catch (Exception as e) { broke(e); }
     socket.close();
 }
-async func runLine(l: OutgoingLine, all: OutgoingLines, hosts: KnownHosts): Task[void] {
+# Whoever waits for the connection may have enough of it before both sides agreed on TLS.
+class Patience {
+    pub var isOver: bool;
+    pub func constructor() { self.isOver = false; }
+    pub modifier func end(): void { self.isOver = true; }
+}
+async func loseWith(l: OutgoingLine, s: Stream, patience: Patience): Task[void] {
+    let c = l.client;
+    while (not patience.isOver) {
+        await sleep(Duration.milliseconds(LOOK_AT_LINES_MS));
+        if (c.isOver() and not patience.isOver) {
+            shut(s);
+            return;
+        }
+    }
+}
+async func agree(w: Wire, patience: Patience, said: HowAgreed): Task[void] {
+    let p = patience;
+    let to = said;
+    let why = await w.greet();
+    safe {
+        p.end();
+        to.say(why);
+    }
+}
+class HowAgreed {
+    pub var why: string;
+    pub func constructor() { self.why = ""; }
+    pub modifier func say(why: string): void { self.why = why; }
+}
+# What to go by; a connection with AMQP 1.0 always sees to it that the certificate is of the host that was asked for.
+safe func wireOf(s: Stream, l: OutgoingLine, sources: ClientSources, settings: Settings): Wire {
+    if (not l.params.isTls) { return Wire(s, None); }
+    let all = sources;
+    let is10 = l.clients.length() == 0;
+    var base = settings.clientTls;
+    if (is10) { base = settings.client10Tls; }
+    # (what is asked of web servers has all it needs with it)
+    if (is10 and l.clients10.length() == 0) { base = TlsOptions(l.params.tls.prefix); }
+    let o = l.params.tls.over(base);
+    var name = o.serverName;
+    if (name == "") {
+        name = l.params.host;
+        if (addressBytes(name).length() > 0 and not is10) { name = ""; }
+    }
+    if (name == "disable") { name = ""; }
+    let engine = all.engineFor(o, name, name != "" and addressBytes(name).length() == 0);
+    return Wire(s, Some(engine));
+}
+async func runLine(l: OutgoingLine, all: OutgoingLines, hosts: KnownHosts, sources: ClientSources, settings: Settings): Task[void] {
     let line = l;
     let lines = all;
     let here = hosts;
@@ -105,11 +164,37 @@ async func runLine(l: OutgoingLine, all: OutgoingLines, hosts: KnownHosts): Task
         if (address == "") { address = await askedAddress(l.params.host); }
         if (address == "") { why = "unknown_host"; }
         var port = l.params.port;
-        if (port == 0) { port = 5672; }
+        if (port == 0) {
+            port = 5672;
+            if (l.params.isTls) { port = 5671; }
+        }
         if (why == "") { made = Some(await connectTo(Endpoint.Tcp(SocketAddr(IpAddr.parse(address), port)))); }
     } catch (IoError as e) { why = connectError(e.code, e.message); } catch (Exception as e) { why = "unknown_host"; }
+    var wire: Wire? = None;
     match made {
         Some(s) => {
+            try { safe { wire = Some(wireOf(s, l, sources, settings)); } } catch (Exception as e) { why = "{options,"
+                + e.message + "}"; }
+            if (why == "" and l.params.isTls) {
+                let patience = Patience();
+                let said = HowAgreed();
+                let w: Wire = wire!;
+                await group {
+                    spawn agree(w, patience, said);
+                    spawn loseWith(l, s, patience);
+                }
+                if (said.why != "") { why = tlsError(said.why, w); }
+            }
+            if (why != "") {
+                try { s.close(); } catch (IoError as e) {}
+                made = None;
+            }
+        }
+        None => {}
+    }
+    match made {
+        Some(s) => {
+            let w: Wire = wire!;
             if (c.isOver()) {
                 safe { lines.gone(l); }
             } else {
@@ -118,27 +203,34 @@ async func runLine(l: OutgoingLine, all: OutgoingLines, hosts: KnownHosts): Task
                 let socket = SignalSocket(signal);
                 try { safe { line.attach(socket); } } catch (Exception as e) { broke(e); }
                 await group {
-                    spawn sendOnLine(s, l, all, signal);
-                    spawn receiveOnLine(s, l, all, socket);
+                    spawn sendOnLine(w, l, all, signal);
+                    spawn receiveOnLine(w, l, all, socket);
                 }
             }
-            try { s.close(); } catch (IoError as e) {}
+            try { await w.close(); } catch (IoError as e) {}
         }
         None => {
             try { safe { if (not c.isOver()) { c.failed(why); } lines.gone(l); } } catch (Exception as e) { broke(e); }
         }
     }
 }
+func tlsError(why: string, w: Wire): string {
+    if (why == "closed") { return why; }
+    var by = "generated by this node";
+    if (w.tls!.isTold) { by = "received from the server"; }
+    return "{tls_alert,{" + why + "," + by + "}}";
+}
 safe func linesToDial(all: OutgoingLines): list[OutgoingLine] {
     let lines = all;
     return lines.toDial();
 }
 ## Connects whoever wants to be. It goes on while the broker stops, so that nobody waits for a connection to be made.
-pub async func runOutgoing(all: OutgoingLines): Task[void] {
+pub async func runOutgoing(all: OutgoingLines, settings: Settings, host: BrokerHost): Task[void] {
+    let sources = ClientSources(host);
     let hosts = KnownHosts(0);
     await group {
         while (true) {
-            for (l in linesToDial(all)) { spawn runLine(l, all, hosts); }
+            for (l in linesToDial(all)) { spawn runLine(l, all, hosts, sources, settings); }
             await sleep(Duration.milliseconds(LOOK_AT_LINES_MS));
         }
     }

@@ -1,0 +1,87 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.line_client import (ClientWaker);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_httpc import (HttpAsk, HttpCall, HttpUser, WebAnswer, httpTarget);
+
+class Quiet implements ClientWaker { pub func constructor() {} pub func wakeClient(): void {} }
+class Heard implements HttpUser {
+    pub var count: int;
+    pub var status: int;
+    pub var body: string;
+    pub var problem: string;
+    pub var kind: string;
+    pub func constructor() { self.count = 0; self.status = -1; self.body = ""; self.problem = ""; self.kind = ""; }
+    pub safe modifier func answered(id: int, answer: WebAnswer): void {
+        self.count = self.count + 1;
+        self.status = answer.status;
+        self.body = answer.body;
+        self.problem = answer.problem;
+        self.kind = answer.header("content-type");
+    }
+}
+safe func after(parts: list[string], isClosed: bool): Heard {
+    let h = Heard();
+    let c = HttpCall(1, HttpAsk("GET", httpTarget("http://a/")), h, Quiet(), 1000);
+    var rest = "";
+    for (p in parts) {
+        let w = WireWriter(64);
+        w.text(rest + p);
+        let v = w.view();
+        let used = c.feed(v);
+        rest = v.slice(used, v.length()).toText();
+    }
+    if (isClosed) { c.lost(); }
+    return h;
+}
+
+func test_urls() {
+    let a = httpTarget("https://User:pw@Example.com:8443/x/y?z=1#frag");
+    expect(a.isTls and a.port == 8443 and a.host == "Example.com" and a.path == "/x/y?z=1", "all there is");
+    expectEq(httpTarget("http://h").path, "/", "nothing is the root");
+    expectEq(httpTarget("http://h?q").path, "/?q", "a query without a path");
+    expectEq(httpTarget("https://[::1]/p").host, "::1", "an address");
+    expectEq(httpTarget("https://[::1]:99/p").hostLine(), "[::1]:99", "and as it is said");
+    for (bad in ["ftp://h", "h", "http://", "http://h:0/", "http://h:x/", "http://h/a b", "http://h/\r\nX: y"]) {
+        expect(httpTarget(bad).problem != "", bad);
+    }
+}
+safe func test_request() {
+    let a = HttpAsk("POST", httpTarget("http://h:81/p"));
+    a.with_("X-A", "1\r\nX-B: 2");
+    a.sends("text/plain", "ä");
+    let w = WireWriter(64);
+    a.writeTo(w);
+    expectEq(w.view().toText(), "POST /p HTTP/1.1\r\nHost: h:81\r\nConnection: close\r\nX-A: 1X-B: 2\r\nContent-Type: text/plain\r\n"
+        + "Content-Length: 2\r\n\r\nä", "the whole of it");
+}
+safe func test_answers() {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: a/b\r\n";
+    var h = after(["HTTP/1.1 100 Continue\r\n\r\n", head, "Content-Length: 5\r\n\r\nhel", "lo"], false);
+    expect(h.count == 1 and h.status == 200 and h.body == "hello" and h.kind == "a/b", "counted");
+    h = after([head + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1", "0;x=y\r\n0123456789abcdef\r", "\n0\r\nT: 1\r\n\r", "\n"], false);
+    expect(h.count == 1 and h.body == "abc0123456789abcdef", "in chunks");
+    h = after([head + "\r\nuntil", " the end"], true);
+    expect(h.count == 1 and h.body == "until the end", "until the end");
+    h = after(["HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n"], false);
+    expect(h.count == 1 and h.status == 304, "no body");
+}
+safe func test_bad_answers() {
+    let head = "HTTP/1.1 200 OK\r\n";
+    for (bad in ["nonsense\r\n", "HTTP/1.1 x\r\n", head + "no header\r\n", head + "Content-Length: -1\r\n\r\n",
+            head + "Transfer-Encoding: chunked\r\n\r\nzz\r\n", head + "Content-Length: 5\r\n\r\nab"]) {
+        let h = after([bad], true);
+        expect(h.count == 1 and h.status == 0 and h.problem != "", bad);
+    }
+    let h = Heard();
+    let c = HttpCall(1, HttpAsk("GET", httpTarget("http://a/")), h, Quiet(), 1000);
+    c.tick(5);
+    c.tick(1004);
+    expectEq(h.count, 0, "there is time");
+    c.tick(1005);
+    expect(h.problem == "timeout" and c.isOver(), "and then there is not");
+}

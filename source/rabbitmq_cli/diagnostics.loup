@@ -37,7 +37,9 @@
 from rabbit_common.rabbit_binary_parser import (FieldValue);
 from rabbit_common.rabbit_json import (decimalOf);
 from rabbit_common.rabbit_misc import (sortFields);
-from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isOn, numberAt, sayOk, textAt, textList, textOf);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isOn, isText, numberAt, sayOk, textAt, textList, textOf);
+from loup_tls.tls_messages import (SUITES, suiteAt);
+from rabbitmq_web_dispatch.http import (dateText);
 from rabbitmq_cli.command_spec import (Given);
 from rabbitmq_cli.formatters import (stringOrInspect);
 from rabbitmq_cli.listeners import (alarmLines, alarmMaps, fraction, inUnit, isTimeUnit, isUnit, listenerLines, listenerMaps,
@@ -45,7 +47,8 @@ from rabbitmq_cli.listeners import (alarmLines, alarmMaps, fraction, inUnit, isT
 from rabbitmq_cli.outcome import (EXIT_UNAVAILABLE, Outcome, defaultOutcome, errorIn, errorTag, isJson);
 
 # The question to the node by the command.
-const QUESTIONS: list[string] = ["check_alarms alarms", "check_certificate_expiration listeners", "check_port_connectivity listeners",
+const QUESTIONS: list[string] = ["check_alarms alarms", "check_certificate_expiration tls_listeners", "certificates tls_listeners",
+    "cipher_suites ping", "tls_versions ping", "check_port_connectivity listeners",
     "check_port_listener listeners", "check_protocol_listener listeners", "check_running app_state", "is_running app_state",
     "is_booting app_state", "check_if_metadata_store_is_initialized app_state",
     "check_if_metadata_store_is_initialized_with_data list_vhosts", "check_virtual_hosts list_vhosts", "check_local_alarms ping",
@@ -61,8 +64,13 @@ pub func questionOf(command: string): string {
 pub func diagnosticsProblem(command: string, o: Given): string {
     let unit = o.text("unit");
     if ((command == "status" or command == "memory_breakdown") and not isUnit(unit)) {
-        if (command == "status") { return "unit '" + unit + "' is not supported. Please use one of: bytes, mb, mib, gb, gib, tb, tib"; }
+        if (command == "status") { return "unit '" + unit
+            + "' is not supported. Please use one of: bytes, mb, mib, gb, gib, tb, tib"; }
         return "unit '" + unit + "' is not supported. Please use one of: bytes, mb, gb";
+    }
+    let format = o.text("format").to_lowercase();
+    if (command == "cipher_suites" and format != "openssl" and format != "erlang" and format != "map") {
+        return "Format should be either openssl, erlang or map";
     }
     if (command == "check_certificate_expiration" and not isTimeUnit(unit)) {
         return "unit '" + unit + "' is not supported. Please use one of: days, weeks, months, years";
@@ -117,6 +125,98 @@ safe func answered(o: Given, so: bool, text: string): Outcome {
     m.flag("result", so);
     m.text("message", text);
     return Outcome.value_(m.value());
+}
+
+# ---- TLS
+
+safe func suitesOutcome(o: Given): Outcome {
+    let format = o.text("format").to_lowercase();
+    var lines: list[string] = [];
+    if (format != "openssl") { lines.push("["); }
+    var more = "";
+    for (i in 0..SUITES) {
+        let s = suiteAt(i)!;
+        var hash = "sha256";
+        if (s.hash == 48) { hash = "sha384"; }
+        if (format == "openssl") { lines.push(s.name); } else if (format == "erlang") {
+            lines.push(more + "{" + s.exchange + "," + s.cipher + ",aead," + hash + "}");
+        } else {
+            lines.push(more + "\#{cipher => " + s.cipher + ",key_exchange => " + s.exchange + ",mac => aead,prf => " + hash + "}");
+        }
+        more = ",";
+    }
+    if (format != "openssl") { lines.push("]"); }
+    return Outcome.text(lines.join("\n"));
+}
+safe func certificatesOutcome(o: Given, listeners: FieldValue): Outcome {
+    let out = ListOf();
+    let rows = listenerMaps(listeners, o.text("node"));
+    for ((i, e) in listeners.items.enumerate()) {
+        let m = MapOf();
+        for (x in rows.items[i].value.items) { m.add(x.key, x.value); }
+        for (k in ["certfile", "cacertfile"]) {
+            if (textAt(e.value, k) == "") { m.atom(k, "nil"); } else { m.text(k, textAt(e.value, k + "_text")); }
+        }
+        out.add(m.value());
+    }
+    if (out.length() == 0) { return Outcome.value_(MapOf().value()); }
+    return Outcome.value_(out.value());
+}
+func secondsIn(n: int, unit: string): int {
+    if (unit == "days") { return n * 86400; }
+    if (unit == "weeks") { return n * 604800; }
+    if (unit == "months") { return n * 2628000; }
+    return n * 31536000;
+}
+# When those certificates end that do before `last`, and what is wrong with others.
+safe func endingBefore(row: FieldValue, key: string, last: int): FieldValue {
+    let out = ListOf();
+    let why = textAt(row, key.replace("_until", "_error"));
+    if (why != "") {
+        if (why.contains(" ")) { out.add(textOf("{:error, \"" + why + "\"}")); } else { out.add(textOf("{:error, :" + why + "}")); }
+        return out.value();
+    }
+    match fieldNamed(row, key) {
+        Some(all) => {
+            for (e in all.items) {
+                if (isText(e.value)) { out.add(textOf("{:error, \"" + e.value.text + "\"}")); } else if (e.value.num < last) {
+                    out.add(textOf(dateText(e.value.num * 1000).substring(0, 19).replace("T", " ")));
+                }
+            }
+        }
+        None => {}
+    }
+    return out.value();
+}
+safe func expiryOutcome(o: Given, listeners: FieldValue): Outcome {
+    let within = secondsIn(o.number("within", 0), o.text("unit").to_lowercase());
+    let out = ListOf();
+    let rows = listenerMaps(listeners, o.text("node"));
+    for ((i, e) in listeners.items.enumerate()) {
+        # (by the clock of the node)
+        let last = numberAt(e.value, "now", 0) + within;
+        let own = endingBefore(e.value, "certfile_until", last);
+        let of = endingBefore(e.value, "cacertfile_until", last);
+        if (own.items.length() + of.items.length() > 0) {
+            let m = MapOf();
+            for (x in rows.items[i].value.items) { m.add(x.key, x.value); }
+            m.text("certfile", textAt(e.value, "certfile"));
+            m.text("cacertfile", textAt(e.value, "cacertfile"));
+            m.add("certfile_expires_on", own);
+            m.add("cacertfile_expires_on", of);
+            out.add(m.value());
+        }
+    }
+    if (out.length() == 0) {
+        var unit = o.text("unit");
+        if (o.text("within") == "1") { unit = unit.substring(0, unit.length() - 1); }
+        return passed(o, "No certificates are expiring within " + o.text("within") + " " + unit + ".");
+    }
+    if (not isJson(o)) { return Outcome.bare(EXIT_UNAVAILABLE, stringOrInspect(out.value())); }
+    let m = MapOf();
+    m.text("result", "error");
+    m.add("expired", out.value());
+    return Outcome.jsonError(m.value());
 }
 
 # ---- alarms and listeners
@@ -334,7 +434,8 @@ safe func memoryOutcome(o: Given, status: FieldValue): Outcome {
     let u = o.text("unit").to_lowercase();
     var out = "";
     for (e in all.items) {
-        out = out + e.key + ": " + inUnit(numberAt(e.value, "bytes", 0), u) + " " + u + " (" + stringOrInspect(fieldNamed(e.value, "percentage")!) + "%)\n";
+        out = out + e.key + ": " + inUnit(numberAt(e.value, "bytes", 0), u) + " " + u + " (" + stringOrInspect(fieldNamed(e.value,
+            "percentage")!) + "%)\n";
     }
     return Outcome.text(out);
 }
@@ -390,9 +491,11 @@ safe func statusOutcome(o: Given, s: FieldValue): Outcome {
         }
         None => {}
     }
-    out.push("Memory high watermark setting: " + setting + ", computed to: " + amount(s, "vm_memory_high_watermark_limit", unit) + "\n");
+    out.push("Memory high watermark setting: " + setting + ", computed to: " + amount(s, "vm_memory_high_watermark_limit",
+        unit) + "\n");
     for (e in breakdown(memory).items) {
-        out.push(e.key + ": " + amount(e.value, "bytes", unit) + " (" + stringOrInspect(fieldNamed(e.value, "percentage")!) + " %)");
+        out.push(e.key + ": " + amount(e.value, "bytes", unit) + " (" + stringOrInspect(fieldNamed(e.value, "percentage")!)
+            + " %)");
     }
     out.push(section("Free Disk Space"));
     out.push("Low free disk space watermark: " + amount(s, "disk_free_limit", unit));
@@ -559,6 +662,15 @@ pub safe func diagnosticsOutcome(command: string, args: list[string], o: Given, 
     }
     if (command.indexOf("auth_attempt") >= 0) { return Some(attemptsOutcome(command, o, answer)); }
     let question = questionOf(command);
+    if (command == "cipher_suites") { return Some(suitesOutcome(o)); }
+    if (command == "tls_versions") {
+        # (what there is, whatever the configuration allows)
+        let versions = textList(["tlsv1.3", "tlsv1.2"]);
+        if (not isJson(o)) { return Some(Outcome.list_(versions)); }
+        let m = MapOf();
+        m.add("versions", versions);
+        return Some(Outcome.value_(m.value()));
+    }
     if (question == "app_state") { return Some(bootOutcome(command, o, textAt(answer, "result"))); }
     if (command == "check_virtual_hosts") {
         # (a virtual host is up as long as its node is)
@@ -573,12 +685,8 @@ pub safe func diagnosticsOutcome(command: string, args: list[string], o: Given, 
             if (command == "listeners") { return Some(listenersOutcome(o, v)); }
             if (command == "check_port_listener") { return Some(portListener(args[0], o, v)); }
             if (command == "check_protocol_listener") { return Some(protocolListener(args[0], o, v)); }
-            # (there is no TLS yet, and so there are no certificates)
-            if (command == "check_certificate_expiration") {
-                var unit = o.text("unit");
-                if (o.text("within") == "1") { unit = unit.substring(0, unit.length() - 1); }
-                return Some(passed(o, "No certificates are expiring within " + o.text("within") + " " + unit + "."));
-            }
+            if (command == "check_certificate_expiration") { return Some(expiryOutcome(o, v)); }
+            if (command == "certificates") { return Some(certificatesOutcome(o, v)); }
             if (command.startsWith("check_for_quorum")) { return Some(leaderless(o, v)); }
             if (command == "status") { return Some(statusOutcome(o, v)); }
             if (command == "memory_breakdown") { return Some(memoryOutcome(o, v)); }

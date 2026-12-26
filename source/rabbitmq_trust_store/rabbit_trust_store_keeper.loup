@@ -1,0 +1,268 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_trust_store/src/rabbit_trust_store_file_provider.erl
+# Ports: deps/rabbitmq_trust_store/src/rabbit_trust_store_app.erl
+
+# Keeps the trust store (rabbit_trust_store.loup) true: reads the directory and asks the web server, at the start, now and then,
+# and when an administrator wants it.
+
+from io.fs import (DirRights, createDir, directory, exists, isDir, readText);
+from rabbit.outgoing import (OutgoingLines);
+from rabbit.rabbit import (Broker, BrokerPart);
+from rabbit.rabbit_settings import (Settings);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_httpc import (WebAnswer, HttpAsk, HttpUser, httpTarget);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit_common.terms import (ListOf, sayOk);
+from rabbitmq_trust_store.rabbit_trust_store import (FILE_PROVIDER, HTTP_PROVIDER, TRUST_STORE, TrustItem, TrustItems, TrustStore,
+    certificateList, urlWithin);
+
+const LARGEST: int = 1048576;
+
+func parentOf(path: string): string {
+    let at = path.lastIndexOf("/");
+    if (at <= 0) { return "/"; }
+    return path.substring(0, at);
+}
+# Two above that of the data, as upstream has it.
+func usualDirectory(data: string): string {
+    var up = parentOf(parentOf(data));
+    if (up == "/") { up = ""; }
+    if (not data.startsWith("/") or up == "") { return data + "/trust_store/whitelist"; }
+    return up + "/trust_store/whitelist";
+}
+func makeSure(path: string): void {
+    if (path == "" or path == "/" or exists(path)) { return; }
+    if (path.contains("/")) { makeSure(parentOf(path)); }
+    createDir(path);
+}
+# What the files of the directory have in them.
+safe func whitelistIn(path: string): TrustItems {
+    let out = TrustItems();
+    try {
+        makeSure(path);
+        if (not isDir(path)) { throw AdminError(path + " is no directory"); }
+        let d = directory(path, DirRights.Read);
+        var names: list[string] = [];
+        for (e in d.list(".")) { if (e.name != "." and e.name != "..") { names.push(e.name); } }
+        d.close();
+        for (n in names) {
+            let file = path + "/" + n;
+            var text = "";
+            if (not isDir(file)) { try { text = readText(file); } catch (Exception as e) {} }
+            if (text.byteLength() > LARGEST) { text = ""; }
+            out.add(TrustItem(n + "\n" + text, n, "", text));
+        }
+    } catch (Exception as e) { out.fails(e.message); }
+    return out;
+}
+
+class CameIn {
+    pub let id: int;
+    pub let answer: WebAnswer;
+    pub func constructor(id: int, answer: WebAnswer) { self.id = id; self.answer = answer; }
+}
+class TrustInbox implements HttpUser {
+    pub var all: list[CameIn];
+    let broker: Broker;
+    pub func constructor(broker: Broker) { self.all = []; self.broker = broker; }
+    pub safe modifier func answered(id: int, answer: WebAnswer): void {
+        self.all.push(CameIn(id, answer));
+        let b = self.broker;
+        b.wake();
+    }
+    pub modifier func clear(): void { self.all.clear(); }
+}
+class Fetched {
+    pub let id: int;
+    pub let item: TrustItem;
+    pub func constructor(id: int, item: TrustItem) { self.id = id; self.item = item; }
+}
+
+pub class TrustKeeper implements BrokerPart {
+    let broker: Broker;
+    let outgoing: OutgoingLines;
+    let settings: Settings;
+    let store: TrustStore;
+    let directory_: string;
+    let wasSane: bool;
+    let inbox: TrustInbox;
+    # The number of the question which certificates there are, 0 if there is none; what was answered, and what is fetched.
+    var listing: int;
+    var listed: TrustItems;
+    var fetched: dict[int, Fetched];
+    var isBusy: bool;
+    var lastModified: string;
+    # When it is looked at anew by itself, -1 for never.
+    var next: int;
+    pub safe func constructor(broker: Broker, outgoing: OutgoingLines, settings: Settings, data: string) {
+        self.broker = broker;
+        self.outgoing = outgoing;
+        self.settings = settings;
+        self.store = settings.trust;
+        var path = settings.trust.settings.directory;
+        if (path == "") { path = usualDirectory(data); }
+        self.directory_ = path;
+        self.wasSane = settings.certificates.isSane;
+        self.inbox = TrustInbox(broker);
+        self.listing = 0;
+        self.listed = TrustItems();
+        self.fetched = {};
+        self.isBusy = false;
+        self.lastModified = "";
+        self.next = -1;
+        self._look(0);
+    }
+    safe modifier func _log(level: string, text: string): void { self.broker.log(level, text); }
+    # Whether the plugin runs may have changed.
+    safe modifier func _look(now: int): void {
+        let on = self.settings.management.isOn(TRUST_STORE);
+        let s = self.store;
+        if (on == s.isOn) { return; }
+        s.turn(on);
+        let t = self.settings.tls;
+        t.trusting(on);
+        self.settings.certificates.trust(on or self.wasSane);
+        self.isBusy = false;
+        self.listing = 0;
+        self.fetched = {};
+        self.lastModified = "";
+        self.next = -1;
+        if (on) { self._refresh(); }
+    }
+    safe modifier func _refresh(): void {
+        let s = self.store;
+        self.isBusy = true;
+        s.begins();
+        let all = s.settings.modules();
+        s.onlyOf(all);
+        for (m in all) {
+            if (m == FILE_PROVIDER) { self._files(); } else if (m == HTTP_PROVIDER) { self._asks(); } else {
+                self._log("warning", "Unable to load trust store certificates with provider module " + m + ". Reason: nofile");
+            }
+        }
+        self._isDone();
+    }
+    safe modifier func _isDone(): void {
+        if (self.listing > 0 or self.fetched.length() > 0) { return; }
+        self.isBusy = false;
+        self.next = -2;
+        let s = self.store;
+        s.answerAll(sayOk());
+    }
+    safe modifier func _unlisted(provider: string, why: string): void {
+        self._log("error", "Unable to load certificate list for provider " + provider + ", reason: " + why);
+    }
+    safe modifier func _load(provider: string, item: TrustItem, name: string, text: string): void {
+        let s = self.store;
+        let why = s.load(provider, item.id, item.name, text);
+        if (why != "") {
+            self._log("error", "Unable to load CA certificate " + name + " with provider " + provider + ", reason: " + why);
+        }
+    }
+    safe modifier func _files(): void {
+        let s = self.store;
+        let now = whitelistIn(self.directory_);
+        if (now.problem != "") { self._unlisted(FILE_PROVIDER, now.problem); return; }
+        for (i in s.missing(FILE_PROVIDER, now).all) {
+            self._log("info", "trust store: loading certificate '" + i.name + "'");
+            self._load(FILE_PROVIDER, i, i.name, i.text);
+        }
+        s.drop(FILE_PROVIDER, now);
+    }
+    safe modifier func _asks(): void {
+        self.listing = self._ask(self.store.settings.url, self.lastModified);
+        if (self.listing == 0) { self._unlisted(HTTP_PROVIDER, "no URL of the web: " + self.store.settings.url); }
+    }
+    # The number of the question, 0 if it leads nowhere.
+    safe modifier func _ask(url: string, since: string): int {
+        let to = httpTarget(url);
+        if (to.problem != "") { return 0; }
+        let asks = HttpAsk("GET", to);
+        if (since != "") { asks.with_("If-Modified-Since", since); }
+        let o = self.outgoing;
+        let c = self.store.settings;
+        return o.ask(asks, c.tls, self.inbox, c.timeoutMs);
+    }
+    safe modifier func _came(id: int, a: WebAnswer): void {
+        let s = self.store;
+        if (id == self.listing) {
+            self.listing = 0;
+            self._listed(a);
+            return;
+        }
+        match self.fetched.get(id) {
+            Some(f) => {
+                let gone = self.fetched.remove(id);
+                if (a.status == 200) { self._load(HTTP_PROVIDER, f.item, f.item.id, a.body); } else {
+                    self._log("error", "Unable to load CA certificate " + f.item.id + " with provider " + HTTP_PROVIDER
+                        + ", reason: " + httpReason(a));
+                }
+            }
+            None => { return; }
+        }
+        if (self.fetched.length() == 0) { s.drop(HTTP_PROVIDER, self.listed); }
+    }
+    safe modifier func _listed(a: WebAnswer): void {
+        if (a.status == 304) { self._log("debug", "Trust store provider reported no certificate changes"); return; }
+        if (a.status == 0) { self._log("error", "Trust store HTTP[S] provider request failed: " + a.problem); }
+        if (a.status != 200) { self._unlisted(HTTP_PROVIDER, httpReason(a)); return; }
+        let now = certificateList(a);
+        if (now.problem != "") { self._log("error", "Trust store failed to decode an HTTP[S] response: " + now.problem); }
+        self.lastModified = a.header("last-modified");
+        self.listed = now;
+        let s = self.store;
+        for (i in s.missing(HTTP_PROVIDER, now).all) {
+            let n = self._ask(urlWithin(s.settings.url, i.path), "");
+            if (n > 0) { self.fetched[n] = Fetched(n, i); }
+        }
+        if (self.fetched.length() == 0) { s.drop(HTTP_PROVIDER, now); }
+    }
+
+    # ---- as a part of the broker
+
+    pub safe modifier func tick(now: int): void {
+        self._look(now);
+        let s = self.store;
+        for (t in s.takeSaid()) {
+            let at = t.indexOf(" ");
+            self._log(t.substring(0, at), t.substring(at + 1, t.length()));
+        }
+        if (not s.isOn) {
+            if (s.isAsked()) { s.begins(); s.answerAll(sayOk()); }
+            return;
+        }
+        if (self.next == -2) {
+            self.next = -1;
+            if (s.settings.interval > 0) { self.next = now + s.settings.interval * 1000; }
+        }
+        if (not self.isBusy and (s.isAsked() or (self.next >= 0 and now >= self.next))) {
+            self._log("debug", "Trust store will attempt to refresh certificates...");
+            self._refresh();
+        }
+    }
+    pub safe modifier func work(): void {
+        let b = self.inbox;
+        var some: list[CameIn] = [];
+        for (c in b.all) { some.push(c); }
+        b.clear();
+        for (c in some) { self._came(c.id, c.answer); }
+        if (self.isBusy) { self._isDone(); }
+    }
+    pub func hasWork(): bool { return self.inbox.all.length() > 0; }
+    pub func forced(user: string, vhost: string, why: string): void {}
+    pub func goodbye(now: int): bool { return true; }
+    pub safe modifier func letGo(): void {
+        let s = self.store;
+        s.turn(false);
+        s.begins();
+        s.answerAll(sayOk());
+    }
+    pub func answerTo(command: string, request: FieldValue, to: ListOf): void {}
+}
+func httpReason(a: WebAnswer): string {
+    if (a.status == 0) { return a.problem; }
+    return "{http_error," + a.status.to_string() + "}";
+}

@@ -8,12 +8,14 @@
 from core.time import (Duration, sleep);
 from io.buffer import (Buffer);
 from net.tcp import (Endpoint, Stream);
+from loup_tls.tls_stream import (Wire);
 from rabbit.node_streams import (KEPT, TaskWaker);
 from rabbit.protocol_connection import (Protocol, ProtocolEntry);
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_writer import (ConnOutput);
 from rabbit.signal import (Signal, nextCall);
 from rabbit.socket_options import (addressText, localEnd);
+from rabbit.rabbit_ssl import (Caller, TlsFacts);
 
 pub const CONNECTION_TICK_MS: int = 500;
 # How long a connection that is done may take to send the rest.
@@ -57,7 +59,8 @@ pub class Sockets {
 }
 
 # Sends what gathers for a client, and closes the socket when the connection is done.
-async func sendToClient(s: Stream, its: ProtocolEntry, of: ConnOutput, signal: Signal): Task[void] {
+async func sendToClient(w: Wire, its: ProtocolEntry, of: ConnOutput, signal: Signal): Task[void] {
+    let s = w.stream;
     let c = its.connection;
     let o = of;
     var spare = Buffer.allocate(4096);
@@ -69,7 +72,7 @@ async func sendToClient(s: Stream, its: ProtocolEntry, of: ConnOutput, signal: S
                 let full = takeWhole(o, spare);
                 let whole = full.filled();
                 let parts = [whole];
-                await s.writeAll(parts);
+                if (w.isPlain) { await s.writeAll(parts); } else { await w.writeAll(parts); }
                 if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
                 safe { c.drained(); }
             }
@@ -83,7 +86,8 @@ safe func takeWhole(of: ConnOutput, spare: Buffer): Buffer {
     return o.take(spare);
 }
 
-async func receiveFromClient(s: Stream, its: ProtocolEntry, waker: TaskWaker, broker: Broker, first: Buffer): Task[void] {
+async func receiveFromClient(w: Wire, its: ProtocolEntry, waker: TaskWaker, broker: Broker, first: Buffer): Task[void] {
+    let s = w.stream;
     let c = its.connection;
     var room = first;
     var on = true;
@@ -110,7 +114,7 @@ async func receiveFromClient(s: Stream, its: ProtocolEntry, waker: TaskWaker, br
                     larger.append(room.filled());
                     room = larger;
                 }
-                n = await s.read(room);
+                if (w.isPlain) { n = await s.read(room); } else { n = await w.read(room); }
             }
             if (n == 0) {
                 on = false;
@@ -126,36 +130,28 @@ async func receiveFromClient(s: Stream, its: ProtocolEntry, waker: TaskWaker, br
 }
 
 ## Serves one that has come, until it goes. `first`: what it sent already.
-pub async func serveAs(s: Stream, of: ProtocolBox, broker: Broker, sockets: Sockets, name: string, loopback: bool,
+pub async func serveAs(w: Wire, of: ProtocolBox, broker: Broker, sockets: Sockets, who: Caller,
         first: Buffer): Task[void] {
+    let s = w.stream;
     let signal = Signal();
     let waker = TaskWaker(signal);
     let b = broker;
     let open = sockets;
-    let its = welcome(of, broker, name, loopback, waker);
+    let its = welcome(of, broker, who, waker);
     safe { open.add(its.entry.id, s); }
     await group {
-        spawn sendToClient(s, its.entry, its.out, signal);
-        spawn receiveFromClient(s, its.entry, waker, broker, first);
+        spawn sendToClient(w, its.entry, its.out, signal);
+        spawn receiveFromClient(w, its.entry, waker, broker, first);
     }
     safe {
         open.drop(its.entry.id);
         b.dismiss(its.entry.id);
     }
-    try { s.close(); } catch (IoError as e) {}
+    try { await w.close(); } catch (IoError as e) {}
 }
 
 ## Where a client comes from.
-pub class Caller {
-    ## `127.0.0.1:50000 -> 127.0.0.1:5672`
-    pub let name: string;
-    pub let loopback: bool;
-    pub func constructor(name: string, loopback: bool) {
-        self.name = name;
-        self.loopback = loopback;
-    }
-}
-pub func callerOf(s: Stream, port: int): Caller {
+pub func callerOf(s: Stream, port: int, tls: TlsFacts): Caller {
     var peer = "?";
     var loopback = false;
     try {
@@ -169,7 +165,7 @@ pub func callerOf(s: Stream, port: int): Caller {
     } catch (IoError as e) {}
     var here = localEnd(s);
     if (here == "") { here = "?:" + port.to_string(); }
-    return Caller(peer + " -> " + here, loopback);
+    return Caller(peer + " -> " + here, loopback, tls);
 }
 # A connection and where it writes to.
 class ClientParts {
@@ -180,16 +176,25 @@ class ClientParts {
         self.out = out;
     }
 }
-safe func welcome(of: ProtocolBox, broker: Broker, name: string, loopback: bool, waker: TaskWaker): ClientParts {
+safe func welcome(of: ProtocolBox, broker: Broker, who: Caller, waker: TaskWaker): ClientParts {
     let b = broker;
     let p = of.protocol;
     let id = b.nextConnection();
     let out = b.outputFor(waker);
-    let entry = p.meet(id, b.connectionKey(id), name, loopback, out);
+    let entry = p.meet(id, b.connectionKey(id), who, out);
     b.admit(id, entry.connection);
     return ClientParts(entry, out);
 }
 pub class ProtocolBox {
     pub let protocol: Protocol;
     pub func constructor(protocol: Protocol) { self.protocol = protocol; }
+}
+pub func peerOf(s: Stream): string {
+    try {
+        match s.peerEndpoint() {
+            Endpoint.Tcp(a) => { return addressText(a.ip, a.port); }
+            _ => {}
+        }
+    } catch (IoError as e) {}
+    return "?";
 }
