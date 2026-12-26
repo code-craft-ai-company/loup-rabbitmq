@@ -6,6 +6,7 @@ Every test has a broker of its own; they run side by side.
 """
 import base64, hashlib, json, os, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
+from ports import free_port
 
 import pika
 from pika import exceptions as ex
@@ -452,11 +453,7 @@ def test_configuration():
 def test_listeners():
     import socket
     import subprocess
-    ports = []
-    for _ in range(2):
-        with socket.socket() as x:
-            x.bind(("127.0.0.1", 0))
-            ports.append(x.getsockname()[1])
+    ports = [free_port(), free_port()]
     with tempfile.TemporaryDirectory() as d:
         conf = os.path.join(d, "conf.d")
         os.mkdir(conf)

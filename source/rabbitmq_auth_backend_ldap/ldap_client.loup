@@ -1,0 +1,180 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# One connection to an LDAP server. It answers one question at a time, and tells whoever has it by its number.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.line_client import (ClientWaker, LineClient);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbitmq_auth_backend_ldap.ldap_messages import (BIND_ANSWER, INVALID_CREDENTIALS, LdapEntry, LdapMessage, REFERRAL, SEARCH_DONE,
+    SEARCH_ENTRY, SEARCH_REFERENCE, SUCCESS, ldapLength, readLdap, resultNamed, writeBind, writeSearch, writeUnbind);
+from rabbitmq_auth_backend_ldap.ldap_questions import (LdapCreds, LdapQuestion, entriesText);
+
+## How the line about one begins: `log = network` hides whom it names.
+pub const BIND_REQUEST: string = "bind request = ";
+
+pub interface LdapUser {
+    ## The answer to what was asked, or what the server said instead of it.
+    func ldapSaid(id: int, text: string, problem: string): void;
+    ## There is no connection, or no more.
+    func ldapBroke(id: int, why: string, wasOpen: bool): void;
+    func ldapTraffic(text: string): void;
+}
+
+const FREE: int = 0;
+const BINDS: int = 1;
+const SEARCHES: int = 2;
+const FRESH: int = 0;
+const OPEN: int = 1;
+const ENDED: int = 2;
+
+pub class LdapClient implements LineClient {
+    pub let id: int;
+    let user: LdapUser;
+    let bell: ClientWaker;
+    var out: WireWriter;
+    var state: int;
+    var does: int;
+    var last: int;
+    ## Whom it is bound as; None after nothing.
+    pub var bound: LdapCreds;
+    pub var isBound: bool;
+    var asked: LdapQuestion;
+    var found: list[LdapEntry];
+    # In milliseconds, for each answer; -1 for no end.
+    let timeout: int;
+    var until: int;
+    pub func constructor(id: int, user: LdapUser, bell: ClientWaker, timeout: int, asks: LdapQuestion) {
+        self.id = id;
+        self.user = user;
+        self.bell = bell;
+        self.out = WireWriter(256);
+        self.state = FRESH;
+        self.does = FREE;
+        self.last = 1;
+        self.bound = LdapCreds(true, "", "");
+        self.isBound = false;
+        self.asked = asks;
+        self.found = [];
+        self.timeout = timeout;
+        self.until = 0;
+    }
+    ## What it is asked next, once it answered.
+    pub safe modifier func ask(q: LdapQuestion): void {
+        self.asked = q;
+        self._begin();
+    }
+    safe modifier func _begin(): void {
+        self.until = 0;
+        let c = self.asked.creds;
+        let isAsked = self.asked.searches.length() > 0;
+        # (whoever searches was just let in with the same credentials)
+        if (c.isNobody or (isAsked and self.isBound and self.bound.sameAs(c))) {
+            if (isAsked) { self._search(); } else { self._answer("", ""); }
+            return;
+        }
+        self.isBound = false;
+        self.last = self.last + 1;
+        self.does = BINDS;
+        let w = self.out;
+        writeBind(w, self.last, c.dn, c.password);
+        let u = self.user;
+        u.ldapTraffic(BIND_REQUEST + c.dn);
+        self.bell.wakeClient();
+    }
+    safe modifier func _search(): void {
+        self.last = self.last + 1;
+        self.does = SEARCHES;
+        self.found.clear();
+        let w = self.out;
+        let s = self.asked.searches[0];
+        writeSearch(w, self.last, s);
+        let u = self.user;
+        u.ldapTraffic("search request = base \"" + s.base + "\", scope " + s.scope.to_string() + ", " + s.attribute + "=" + s.value);
+        self.bell.wakeClient();
+    }
+    safe modifier func _answer(text: string, problem: string): void {
+        self.does = FREE;
+        let u = self.user;
+        u.ldapSaid(self.id, text, problem);
+    }
+    safe modifier func _end(why: string): void {
+        if (self.state == ENDED) { return; }
+        let wasOpen = self.state == OPEN;
+        self.state = ENDED;
+        let u = self.user;
+        u.ldapBroke(self.id, why, wasOpen);
+        self.bell.wakeClient();
+    }
+
+    # ---- the socket
+
+    pub func length(): int { return self.out.length(); }
+    pub safe modifier func take(spare: Buffer): Buffer {
+        let w = self.out;
+        return w.exchange(spare);
+    }
+    pub safe modifier func connected(): void {
+        if (self.state != FRESH) { return; }
+        self.state = OPEN;
+        self._begin();
+    }
+    pub safe modifier func failed(why: string): void { self._end(why); }
+    pub safe modifier func lost(): void { self._end("ldap_closed"); }
+    pub safe modifier func tick(now: int): void {
+        if (self.timeout < 0 or self.state != OPEN or self.does == FREE) { return; }
+        if (self.until == 0) { self.until = now + self.timeout; }
+        if (now >= self.until) { self._end("timeout"); }
+    }
+    pub func excused(): void {}
+    pub safe modifier func close(): void {
+        if (self.state == ENDED) { return; }
+        if (self.state == OPEN) {
+            self.last = self.last + 1;
+            let w = self.out;
+            writeUnbind(w, self.last);
+        }
+        self.state = ENDED;
+        self.bell.wakeClient();
+    }
+    pub func isConnecting(): bool { return self.state == FRESH; }
+    pub func isOver(): bool { return self.state == ENDED; }
+
+    pub safe modifier func feed(data: BufferView): int {
+        var at = 0;
+        try {
+            while (self.state == OPEN) {
+                let rest = data.slice(at, data.length());
+                let n = ldapLength(rest);
+                if (n == 0 or n > rest.length()) { return at; }
+                let m = readLdap(rest.slice(0, n));
+                at = at + n;
+                self._heard(m);
+            }
+        } catch (Exception as e) { self._end("{bad_message," + e.message + "}"); }
+        return data.length();
+    }
+    safe modifier func _heard(m: LdapMessage): void {
+        let u = self.user;
+        # (what nobody asked for: the server is about to close the connection)
+        if (m.id != self.last or self.does == FREE) { self._end("ldap_closed"); return; }
+        if (self.does == BINDS) {
+            if (m.kind != BIND_ANSWER) { self._end("{unexpected,bind}"); return; }
+            u.ldapTraffic("bind reply = " + resultNamed(m.result) + " " + m.said);
+            if (m.result != SUCCESS) { self._answer("", resultNamed(m.result)); return; }
+            self.bound = self.asked.creds;
+            self.isBound = true;
+            if (self.asked.searches.length() > 0) { self._search(); } else { self._answer("", ""); }
+            return;
+        }
+        self.until = 0;
+        if (m.kind == SEARCH_ENTRY) { self.found.push(m.entries[0]); } else if (m.kind == SEARCH_DONE) {
+            u.ldapTraffic("search reply = " + resultNamed(m.result) + ", " + self.found.length().to_string() + " entries " + m.said);
+            if (m.result == SUCCESS) { self._answer(entriesText(self.found), ""); } else if (m.result == REFERRAL) {
+                self._answer("", "{referrals_not_supported}");
+            } else { self._answer("", resultNamed(m.result)); }
+            self.found.clear();
+        } else if (m.kind != SEARCH_REFERENCE) { self._end("{unexpected,search}"); }
+    }
+}

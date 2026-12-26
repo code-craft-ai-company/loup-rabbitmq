@@ -1,15 +1,13 @@
 """Starts the built broker on a free port, with a data directory of its own, for the interop checks."""
 import os, shutil, signal, socket, subprocess, tempfile, time
+from ports import free_port
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 class Broker:
     def __init__(self, log=None, options=(), plugins=(), config=""):
-        with socket.socket() as s, socket.socket() as t:
-            s.bind(("127.0.0.1", 0))
-            t.bind(("127.0.0.1", 0))
-            self.port, self.node_port = s.getsockname()[1], t.getsockname()[1]
+        self.port, self.node_port = free_port(), free_port()
         self.home = tempfile.mkdtemp(prefix="loup-rabbitmq-")
         self.data = os.path.join(self.home, "data")
         self.log = open(log or os.devnull, "w")
@@ -18,14 +16,19 @@ class Broker:
         if plugins:
             with open(self.plugins_file, "w") as f:
                 f.write("[" + ",".join(plugins) + "].\n")
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.management_port = s.getsockname()[1]
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.stream_port = s.getsockname()[1]
+        self.management_port = free_port()
+        self.stream_port = free_port()
         if {"rabbitmq_stream", "rabbitmq_stream_management"} & set(plugins) and "stream.listeners" not in config:
             config += "stream.listeners.tcp.1 = 127.0.0.1:%d\n" % self.stream_port
+        # (any suite can be run with a web server that is asked who may do what: tools/asked.sh)
+        asked = os.environ.get("BROKER_ASKS")
+        if asked and "auth_backends" not in config:
+            plugins = list(plugins) + ["rabbitmq_auth_backend_http"]
+            with open(self.plugins_file, "w") as f:
+                f.write("[" + ",".join(plugins) + "].\n")
+            config += "auth_backends.1.authn = internal\nauth_backends.1.authz = http\n"
+            for what in "user", "vhost", "resource", "topic":
+                config += "auth_http.%s_path = %s/%s\n" % (what, asked, what)
         if plugins or config:
             path = os.path.join(self.home, "rabbitmq.conf")
             with open(path, "w") as f:

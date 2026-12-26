@@ -40,6 +40,7 @@ from rabbit.mc_convert import (message10, newMessage10);
 from rabbit.mc_amqpl import (to091);
 from rabbit.pid import (pidOfKey);
 from rabbit.protocol_connection import (ProtocolHome);
+from rabbit.auth_questions import (AnswerWaiter, NotYet);
 from rabbit.rabbit_access_control import (CONFIGURE, READ, User, WRITE, checkResourceAccess, checkTopicAccess, checkUserId);
 from rabbit.rabbit_amqp_filter_sql import (SqlClock);
 from rabbit.rabbit_amqp_links import (AN_ANSWER, A_CREDIT_REPLY, A_FLOW, A_MESSAGE, CreditRequest, Ending, FROM_CLASSIC, FROM_FIFO, FROM_NOWHERE,
@@ -78,6 +79,8 @@ const FOR_DECLARE: int = 1;
 const FOR_CONSUMER: int = 2;
 # The request of a client to the management node is not answered yet.
 const FOR_MANAGEMENT: int = 3;
+# The auth backends are asked whether the client may do what its frame wants.
+const FOR_PERMISSION: int = 4;
 const MANAGEMENT_CREDIT: int = 8;
 
 ## The connection that the session is of.
@@ -168,7 +171,7 @@ func conditionOf(name: string): string {
 }
 let MODES: list[string] = ["unsettled", "settled", "mixed"];
 
-pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, StreamUser, ManagementSession {
+pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter, FifoUser, StreamUser, ManagementSession {
     let number: int;
     let connectionId: int;
     let key: string;
@@ -216,6 +219,11 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     var askedFor: int;
     var again: BufferView;
     var declared: string;
+    # The name of the queue that its frame wants, until it is known whether it may have it.
+    var nextName: string;
+    # A frame comes a second time, after a question about it.
+    var isAgain: bool;
+    var owesFlow: bool;
     var joining: SourceLink?;
     var pairs: list[LinkPair];
     # The request that waits, and the links it came over.
@@ -273,6 +281,9 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         self.askedFor = 0;
         self.again = emptyView();
         self.declared = "";
+        self.nextName = "";
+        self.isAgain = false;
+        self.owesFlow = false;
         self.joining = None;
         self.pairs = [];
         self.asking = None;
@@ -373,6 +384,12 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         var why = "";
         try {
             self._handle(p, body);
+            self.nextName = "";
+        } catch (NotYet as e) {
+            self.again = apart(body);
+            self.waitsFor = FOR_PERMISSION;
+            let desk = self.home.accessControl().desk;
+            desk.waitFor(self.user.book(), self);
         } catch (Error10 as e) {
             condition = e.condition;
             why = e.description;
@@ -385,6 +402,17 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
             self.host.log("warning", "AMQP 1.0 session on connection " + pidOfKey(self.key, 0) + ": " + e.explanation);
         }
         if (condition != "") { self._fail(condition, why); }
+    }
+    ## The auth backends told what the frame needs: it is done once more.
+    pub safe modifier func answersCame(): void {
+        if (self.over or self.waitsFor != FOR_PERMISSION) { return; }
+        self.waitsFor = WAITS_FOR_NOTHING;
+        let body = self.again;
+        self.again = emptyView();
+        self.isAgain = true;
+        self._try(readPerformative(body), body);
+        self.isAgain = false;
+        self._goOn();
     }
     safe modifier func _fail(condition: string, why: string): void {
         if (self.over) { return; }
@@ -608,7 +636,8 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     # A queue that lives as long as the link; the attach goes on when it is there.
     safe modifier func _declare(link: string, body: BufferView): void {
         let v = self.vhost;
-        let name = dynamicQueueName(self.container, link, self.host.randomBytes(16));
+        if (self.nextName == "") { self.nextName = dynamicQueueName(self.container, link, self.host.randomBytes(16)); }
+        let name = self.nextName;
         self._allow(CONFIGURE, "queue", name);
         if (self.settings.queueMax >= 0 and v.queueCount() >= self.settings.queueMax) {
             throw LinkError10(E_LIMIT, "cannot declare queue '" + name + "': queue limit in cluster (" + self.settings.queueMax.to_string()
@@ -669,7 +698,6 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
                 return;
             }
             queue = self.declared;
-            self.declared = "";
             fields = [utf810(queueAddress(queue)), uint10(0), symbol10("link-detach"), uint10(0), bool10(true), dynamicProperties(), null10(),
                 null10(), releasedOutcome(), outcomesOf(p.at(ATTACH_SOURCE)), symbols10([TEMPORARY_QUEUE])];
         } else {
@@ -682,6 +710,7 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         if (found == None) { throw LinkError10(E_NOT_FOUND, "no " + rsQueue(self.vhost.name, queue)); }
         let q: AmqQueue = found!;
         self._allow(READ, "queue", queue);
+        if (isDynamic) { self.declared = ""; }
         if (q.owner != "" and q.owner != self.key) {
             throw LinkError10(E_RESOURCE_LOCKED, "cannot obtain exclusive access to locked " + q.rs());
         }
@@ -771,7 +800,10 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     }
     # What comes for it is sent if the client gave credit, and is else lost.
     safe modifier func _attachVolatile(p: Performative, handle: int, wanted: Performative): void {
-        let name = newReplyName(self.connectionId, self.number, self.home.homeNode(), self.host.randomBytes(16));
+        if (self.nextName == "") {
+            self.nextName = newReplyName(self.connectionId, self.number, self.home.homeNode(), self.host.randomBytes(16));
+        }
+        let name = self.nextName;
         self._allow(READ, "queue", name);
         let address = queueAddress(name);
         var most = p.number(ATTACH_MAX_MESSAGE_SIZE);
@@ -982,7 +1014,7 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         }
         checkSize(p.payload.length(), l.inMost);
         self.askingPair = Some(l);
-        let m = Management10(self, self.home, self.host, self.vhost, self.user, self.key);
+        let m = Management10(self, self.home, self.host, self.vhost, self.user, self.key, self.isAgain);
         m.handle(p.payload);
         if (self.waitsFor == FOR_MANAGEMENT) { self.asking = Some(m); }
     }
@@ -998,6 +1030,10 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
                 Some(x) => { m.counted(x); }
                 None => { m.changed(name, explanation); }
             }
+        } catch (NotYet as x) {
+            # (it was allowed a moment ago, and the answer is kept for longer)
+            condition = E_INTERNAL;
+            why = "internal error";
         } catch (Error10 as x) {
             condition = x.condition;
             why = x.description;
@@ -1483,14 +1519,7 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
     # ---- messages of the client
 
     safe modifier func _transfer(p: Performative): void {
-        self.incomingWindow = self.incomingWindow - 1;
-        if (self.incomingWindow < 0 - self.margin) {
-            throw Error10(E_WINDOW_VIOLATION, "incoming window violation (tolerated excess tranfers: " + self.margin.to_string() + ")");
-        }
-        let isLow = self.incomingWindow <= INCOMING_WINDOW / 2 and not self.isAlarmed;
-        if (isLow) { self.incomingWindow = INCOMING_WINDOW; }
-        self.nextIncomingId = serialAdd(self.nextIncomingId, 1);
-        self.remoteOutgoingWindow = self.remoteOutgoingWindow - 1;
+        if (not self.isAgain) { self._countTransfer(); }
         let handle = p.number(TRANSFER_HANDLE);
         match self.targets.get(handle) {
             Some(l) => {
@@ -1512,7 +1541,22 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
                 }
             }
         }
-        if (isLow) { self._flow(-1, 0, 0, -1, false, null10()); }
+        if (self.owesFlow) {
+            self.owesFlow = false;
+            self._flow(-1, 0, 0, -1, false, null10());
+        }
+    }
+    safe modifier func _countTransfer(): void {
+        self.incomingWindow = self.incomingWindow - 1;
+        if (self.incomingWindow < 0 - self.margin) {
+            throw Error10(E_WINDOW_VIOLATION, "incoming window violation (tolerated excess tranfers: " + self.margin.to_string() + ")");
+        }
+        if (self.incomingWindow <= INCOMING_WINDOW / 2 and not self.isAlarmed) {
+            self.incomingWindow = INCOMING_WINDOW;
+            self.owesFlow = true;
+        }
+        self.nextIncomingId = serialAdd(self.nextIncomingId, 1);
+        self.remoteOutgoingWindow = self.remoteOutgoingWindow - 1;
     }
     safe modifier func _endTarget(l: TargetLink): void {
         let gone = self.targets.remove(l.handle);
@@ -1535,8 +1579,11 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
                     throw Error10(E_INVALID_FIELD, "field 'settled' of continuation transfer (" + flagText(isSettled)
                         + ") differs from (interpreted) field 'settled' on first transfer (" + flagText(l.partsSettled) + ")");
                 }
-                checkSize(parts.length() + p.payload.length(), l.maxMessageSize);
-                parts.bytesOf(p.payload);
+                # (a last frame that comes again was taken already)
+                if (not self.isAgain) {
+                    checkSize(parts.length() + p.payload.length(), l.maxMessageSize);
+                    parts.bytesOf(p.payload);
+                }
                 if (more) { return null10(); }
                 let all = parts.view();
                 return self._message(l, p, all, l.partsId, l.partsSettled);
@@ -1563,6 +1610,7 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         }
         if (p.number(TRANSFER_RCV_SETTLE_MODE) == 1 and not isSettled) { throw unsupported10("rcv-settle-mode second not supported"); }
         checkSize(payload.length(), l.maxMessageSize);
+        if (self.user.isForeign()) { self._askFirst(l, payload); }
         let counted = self.all;
         counted.received(payload.length(), not isSettled);
         l.gathered();
@@ -1593,6 +1641,18 @@ pub class Session10 implements QueueClient, ReplyClient, OpWaiter, FifoUser, Str
         self._publish(l, newMessage10(ten, to.exchange, keys), id, isSettled);
         self._took(l);
         return null10();
+    }
+    # Whether the backends know already what the message needs: throws NotYet if not. Nothing else comes of it.
+    safe func _askFirst(l: TargetLink, payload: BufferView): void {
+        try {
+            let ten = readMessage10(apart(payload), true);
+            let to = self._destination(l, ten);
+            if (to.error.isNull()) {
+                let keys = to.keys;
+                let m = newMessage10(ten, to.exchange, keys);
+                self._allowTopics(m.exchange, m.routingKeys);
+            }
+        } catch (NotYet as e) { throw e; } catch (Exception as e) {}
     }
     safe modifier func _took(who: TargetLink): void {
         let l = who;

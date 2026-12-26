@@ -7,6 +7,7 @@ PROBE is the program built from tests/harness/tls_probe, DIRECTORY has what tls_
 """
 import random, socket, ssl, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
+from ports import free_port
 
 PROBE, PKI = sys.argv[1], sys.argv[2]
 WORD = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -21,10 +22,6 @@ def case(f):
     def add(*a):
         CASES.append((f.__name__ + " " + " ".join(str(x) for x in a), f, a))
     return add
-
-
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
 
 class Server:

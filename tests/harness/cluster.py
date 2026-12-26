@@ -4,6 +4,7 @@ import base64, json, os, random, signal, socket, sys, threading, time, traceback
 import pika
 from pika.exceptions import AMQPError, ChannelClosedByBroker, NackError, UnroutableError
 from broker import Broker
+from ports import free_port
 
 TESTS = []
 Q = {"x-queue-type": "quorum"}
@@ -13,12 +14,6 @@ LOGS = None
 def test(f):
     TESTS.append(f)
     return f
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 class Proxy:
@@ -84,9 +79,7 @@ class Node(Broker):
     def __init__(self, cluster, i, extra=""):
         self.cluster, self.i, self.name = cluster, i, "rabbit-%d@localhost" % i
         self.node_port, self.extra = cluster.ports[i], extra
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         import tempfile
         self.home = tempfile.mkdtemp(prefix="loup-rabbitmq-")
         self.data = os.path.join(self.home, "data")

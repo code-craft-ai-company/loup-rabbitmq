@@ -1,0 +1,317 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# What a client of an LDAP server says and hears (RFC 4511): it binds as somebody and searches, and that is all of LDAP that is here.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (codesOf, textOfCodes);
+
+pub const BASE_OBJECT: int = 0;
+pub const SINGLE_LEVEL: int = 1;
+pub const WHOLE_SUBTREE: int = 2;
+
+pub const BIND_ANSWER: int = 0x61;
+pub const SEARCH_ENTRY: int = 0x64;
+pub const SEARCH_DONE: int = 0x65;
+pub const SEARCH_REFERENCE: int = 0x73;
+pub const EXTENDED_ANSWER: int = 0x78;
+
+const START_TLS: string = "1.3.6.1.4.1.1466.20037";
+# (a server that says more in one go is none)
+const MOST_OF_A_MESSAGE: int = 67108864;
+
+pub const SUCCESS: int = 0;
+pub const REFERRAL: int = 10;
+pub const INVALID_CREDENTIALS: int = 49;
+const RESULTS: list[string] = ["0 success", "1 operationsError", "2 protocolError", "3 timeLimitExceeded", "4 sizeLimitExceeded",
+    "5 compareFalse", "6 compareTrue", "7 authMethodNotSupported", "8 strongerAuthRequired", "10 referral", "11 adminLimitExceeded",
+    "12 unavailableCriticalExtension", "13 confidentialityRequired", "14 saslBindInProgress", "16 noSuchAttribute",
+    "17 undefinedAttributeType", "18 inappropriateMatching", "19 constraintViolation", "20 attributeOrValueExists",
+    "21 invalidAttributeSyntax", "32 noSuchObject", "33 aliasProblem", "34 invalidDNSyntax", "36 aliasDereferencingProblem",
+    "48 inappropriateAuthentication", "49 invalidCredentials", "50 insufficientAccessRights", "51 busy", "52 unavailable",
+    "53 unwillingToPerform", "54 loopDetect", "64 namingViolation", "65 objectClassViolation", "66 notAllowedOnNonLeaf",
+    "67 notAllowedOnRDN", "68 entryAlreadyExists", "69 objectClassModsProhibited", "71 affectsMultipleDSAs", "80 other"];
+pub func resultNamed(code: int): string {
+    let start = code.to_string() + " ";
+    for (r in RESULTS) { if (r.startsWith(start)) { return r.substring(start.length(), r.length()); } }
+    return "{asn1_enum," + code.to_string() + "}";
+}
+
+# ---- to the server
+
+class BerOut {
+    var codes: list[int];
+    # Where the lengths are of what is not at its end yet.
+    var open_: list[int];
+    pub func constructor() {
+        self.codes = [];
+        self.open_ = [];
+    }
+    pub modifier func begin(tag: int): void {
+        self.codes.push(tag);
+        self.codes.push(0x84);
+        self.open_.push(self.codes.length());
+        for (i in 0..4) { self.codes.push(0); }
+    }
+    pub modifier func end(): void {
+        let at = self.open_[self.open_.length() - 1];
+        self.open_.remove(self.open_.length() - 1);
+        let n = self.codes.length() - at - 4;
+        self.codes[at] = n >> 24 & 255;
+        self.codes[at + 1] = n >> 16 & 255;
+        self.codes[at + 2] = n >> 8 & 255;
+        self.codes[at + 3] = n & 255;
+    }
+    ## Not below zero, in as few bytes as it takes: servers refuse others.
+    pub modifier func number(tag: int, n: int): void {
+        self.codes.push(tag);
+        var many = 1;
+        while (many < 8 and n >> (8 * many - 1) != 0) { many = many + 1; }
+        self.codes.push(many);
+        for (i in 0..many) { self.codes.push(n >> (8 * (many - 1 - i)) & 255); }
+    }
+    pub modifier func small(tag: int, n: int): void {
+        self.codes.push(tag);
+        self.codes.push(1);
+        self.codes.push(n);
+    }
+    pub modifier func text(tag: int, s: string): void {
+        self.begin(tag);
+        let all = codesOf(s);
+        for (c in all) { self.codes.push(c); }
+        self.end();
+    }
+    pub safe func writeTo(w: WireWriter): void {
+        let to = w;
+        for (c in self.codes) { to.u8(c); }
+    }
+}
+
+pub safe func writeBind(w: WireWriter, id: int, dn: string, password: string): void {
+    let o = BerOut();
+    o.begin(0x30);
+    o.number(2, id);
+    o.begin(0x60);
+    o.small(2, 3);
+    o.text(4, dn);
+    o.text(0x80, password);
+    o.end();
+    o.end();
+    o.writeTo(w);
+}
+pub class LdapSearch {
+    pub let base: string;
+    pub let scope: int;
+    ## What has to have a value, or this one if `isEqual`.
+    pub let attribute: string;
+    pub let isEqual: bool;
+    pub let value: string;
+    ## The one that is wanted.
+    pub let wanted: string;
+    pub func constructor(base: string, scope: int, attribute: string, isEqual: bool, value: string, wanted: string) {
+        self.base = base;
+        self.scope = scope;
+        self.attribute = attribute;
+        self.isEqual = isEqual;
+        self.value = value;
+        self.wanted = wanted;
+    }
+}
+pub safe func writeSearch(w: WireWriter, id: int, s: LdapSearch): void {
+    let o = BerOut();
+    o.begin(0x30);
+    o.number(2, id);
+    o.begin(0x63);
+    o.text(4, s.base);
+    o.small(10, s.scope);
+    # (aliases are always followed, as eldap does)
+    o.small(10, 3);
+    o.small(2, 0);
+    o.small(2, 0);
+    o.small(1, 0);
+    if (s.isEqual) {
+        o.begin(0xA3);
+        o.text(4, s.attribute);
+        o.text(4, s.value);
+        o.end();
+    } else { o.text(0x87, s.attribute); }
+    o.begin(0x30);
+    o.text(4, s.wanted);
+    o.end();
+    o.end();
+    o.end();
+    o.writeTo(w);
+}
+pub safe func writeUnbind(w: WireWriter, id: int): void {
+    let o = BerOut();
+    o.begin(0x30);
+    o.number(2, id);
+    o.begin(0x42);
+    o.end();
+    o.end();
+    o.writeTo(w);
+}
+pub safe func writeStartTls(w: WireWriter, id: int): void {
+    let o = BerOut();
+    o.begin(0x30);
+    o.number(2, id);
+    o.begin(0x77);
+    o.text(0x80, START_TLS);
+    o.end();
+    o.end();
+    o.writeTo(w);
+}
+
+# ---- from the server
+
+pub class BadMessage : Exception {
+    pub func constructor(message: string) { super(message); }
+}
+class BerIn {
+    let data: BufferView;
+    var at: int;
+    pub func constructor(data: BufferView) {
+        self.data = data;
+        self.at = 0;
+    }
+    pub func isDone(): bool { return self.at >= self.data.length(); }
+    pub func tag(): int {
+        if (self.isDone()) { throw BadMessage("it ends too early"); }
+        return self.data.byteAt(self.at) as int;
+    }
+    modifier func _byte(): int {
+        let b = self.tag();
+        self.at = self.at + 1;
+        return b;
+    }
+    ## What the next thing holds.
+    pub modifier func content(): BufferView {
+        let tag = self._byte();
+        var n = self._byte();
+        if (n > 127) {
+            let more = n - 128;
+            if (more == 0 or more > 4) { throw BadMessage("a length that is none"); }
+            n = 0;
+            for (i in 0..more) { n = n * 256 + self._byte(); }
+        }
+        let end = self.at + n;
+        if (end > self.data.length()) { throw BadMessage("it ends too early"); }
+        let out = self.data.slice(self.at, end);
+        self.at = end;
+        return out;
+    }
+    pub modifier func number(): int {
+        let v = self.content();
+        if (v.length() == 0 or v.length() > 7) { throw BadMessage("a number that is none"); }
+        var n = 0;
+        for (i in 0..v.length()) { n = n * 256 + (v.byteAt(i) as int); }
+        return n;
+    }
+    pub modifier func text(): string { return berText(self.content()); }
+}
+# (nobody asks for what is no text)
+func berText(v: BufferView): string {
+    try { return v.toText(); } catch (Exception as e) { return "\u{FFFD}"; }
+}
+
+pub class LdapAttribute {
+    pub let name: string;
+    pub var values: list[string];
+    pub func constructor(name: string) {
+        self.name = name;
+        self.values = [];
+    }
+    pub modifier func add(v: string): void { self.values.push(v); }
+}
+pub class LdapEntry {
+    pub let dn: string;
+    pub var attributes: list[LdapAttribute];
+    pub func constructor(dn: string) {
+        self.dn = dn;
+        self.attributes = [];
+    }
+    pub modifier func add(a: LdapAttribute): void { self.attributes.push(a); }
+}
+pub class LdapMessage {
+    pub let id: int;
+    pub let kind: int;
+    ## Of what ends something.
+    pub var result: int;
+    pub var said: string;
+    ## One, if it is one.
+    pub var entries: list[LdapEntry];
+    pub func constructor(id: int, kind: int) {
+        self.id = id;
+        self.kind = kind;
+        self.result = 0;
+        self.said = "";
+        self.entries = [];
+    }
+    modifier func ends(result: int, said: string): void {
+        self.result = result;
+        self.said = said;
+    }
+    modifier func holds(e: LdapEntry): void { self.entries.push(e); }
+}
+
+## How long the first message is, 0 if that is not known yet. Throws BadMessage if it is none.
+pub func ldapLength(d: BufferView): int {
+    if (d.length() < 2) { return 0; }
+    if (d.byteAt(0) as int != 0x30) { throw BadMessage("it is no message of LDAP"); }
+    let first = d.byteAt(1) as int;
+    if (first < 128) { return 2 + first; }
+    let more = first - 128;
+    if (more == 0 or more > 4) { throw BadMessage("a length that is none"); }
+    if (d.length() < 2 + more) { return 0; }
+    var n = 0;
+    for (i in 0..more) { n = n * 256 + (d.byteAt(2 + i) as int); }
+    if (n > MOST_OF_A_MESSAGE) { throw BadMessage("a message that is too long"); }
+    return 2 + more + n;
+}
+pub safe func readLdap(d: BufferView): LdapMessage {
+    let outer = BerIn(d);
+    let all = BerIn(outer.content());
+    let id = all.number();
+    let kind = all.tag();
+    let body = BerIn(all.content());
+    let m = LdapMessage(id, kind);
+    if (kind == BIND_ANSWER or kind == SEARCH_DONE or kind == EXTENDED_ANSWER) {
+        let result = body.number();
+        let dn = body.text();
+        let said = body.text();
+        m.ends(result, said);
+    } else if (kind == SEARCH_ENTRY) {
+        let e = LdapEntry(body.text());
+        let some = BerIn(body.content());
+        while (not some.isDone()) {
+            let one = BerIn(some.content());
+            let a = LdapAttribute(one.text());
+            let values = BerIn(one.content());
+            while (not values.isDone()) {
+                let v = values.text();
+                a.add(v);
+            }
+            e.add(a);
+        }
+        m.holds(e);
+    }
+    return m;
+}
+
+## The bytes that ask the server to go on with TLS.
+pub safe func startTlsRequest(): BufferView {
+    let w = WireWriter(64);
+    writeStartTls(w, 1);
+    return w.view();
+}
+## What the server says to that: None as long as it is not all there, "" if it is ready.
+pub safe func startTlsAnswer(d: BufferView): string? {
+    let n = ldapLength(d);
+    if (n == 0 or n > d.length()) { return None; }
+    let m = readLdap(d.slice(0, n));
+    if (m.kind != EXTENDED_ANSWER) { return Some("{unexpected,starttls}"); }
+    if (m.result != SUCCESS) { return Some("{error," + resultNamed(m.result) + "}"); }
+    return Some("");
+}

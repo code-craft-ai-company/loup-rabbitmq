@@ -8,6 +8,9 @@
 # Users, their permissions, and the checks on them.
 
 from system.regex import (Regex);
+from rabbit.auth_questions import (AskBook, OutsideAnswer, QuestionDesk);
+from rabbit.auth_settings import (AuthSettings, BackendChain, ChainLink, DUMMY_BACKEND, INTERNAL_BACKEND, LOOPBACK_BACKEND,
+    pluginOfBackend);
 from rabbit.patterns import (BadPattern, Patterns);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64);
 from rabbit_common.terms import (MapOf, textList);
@@ -17,6 +20,13 @@ from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit.rabbit_db import (Definitions, PERMISSION_KEY, TOPIC_PERMISSION_KEY, USER_KEY, definitionKey);
 from rabbit.rabbit_password import (SHA256, passwordMatches, saltedHash);
 from rabbit.rabbit_store import (readTexts, writeTexts);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbitmq_auth_backend_cache.rabbit_auth_cache import (AuthCache, AuthVerdict, CACHE_BACKEND);
+from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap import (FOR_RESOURCE, FOR_TOPIC, FOR_VHOST, LDAP_BACKEND, LdapCheck,
+    withoutWildcards);
+from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap_util import (LdapArgs);
+from rabbitmq_auth_backend_http.rabbit_auth_backend_http import (ASK_RESOURCE, ASK_TOPIC, ASK_USER, ASK_VHOST, HTTP_BACKEND,
+    QueryParts);
 
 pub const CONFIGURE: int = 0;
 pub const WRITE: int = 1;
@@ -136,7 +146,10 @@ pub class User {
     pub var permissions: dict[string, Permission];
     # By virtual host, then exchange.
     pub var topics: dict[string, dict[string, TopicPermission]];
+    # Those of somebody whom other backends know.
+    var rights: Rights;
     pub func constructor(name: string, tags: list[string], algorithm: string, hash: list[int]) {
+        self.rights = noRights();
         self.name = name;
         self.tags = tags;
         self.algorithm = algorithm;
@@ -146,6 +159,13 @@ pub class User {
         self.permissions = {};
         self.topics = {};
     }
+    ## Whether other backends say what it may do.
+    pub func isForeign(): bool { return self.rights.isUsed; }
+    pub modifier func hold(r: Rights): void { self.rights = r; }
+    ## What its checks ask is there.
+    pub func book(): AskBook { return self.rights.book; }
+    ## Why the last check failed, if a backend says.
+    pub func whyNot(): string { return self.rights.why; }
     pub func hasTag(tag: string): bool {
         for (t in self.tags) { if (t == tag) { return true; } }
         return false;
@@ -182,8 +202,17 @@ pub class User {
             None => {}
         }
     }
-    pub func mayEnter(vhost: string): bool { return self.permissions.contains(vhost); }
-    pub func may(what: int, vhost: string, name: string): bool {
+    ## The checks below throw NotYet if a backend has to be asked.
+    pub safe func mayEnter(vhost: string): bool {
+        if (self.rights.isUsed) { let r = self.rights; return r.mayEnter(vhost); }
+        return self.permissions.contains(vhost);
+    }
+    ## `kind`: "queue" or "exchange".
+    pub safe func may(what: int, kind: string, vhost: string, name: string): bool {
+        if (self.rights.isUsed) { let r = self.rights; return r.may(what, kind, vhost, name); }
+        return self.permits(what, vhost, name);
+    }
+    func permits(what: int, vhost: string, name: string): bool {
         match self.permissions.get(vhost) {
             Some(p) => {
                 let x = p.patterns[what];
@@ -193,7 +222,8 @@ pub class User {
         }
     }
     ## Without a topic permission for the exchange there is nothing more to it than the exchange's own.
-    pub func mayTopic(what: int, vhost: string, exchange: string, key: string): bool {
+    pub safe func mayTopic(what: int, vhost: string, exchange: string, key: string): bool {
+        if (self.rights.isUsed) { let r = self.rights; return r.mayTopic(what, vhost, exchange, key); }
         match self.topics.get(vhost) {
             Some(d) => {
                 match d.get(exchange) {
@@ -204,7 +234,8 @@ pub class User {
             None => { return true; }
         }
     }
-    pub func mayTopicFor(what: int, vhost: string, exchange: string, key: string, client: string): bool {
+    pub safe func mayTopicFor(what: int, vhost: string, exchange: string, key: string, client: string): bool {
+        if (self.rights.isUsed) { let r = self.rights; return r.mayTopic(what, vhost, exchange, key); }
         match self.topics.get(vhost) {
             Some(d) => {
                 match d.get(exchange) {
@@ -262,12 +293,35 @@ pub class AccessControl {
     let store: Definitions;
     var users: dict[string, User];
     var loopbackUsers: list[string];
-    pub func constructor(store: Definitions, loopbackUsers: list[string]) {
+    pub let auth: AuthSettings;
+    ## Questions to other backends wait here.
+    pub let desk: QuestionDesk;
+    pub let cache: AuthCache;
+    let host: BrokerHost;
+    pub func constructor(store: Definitions, loopbackUsers: list[string], auth: AuthSettings, host: BrokerHost) {
+        self.auth = auth;
+        self.desk = QuestionDesk();
+        self.cache = AuthCache(auth.cache);
+        self.host = host;
         self.store = store;
         self.users = {};
         self.loopbackUsers = loopbackUsers;
     }
 
+    pub func now(): int { return self.host.nowMs(); }
+    ## The limits of a user are the broker's, whoever knows the user; -1 for none.
+    pub func connectionsAllowed(name: string): int {
+        match self.users.get(name) {
+            Some(u) => { return u.maxConnections; }
+            None => { return -1; }
+        }
+    }
+    pub func channelsAllowed(name: string): int {
+        match self.users.get(name) {
+            Some(u) => { return u.maxChannels; }
+            None => { return -1; }
+        }
+    }
     pub func user(name: string): User? { return self.users.get(name); }
     pub func userNames(): list[string] { return self.users.keys(); }
     func _userOrFail(name: string): User {
@@ -523,30 +577,198 @@ pub class AccessControl {
 
     # ---- checks
 
-    pub func checkLogin(name: string, password: string): LoginOutcome {
-        if (password == "") {
-            return LoginOutcome(None, "user '" + name + "' attempted to log in with a blank password, which is prohibited by"
-                + " the internal authN backend.");
+    ## Asks the backends one after the other who it is, until one knows. (Throws NotYet, as the checks of a User do.)
+    pub safe func checkLogin(t: LoginTry, book: AskBook): LoginOutcome { return self.checkLoginBy(self.auth.chain, t, book); }
+    ## The same for management, which can have a chain of its own.
+    pub safe func checkWebLogin(t: LoginTry, book: AskBook): LoginOutcome {
+        if (self.auth.webChain.isEmpty()) { return self.checkLogin(t, book); }
+        return self.checkLoginBy(self.auth.webChain, t, book);
+    }
+    safe func checkLoginBy(chain: BackendChain, t: LoginTry, book: AskBook): LoginOutcome {
+        var refusal = "No modules checked '" + t.name + "'";
+        for (var i = 0; i < chain.length(); i = i + 1) {
+            let l = chain.at(i);
+            let v = self._authenticate(l.authn, t, book);
+            if (v.isYes) {
+                let w = self._authorise(l.authz, v.name, t, book);
+                if (w.isYes) { return self._welcome(l, v, w, t, book); }
+                refusal = w.why;
+            } else { refusal = v.why; }
         }
+        # (settings that nobody settled)
+        if (chain.length() == 0) {
+            let v = self._internally(t);
+            if (v.isYes) { return LoginOutcome(self.users.get(t.name), ""); }
+            refusal = v.why;
+        }
+        return LoginOutcome(None, refusal);
+    }
+    safe func _welcome(l: ChainLink, v: AuthVerdict, w: AuthVerdict, t: LoginTry, book: AskBook): LoginOutcome {
+        # (what changes about the broker's own users holds at once)
+        if (l.isInternal()) { return LoginOutcome(self.users.get(v.name), ""); }
+        var tags: list[string] = [];
+        for (x in v.tags) { if (not tags.contains(x)) { tags.push(x); } }
+        for (x in w.tags) { if (not tags.contains(x)) { tags.push(x); } }
+        let u = User(v.name, tags, "", []);
+        let mine = [self];
+        u.hold(Rights(mine, l.authz, v.name, tags, t, w.dn, book));
+        return LoginOutcome(Some(u), "");
+    }
+    func _isThere(module: string): bool {
+        let plugin = pluginOfBackend(module);
+        return plugin == "" or (plugin != "?" and self.host.hasPlugin(plugin));
+    }
+    safe func _authenticate(module: string, t: LoginTry, book: AskBook): AuthVerdict {
+        if (not self._isThere(module)) { return failedWithin(t.name); }
+        if (module == INTERNAL_BACKEND) { return self._internally(t); }
+        if (module == LOOPBACK_BACKEND) { return self._fromLoopback(t); }
+        if (module == DUMMY_BACKEND) { return refusedLogin("cannot log in conventionally as dummy user"); }
+        if (module == CACHE_BACKEND) { return self._throughCache("user_login_authentication", self.auth.cache.authn, t, book); }
+        if (module == HTTP_BACKEND) { return self._byWeb(t, book); }
+        if (module == LDAP_BACKEND) { return self._byLdap(t, book); }
+        return failedWithin(t.name);
+    }
+    safe func _authorise(module: string, name: string, t: LoginTry, book: AskBook): AuthVerdict {
+        if (not self._isThere(module)) { return failedWithin(name); }
+        if (module == INTERNAL_BACKEND or module == LOOPBACK_BACKEND) { return self._known(name); }
+        if (module == DUMMY_BACKEND) { return AuthVerdict(true, name, [], "", false); }
+        if (module == CACHE_BACKEND) {
+            return self._throughCache("user_login_authorization", self.auth.cache.authz, t.called(name), book);
+        }
+        if (module == HTTP_BACKEND) {
+            let v = self._byWeb(t.called(name), book);
+            if (not v.isYes) { return AuthVerdict(false, name, [], v.why.replace(" failed authenticating ", " failed authorizing "), v.isError); }
+            # (its tags are those of whoever says who it is)
+            return AuthVerdict(true, name, [], "", false);
+        }
+        if (module == LDAP_BACKEND) {
+            let v = self._byLdap(t.called(name), book);
+            if (v.isYes) { return v; }
+            return AuthVerdict(false, name, [], v.why.replace(" failed authenticating ", " failed authorizing "), v.isError);
+        }
+        return failedWithin(name);
+    }
+    func _internally(t: LoginTry): AuthVerdict {
+        if (t.isVouched()) { return self._known(t.name); }
+        if (t.password == "") {
+            return refusedLogin("user '" + t.name + "' attempted to log in with a blank password, which is prohibited by"
+                + " the internal authN backend. To use TLS/x509 certificate-based authentication, see the "
+                + "rabbitmq_auth_mechanism_ssl plugin and configure the client to use the EXTERNAL authentication mechanism. "
+                + "Alternatively change the password for the user to be non-blank.");
+        }
+        match self.users.get(t.name) {
+            Some(u) => { if (u.matches(t.password)) { return AuthVerdict(true, u.name, u.tags, "", false); } }
+            # (it takes as long, so that nobody hears from the time who there is)
+            None => { let nobody = passwordMatches(SHA256, NOBODYS_HASH, t.password); }
+        }
+        return refusedLogin("user '" + t.name + "' - invalid credentials");
+    }
+    func _known(name: string): AuthVerdict {
         match self.users.get(name) {
-            Some(u) => { if (u.matches(password)) { return LoginOutcome(Some(u), ""); } }
+            Some(u) => { return AuthVerdict(true, u.name, u.tags, "", false); }
+            None => { return refusedLogin("user '" + name + "' - invalid credentials"); }
+        }
+    }
+    func _fromLoopback(t: LoginTry): AuthVerdict {
+        if (t.loopback == UNKNOWN_PLACE) {
+            return refusedLogin("user '" + t.name + "' attempted to log in, but no socket or address was provided to the "
+                + "internal_loopback auth backend, so cannot verify if connection is from localhost or not.");
+        }
+        if (t.loopback != LOOPBACK) {
+            return refusedLogin("user '" + t.name + "' attempted to log in, but the socket or address was not from "
+                + "loopback/localhost, which is prohibited by the internal loopback authN backend.");
+        }
+        return self._internally(t);
+    }
+    safe func _saltCache(): void {
+        let c = self.cache;
+        if (not c.needsSalt()) { return; }
+        let h = self.host;
+        let fresh = h.randomBytes(32);
+        c.salted(intsOf(fresh));
+    }
+    safe func _throughCache(what: string, module: string, t: LoginTry, book: AskBook): AuthVerdict {
+        self._saltCache();
+        let c = self.cache;
+        let now = self.host.nowMs();
+        var parts = [what, t.name, t.loopback.to_string()];
+        for (p in t.props) {
+            var v = p.value;
+            if (p.name == "password") { v = c.redacted(v); }
+            parts.push(p.name + "=" + v);
+        }
+        let key = parts.join("\0");
+        match c.find(key, now) {
+            Some(v) => { return v; }
             None => {}
         }
-        return LoginOutcome(None, "user '" + name + "' - invalid credentials");
-    }
-
-    ## A login by somebody of whom something else vouches, such as a certificate.
-    pub func checkLoginWithout(name: string): LoginOutcome {
-        match self.users.get(name) {
-            Some(u) => { return LoginOutcome(Some(u), ""); }
-            None => { return LoginOutcome(None, "user '" + name + "' - invalid credentials"); }
+        var v = noVerdict();
+        if (what == "user_login_authentication") { v = self._authenticate(module, t, book); } else {
+            v = self._authorise(module, t.name, t, book);
         }
+        c.keep(key, v, now, -1);
+        return v;
     }
-
-    ## Either of them.
-    pub func checkEither(name: string, password: string, isCertified: bool): LoginOutcome {
-        if (isCertified) { return self.checkLoginWithout(name); }
-        return self.checkLogin(name, password);
+    safe func _byWeb(t: LoginTry, book: AskBook): AuthVerdict {
+        let q = QueryParts();
+        q.add("username", t.name);
+        for (p in t.props) { q.add(p.name, p.value); }
+        let a = self._web(ASK_USER, q, book);
+        if (a.problem != "") {
+            return AuthVerdict(false, t.name, [], HTTP_BACKEND + " failed authenticating " + t.name + ": " + a.problem, true);
+        }
+        let denied = refusedLogin("Denied by the backing HTTP service");
+        if (a.text.startsWith("deny ")) {
+            self.host.log("info", "HTTP authentication denied for user '" + t.name + "': " + a.text.substring(5, a.text.length()));
+            return denied;
+        }
+        let low = a.text.to_lowercase();
+        if (low == "deny") { return denied; }
+        if (not low.startsWith("allow")) {
+            return AuthVerdict(false, t.name, [], HTTP_BACKEND + " failed authenticating " + t.name + ": {bad_response,\"" + low
+                + "\"}", true);
+        }
+        var tags: list[string] = [];
+        for (x in low.substring(5, low.length()).split(" ")) { if (x != "") { tags.push(x); } }
+        return AuthVerdict(true, t.name, tags, "", false);
+    }
+    safe func ldapCheck(dn: string, hasPassword: bool, password: string, book: AskBook): LdapCheck {
+        # (the broker looks at the desk when it wakes)
+        self.host.wake();
+        return LdapCheck(self.auth.ldap, self.store.patterns, self.desk, book, dn, hasPassword, password);
+    }
+    func ldapSaid(c: LdapCheck): void { for (l in c.lines) { self.host.log(l.level, l.text); } }
+    safe func _byLdap(t: LoginTry, book: AskBook): AuthVerdict {
+        let c = self.ldapCheck("", not t.isVouched(), t.password, book);
+        let v = c.login(t.name, t.told("vhost"));
+        self.ldapSaid(c);
+        return v;
+    }
+    safe func _web(what: string, q: QueryParts, book: AskBook): OutsideAnswer {
+        let query = q.text();
+        let n: int = query.byteLength();
+        if (not self.auth.http.isPost and n > self.auth.http.mostQuery) {
+            return OutsideAnswer("", "{query_too_long," + n.to_string() + "}");
+        }
+        let b = book;
+        # (the broker looks at the desk when it wakes)
+        self.host.wake();
+        return b.ask(self.desk, HTTP_BACKEND, what + "\n" + query);
+    }
+    safe func webMay(what: string, q: QueryParts, book: AskBook): AuthVerdict {
+        let a = self._web(what, q, book);
+        if (a.problem != "") { return AuthVerdict(false, "", [], a.problem, true); }
+        if (a.text.startsWith("deny ")) {
+            let reason = a.text.substring(5, a.text.length());
+            self.host.log("info", "HTTP authorization denied for path " + self.auth.http.path(what) + " with query '" + q.text() + "': "
+                + reason);
+            if (self.auth.http.isOpen) { return refusedLogin(reason); }
+            return refusedLogin("");
+        }
+        let low = a.text.to_lowercase();
+        if (low == "allow") { return AuthVerdict(true, "", [], "", false); }
+        if (low == "deny") { return refusedLogin(""); }
+        return AuthVerdict(false, "", [], "{bad_response,\"" + low + "\"}", true);
     }
 
     ## Whether the user may connect from where it does.
@@ -557,6 +779,254 @@ pub class AccessControl {
     }
 }
 
+## Somebody who wants to come in, and what is told of them.
+pub const UNKNOWN_PLACE: int = -1;
+pub const ELSEWHERE: int = 0;
+pub const LOOPBACK: int = 1;
+class LoginProp {
+    pub let name: string;
+    pub let value: string;
+    pub func constructor(name: string, value: string) {
+        self.name = name;
+        self.value = value;
+    }
+}
+pub class LoginTry {
+    pub let name: string;
+    ## What the backends hear, in this order.
+    pub var props: list[LoginProp];
+    pub var password: string;
+    var hasPassword: bool;
+    ## Whether it is said to come from this machine: UNKNOWN_PLACE, ELSEWHERE or LOOPBACK.
+    pub var loopback: int;
+    ## Where it comes from, "" if that is not known.
+    pub let address: string;
+    pub var client: string;
+    pub var hasClient: bool;
+    pub func constructor(name: string, address: string) {
+        self.name = name;
+        self.address = address;
+        self.props = [];
+        self.password = "";
+        self.hasPassword = false;
+        self.loopback = UNKNOWN_PLACE;
+        self.client = "";
+        self.hasClient = false;
+    }
+    func told(name: string): string {
+        for (p in self.props) { if (p.name == name) { return p.value; } }
+        return "";
+    }
+    ## Without a password something else vouches for it, such as a certificate.
+    pub func isVouched(): bool { return not self.hasPassword; }
+    pub modifier func with_(name: string, value: string): void {
+        self.props.push(LoginProp(name, value));
+        if (name == "password") {
+            self.password = value;
+            self.hasPassword = true;
+        } else if (name == "client_id") {
+            self.client = value;
+            self.hasClient = true;
+        }
+    }
+    pub modifier func comesFrom(isLoopback: bool): void {
+        self.loopback = ELSEWHERE;
+        if (isLoopback) { self.loopback = LOOPBACK; }
+    }
+    modifier func placed(at: int): void { self.loopback = at; }
+    safe func called(name: string): LoginTry {
+        let t = LoginTry(name, self.address);
+        for (p in self.props) { t.with_(p.name, p.value); }
+        t.placed(self.loopback);
+        return t;
+    }
+}
+## With a password, as most come.
+pub safe func passwordTry(name: string, password: string, address: string): LoginTry {
+    let t = LoginTry(name, address);
+    t.with_("password", password);
+    return t;
+}
+
+const NOBODYS_HASH: list[int] = [0, 0, 0, 0];
+
+func refusedLogin(why: string): AuthVerdict { return AuthVerdict(false, "", [], why, false); }
+func noVerdict(): AuthVerdict { return AuthVerdict(false, "", [], "", true); }
+func failedWithin(name: string): AuthVerdict {
+    return AuthVerdict(false, name, [], "User '" + name + "' authentication failed with internal error. "
+        + "Enable debug logs to see the real error.", true);
+}
+func intsOf(b: bytes): list[int] {
+    var out: list[int] = [];
+    for (var i = 0; i < b.length(); i = i + 1) { out.push(b[i] as int); }
+    return out;
+}
+
+## What somebody whom another backend knows may do: it is asked of that backend. `access` has one, or none if this is not used.
+pub class Rights {
+    let access: list[AccessControl];
+    pub let isUsed: bool;
+    let module: string;
+    let name: string;
+    let tags: list[string];
+    let address: string;
+    let client: string;
+    let hasClient: bool;
+    # For an LDAP server.
+    let dn: string;
+    let password: string;
+    let hasPassword: bool;
+    pub let book: AskBook;
+    ## What the refusal of the last check says after its usual words.
+    pub var why: string;
+    pub func constructor(access: list[AccessControl], module: string, name: string, tags: list[string], t: LoginTry, dn: string,
+            book: AskBook) {
+        self.access = access;
+        self.isUsed = access.length() > 0;
+        self.module = module;
+        self.name = name;
+        self.tags = tags;
+        self.address = t.address;
+        self.client = t.client;
+        self.hasClient = t.hasClient;
+        self.dn = dn;
+        self.password = t.password;
+        self.hasPassword = not t.isVouched();
+        self.book = book;
+        self.why = "";
+    }
+    pub safe modifier func mayEnter(vhost: string): bool {
+        let q = AccessQuestion("vhost", 0, "", vhost, "", "");
+        return self._settled(self._ask(self.module, q));
+    }
+    pub safe modifier func may(what: int, kind: string, vhost: string, name: string): bool {
+        return self._lasting(AccessQuestion("resource", what, kind, vhost, name, ""));
+    }
+    pub safe modifier func mayTopic(what: int, vhost: string, exchange: string, key: string): bool {
+        return self._lasting(AccessQuestion("topic", what, "topic", vhost, exchange, key));
+    }
+    # What was allowed is so for a while.
+    safe modifier func _lasting(q: AccessQuestion): bool {
+        let b = self.book;
+        let key = q.key();
+        if (b.isGranted(key)) { return true; }
+        if (not self._settled(self._ask(self.module, q))) { return false; }
+        b.grant(key);
+        return true;
+    }
+    modifier func _settled(v: AuthVerdict): bool {
+        self.why = "";
+        if (v.isYes) { return true; }
+        if (v.isError) { self.why = ", backend " + self.module + " returned an error: " + v.why; } else if (v.why != "") {
+            self.why = " by backend " + self.module + ": " + v.why;
+        }
+        return false;
+    }
+    safe func _ask(module: string, q: AccessQuestion): AuthVerdict {
+        let a = self.access[0];
+        if (not a._isThere(module)) { return AuthVerdict(false, "", [], "undef", true); }
+        if (module == CACHE_BACKEND) { return self._cached(q); }
+        if (module == HTTP_BACKEND) { return self._web(q); }
+        if (module == LDAP_BACKEND) { return self._ldap(q); }
+        if (module == DUMMY_BACKEND) { return AuthVerdict(true, "", [], "", false); }
+        # the broker's own permissions, which may be none
+        var isYes = false;
+        match a.user(self.name) {
+            Some(u) => {
+                if (q.of == "vhost") { isYes = u.mayEnter(q.vhost); } else if (q.of == "resource") {
+                    isYes = u.permits(q.what, q.vhost, q.name);
+                } else { isYes = u.mayTopicFor(q.what, q.vhost, q.name, q.key_, self.client); }
+            }
+            None => {}
+        }
+        return AuthVerdict(isYes, "", [], "", false);
+    }
+    safe func _cached(q: AccessQuestion): AuthVerdict {
+        let a = self.access[0];
+        let c = a.cache;
+        let now = a.now();
+        let key = [q.key(), self.name, self.tags.join(" "), self.address, self.client, self.dn].join("\0");
+        match c.find(key, now) {
+            Some(v) => { return v; }
+            None => {}
+        }
+        let v = self._ask(a.auth.cache.authz, q);
+        c.keep(key, v, now, -1);
+        return v;
+    }
+    safe func _ldap(q: AccessQuestion): AuthVerdict {
+        var p = LdapArgs();
+        p.add("username", self.name);
+        p.text("user_dn", self.dn);
+        p.add("vhost", q.vhost);
+        var of = FOR_VHOST;
+        var about = "access to vhost \"" + q.vhost + "\"";
+        if (q.of == "vhost") { p.other("peeraddr"); } else {
+            of = FOR_RESOURCE;
+            about = permissionName(q.what) + " permission for " + q.kind + " \"" + q.name + "\" in \"" + q.vhost + "\"";
+            p.word("resource", q.kind);
+            p.add("name", q.name);
+            p.word("permission", permissionName(q.what));
+        }
+        if (q.of == "topic") {
+            of = FOR_TOPIC;
+            p.add("routing_key", q.key_);
+            if (self.hasClient) { p.add("variable_map.client_id", self.client); }
+            p.add("variable_map.username", self.name);
+            p.add("variable_map.vhost", q.vhost);
+        } else if (self.hasClient) { p.add("client_id", self.client); }
+        p.addDomain(self.name);
+        if (q.of == "topic" and q.what == READ) { p = withoutWildcards(p); }
+        let a = self.access[0];
+        let c = a.ldapCheck(self.dn, self.hasPassword, self.password, self.book);
+        let v = c.may(of, about, self.name, p);
+        a.ldapSaid(c);
+        return v;
+    }
+    safe func _web(q: AccessQuestion): AuthVerdict {
+        let a = self.access[0];
+        let p = QueryParts();
+        p.add("username", self.name);
+        p.add("vhost", q.vhost);
+        var path = ASK_VHOST;
+        if (q.of == "vhost") { p.add("ip", self.address); } else {
+            path = ASK_RESOURCE;
+            p.add("resource", q.kind);
+            p.add("name", q.name);
+            p.add("permission", permissionName(q.what));
+        }
+        p.add("tags", self.tags.join(" "));
+        if (q.of == "topic") {
+            path = ASK_TOPIC;
+            p.add("routing_key", q.key_);
+            if (self.hasClient) { p.add("variable_map.client_id", self.client); }
+            p.add("variable_map.username", self.name);
+            p.add("variable_map.vhost", q.vhost);
+        } else if (self.hasClient) { p.add("client_id", self.client); }
+        return a.webMay(path, p, self.book);
+    }
+}
+safe func noRights(): Rights { return Rights([], "", "", [], LoginTry("", ""), "", AskBook()); }
+
+# "vhost", "resource" or "topic".
+class AccessQuestion {
+    pub let of: string;
+    pub let what: int;
+    pub let kind: string;
+    pub let vhost: string;
+    pub let name: string;
+    pub let key_: string;
+    pub func constructor(of: string, what: int, kind: string, vhost: string, name: string, key_: string) {
+        self.of = of;
+        self.what = what;
+        self.kind = kind;
+        self.vhost = vhost;
+        self.name = name;
+        self.key_ = key_;
+    }
+    pub func key(): string { return [self.of, self.what.to_string(), self.kind, self.vhost, self.name, self.key_].join("\0"); }
+}
+
 ## Somebody without a name who may do everything in this virtual host.
 pub safe func anyoneIn(vhost: string): User {
     # (and in anybody's name, as rabbit_auth_backend_dummy's user may)
@@ -565,14 +1035,16 @@ pub safe func anyoneIn(vhost: string): User {
     u.permissions[vhost] = all;
     return u;
 }
-pub func checkVhostAccess(u: User, vhost: string, exists: bool): void {
+pub safe func checkVhostAccess(u: User, vhost: string, exists: bool): void {
     if (exists and u.mayEnter(vhost)) { return; }
-    throw AmqpError("not_allowed", "access to vhost '" + vhost + "' refused for user '" + u.name + "'");
+    var why = "";
+    if (exists) { why = u.whyNot(); }
+    throw AmqpError("not_allowed", "access to vhost '" + vhost + "' refused for user '" + u.name + "'" + why);
 }
 
 func refusedAccess(u: User, what: int, kind: string, vhost: string, name: string): AmqpError {
     return AmqpError("access_refused", permissionName(what) + " access to " + kind + " '" + name + "' in vhost '" + vhost
-        + "' refused for user '" + u.name + "'");
+        + "' refused for user '" + u.name + "'" + u.whyNot());
 }
 
 func permissionKey(kind: string, name: string): string {
@@ -580,29 +1052,29 @@ func permissionKey(kind: string, name: string): string {
     return name;
 }
 
-pub func checkResourceAccess(u: User, what: int, kind: string, vhost: string, name: string): void {
+pub safe func checkResourceAccess(u: User, what: int, kind: string, vhost: string, name: string): void {
     let key = permissionKey(kind, name);
-    if (not u.may(what, vhost, key)) { throw refusedAccess(u, what, kind, vhost, key); }
+    if (not u.may(what, kind, vhost, key)) { throw refusedAccess(u, what, kind, vhost, key); }
 }
 
 ## One permission of any kind is enough to look at a resource.
-pub func checkAnyResourceAccess(u: User, kind: string, vhost: string, name: string): void {
+pub safe func checkAnyResourceAccess(u: User, kind: string, vhost: string, name: string): void {
     let key = permissionKey(kind, name);
-    if (u.may(READ, vhost, key) or u.may(WRITE, vhost, key) or u.may(CONFIGURE, vhost, key)) { return; }
+    if (u.may(READ, kind, vhost, key) or u.may(WRITE, kind, vhost, key) or u.may(CONFIGURE, kind, vhost, key)) { return; }
     throw refusedAccess(u, CONFIGURE, kind, vhost, key);
 }
 
 ## A routing key that is published to a topic exchange, or that a queue is bound to one with.
-pub func checkTopicAccess(u: User, what: int, vhost: string, exchange: string, key: string): void {
+pub safe func checkTopicAccess(u: User, what: int, vhost: string, exchange: string, key: string): void {
     if (not u.mayTopic(what, vhost, exchange, key)) { throw refusedTopic(u, what, vhost, exchange, key); }
 }
 ## The same for a client of MQTT.
-pub func checkTopicAccessFor(u: User, what: int, vhost: string, exchange: string, key: string, client: string): void {
+pub safe func checkTopicAccessFor(u: User, what: int, vhost: string, exchange: string, key: string, client: string): void {
     if (not u.mayTopicFor(what, vhost, exchange, key, client)) { throw refusedTopic(u, what, vhost, exchange, key); }
 }
 func refusedTopic(u: User, what: int, vhost: string, exchange: string, key: string): AmqpError {
     return AmqpError("access_refused", permissionName(what) + " access to topic '" + key + "' in exchange '" + exchange
-        + "' in vhost '" + vhost + "' refused for user '" + u.name + "'");
+        + "' in vhost '" + vhost + "' refused for user '" + u.name + "'" + u.whyNot());
 }
 
 pub func checkUserId(u: User, claimed: string): void {

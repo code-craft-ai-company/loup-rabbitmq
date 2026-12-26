@@ -5,6 +5,7 @@ Usage: broker_tls.py all|<test>… LOGDIR"""
 import asyncio, base64, json, os, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request
 import pika
 from broker import Broker
+from ports import free_port as free
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGINS = ["rabbitmq_management", "rabbitmq_prometheus", "rabbitmq_stream", "rabbitmq_stream_management", "rabbitmq_stomp", "rabbitmq_web_stomp",
@@ -18,12 +19,6 @@ KEYS = tempfile.mkdtemp(prefix="loup-tls-")
 def test(f):
     TESTS.append((f.__name__, f))
     return f
-
-
-def free():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def key(name): return os.path.join(KEYS, name)

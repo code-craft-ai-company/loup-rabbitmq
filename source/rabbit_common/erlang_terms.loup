@@ -1,0 +1,255 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Terms of Erlang as text: queries for LDAP servers are written so in the configuration.
+
+from rabbit_common.rabbit_misc import (textOfCodes);
+
+pub const ATOM: int = 0;
+pub const NUMBER: int = 1;
+pub const STRING: int = 2;
+pub const BINARY: int = 3;
+pub const LIST: int = 4;
+pub const TUPLE: int = 5;
+
+pub class TermError : Exception {
+    pub func constructor(message: string) { super(message); }
+}
+
+pub class Term {
+    pub let kind: int;
+    ## Of an atom, a string, a binary, and a number as it was written.
+    pub let text: string;
+    ## Of a list or a tuple.
+    pub var items: list[Term];
+    pub func constructor(kind: int, text: string) {
+        self.kind = kind;
+        self.text = text;
+        self.items = [];
+    }
+    pub modifier func add(t: Term): void { self.items.push(t); }
+    pub func at(i: int): Term { return self.items[i]; }
+    pub func length(): int { return self.items.length(); }
+    ## An empty string is an empty list.
+    pub func isList(): bool { return self.kind == LIST or (self.kind == STRING and self.text == ""); }
+    pub func isText(): bool { return self.kind == STRING or (self.kind == LIST and self.items.length() == 0); }
+    ## The first word of a tuple, "" if there is none.
+    pub func tag(): string {
+        if (self.kind != TUPLE or self.items.length() == 0) { return ""; }
+        let first = self.items[0];
+        if (first.kind != ATOM) { return ""; }
+        return first.text;
+    }
+    ## As Erlang prints it.
+    pub func shown(): string {
+        if (self.kind == ATOM) { return atomShown(self.text); }
+        if (self.kind == NUMBER) { return self.text; }
+        if (self.kind == STRING) {
+            if (self.text == "") { return "[]"; }
+            return quotedTerm(self.text, "\"");
+        }
+        if (self.kind == BINARY) { return "<<" + quotedTerm(self.text, "\"") + ">>"; }
+        var parts: list[string] = [];
+        for (t in self.items) { parts.push(t.shown()); }
+        if (self.kind == LIST) { return "[" + parts.join(",") + "]"; }
+        return "{" + parts.join(",") + "}";
+    }
+}
+
+func quotedTerm(text: string, by: string): string {
+    return by + text.replace("\\", "\\\\").replace(by, "\\" + by).replace("\n", "\\n") + by;
+}
+func isLower(c: int): bool { return c >= 97 and c <= 122; }
+func isWordCode(c: int): bool { return isLower(c) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 64; }
+## An atom, with quotes if it needs them.
+pub func atomShown(text: string): string {
+    var isPlain = text != "" and isLower(text.byteAt(0) as int);
+    for (var i = 0; i < text.byteLength(); i = i + 1) { if (not isWordCode(text.byteAt(i) as int)) { isPlain = false; } }
+    if (isPlain) { return text; }
+    return quotedTerm(text, "'");
+}
+
+class TermReader {
+    let codes: list[int];
+    var at: int;
+    pub func constructor(codes: list[int]) {
+        self.codes = codes;
+        self.at = 0;
+    }
+    func _code(): int {
+        if (self.at >= self.codes.length()) { return -1; }
+        return self.codes[self.at];
+    }
+    func _next(): int {
+        if (self.at + 1 >= self.codes.length()) { return -1; }
+        return self.codes[self.at + 1];
+    }
+    pub modifier func blanks(): void {
+        var isComment = false;
+        while (self.at < self.codes.length()) {
+            let c = self.codes[self.at];
+            if (c == 37) { isComment = true; }
+            if (c == 10) { isComment = false; }
+            if (not isComment and c > 32) { return; }
+            self.at = self.at + 1;
+        }
+    }
+    pub modifier func skips(c: int): bool {
+        self.blanks();
+        if (self._code() != c) { return false; }
+        self.at = self.at + 1;
+        return true;
+    }
+    pub func isDone(): bool { return self.at >= self.codes.length(); }
+    pub func wrong(): TermError {
+        if (self.isDone()) { return TermError("it ends too early"); }
+        return TermError("syntax error before: " + textOfCodes([self.codes[self.at]]));
+    }
+    func _hex(c: int): int {
+        if (c >= 48 and c <= 57) { return c - 48; }
+        if (c >= 97 and c <= 102) { return c - 87; }
+        if (c >= 65 and c <= 70) { return c - 55; }
+        return -1;
+    }
+    modifier func _escape(): int {
+        let c = self._code();
+        self.at = self.at + 1;
+        if (c >= 48 and c <= 55) {
+            var n = c - 48;
+            for (i in 0..2) {
+                let d = self._code();
+                if (d < 48 or d > 55) { return n; }
+                n = n * 8 + d - 48;
+                self.at = self.at + 1;
+            }
+            return n;
+        }
+        if (c == 120) {
+            var n = 0;
+            let isLong = self._code() == 123;
+            if (isLong) { self.at = self.at + 1; }
+            var left = 2;
+            if (isLong) { left = 6; }
+            while (left > 0 and self._hex(self._code()) >= 0) {
+                n = n * 16 + self._hex(self._code());
+                self.at = self.at + 1;
+                left = left - 1;
+            }
+            if (isLong) {
+                if (self._code() != 125) { throw self.wrong(); }
+                self.at = self.at + 1;
+            }
+            return n;
+        }
+        if (c == 110) { return 10; }
+        if (c == 114) { return 13; }
+        if (c == 116) { return 9; }
+        if (c == 115) { return 32; }
+        if (c == 101) { return 27; }
+        if (c == 100) { return 127; }
+        if (c == 98) { return 8; }
+        if (c == 102) { return 12; }
+        if (c == 118) { return 11; }
+        return c;
+    }
+    modifier func _quoted(end: int): string {
+        var out: list[int] = [];
+        self.at = self.at + 1;
+        while (self._code() != end) {
+            if (self.isDone()) { throw self.wrong(); }
+            let c = self._code();
+            self.at = self.at + 1;
+            if (c == 92) {
+                if (self.isDone()) { throw self.wrong(); }
+                let e = self._escape();
+                out.push(e);
+            } else { out.push(c); }
+        }
+        self.at = self.at + 1;
+        return textOfCodes(out);
+    }
+    modifier func _strings(): string {
+        var parts: list[string] = [];
+        while (self._code() == 34) {
+            let s = self._quoted(34);
+            parts.push(s);
+            self.blanks();
+        }
+        return parts.join("");
+    }
+    pub safe modifier func term(depth: int): Term {
+        self.blanks();
+        if (depth > 100) { throw TermError("it is too deep"); }
+        let c = self._code();
+        if (c == 34) {
+            let s = self._strings();
+            return Term(STRING, s);
+        }
+        if (c == 39) {
+            let s = self._quoted(39);
+            return Term(ATOM, s);
+        }
+        if (c == 91 or c == 123) { return self._many(c, depth); }
+        if (c == 60 and self._next() == 60) { return self._binary(); }
+        if (isLower(c)) { return Term(ATOM, self._word()); }
+        if ((c >= 48 and c <= 57) or (c == 45 and self._next() >= 48 and self._next() <= 57)) {
+            var sign = "";
+            if (c == 45) {
+                sign = "-";
+                self.at = self.at + 1;
+            }
+            let digits = self._word();
+            for (var i = 0; i < digits.length(); i = i + 1) {
+                if (digits.byteAt(i) as int > 57) { throw TermError("a number is expected instead of " + digits); }
+            }
+            return Term(NUMBER, sign + digits);
+        }
+        throw self.wrong();
+    }
+    modifier func _word(): string {
+        let from_ = self.at;
+        while (self._code() >= 0 and isWordCode(self._code())) { self.at = self.at + 1; }
+        var some: list[int] = [];
+        for (i in from_..self.at) { some.push(self.codes[i]); }
+        return textOfCodes(some);
+    }
+    safe modifier func _many(open_: int, depth: int): Term {
+        self.at = self.at + 1;
+        var kind = LIST;
+        var end = 93;
+        if (open_ == 123) {
+            kind = TUPLE;
+            end = 125;
+        }
+        let out = Term(kind, "");
+        if (self.skips(end)) { return out; }
+        while (true) {
+            let t = self.term(depth + 1);
+            out.add(t);
+            if (self.skips(end)) { return out; }
+            if (not self.skips(44)) { throw self.wrong(); }
+        }
+        return out;
+    }
+    # `<<"text">>` or `<<"text"/utf8>>`.
+    safe modifier func _binary(): Term {
+        self.at = self.at + 2;
+        self.blanks();
+        var text = "";
+        if (self._code() == 34) { text = self._strings(); }
+        if (self.skips(47)) { let w = self._word(); }
+        if (not self.skips(62) or not self.skips(62)) { throw self.wrong(); }
+        return Term(BINARY, text);
+    }
+}
+
+## The one term that there is; a full stop at its end may be left out.
+pub safe func parseTerm(codes: list[int]): Term {
+    let r = TermReader(codes);
+    let t = r.term(0);
+    let dot = r.skips(46);
+    r.blanks();
+    if (not r.isDone()) { throw r.wrong(); }
+    return t;
+}

@@ -9,6 +9,7 @@ import functools, json, os, socket, sys, threading, time, traceback, urllib.pars
 import pika
 from broker import Broker
 from stomp_client import Closed, Stomp, WebStomp, encoded
+from ports import free_port
 
 TESTS = []
 OVER_WEB = sys.argv[3:] == ["web"]
@@ -25,12 +26,6 @@ def versions(f):
     for v in ["1.0", "1.1", "1.2"]:
         TESTS.append(("%s_%s" % (f.__name__, v.replace(".", "_")), functools.partial(f, version=v)))
     return f
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def eventually(f, want, seconds=10):

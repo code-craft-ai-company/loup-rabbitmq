@@ -7,6 +7,7 @@ import base64, json, os, socket, sys, time, traceback, urllib.error, urllib.pars
 import pika
 from pika.exceptions import ChannelClosedByBroker
 from broker import Broker
+from ports import free_port
 
 B = None
 TESTS, PLUGINS = [], ["rabbitmq_consistent_hash_exchange", "rabbitmq_federation_management", "rabbitmq_federation_prometheus"]
@@ -1030,10 +1031,7 @@ def main():
     """federation.py all|<test,...> <directory for logs>"""
     global B, LOG
     which, LOG = sys.argv[1], sys.argv[2]
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    metrics = s.getsockname()[1]
-    s.close()
+    metrics = free_port()
     LOG = os.path.join(LOG, "federation-" + which.replace(",", "-")[:40])
     os.makedirs(LOG, exist_ok=True)
     bad = 0

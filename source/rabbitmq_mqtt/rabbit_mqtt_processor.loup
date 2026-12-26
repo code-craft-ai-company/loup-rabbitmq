@@ -26,7 +26,8 @@ from rabbit.kept_records import (KeptRecords);
 from rabbit.mc import (Message);
 from rabbit.pid import (pidOfKey);
 from rabbit.protocol_connection import (ProtocolConnection, ProtocolHome);
-from rabbit.rabbit_access_control import (CONFIGURE, READ, User, WRITE, checkResourceAccess, checkTopicAccessFor, checkVhostAccess);
+from rabbit.auth_questions import (AnswerWaiter, AskBook, NotYet);
+from rabbit.rabbit_access_control import (CONFIGURE, LoginTry, READ, User, WRITE, checkResourceAccess, checkTopicAccessFor, checkVhostAccess);
 from rabbit.rabbit_channel import (Channel, ChannelHome);
 from rabbit.rabbit_exchange import (Binding);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoUser);
@@ -86,6 +87,8 @@ const ALL_UNSUBSCRIBED: int = 18;
 const LEAVE: int = 19;
 # (after the connection is gone)
 const SEND_LATER: int = 20;
+const LOG_IN: int = 21;
+const SEND_WILL: int = 22;
 
 # Functions of their own: compiled by Loup 1.36.1, `match v.queue(…)` or `v.exchange(…)` never lets go of what is found where
 # `v` comes out of an optional field.
@@ -208,7 +211,7 @@ pub func optionsOf(args: list[TableEntry], qos: int): SubscriptionOptions {
     }
 }
 
-pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutput, OpWaiter {
+pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHome, ChannelOutput, OpWaiter {
     pub let id: int;
     let key: string;
     pub let name: string;
@@ -270,6 +273,10 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
     let held: list[WaitingPacket];
     var nextHeld: int;
     var heldBytes: int;
+    # What the auth backends were asked, and the packet that waits for what they tell; while it logs in, the first one.
+    let book: AskBook;
+    var asking: list[WaitingPacket];
+    var connecting: list[ConnectPacket];
     # The steps, last first, and the operation that is waited for.
     let steps: list[MqttStep];
     var awaited: int;
@@ -347,6 +354,9 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         self.held = [];
         self.nextHeld = 0;
         self.heldBytes = 0;
+        self.book = AskBook();
+        self.asking = [];
+        self.connecting = [];
         self.steps = [];
         self.awaited = -1;
         self.isPresent = false;
@@ -611,6 +621,19 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         if (self.done) { self._gone(); } else { self._settle(); }
     }
 
+    # What was being done is done again when the auth backends told what was asked.
+    safe func _waitForAnswers(): void {
+        let desk = self.home.accessControl().desk;
+        desk.waitFor(self.book, self);
+    }
+    pub safe modifier func answersCame(): void {
+        self._goOn();
+        self._flush();
+        if (self.done and self.steps.length() == 0) { self._gone(); } else { self._settle(); }
+        let o = self.out;
+        o.nudge();
+    }
+
     # Sends the acknowledgements that gathered, both ways.
     safe modifier func _flush(): void {
         for (c in self.channels.values()) {
@@ -828,11 +851,11 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
         self._leave(true);
     }
     func _isPaused(): bool {
-        if (self.awaited >= 0) { return true; }
+        if (self.awaited >= 0 or self.book.isWaiting()) { return true; }
         for (c in self.channels.values()) { return c.isPaused(); }
         return false;
     }
-    func _isBusy(): bool { return not self.done and (self.steps.length() > 0 or self.awaited >= 0
+    func _isBusy(): bool { return not self.done and (self.steps.length() > 0 or self.awaited >= 0 or self.asking.length() > 0
         or self.nextHeld < self.held.length()); }
 
     # Goes on with what is to be done, until something has to be waited for.
@@ -841,6 +864,12 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
             if (self.steps.length() > 0) {
                 let s = self.steps.pop();
                 self._tryStep(s);
+            } else if (self.asking.length() > 0) {
+                let p = self.asking[0];
+                self.asking.clear();
+                try {
+                    self._begin(p.place, p.body);
+                } catch (MqttError as e) { self._unreadable(e); }
             } else {
                 let p = self.held[self.nextHeld];
                 self.nextHeld = self.nextHeld + 1;
@@ -911,6 +940,10 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
                 self.closeReason = "";
                 self._leave(true);
             }
+        } catch (NotYet as e) {
+            let k = kept(body);
+            self.asking.push(WaitingPacket(place, k));
+            self._waitForAnswers();
         } catch (AmqpError as e) { self._mayNot(e); }
     }
     modifier func _ask(what: int): void {
@@ -1060,7 +1093,8 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
             self.clientId = base64url(self.host.randomBytes(16));
             self.isIdOurs = true;
         }
-        self._login(c);
+        self.connecting.push(c);
+        self.steps.push(step(LOG_IN, 0, ""));
     }
     # What a client asks for, as far as the settings let it.
     func _shorter(seconds: int): int {
@@ -1165,7 +1199,11 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
             return;
         }
         let access = h.accessControl();
-        let outcome = access.checkEither(name, password, isCertified);
+        let t = LoginTry(name, hostOf(self.name.split(" -> ")[0]));
+        t.with_("vhost", self.vhostName);
+        t.with_("client_id", self.clientId);
+        if (not isCertified) { t.with_("password", password); }
+        let outcome = access.checkLogin(t, self.book);
         match outcome.user {
             Some(u) => { self._enter(c, u, v!); }
             None => {
@@ -1276,6 +1314,9 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
     safe modifier func _tryStep(s: MqttStep): void {
         try {
             self._do(s);
+        } catch (NotYet as e) {
+            self.steps.push(s);
+            self._waitForAnswers();
         } catch (AmqpError as e) { self._failed(e.name, e.explanation); }
     }
     # What the packet asked for did not work.
@@ -1326,7 +1367,12 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
     }
     safe modifier func _do(s: MqttStep): void {
         let what = s.what;
-        if (what == DROP_QUEUE) {
+        if (what == LOG_IN) {
+            self._login(self.connecting[0]);
+            self.connecting.clear();
+        } else if (what == SEND_WILL) {
+            self._sendWill();
+        } else if (what == DROP_QUEUE) {
             self._dropQueue(s.text);
         } else if (what == CHECK_TOPICS) {
             self._checkTopics();
@@ -1717,6 +1763,12 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
             versionName(self.version));
     }
     safe modifier func _sendWill(): void {
+        try { self._sendsWill(); } catch (NotYet as e) {
+            self.steps.push(step(SEND_WILL, 0, ""));
+            self._waitForAnswers();
+        }
+    }
+    safe modifier func _sendsWill(): void {
         match self.will {
             Some(w) => {
                 if (w.props.willDelay > 0 and self.expiry != 0) {
@@ -1729,6 +1781,9 @@ pub class MqttConnection implements ProtocolConnection, ChannelHome, ChannelOutp
                 } catch (AmqpError as e) {
                     self._log("debug", "failed to send Will Message to topic " + w.topic + " for MQTT client ID "
                         + self.clientId + ": " + e.name);
+                } catch (NotYet as e) {
+                    c.release();
+                    throw e;
                 }
                 c.flushAcks();
                 c.release();

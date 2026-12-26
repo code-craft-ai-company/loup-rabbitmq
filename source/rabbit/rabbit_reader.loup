@@ -29,7 +29,8 @@ from rabbit_common.numbers import (parseInt);
 from rabbit.pid import (pidOfKey);
 from rabbit.rabbit_alarm import (blockedBy);
 from rabbit.mc import (MessageTray);
-from rabbit.rabbit_access_control import (AccessControl, LoginOutcome, User, checkVhostAccess);
+from rabbit.auth_questions import (AnswerWaiter, AskBook, NotYet);
+from rabbit.rabbit_access_control import (AccessControl, LoginTry, passwordTry, LoginOutcome, User, checkVhostAccess);
 from rabbit.amqqueue import (AmqQueue, NodeNames, PlacedQueues);
 from rabbit.rabbit_channel import (Channel, ChannelHome, CHANNEL_GONE);
 from rabbit.rabbit_stream_queue import (StreamMember);
@@ -121,6 +122,20 @@ class HeldMethod {
     pub func size(): int { return 256 + self.props.length() + self.body.length(); }
 }
 
+# Hears of the answers for a channel's method.
+class AskingChannel implements AnswerWaiter {
+    let of: Connection;
+    let number: int;
+    pub func constructor(of: Connection, number: int) {
+        self.of = of;
+        self.number = number;
+    }
+    pub safe func answersCame(): void {
+        let c = self.of;
+        c.channelMay(self.number);
+    }
+}
+
 # A channel and the content that is arriving on it.
 class ChannelSlot {
     pub let channel: Channel;
@@ -138,8 +153,11 @@ class ChannelSlot {
     # The method that the channel is busy with, and what came after it.
     pub var runningId: int;
     pub var held: list[HeldMethod];
+    # The first of them waits for answers of the auth backends.
+    pub var isAsking: bool;
     pub func constructor(channel: Channel) {
         self.runningId = 0;
+        self.isAsking = false;
         self.held = [];
         self.channel = channel;
         self.expects = 0;
@@ -152,6 +170,16 @@ class ChannelSlot {
     }
     pub modifier func run(id: int): void { self.runningId = id; }
     pub modifier func hold(m: HeldMethod): void { self.held.push(m); }
+    # The method that has to wait for answers of the auth backends comes before all others.
+    pub modifier func ask(m: HeldMethod): void {
+        let rest: list[HeldMethod] = [];
+        for (h in self.held) { rest.push(h); }
+        self.held.clear();
+        self.held.push(m);
+        for (h in rest) { self.held.push(h); }
+        self.isAsking = true;
+    }
+    pub modifier func answered(): void { self.isAsking = false; }
     pub modifier func takeHeld(): list[HeldMethod] {
         let all = self.held;
         self.held = [];
@@ -252,6 +280,8 @@ pub class Connection implements ChannelHome, OpWaiter {
     # A channel that published more to quorum queues than they have taken yet.
     var crowded: Channel?;
     var heldBytes: int;
+    # What the auth backends were asked about its user.
+    let book: AskBook;
     # The client wants to go, but its exclusive queues are still there.
     var closeOkWaits: bool;
     var closeOkOwed: bool;
@@ -272,6 +302,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.id = id;
         self.key = key;
         self.heldBytes = 0;
+        self.book = AskBook();
         self.closeOkWaits = false;
         self.closeOkOwed = false;
         self.blocked = false;
@@ -409,7 +440,8 @@ pub class Connection implements ChannelHome, OpWaiter {
                     used = 8;
                 }
             } else {
-                used = self._frame(data, at, n);
+                # (it comes once more when the answers are there)
+                try { used = self._frame(data, at, n); } catch (NotYet as e) { used = 0; }
             }
             at = at + used;
             on = used > 0 and at < n;
@@ -694,14 +726,23 @@ pub class Connection implements ChannelHome, OpWaiter {
     safe modifier func _run(slot: ChannelSlot, id: int, m: AmqpMethod, props: BufferView, body: BufferView): void {
         let s = slot;
         let c = s.channel;
-        if (c.isPaused()) {
+        if (c.isPaused() or s.isAsking) {
             let h = HeldMethod(id, m, props, body);
             s.hold(h);
             self.heldBytes = self.heldBytes + h.size();
             return;
         }
         s.run(id);
-        c.handle(m, props, body);
+        var isAsked = false;
+        try { c.handle(m, props, body); } catch (NotYet as e) { isAsked = true; }
+        if (isAsked) {
+            let h = HeldMethod(id, m, props, body);
+            s.ask(h);
+            self.heldBytes = self.heldBytes + h.size();
+            let desk = self.home.accessControl().desk;
+            desk.waitFor(self.user!.book(), AskingChannel(self, c.number));
+            return;
+        }
         if (c.state == CHANNEL_GONE) {
             let gone = self.slots.remove(c.number);
         } else {
@@ -739,6 +780,7 @@ pub class Connection implements ChannelHome, OpWaiter {
 
     ## So much waits for channels that the client should.
     pub func isHeld(): bool {
+        if (self.book.isWaiting()) { return true; }
         if (self.heldBytes > MOST_HELD) { return true; }
         match self.crowded {
             Some(c) => { return c.isCrowded(); }
@@ -788,21 +830,42 @@ pub class Connection implements ChannelHome, OpWaiter {
             Some(s) => {
                 let c = s.channel;
                 try { c.goOn(); } catch (AmqpError as e) { self._channelFailed(number, e, s.runningId, false); }
-                let all = s.takeHeld();
-                for (h in all) {
-                    self.heldBytes = self.heldBytes - h.size();
-                    if (self.state == RUNNING) {
-                        try {
-                            self._run(s, h.id, h.method, h.props, h.body);
-                        } catch (AmqpError as e) {
-                            self._channelFailed(number, e, h.id, false);
-                        }
-                    }
-                }
+                if (not s.isAsking) { self._runHeld(s, number); }
             }
             None => {}
         }
         self._flush();
+    }
+    safe modifier func _runHeld(s: ChannelSlot, number: int): void {
+        let x = s;
+        let all = x.takeHeld();
+        for (h in all) {
+            self.heldBytes = self.heldBytes - h.size();
+            if (self.state == RUNNING) {
+                try {
+                    self._run(s, h.id, h.method, h.props, h.body);
+                } catch (AmqpError as e) {
+                    self._channelFailed(number, e, h.id, false);
+                }
+            }
+        }
+    }
+    ## The auth backends told what the channel's method needs.
+    pub safe modifier func channelMay(number: int): void {
+        match self.slots.get(number) {
+            Some(s) => {
+                if (not s.isAsking) { return; }
+                s.answered();
+                let c = s.channel;
+                c.comesAgain(true);
+                self._runHeld(s, number);
+                c.comesAgain(false);
+            }
+            None => {}
+        }
+        self._flush();
+        let o = self.out;
+        o.nudge();
     }
 
     # An error in what the client did on a channel: the channel closes, or the connection when the error is grave.
@@ -1028,6 +1091,12 @@ pub class Connection implements ChannelHome, OpWaiter {
     }
 
     safe modifier func _startOk(x: ConnectionStartOk): void {
+        # (who it is may have to be asked elsewhere: nothing is different before that)
+        var login: SaslLogin? = None;
+        if (self.settings.offers(x.mechanism, self.tls)) {
+            login = Some(saslLogin(self.home.accessControl(), self.settings, x.mechanism, x.response, self.tls, self.loopback,
+                hostOf(self.name.split(" -> ")[0]), self.book));
+        }
         self.clientProperties = x.clientProperties;
         match lookupField(x.clientProperties, "capabilities") {
             Some(v) => { if (v.tag == TAG_TABLE) { self.capabilityTable = v.items; } }
@@ -1043,9 +1112,9 @@ pub class Connection implements ChannelHome, OpWaiter {
                 or (x.mechanism == "EXTERNAL" and self.settings.management.isOn("rabbitmq_auth_mechanism_ssl"))) { what = "invalid"; }
             throw AmqpError("command_invalid", what + " authentication mechanism '" + x.mechanism + "'");
         }
-        let login = saslLogin(access, self.settings, x.mechanism, x.response, self.tls);
-        self.tried = login.name;
-        let outcome = login.outcome;
+        let l: SaslLogin = login!;
+        self.tried = l.name;
+        let outcome = l.outcome;
         match outcome.user {
             Some(u) => {
                 if (not access.mayComeFrom(u.name, self.loopback)) {
@@ -1124,6 +1193,8 @@ pub class Connection implements ChannelHome, OpWaiter {
         let v = self.home.vhostNamed(name);
         self.home.checkConnectionLimits(u, name);
         checkVhostAccess(u, name, v != None);
+        let b = self.book;
+        b.finished();
         self.vhost = v;
         self.vhostName = name;
         self.state = RUNNING;
@@ -1174,27 +1245,34 @@ pub class SaslLogin {
     }
 }
 # By the client's certificate, as rabbit_auth_mechanism_ssl has it.
-func externalLogin(access: AccessControl, settings: Settings, tls: TlsFacts): SaslLogin {
+safe func externalLogin(access: AccessControl, settings: Settings, tls: TlsFacts, address: string, book: AskBook): SaslLogin {
     var why = "";
     let n = tls.loginName(settings.certificates);
     if (tls.peer.items.length() == 0) { why = "connection peer presented no TLS (x.509) certificate"; } else if (n.isUnsafe) {
         why = "TLS configuration is unsafe";
     } else if (not n.isFound) { why = "no name found"; }
     if (why != "") { return SaslLogin("", LoginOutcome(None, why)); }
-    return SaslLogin(n.name, access.checkLoginWithout(n.name));
+    return SaslLogin(n.name, access.checkLogin(LoginTry(n.name, address), book));
 }
-## Throws an `AmqpError` if the response is not what the mechanism wants.
-pub safe func saslLogin(access: AccessControl, settings: Settings, mechanism: string, response: bytes, tls: TlsFacts): SaslLogin {
-    if (mechanism == "EXTERNAL") { return externalLogin(access, settings, tls); }
+## Throws an `AmqpError` if the response is not what the mechanism wants, and `NotYet` if a backend has to be asked.
+pub safe func saslLogin(access: AccessControl, settings: Settings, mechanism: string, response: bytes, tls: TlsFacts, isLoopback: bool,
+        address: string, book: AskBook): SaslLogin {
+    if (mechanism == "EXTERNAL") { return externalLogin(access, settings, tls, address, book); }
+    var name = settings.anonymousUser;
+    var password = settings.anonymousPassword;
     if (mechanism == "PLAIN") {
         let parts = plainParts(response);
-        return SaslLogin(parts[0], access.checkLogin(parts[0], parts[1]));
-    }
-    if (mechanism == "AMQPLAIN") {
+        name = parts[0];
+        password = parts[1];
+    } else if (mechanism == "AMQPLAIN") {
         let parts = amqplainParts(response);
-        return SaslLogin(parts[0], access.checkLogin(parts[0], parts[1]));
+        name = parts[0];
+        password = parts[1];
     }
-    return SaslLogin(settings.anonymousUser, access.checkLogin(settings.anonymousUser, settings.anonymousPassword));
+    let t = passwordTry(name, password, address);
+    if (mechanism == "PLAIN") { t.comesFrom(isLoopback); }
+    let outcome = access.checkLogin(t, book);
+    return SaslLogin(name, outcome);
 }
 
 # User and password of a PLAIN response: each after a zero byte.

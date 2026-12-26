@@ -1,0 +1,239 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_ldap/src/rabbit_auth_backend_ldap.erl (partial)
+# Ports: deps/rabbitmq_auth_backend_ldap/src/rabbit_auth_backend_ldap_app.erl
+
+# Asks LDAP servers what the LDAP backend wants to know, on a few connections that are kept for a while. The first server that can
+# be reached is asked. What was asked on a connection that broke is asked once more on a new one.
+
+from rabbit.auth_questions import (AuthQuestion, OutsideAnswer, QuestionDesk);
+from rabbit.outgoing import (OutgoingLines);
+from rabbit.rabbit import (Broker, BrokerPart);
+from rabbit.rabbit_settings import (Settings);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (ListOf);
+from rabbitmq_auth_backend_ldap.ldap_client import (BIND_REQUEST, LdapClient, LdapUser);
+from rabbitmq_auth_backend_ldap.ldap_questions import (LdapQuestion, questionIn);
+from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap import (LDAP_BACKEND, LdapSettings, scrubbed);
+
+const MOST_TRIES: int = 10;
+const CONNECT_ERROR: string = "ldap_connect_error";
+
+class LdapNews {
+    pub let id: int;
+    pub let isAnswer: bool;
+    pub let text: string;
+    pub let problem: string;
+    pub let wasOpen: bool;
+    pub func constructor(id: int, isAnswer: bool, text: string, problem: string, wasOpen: bool) {
+        self.id = id;
+        self.isAnswer = isAnswer;
+        self.text = text;
+        self.problem = problem;
+        self.wasOpen = wasOpen;
+    }
+}
+# What the connections say, until somebody looks. (They hold this, and it holds none of them.)
+class LdapInbox implements LdapUser {
+    pub var news: list[LdapNews];
+    let broker: Broker;
+    # What `log` is set to.
+    let log: string;
+    pub func constructor(broker: Broker, log: string) {
+        self.news = [];
+        self.broker = broker;
+        self.log = log;
+    }
+    pub safe modifier func ldapSaid(id: int, text: string, problem: string): void {
+        self.news.push(LdapNews(id, true, text, problem, true));
+        let b = self.broker;
+        b.wake();
+    }
+    pub safe modifier func ldapBroke(id: int, why: string, wasOpen: bool): void {
+        self.news.push(LdapNews(id, false, "", why, wasOpen));
+        let b = self.broker;
+        b.wake();
+    }
+    pub func ldapTraffic(text: string): void {
+        if (not self.log.startsWith("network")) { return; }
+        var shown = text;
+        if (text.startsWith(BIND_REQUEST)) { shown = BIND_REQUEST + scrubbed(text.replace(BIND_REQUEST, ""), self.log); }
+        self.broker.log("info", "    LDAP network traffic: " + shown);
+    }
+    pub modifier func takeAll(): list[LdapNews] {
+        var out: list[LdapNews] = [];
+        for (n in self.news) { out.push(n); }
+        self.news.clear();
+        return out;
+    }
+}
+
+class LdapTask {
+    pub let question: AuthQuestion;
+    pub let asks: LdapQuestion;
+    pub var tries: int;
+    ## Which of the servers it is about to be asked of.
+    pub var server: int;
+    pub func constructor(question: AuthQuestion, asks: LdapQuestion) {
+        self.question = question;
+        self.asks = asks;
+        self.tries = 0;
+        self.server = 0;
+    }
+    pub modifier func onward(): void { self.server = self.server + 1; }
+    pub modifier func again(): void {
+        self.server = 0;
+        self.tries = self.tries + 1;
+    }
+}
+class LdapSlot {
+    pub let id: int;
+    pub let client: LdapClient;
+    pub let isNobodys: bool;
+    ## What it is asked now, or nothing.
+    pub var tasks: list[LdapTask];
+    pub var since: int;
+    pub func constructor(id: int, client: LdapClient, task: LdapTask) {
+        self.id = id;
+        self.client = client;
+        self.isNobodys = task.asks.creds.isNobody;
+        self.tasks = [task];
+        self.since = 0;
+    }
+    pub modifier func take(t: LdapTask): void { self.tasks.push(t); }
+    pub modifier func rest(now: int): void {
+        self.tasks.clear();
+        self.since = now;
+    }
+}
+
+pub class LdapKeeper implements BrokerPart {
+    let broker: Broker;
+    let outgoing: OutgoingLines;
+    let settings: LdapSettings;
+    let inbox: LdapInbox;
+    var slots: dict[int, LdapSlot];
+    pub func constructor(broker: Broker, outgoing: OutgoingLines, settings: Settings) {
+        self.broker = broker;
+        self.outgoing = outgoing;
+        self.settings = settings.auth.ldap;
+        self.inbox = LdapInbox(broker, settings.auth.ldap.log);
+        self.slots = {};
+    }
+    pub safe modifier func tick(now: int): void {
+        if (self.settings.idleTimeout < 0) { return; }
+        for (id in self.slots.keys()) {
+            match self.slots.get(id) {
+                Some(s) => { if (s.tasks.length() == 0 and now - s.since >= self.settings.idleTimeout) { self._close(s); } }
+                None => {}
+            }
+        }
+    }
+    safe modifier func _close(s: LdapSlot): void {
+        let c = s.client;
+        c.close();
+        let gone = self.slots.remove(s.id);
+    }
+    pub safe modifier func work(): void {
+        let i = self.inbox;
+        let news = i.takeAll();
+        for (n in news) {
+            match self.slots.get(n.id) {
+                Some(s) => { self._told(s, n); }
+                None => {}
+            }
+        }
+        let desk = self.broker.accessControl().desk;
+        while (self._hasRoom()) {
+            match desk.take(LDAP_BACKEND) {
+                Some(q) => {
+                    let t = LdapTask(q, questionIn(q.text));
+                    self._give(t);
+                }
+                None => { return; }
+            }
+        }
+    }
+    safe modifier func _told(of: LdapSlot, n: LdapNews): void {
+        let s = of;
+        if (n.isAnswer) {
+            let t = s.tasks[0];
+            t.question.answer(OutsideAnswer(n.text, n.problem));
+            s.rest(self.broker.nowMs());
+            if (self.settings.idleTimeout == 0) { self._close(s); }
+            return;
+        }
+        let gone = self.slots.remove(s.id);
+        if (s.tasks.length() == 0) { return; }
+        let t = s.tasks[0];
+        let b = self.broker;
+        if (n.wasOpen) {
+            b.log("warning", "TCP connection to a LDAP server was closed or otherwise defunct.");
+            t.again();
+            if (t.tries >= MOST_TRIES) {
+                b.log("warning", "LDAP failed to perform an operation. TCP connection to a LDAP server was closed or otherwise "
+                    + "defunct. Exhausted all retries.");
+                t.question.answer(OutsideAnswer("", CONNECT_ERROR));
+                return;
+            }
+            b.log("warning", "LDAP will retry with a new connection.");
+        } else {
+            b.log("info", "LDAP connect error: " + n.problem);
+            t.onward();
+        }
+        self._open(t);
+    }
+    func _hasRoom(): bool {
+        if (self.slots.length() < self.settings.pool) { return true; }
+        for (s in self.slots.values()) { if (s.tasks.length() == 0) { return true; } }
+        return false;
+    }
+    # The best is a connection that is bound as the same already.
+    safe modifier func _give(t: LdapTask): void {
+        let c = t.asks.creds;
+        var best = 0;
+        var other = 0;
+        for (s in self.slots.values()) {
+            if (s.tasks.length() > 0) { continue; }
+            if (s.isNobodys != c.isNobody) { other = s.id; } else if (best == 0 or (s.client.isBound and s.client.bound.sameAs(c))) {
+                best = s.id;
+            }
+        }
+        if (best > 0) {
+            match self.slots.get(best) {
+                Some(s) => {
+                    s.take(t);
+                    let k = s.client;
+                    k.ask(t.asks);
+                }
+                None => {}
+            }
+            return;
+        }
+        if (self.slots.length() >= self.settings.pool) {
+            match self.slots.get(other) {
+                Some(s) => { self._close(s); }
+                None => {}
+            }
+        }
+        self._open(t);
+    }
+    safe modifier func _open(t: LdapTask): void {
+        if (t.server >= self.settings.servers.length()) {
+            t.question.answer(OutsideAnswer("", CONNECT_ERROR));
+            return;
+        }
+        let o = self.outgoing;
+        let client = o.askLdap(self.settings, self.settings.servers[t.server], self.inbox, t.asks);
+        self.slots[client.id] = LdapSlot(client.id, client, t);
+    }
+    pub func hasWork(): bool {
+        return self.inbox.news.length() > 0 or (self.broker.accessControl().desk.asks(LDAP_BACKEND) and self._hasRoom());
+    }
+    pub func forced(user: string, vhost: string, why: string): void {}
+    pub func goodbye(now: int): bool { return true; }
+    pub safe modifier func letGo(): void { self.slots.clear(); }
+    pub func answerTo(command: string, request: FieldValue, to: ListOf): void {}
+}

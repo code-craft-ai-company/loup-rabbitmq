@@ -9,6 +9,7 @@ import functools, json, os, socket, struct, sys, threading, time, traceback, url
 import pika
 from broker import Broker
 from mqtt_client import (CONNACK, CONNECT, DISCONNECT, PINGRESP, PUBLISH, PUBACK, SUBSCRIBE, UNSUBSCRIBE, Gone, Mqtt, Refused,
+from ports import free_port
     packet,
                          props, text, varint)
 
@@ -24,12 +25,6 @@ def test(f=None, tcp_only=False, versions=None, **conf):
             TESTS.append((name, functools.partial(f, version=v) if v else f, conf, tcp_only))
         return f
     return add(f) if f else add
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def eventually(f, want, seconds=10):

@@ -6,6 +6,7 @@ import base64, json, socket, struct, sys, threading, time, traceback, urllib.err
 import pika
 from broker import Broker
 from amqp10_client import *
+from ports import free_port
 
 B = None
 TESTS, KINDS = [], ["net", "direct", "local", "net_local", "local_net"]
@@ -1059,10 +1060,7 @@ def cleanup():
 def main():
     """shovel.py all|<test,…> <directory for logs>"""
     global B
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    metrics = s.getsockname()[1]
-    s.close()
+    metrics = free_port()
     want, logs = sys.argv[1], sys.argv[2]
     bad = 0
     with Broker(logs + "/shovel-%s.log" % want.replace(",", "-")[:40],

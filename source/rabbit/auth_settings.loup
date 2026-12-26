@@ -1,0 +1,218 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_internal_loopback/src/rabbit_auth_backend_internal_loopback.erl (partial)
+
+# Which authentication backends are asked, in which order: `auth_backends` of the configuration, and `http_dispatch.auth_backends`,
+# which wins for management.
+
+from rabbit.rabbit_cuttlefish import (Setting);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbitmq_auth_backend_cache.rabbit_auth_cache import (CACHE_BACKEND, CacheSettings);
+from rabbitmq_auth_backend_http.rabbit_auth_backend_http import (HTTP_BACKEND, HttpAuthSettings);
+from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap import (LDAP_BACKEND, LdapSettings);
+
+pub const INTERNAL_BACKEND: string = "rabbit_auth_backend_internal";
+pub const LOOPBACK_BACKEND: string = "rabbit_auth_backend_internal_loopback";
+pub const OAUTH2_BACKEND: string = "rabbit_auth_backend_oauth2";
+pub const DUMMY_BACKEND: string = "rabbit_auth_backend_dummy";
+
+## The module that a word of the configuration stands for.
+pub func backendCalled(word: string): string {
+    if (word == "internal") { return INTERNAL_BACKEND; }
+    if (word == "internal_loopback") { return LOOPBACK_BACKEND; }
+    if (word == "ldap") { return LDAP_BACKEND; }
+    if (word == "http") { return HTTP_BACKEND; }
+    if (word == "oauth" or word == "oauth2") { return OAUTH2_BACKEND; }
+    if (word == "cache") { return CACHE_BACKEND; }
+    if (word == "amqp") { return "rabbit_auth_backend_amqp"; }
+    if (word == "dummy") { return DUMMY_BACKEND; }
+    return word;
+}
+## The plugin that a backend is a part of; "" for the broker's own, "?" if there is none.
+pub func pluginOfBackend(module: string): string {
+    if (module == INTERNAL_BACKEND or module == DUMMY_BACKEND) { return ""; }
+    for (m in [LOOPBACK_BACKEND, LDAP_BACKEND, HTTP_BACKEND, OAUTH2_BACKEND, CACHE_BACKEND]) {
+        if (m == module) { return "rabbitmq_" + m.substring(7, m.length()); }
+    }
+    return "?";
+}
+func isWithin(module: string): bool { return module == INTERNAL_BACKEND or module == LOOPBACK_BACKEND; }
+
+## Something that is logged when the broker starts.
+pub class StartRemark {
+    pub let level: string;
+    pub let text: string;
+    pub func constructor(level: string, text: string) {
+        self.level = level;
+        self.text = text;
+    }
+}
+pub class StartRemarks {
+    pub var all: list[StartRemark];
+    ## Why the broker cannot start.
+    pub var why: string;
+    pub func constructor() {
+        self.all = [];
+        self.why = "";
+    }
+    pub modifier func add(level: string, text: string): void { self.all.push(StartRemark(level, text)); }
+    pub modifier func fail(why: string): void { self.why = why; }
+}
+
+## Leaves out of the chain what is of plugins that are not among `plugins`.
+pub safe func keepUsable(chain: BackendChain, plugins: list[string]): StartRemarks {
+    let c = chain;
+    let out = StartRemarks();
+    var there: list[string] = [];
+    for (m in c.modules()) {
+        let p = pluginOfBackend(m);
+        if (p == "" or plugins.contains(p)) {
+            there.push(m);
+        } else if (p == "?") {
+            out.add("info", "The `" + m + "` auth backend module is configured. However, no plugins available provide this "
+                + "module. Until then it will be skipped during authentication/authorization");
+        } else {
+            out.add("info", "The `" + m + "` auth backend module is configured. However, the `" + p
+                + "` plugin must be enabled in order to use this auth backend. Until then it will be skipped during "
+                + "authentication/authorization");
+        }
+    }
+    let before = c.length();
+    c.keepOnly(there);
+    if (c.length() == before) { return out; }
+    if (c.length() > 0) {
+        out.add("warning", "Some configured backends were dropped because their corresponding plugins are disabled. Please "
+            + "look at the info messages above to learn which plugin(s) should be enabled. Here is the list of auth backends "
+            + "kept after filering:\n" + c.shown());
+        return out;
+    }
+    out.add("error", "None of the configured auth backends are usable because their corresponding plugins were not enabled. "
+        + "Please look at the info messages above to learn which plugin(s) should be enabled.");
+    out.fail("Authentication/authorization backends require plugins to be enabled; see logs for details");
+    return out;
+}
+
+## One link of the chain: who says who it is, and who says what they may do.
+pub class ChainLink {
+    pub let position: int;
+    pub var authn: string;
+    pub var authz: string;
+    pub func constructor(position: int, authn: string, authz: string) {
+        self.position = position;
+        self.authn = authn;
+        self.authz = authz;
+    }
+    ## It is all in the broker's own users.
+    pub func isInternal(): bool { return isWithin(self.authn) and isWithin(self.authz); }
+    modifier func identifies(by: string): void { self.authn = by; }
+    modifier func authorises(by: string): void { self.authz = by; }
+    ## What was left out is as the other.
+    modifier func complete(): void {
+        if (self.authn == "") { self.authn = self.authz; }
+        if (self.authz == "") { self.authz = self.authn; }
+    }
+}
+
+pub class BackendChain {
+    var links: list[ChainLink];
+    pub func constructor() { self.links = []; }
+    pub func isEmpty(): bool { return self.links.length() == 0; }
+    pub func length(): int { return self.links.length(); }
+    pub func at(i: int): ChainLink { return self.links[i]; }
+    ## `part`: "authn", "authz" or "" for both.
+    pub safe modifier func add(s: Setting, position: string, part: string): void {
+        var n = -1;
+        match parseInt(position) {
+            Ok(x) => { n = x; }
+            Err(e) => { throw AdminError("Auth backend position in the chain should be an integer " + position); }
+        }
+        let by = backendCalled(s.value);
+        for (l in self.links) {
+            if (l.position == n) {
+                if (part == "authn" and l.authn == "") { l.identifies(by); return; }
+                if (part == "authz" and l.authz == "") { l.authorises(by); return; }
+                var kind = part;
+                if (kind == "") { kind = "default"; }
+                throw AdminError("Auth backend already defined for the " + n.to_string() + "th " + kind + " backend");
+            }
+        }
+        var who = by;
+        var what = by;
+        if (part == "authn") { what = ""; }
+        if (part == "authz") { who = ""; }
+        self.links.push(ChainLink(n, who, what));
+    }
+    ## All of it is known: they come in their order.
+    pub safe modifier func settle(): void {
+        var out: list[ChainLink] = [];
+        for (l in self.links) {
+            l.complete();
+            var at = out.length();
+            for ((i, o) in out.enumerate()) { if (at == out.length() and o.position > l.position) { at = i; } }
+            var next: list[ChainLink] = [];
+            for ((i, o) in out.enumerate()) {
+                if (i == at) { next.push(l); }
+                next.push(o);
+            }
+            if (at == out.length()) { next.push(l); }
+            out = next;
+        }
+        self.links = out;
+    }
+    pub modifier func only(module: string): void {
+        self.links.clear();
+        self.links.push(ChainLink(1, module, module));
+    }
+    ## Leaves out the links with a backend that is not there.
+    pub modifier func keepOnly(isThere: list[string]): void {
+        var out: list[ChainLink] = [];
+        for (l in self.links) { if (isThere.contains(l.authn) and isThere.contains(l.authz)) { out.push(l); } }
+        self.links = out;
+    }
+    pub func modules(): list[string] {
+        var out: list[string] = [];
+        for (l in self.links) {
+            if (not out.contains(l.authn)) { out.push(l.authn); }
+            if (not out.contains(l.authz)) { out.push(l.authz); }
+        }
+        return out;
+    }
+    pub func shown(): string {
+        var out: list[string] = [];
+        for (l in self.links) {
+            if (l.authn == l.authz) { out.push(l.authn); } else { out.push("{" + l.authn + "," + l.authz + "}"); }
+        }
+        return "[" + out.join(",") + "]";
+    }
+}
+
+pub class AuthSettings {
+    pub let chain: BackendChain;
+    ## Empty if management asks the same as everybody.
+    pub let webChain: BackendChain;
+    pub let http: HttpAuthSettings;
+    pub let ldap: LdapSettings;
+    pub let cache: CacheSettings;
+    pub func constructor() {
+        self.chain = BackendChain();
+        self.webChain = BackendChain();
+        self.http = HttpAuthSettings();
+        self.ldap = LdapSettings();
+        self.cache = CacheSettings();
+    }
+    pub safe modifier func settle(): void {
+        let c = self.chain;
+        if (c.isEmpty()) { c.only(INTERNAL_BACKEND); }
+        c.settle();
+        let w = self.webChain;
+        w.settle();
+    }
+    ## Whether somebody is ever asked about anything.
+    pub func uses(module: string): bool {
+        return self.chain.modules().contains(module) or self.webChain.modules().contains(module) or self.cache.authn == module
+            or self.cache.authz == module;
+    }
+}

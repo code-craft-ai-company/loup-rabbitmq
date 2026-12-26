@@ -6,6 +6,7 @@ import base64, os, re, socket, sys, time, traceback, urllib.error, urllib.parse,
 import pika
 from broker import Broker
 from stream_client import FIRST, StreamClient
+from ports import free_port
 
 TESTS = []
 NONE = frozenset()
@@ -14,12 +15,6 @@ NONE = frozenset()
 def test(f):
     TESTS.append(f)
     return f
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 class Metrics(Broker):

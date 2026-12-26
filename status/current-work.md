@@ -3,8 +3,8 @@
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
 streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP, Web STOMP,
-MQTT, Web MQTT, shovels, federation and TLS are done, but for what belongs to later parts. Next come the other
-authentication backends and OAuth 2, then the rest.
+MQTT, Web MQTT, shovels, federation, TLS and the authentication backends for HTTP, LDAP, the cache and the
+loopback are done, but for what belongs to later parts. Next comes OAuth 2, then the rest.
 
 ## Works
 
@@ -36,7 +36,7 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
   `queue_leader_locator` and `x-queue-leader-locator` say.
 - Definition files (`load_definitions`, a file or a directory), as RabbitMQ exports them.
 - `rabbitmq.conf` (`--config` or `RABBITMQ_CONFIG_FILE`; a file or a directory of `.conf` files). All of upstream's keys are
-  known. One that does nothing here yet is logged as a warning; other authentication backends and what else would
+  known. One that does nothing here yet is logged as a warning; OAuth 2, a backend of one's own and what else would
   leave a node less safe than it looks stop the start.
 - TLS 1.3 and 1.2 for the clients of every protocol, and for shovels and federation upstreams: see below.
 - The management interface (`rabbitmq-plugins enable rabbitmq_management`): see below.
@@ -184,6 +184,25 @@ than in the rest. `tests/harness/broker_tls.py` checks the broker with it.
   be on its way. Providers that are modules of Erlang are told of in the log and do nothing.
 - The web server is asked by an HTTP client of our own (`rabbit_common/rabbit_httpc.loup`): one connection for each question, no redirects.
 - `tests/harness/certificates.py` has upstream's cases of both plugins and those of `auth_SUITE` of MQTT about certificates.
+
+## Who may log in and do what
+
+`auth_backends.N`, `.authn` and `.authz` name a chain as in RabbitMQ, for every protocol, the management API, the tools and the shovels and federation
+links inside the broker. There are `internal`, `http`, `ldap`, `cache` and `internal_loopback`; each but the first needs its plugin.
+
+- Whoever has to ask another server does not hold up the broker: the connection that asked waits, and everything else goes on. A check that
+  has to ask starts again from its beginning when the answer is there (`source/rabbit/auth_questions.loup`), so nothing may be changed before a
+  check. `tools/asked.sh` runs the suites of the protocols against a server that takes its time.
+- `rabbitmq_auth_backend_http`: `auth_http.*`, with TLS. A connection to the server is kept for each question that is open.
+- `rabbitmq_auth_backend_cache`: `auth_cache.*` and `rabbitmqctl clear_auth_backend_cache`. The kinds of cache that are modules of Erlang are all the
+  same one here.
+- `rabbitmq_auth_backend_ldap`: `auth_ldap.*` with all queries, StartTLS and TLS, on a client of our own (`ldap_client.loup`). It is
+  checked against OpenLDAP (`tests/harness/ldap.py`), not against Active Directory. Names of hosts in certificates may always have
+  wildcards (`hostname_verification`), what `log = network` writes has its own words, referrals are not followed, and `anon_auth`, which only
+  `advanced.config` can set, stays off.
+- A user that only another server knows and who changes something with the management API is logged in once more on the node that makes the
+  change, if that is another one: their password goes there over the connection between the nodes, which has no TLS yet.
+- `tests/harness/auth_backends.py` has the cases of upstream's suites of the other backends.
 
 ## Shovels
 

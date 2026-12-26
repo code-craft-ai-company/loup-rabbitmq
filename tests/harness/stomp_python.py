@@ -5,6 +5,7 @@ broker. Needs `pip install stomp.py==8.2.0 pika rabbitman==0.1.0`; run tools/bui
     stomp_python.py all|<module>|<module.Class.test> LOGDIR"""
 import os, socket, subprocess, sys
 from broker import ROOT, Broker
+from ports import free_port
 
 SOURCE = os.path.join(ROOT, "tests/upstream/deps/rabbitmq_stomp/test/python_SUITE_data/src")
 MAIN = ["parsing", "errors", "connect_disconnect", "ack", "amqp_headers", "queue_properties", "reliability", "transactions",
@@ -25,12 +26,6 @@ for name in sys.argv[1:]: add(unittest.defaultTestLoader.loadTestsFromNames([nam
 r = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(0 if r.wasSuccessful() else 1)
 """ % SOURCE
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def run(names, log, config=""):

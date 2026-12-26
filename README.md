@@ -5,7 +5,7 @@ line tools and the libraries under it (Ra, Khepri, Osiris, and the parts of Erla
 
 **The port is not finished:** an AMQP 0-9-1 and AMQP 1.0 broker with classic queues, quorum queues, streams, clusters, the management
 interface, the command line tools, the exchange types, the endpoint for Prometheus, STOMP and MQTT, both also over WebSockets, shovels, federation,
-and TLS for all of them (with a library of our own that nobody else has reviewed). Other authentication backends are missing, and it is not fit for production. [`status/current-work.md`](status/current-work.md) says what works today and
+and TLS for all of them (with a library of our own that nobody else has reviewed). OAuth 2 is missing, and it is not fit for production. [`status/current-work.md`](status/current-work.md) says what works today and
 [`specs/module-map.tsv`](specs/module-map.tsv) lists every upstream module with its state.
 
 ## Goal
@@ -49,6 +49,8 @@ python3 tests/harness/mqtt_cluster.py /tmp/logs         # MQTT with three nodes
 tests/harness/tls.sh                  # the TLS library against OpenSSL and Python
 python3 tests/harness/broker_tls.py all /tmp/logs       # TLS in the broker: pip install rstream stomp.py python-qpid-proton
 python3 tests/harness/certificates.py all /tmp/logs     # logins by certificate and the trust store
+python3 tests/harness/auth_backends.py all /tmp/logs    # logins that others decide: HTTP, the cache, the loopback
+python3 tests/harness/ldap.py all /tmp/logs             # and LDAP: needs slapd and ldap-utils
 python3 tests/harness/web_ui.py       # its web pages, in a browser: needs Node.js with Playwright
 ```
 

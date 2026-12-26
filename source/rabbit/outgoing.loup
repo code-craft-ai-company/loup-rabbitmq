@@ -18,7 +18,8 @@ from amqp_client.amqp_uri import (AmqpParams, socketParams);
 from amqp10_common.amqp10_binary_parser import (Value10);
 from rabbit.mc import (Message, MessageTray);
 from rabbit.rabbit import (Broker, BrokerPart);
-from rabbit.rabbit_access_control import (User, anyoneIn);
+from rabbit.auth_questions import (AnswerWaiter, AskBook, NotYet);
+from rabbit.rabbit_access_control import (LoginTry, User, anyoneIn);
 from rabbit.rabbit_reader import (Connection);
 from rabbit.rabbit_writer import (Waker);
 from rabbit_common.line_client import (ClientWaker, LineClient);
@@ -26,6 +27,9 @@ from rabbit_common.rabbit_binary_parser import (FieldValue);
 from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from rabbit_common.rabbit_httpc import (HttpAsk, HttpCall, HttpUser);
 from rabbit.tls_options import (TlsOptions);
+from rabbitmq_auth_backend_ldap.ldap_client import (LdapClient, LdapUser);
+from rabbitmq_auth_backend_ldap.ldap_questions import (LdapQuestion);
+from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap import (LdapSettings);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicPublish);
 from rabbit_common.terms import (ListOf);
 
@@ -118,6 +122,8 @@ pub class OutgoingLine {
     # Within the broker: the other end, and what it did not take yet.
     var connection: Connection?;
     var userName: string;
+    # What the auth backends were asked about it.
+    let book: AskBook;
     var unread: WireWriter;
     var spare: Buffer;
     pub func constructor(number: int, params: AmqpParams, client: LineClient, clients: list[AmqpClient],
@@ -139,6 +145,7 @@ pub class OutgoingLine {
         self.since = -1;
         self.connection = None;
         self.userName = "none";
+        self.book = AskBook();
         self.unread = WireWriter(1);
         self.spare = Buffer.allocate(256);
     }
@@ -209,7 +216,16 @@ pub class OutgoingLine {
     ## Both ends hear what the other said.
     pub safe modifier func exchange(broker: Broker, isHeld: bool): void {
         let c = self.client;
-        if (self.connection == None and not c.isOver()) { self._enter(broker); }
+        if (self.connection == None and not c.isOver()) {
+            if (self.book.isWaiting()) { return; }
+            try { self._enter(broker); } catch (NotYet as e) {
+                let desk = broker.accessControl().desk;
+                desk.waitLonger(self.book, LineMay(self.bell));
+                return;
+            }
+            let k = self.book;
+            k.finished();
+        }
         match self.connection {
             Some(x) => {
                 self.alarms(broker.alarmed() != 0);
@@ -223,7 +239,7 @@ pub class OutgoingLine {
         let b = broker;
         let c = self.clients[0];
         if (not b.isReady) { c.failed("broker_not_found_on_node"); return; }
-        match directUser(b, self.params) {
+        match directUser(b, self.params, self.book) {
             Some(u) => {
                 match b.realm.vhostNamed(self.params.vhost) {
                     Some(v) => {
@@ -306,12 +322,22 @@ safe func hang(c: Connection): void {
     x.lost();
 }
 # Who a client within the broker is; None if it may not be let in.
-safe func directUser(b: Broker, p: AmqpParams): User? {
+safe func directUser(b: Broker, p: AmqpParams, book: AskBook): User? {
     let a = b.realm.accessControl();
     if (not p.hasUser or p.user == "none") { return Some(anyoneIn(p.vhost)); }
-    if (not p.hasPassword) { return a.user(p.user); }
-    let outcome = a.checkLogin(p.user, p.password);
+    let t = LoginTry(p.user, "");
+    if (p.hasPassword) { t.with_("password", p.password); }
+    t.with_("vhost", p.vhost);
+    let outcome = a.checkLogin(t, book);
     return outcome.user;
+}
+class LineMay implements AnswerWaiter {
+    let bell: LineBell;
+    pub func constructor(bell: LineBell) { self.bell = bell; }
+    pub safe func answersCame(): void {
+        let b = self.bell;
+        b.wake();
+    }
 }
 
 pub class OutgoingLines implements BrokerPart {
@@ -389,6 +415,19 @@ pub class OutgoingLines implements BrokerPart {
         let to = socketParams(t.host, t.port, timeout, t.isTls, tls);
         self.lines[n] = OutgoingLine(n, to, c, none, none10, bell, false);
         return n;
+    }
+    ## A new connection to an LDAP server, whose first question is there already.
+    pub safe modifier func askLdap(s: LdapSettings, server: string, user: LdapUser, first: LdapQuestion): LdapClient {
+        self.last = self.last + 1;
+        let n = self.last;
+        let bell = LineBell(self.rung, n);
+        let c = LdapClient(n, user, bell, s.timeout, first);
+        let none: list[AmqpClient] = [];
+        let none10: list[Client10] = [];
+        let to = socketParams(server, s.port, s.timeout, s.isTls or s.startsTls, s.tls);
+        if (s.startsTls and not s.isTls) { to.startWithout(); }
+        self.lines[n] = OutgoingLine(n, to, c, none, none10, bell, false);
+        return c;
     }
     pub func client(n: int): AmqpClient? {
         match self.lines.get(n) {

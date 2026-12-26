@@ -1,0 +1,172 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_ldap/src/rabbit_auth_backend_ldap_util.erl
+# Ports: deps/rabbitmq_auth_backend_ldap/src/rabbit_ldap_rfc4514.erl
+
+# Templates such as `cn=${username},ou=people`, filled in as they are, for the name of an object, or for a regular expression.
+
+from rabbit_common.erlang_terms import (ATOM, BINARY, STRING, TUPLE, Term, TermError, parseTerm);
+from rabbit_common.rabbit_misc import (AdminError, codesOf);
+
+## A name and what it stands for. `kind` is that of a term: to compare it with one, both have to be the same.
+pub class LdapArg {
+    pub let name: string;
+    pub let kind: int;
+    pub let value: string;
+    pub func constructor(name: string, kind: int, value: string) {
+        self.name = name;
+        self.kind = kind;
+        self.value = value;
+    }
+}
+pub class LdapArgs {
+    pub var all: list[LdapArg];
+    pub func constructor() { self.all = []; }
+    pub modifier func add(name: string, value: string): void { self.all.push(LdapArg(name, BINARY, value)); }
+    pub modifier func word(name: string, value: string): void { self.all.push(LdapArg(name, ATOM, value)); }
+    ## What has no text, such as an address.
+    pub modifier func other(name: string): void { self.all.push(LdapArg(name, TUPLE, "")); }
+    pub modifier func text(name: string, value: string): void { self.all.push(LdapArg(name, STRING, value)); }
+    pub func find(name: string): LdapArg? {
+        for (a in self.all) { if (a.name == name) { return Some(a); } }
+        return None;
+    }
+    ## `DOMAIN\name` has both of them.
+    pub modifier func addDomain(username: string): void {
+        let words = domainOf(username);
+        if (words.length() != 2) { return; }
+        self.add("ad_domain", words[0]);
+        self.add("ad_user", words[1]);
+    }
+    pub func shown(): string {
+        var out: list[string] = [];
+        for (a in self.all) { out.push("{" + a.name + "," + Term(a.kind, a.value).shown() + "}"); }
+        return "[" + out.join(",") + "]";
+    }
+}
+# (split at the first `\`; empty parts at either end do not count)
+func domainOf(username: string): list[string] {
+    var out: list[string] = [];
+    let at = username.indexOf("\\");
+    if (at < 0) { return out; }
+    let first = username.substring(0, at);
+    let last = username.substring(at + 1, username.length());
+    if (first != "" and last != "") {
+        out.push(first);
+        out.push(last);
+    }
+    return out;
+}
+
+const AS_IT_IS: int = 0;
+const IN_A_NAME: int = 1;
+const IN_A_PATTERN: int = 2;
+
+const OF_PATTERNS: string = "\\^$.|?*+()[]{}-";
+## As a part of a regular expression that means just this.
+pub func escapedPattern(text: string): string {
+    var out: list[string] = [];
+    for (var i = 0; i < text.length(); i = i + 1) {
+        let c = text.substring(i, i + 1);
+        if (OF_PATTERNS.contains(c)) { out.push("\\"); }
+        out.push(c);
+    }
+    return out.join("");
+}
+const OF_NAMES: string = ",+\"\\<>;\0";
+## As a value within the name of an object.
+pub func escapedValue(text: string): string {
+    var out: list[string] = [];
+    let n = text.length();
+    for (var i = 0; i < n; i = i + 1) {
+        let c = text.substring(i, i + 1);
+        if (OF_NAMES.contains(c) or (c == " " and (i == 0 or i == n - 1)) or (c == "#" and i == 0)) { out.push("\\"); }
+        out.push(c);
+    }
+    return out.join("");
+}
+# What was filled in is not looked at again.
+func filled(pattern: string, args: LdapArgs, how: int): string {
+    var out: list[string] = [];
+    let parts = pattern.split("${");
+    for ((i, p) in parts.enumerate()) {
+        if (i == 0) {
+            out.push(p);
+            continue;
+        }
+        let end = p.indexOf("}");
+        var name = "";
+        if (end > 0) { name = p.substring(0, end); }
+        var isKnown = false;
+        if (name != "" and not name.contains("$") and not name.contains("{")) {
+            match args.find(name) {
+                Some(a) => {
+                    isKnown = true;
+                    var value = a.value;
+                    if (how == IN_A_PATTERN) { value = escapedPattern(a.value); }
+                    if (how == IN_A_NAME and name != "user_dn") { value = escapedValue(a.value); }
+                    out.push(value);
+                }
+                None => {}
+            }
+        }
+        if (isKnown) { out.push(p.substring(end + 1, p.length())); } else {
+            out.push("${");
+            out.push(p);
+        }
+    }
+    return out.join("");
+}
+pub func fill(pattern: string, args: LdapArgs): string { return filled(pattern, args, AS_IT_IS); }
+pub func fillPattern(pattern: string, args: LdapArgs): string { return filled(pattern, args, IN_A_PATTERN); }
+pub func fillName(pattern: string, args: LdapArgs): string { return filled(pattern, args, IN_A_NAME); }
+
+## With the name of the user, and those of its domain where they are harmless.
+pub safe func fillNameFor(pattern: string, username: string, others: LdapArgs): string {
+    let all = LdapArgs();
+    all.add("username", username);
+    let words = domainOf(username);
+    if (words.length() == 2 and not words[1].contains("\\") and not escapedValue(words[1]).startsWith("\\")) {
+        all.add("ad_domain", words[0]);
+        all.add("ad_user", words[1]);
+    }
+    for (a in others.all) {
+        if (a.name != "username" and a.name != "ad_domain" and a.name != "ad_user") { all.all.push(a); }
+    }
+    return fillName(pattern, all);
+}
+pub safe func fillRaw(pattern: string, username: string): string {
+    let all = LdapArgs();
+    all.add("username", username);
+    all.addDomain(username);
+    return fill(pattern, all);
+}
+## Whom to bind as: a pattern that is no name of an object, such as `${username}@example.com`, is filled in as it is.
+pub safe func fillBind(pattern: string, username: string): string {
+    if (pattern.contains("=")) { return fillNameFor(pattern, username, LdapArgs()); }
+    return fillRaw(pattern, username);
+}
+
+## How many things follow the first word of a query.
+func isQuery(t: Term): bool {
+    if (t.isList()) { return true; }
+    let w = t.tag();
+    let n = t.length();
+    if (w == "constant") { return n == 2 and t.at(1).kind == ATOM and (t.at(1).text == "true" or t.at(1).text == "false"); }
+    if (w == "for" or w == "and" or w == "or") { return n == 2 and t.at(1).isList(); }
+    if (w == "in_group" or w == "not") { return n == 2; }
+    return (w == "in_group_nested" or w == "equals" or w == "match") and n == 3;
+}
+## A query of the configuration.
+pub safe func parseQuery(key: string, text: string): Term {
+    var why = "";
+    try {
+        let t = parseTerm(codesOf(text));
+        # (upstream takes no more than these at the top)
+        if (isQuery(t) or t.kind == STRING) { return t; }
+        why = t.shown();
+    } catch (TermError as e) { why = e.message; }
+    throw AdminError(key + ": invalid query: " + why);
+}

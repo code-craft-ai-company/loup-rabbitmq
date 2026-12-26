@@ -43,6 +43,9 @@ from rabbitmq_cli.plugin_commands import (isOfPlugins);
 from rabbit.plugin_desk import (askPlugins);
 from rabbitmq_federation_common.federation_desk import (FEDERATION_GATHERED, isOfFederationDesk, knowsFederation);
 from rabbitmq_cli.trust_store_commands import (LIST_TRUST, REFRESH_TRUST);
+from rabbitmq_cli.auth_cache_commands import (CLEAR_AUTH_CACHE);
+from rabbit.auth_questions import (AnswerWaiter, AskBook, NotYet);
+from rabbit.rabbit_access_control import (AccessControl, passwordTry);
 from rabbitmq_shovel.shovel_desk import (SHOVEL_GATHERED, deleteShovel);
 from rabbitmq_stream.stream_desk import (STREAM_GATHERED, askStreams, localStreams, trackingSaid);
 
@@ -225,6 +228,85 @@ class Here implements Asker {
     }
 }
 
+# Whether somebody may log in with a password.
+class LoginCheck implements AnswerWaiter {
+    let access: AccessControl;
+    let name: string;
+    let password: string;
+    let book: AskBook;
+    let by: Asker;
+    pub func constructor(access: AccessControl, name: string, password: string, by: Asker) {
+        self.access = access;
+        self.name = name;
+        self.password = password;
+        self.book = AskBook();
+        self.by = by;
+    }
+    pub safe func answersCame(): void {
+        let to = self.by;
+        let a = self.access;
+        let l = ListOf();
+        try {
+            let o = a.checkLogin(passwordTry(self.name, self.password, ""), self.book);
+            if (o.user != None) {
+                to.answer(sayOk());
+                return;
+            }
+            l.atom("refused");
+            l.text(self.name);
+            l.text(o.refusal);
+        } catch (NotYet as e) {
+            let d = a.desk;
+            d.waitFor(self.book, self);
+            return;
+        }
+        to.answer(sayError(l.value()));
+    }
+}
+
+# A change that a user wants whom other backends know: they are asked again, on the node that makes it.
+class DirectLogin implements AnswerWaiter {
+    let access: AccessControl;
+    let directs: Directs;
+    let vhost: VHost;
+    let request: Request;
+    let book: AskBook;
+    let by: Asker;
+    pub func constructor(access: AccessControl, directs: Directs, vhost: VHost, request: Request, by: Asker) {
+        self.access = access;
+        self.directs = directs;
+        self.vhost = vhost;
+        self.request = request;
+        self.book = AskBook();
+        self.by = by;
+    }
+    pub safe func answersCame(): void {
+        let to = self.by;
+        let a = self.access;
+        let r = self.request;
+        try {
+            let t = passwordTry(r.option("user"), r.option("password"), "");
+            t.with_("vhost", self.vhost.name);
+            let o = a.checkWebLogin(t, self.book);
+            match o.user {
+                Some(u) => {
+                    if (u.mayEnter(self.vhost.name)) {
+                        let d = self.directs;
+                        d.begin(u, self.vhost, OneMethod(r.option("method"), fieldNamed(r.options, "fields")!, to), DIRECT_MS);
+                        return;
+                    }
+                }
+                None => {}
+            }
+        } catch (NotYet as e) {
+            let d = a.desk;
+            d.waitFor(self.book, self);
+            return;
+        }
+        to.answer(sayValue(directOutcome("access_refused", "")));
+    }
+}
+
 pub class ControlDesk implements Desk {
     let broker: Broker;
     let facts: NodeFacts;
@@ -306,7 +388,16 @@ pub class ControlDesk implements Desk {
             return Some(l.run(command));
         }
         if (command == "export_definitions") { return Some(sayValue(exportDefinitions(b.realm))); }
-        if (command == "authenticate_user") { return Some(self._login(r)); }
+        if (command == "authenticate_user") {
+            let l = LoginCheck(b.accessControl(), r.arg(0), r.arg(1), by);
+            l.answersCame();
+            return None;
+        }
+        if (command == CLEAR_AUTH_CACHE) {
+            b.log("warning", "Clearing auth_backend_cache in all nodes : [" + self._up().join(",") + "]");
+            self._gather(command, "local_clear_auth_cache", r, by);
+            return None;
+        }
         if (command == "list_feature_flags") { return Some(sayResult(featureFlags())); }
         if (command == "enable_feature_flag") { return Some(self._enableFlag(r)); }
         if (command == "list_exchanges" or command == "list_bindings" or command == "list_unresponsive_queues"
@@ -551,15 +642,6 @@ pub class ControlDesk implements Desk {
     }
     pub safe modifier func hereSays(number: int, v: FieldValue): void { self.peerAnswers(self.broker.nodeName, number, v); }
 
-    safe func _login(r: Request): FieldValue {
-        let o = self.broker.accessControl().checkLogin(r.arg(0), r.arg(1));
-        if (o.user != None) { return sayOk(); }
-        let l = ListOf();
-        l.atom("refused");
-        l.text(r.arg(0));
-        l.text(o.refusal);
-        return sayError(l.value());
-    }
     func _queue(r: Request): AmqQueue? {
         match self.broker.realm.vhostNamed(r.vhost()) {
             Some(v) => { return v.queue(r.arg(0)); }
@@ -629,6 +711,12 @@ pub class ControlDesk implements Desk {
         }
         if (command.endsWith("_shovel") or command == "local_shovel_status"
             or command.contains("_federation_")) { return b.askParts(command, r.all); }
+        if (command == "local_clear_auth_cache") {
+            b.log("warning", "Clearing auth_backend_cache");
+            let c = b.accessControl().cache;
+            c.clear();
+            return intOf(0);
+        }
         if (command == "local_queues") { return localQueues(b, r.arg(0)); }
         if (command == "local_protocol") { return localOfProtocol(b, r.arg(0)); }
         if (command == "local_tracked") { return trackedConnections(b); }
@@ -874,6 +962,11 @@ pub class ControlDesk implements Desk {
         let to = by;
         match b.realm.vhostNamed(r.vhost()) {
             Some(v) => {
+                if (r.option("password") != "") {
+                    let l = DirectLogin(b.accessControl(), self.directs, v, r, by);
+                    l.answersCame();
+                    return;
+                }
                 match b.accessControl().user(r.option("user")) {
                     Some(u) => {
                         let d = self.directs;
@@ -965,7 +1058,7 @@ pub class ControlDesk implements Desk {
         }
         if (c == "close_all_connections") { return Some(self._closeAll(g)); }
         if (c == "cluster_status") { return Some(sayValue(self._clusterStatus(g))); }
-        if (c == "close_connection" or c == "close_all_user_connections" or c == "purge_queue") { return Some(sayOk()); }
+        if (c == "close_connection" or c == "close_all_user_connections" or c == "purge_queue" or c == CLEAR_AUTH_CACHE) { return Some(sayOk()); }
         return Some(sayResult(g.rows()));
     }
 

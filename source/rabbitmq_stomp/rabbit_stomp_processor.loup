@@ -23,7 +23,8 @@ from rabbit.amqqueue import (AmqQueue, NodeNames, PlacedQueues);
 from rabbit.mc import (Message, parseExpiration);
 from rabbit.pid import (pidOfKey);
 from rabbit.protocol_connection import (ProtocolConnection, ProtocolHome);
-from rabbit.rabbit_access_control import (READ, User, checkTopicAccess, checkVhostAccess);
+from rabbit.auth_questions import (AnswerWaiter, AskBook, NotYet);
+from rabbit.rabbit_access_control import (LoginTry, READ, User, checkTopicAccess, checkVhostAccess);
 from rabbit.rabbit_channel import (Channel, ChannelHome);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoUser);
 from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
@@ -143,7 +144,7 @@ const PUBLISHES: int = 7;
 const CANCELLED: int = 8;
 const FINISHED: int = 9;
 
-pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOutput, OpWaiter {
+pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHome, ChannelOutput, OpWaiter {
     pub let id: int;
     let key: string;
     pub let name: string;
@@ -193,6 +194,10 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
     let held: list[StompFrame];
     var nextHeld: int;
     var heldBytes: int;
+    # What the auth backends were asked, what is done again once they told (-1 for nothing), and the name that a queue gets then.
+    let book: AskBook;
+    var again: int;
+    var chosen: string;
     # What is being done: its next step, and what it is about.
     var step: int;
     var frame: StompFrame;
@@ -263,6 +268,9 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
         self.held = [];
         self.nextHeld = 0;
         self.heldBytes = 0;
+        self.book = AskBook();
+        self.again = -1;
+        self.chosen = "";
         self.step = NOTHING;
         self.frame = StompFrame("");
         self.place = StompPlace(TO_QUEUE, "", "");
@@ -442,6 +450,15 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
         return h.placeQueue(kind, size, locator, PlacedQueues());
     }
     pub safe modifier func channelHasNews(number: int): void { self._flush(); }
+    ## The auth backends told what was asked.
+    pub safe modifier func answersCame(): void {
+        if (self.done) { return; }
+        self._goOn();
+        self._flush();
+        self._settle();
+        let o = self.out;
+        o.nudge();
+    }
     pub safe modifier func channelReady(number: int): void {
         if (self._isPaused()) { self._try(GO_ON); }
         self._goOn();
@@ -632,9 +649,10 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
         }
         if (x.command == "SEND" and self.home.alarmed() != 0) { self.blocked = true; }
     }
-    func _isBusy(): bool { return not self.done and (self.step != NOTHING or self.nextAction >= 0
+    func _isBusy(): bool { return not self.done and (self.again >= 0 or self.step != NOTHING or self.nextAction >= 0
         or self.nextHeld < self.held.length()); }
     func _isPaused(): bool {
+        if (self.book.isWaiting()) { return true; }
         for (c in self.channels.values()) { return c.isPaused(); }
         return false;
     }
@@ -642,7 +660,11 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
     # Goes on with what is to be done, until something has to be waited for.
     safe modifier func _goOn(): void {
         while (not self.done and not self._isPaused() and self._isBusy()) {
-            if (self.step != NOTHING) {
+            if (self.again >= 0) {
+                let what = self.again;
+                self.again = -1;
+                self._try(what);
+            } else if (self.step != NOTHING) {
                 self._try(ONE_STEP);
             } else if (self.nextAction >= 0) {
                 self._nextAction();
@@ -665,6 +687,7 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
 
     # Does something; what goes wrong with it is told to the client.
     safe modifier func _try(what: int): void {
+        let was = self.step;
         try {
             if (what == TO_BEGIN) {
                 self._command(self.frame);
@@ -675,6 +698,13 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
             } else {
                 self._oneStep();
             }
+            self.chosen = "";
+        } catch (NotYet as e) {
+            # (all of it once more, when the answers are there)
+            self.step = was;
+            self.again = what;
+            let desk = self.home.accessControl().desk;
+            desk.waitFor(self.book, self);
         } catch (StompProblem as e) {
             self._undo();
             self._flush();
@@ -693,6 +723,7 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
     # What a subscription that failed has done already.
     safe modifier func _undo(): void {
         let was = self.step;
+        self.chosen = "";
         self.step = NOTHING;
         self.isQuiet = false;
         if (was == NOTHING or self.frame.command != "SUBSCRIBE") { return; }
@@ -704,7 +735,7 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
                 try {
                     c.handle(AmqpMethod.QueueUnbind(QueueUnbind(0, self.queue, self.place.exchange(self.settings.topicExchange),
                         self.place.key(), none)), emptyView(), emptyView());
-                } catch (AmqpError as e) {}
+                } catch (AmqpError as e) {} catch (NotYet as e) {}
             }
         }
         if (not self.isNew) { return; }
@@ -808,7 +839,12 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
         }
         let vhostName = f.headerOr("host", self.settings.vhost);
         let access = h.accessControl();
-        let outcome = access.checkEither(name, password, isCertified);
+        let t = LoginTry(name, hostOf(self.name.split(" -> ")[0]));
+        if (not isCertified) {
+            t.with_("password", password);
+            t.with_("vhost", vhostName);
+        }
+        let outcome = access.checkLogin(t, self.book);
         match outcome.user {
             Some(u) => { self._enter(f, u, vhostName, version, mechanism); }
             None => {
@@ -888,37 +924,9 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
             self._unsubscribe(f);
         } else if (c == "SEND" or c == "ACK" or c == "NACK") {
             if (c == "SEND" and f.has("expiration")) { let ms = parseExpiration(f.header("expiration")); }
-            if (isNow
-               
-                   
-                       
-                           
-                               
-                                   
-                                       
-                                           
-                                               
-                                                   
-                                                       
-                                                           
-                                                               
-                                                                   
-                                                                       
-                                                                           
-                                                                               
-                                                                                   
-                                                                                       
-                                                                                           
-                                                                                               
-                                                                                                   
-                                                                                                       
-                                                                                                           
-                                                                                                               
-                                                                                                                   
-                                                                                                                       
-                                                                                                                           
-                                                                                                                               
-                                                                                                                                    and f.has("transaction")) { self._keepAction(f); } else if (c == "SEND") { self._toSend(f); } else { self._acknowledge(f); }
+            if (isNow and f.has("transaction")) { self._keepAction(f); } else if (c == "SEND") { self._toSend(f); } else {
+                self._acknowledge(f);
+            }
         } else if (c == "BEGIN" or c == "COMMIT" or c == "ABORT") {
             if (not f.has("transaction")) {
                 throw StompProblem("Missing transaction", "'" + c + "' must include a 'transaction' header\n");
@@ -1119,6 +1127,9 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
             } catch (AmqpError as e) {
                 if (asks) { r.dropLast(); }
                 throw e;
+            } catch (NotYet as e) {
+                if (asks) { r.dropLast(); }
+                throw e;
             }
         }
         self.hasSent = true;
@@ -1159,7 +1170,8 @@ pub class StompConnection implements ProtocolConnection, ChannelHome, ChannelOut
         if (to.kind == TO_QUEUE) {
             self._declareNamed(f, to.name);
         } else if (to.kind == TO_TOPIC or to.kind == TO_EXCHANGE) {
-            let name = subscriptionQueue(f, to.key(), self.host.randomBytes(16));
+            if (self.chosen == "") { self.chosen = subscriptionQueue(f, to.key(), self.host.randomBytes(16)); }
+            let name = self.chosen;
             if (name.startsWith("amq.")) { throw reservedName(name); }
             self.queue = name;
             self._declare(name, queueWish(to.kind, f, rsQueue(self.vhostName, name)));

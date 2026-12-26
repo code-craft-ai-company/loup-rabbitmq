@@ -22,6 +22,7 @@ from rabbit_common.terms import (ListOf, MapOf);
 from rabbit.amqqueue import (AmqQueue, STREAM);
 from rabbit.pid import (pidOfKey);
 from rabbit.protocol_connection import (ProtocolConnection, ProtocolHome, StreamClient);
+from rabbit.auth_questions import (AskBook, NotYet);
 from rabbit.rabbit_access_control import (CONFIGURE, READ, User, WRITE, checkVhostAccess);
 from rabbit.rabbit_fifo_msg import (COUNTS, ENDED, FAILED, FifoEvent, NEW_LEADER, NOT_LEADER, TAKEN);
 from rabbit.rabbit_khepri import (OpWaiter, consumerGroupOp);
@@ -282,6 +283,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     var mechanism: string;
     var user: User?;
     var tried: string;
+    # What the auth backends were asked.
+    let book: AskBook;
     var vhost: VHost?;
     var vhostName: string;
     var isCounted: bool;
@@ -333,6 +336,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         self.mechanism = "";
         self.user = None;
         self.tried = "";
+        self.book = AskBook();
         self.vhost = None;
         self.vhostName = "";
         self.isCounted = false;
@@ -396,7 +400,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     ## The client cannot publish now, and is not listened to.
     pub func isBlocked(): bool { return self.blocked and self.step == OPENED and not self.done; }
     ## It waits for an answer.
-    pub func isHeld(): bool { return self.awaited.what != FOR_NOTHING and not self.done; }
+    pub func isHeld(): bool { return self._awaits() or (self.book.isWaiting() and not self.done); }
+    func _awaits(): bool { return self.awaited.what != FOR_NOTHING and not self.done; }
     # Only publishers are held up.
     modifier func _weigh(): void {
         let was = self.blocked;
@@ -480,7 +485,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             self._end();
             return;
         }
-        if (self.isHeld() and now >= self.awaited.until) { self._gaveUp(); }
+        if (self._awaits() and now >= self.awaited.until) { self._gaveUp(); }
         for (u in self.updates.values()) {
             if (now - u.since > REQUEST_MS) {
                 self._log("info", "Closing stream connection " + pidOfKey(self.key, 0) + " (" + self.name
@@ -599,7 +604,9 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             } else if (n - at - 4 < size) {
                 break;
             } else {
-                self._take(readCommand(data.slice(at + 4, at + 4 + size)));
+                try { self._take(readCommand(data.slice(at + 4, at + 4 + size))); } catch (NotYet as e) { break; }
+                let b = self.book;
+                b.finished();
                 at = at + 4 + size;
             }
         }
@@ -718,7 +725,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let access = self.home.accessControl();
         let main = self.home.brokerSettings();
         try {
-            let login = saslLogin(access, main, c.name, c.data.toBytes(), self.tls);
+            let login = saslLogin(access, main, c.name, c.data.toBytes(), self.tls, self.loopback, hostOf(self.name.split(" -> ")[0]),
+                self.book);
             self.tried = login.name;
             match login.outcome.user {
                 Some(u) => { return Some(u); }
@@ -879,9 +887,9 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         }
         self._refuseFrames(UNKNOWN_FRAME, "unknown frame");
     }
-    func _may(what: int, stream: string): bool {
+    safe func _may(what: int, stream: string): bool {
         let u: User = self.user!;
-        return u.may(what, self.vhostName, stream);
+        return u.may(what, "queue", self.vhostName, stream);
     }
     func _stream(name: string): AmqQueue? {
         match self.vhost {
@@ -908,8 +916,16 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
                     self._closeSilently(SASL_AUTHENTICATE, c.correlation, CANNOT_CHANGE_USERNAME);
                     return;
                 }
+                let entry = u.mayEnter(self.vhostName);
+                var lost: list[string] = [];
+                if (entry) {
+                    for (l in self.links.values()) { if (not u.may(WRITE, "queue", self.vhostName, l.stream)) { lost.push(l.stream); } }
+                    for (s in self.subscriptions.values()) {
+                        if (not u.may(READ, "queue", self.vhostName, s.stream) and not lost.contains(s.stream)) { lost.push(s.stream); }
+                    }
+                }
                 self._attempted(true);
-                if (not u.mayEnter(self.vhostName)) {
+                if (not entry) {
                     self._log("warning", "Stream connection no longer has the permissions to access its target virtual host ('"
                         + self.vhostName + "') after a secret (token) update");
                     self._closeSilently(SASL_AUTHENTICATE, c.correlation, VHOST_ACCESS_FAILURE);
@@ -917,11 +933,6 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
                 }
                 self.user = Some(u);
                 self._respond(SASL_AUTHENTICATE, c.correlation, STREAM_OK);
-                var lost: list[string] = [];
-                for (l in self.links.values()) { if (not self._may(WRITE, l.stream)) { lost.push(l.stream); } }
-                for (s in self.subscriptions.values()) {
-                    if (not self._may(READ, s.stream) and not lost.contains(s.stream)) { lost.push(s.stream); }
-                }
                 for (x in lost) {
                     let any = self._clean(x);
                     self._streamGone(x);
@@ -1485,7 +1496,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             if (name == "") { return STREAM_PRECONDITION_FAILED; }
         }
         if (k == CREATE_STREAM or k == DELETE_STREAM) {
-            if (not u.may(CONFIGURE, v.name, name)) { return STREAM_ACCESS_REFUSED; }
+            if (not u.may(CONFIGURE, "queue", v.name, name)) { return STREAM_ACCESS_REFUSED; }
             let its = [name];
             a.begin(FOR_WORK, c, self.host.nowMs() + ANSWER_MS);
             a.about(its);
@@ -1503,7 +1514,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             h.administer(SuperStreamCreation(v.name, name, c.names, c.bindingKeys, c.properties, u.name, self));
             return STREAM_OK;
         }
-        if (not u.may(CONFIGURE, v.name, name)) { return STREAM_ACCESS_REFUSED; }
+        if (not u.may(CONFIGURE, "exchange", v.name, name)) { return STREAM_ACCESS_REFUSED; }
         if (not v.hasExchange(name)) { return STREAM_DOES_NOT_EXIST; }
         let partitions = partitionsOf(v, name);
         if (not mayManageSuperStream(u, v.name, name, partitions)) { return STREAM_ACCESS_REFUSED; }
@@ -1562,7 +1573,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let v: VHost = self.vhost!;
         var none: list[string] = [];
         var code = STREAM_ACCESS_REFUSED;
-        if (c.kind == ROUTE and u.may(WRITE, v.name, c.name)) {
+        if (c.kind == ROUTE and u.may(WRITE, "exchange", v.name, c.name)) {
             code = STREAM_DOES_NOT_EXIST;
             if (v.hasExchange(c.name)) {
                 let found = routesOf(v, c.name, c.reference);

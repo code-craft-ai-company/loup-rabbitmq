@@ -1,0 +1,323 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# Who may log in and do what, by a chain of backends; the web server is these tests. After upstream's
+# rabbit_access_control_authz_backends_SUITE, unit_SUITE and auth_unit_SUITE of rabbitmq_auth_backend_http,
+# rabbit_auth_backend_cache_SUITE and rabbit_auth_backend_internal_loopback_SUITE.
+
+from debug.assert import (expect, expectEq);
+from rabbit.auth_questions import (AskBook, NotYet, OutsideAnswer);
+from rabbit.auth_settings import (keepUsable);
+from rabbit.rabbit_access_control import (AccessControl, CONFIGURE, LoginTry, READ, User, WRITE, passwordTry);
+from rabbit.rabbit_cuttlefish import (Environment, parseSettings);
+from rabbit.rabbit_db import (Definitions);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbitmq_auth_backend_http.rabbit_auth_backend_http import (HTTP_BACKEND, httpQuestion);
+
+class Outside implements Environment {
+    pub func constructor() {}
+    pub func lookup(name: string): string? { return None; }
+}
+class Clock implements BrokerHost {
+    pub var now: int;
+    pub let said: Said;
+    pub func constructor() {
+        self.now = 1000;
+        self.said = Said();
+    }
+    pub func randomBytes(n: int): bytes {
+        var xs: list[int] = [];
+        for (var i = 0; i < n; i = i + 1) { xs.push(i); }
+        return bytesFromInts(xs);
+    }
+    pub func nowMs(): int { return self.now; }
+    pub func wallMs(): int { return 5000; }
+    pub safe func log(level: string, text: string): void {
+        let s = self.said;
+        s.add(text);
+    }
+    pub func wake(): void {}
+    pub func hasPlugin(name: string): bool { return true; }
+    pub modifier func pass(ms: int): void { self.now = self.now + ms; }
+}
+class Said {
+    pub var all: list[string];
+    pub func constructor() { self.all = []; }
+    pub modifier func add(t: string): void { self.all.push(t); }
+}
+
+safe func settingsOf(text: string): Settings {
+    let s = Settings();
+    s.apply(parseSettings(text, Outside()));
+    return s;
+}
+class Site {
+    pub let clock: Clock;
+    pub let settings: Settings;
+    pub let access: AccessControl;
+    pub let book: AskBook;
+    ## What the web server was asked, and what it says.
+    pub var asked: list[string];
+    pub var says: list[string];
+    pub var fails: string;
+    pub safe func constructor(text: string) {
+        self.clock = Clock();
+        self.settings = settingsOf(text);
+        self.access = AccessControl(Definitions(), ["guest"], self.settings.auth, self.clock);
+        self.book = AskBook();
+        self.asked = [];
+        self.says = [];
+        self.fails = "";
+        let a = self.access;
+        let u = a.addUser("guest", "guest", "rabbit_password_hashing_sha256", ["administrator"], bytesFromInts([1, 2, 3, 4]));
+        a.setPermission("guest", "/", "^a", "^b", ".*");
+    }
+    pub modifier func answers(what: string): void { self.says.push(what); }
+    pub modifier func breaks(why: string): void { self.fails = why; }
+    ## Answers what was asked; false if nothing was.
+    pub safe modifier func serve(): bool {
+        let desk = self.access.desk;
+        match desk.take(HTTP_BACKEND) {
+            Some(q) => {
+                self.asked.push(q.text);
+                if (self.fails != "") { q.answer(OutsideAnswer("", self.fails)); return true; }
+                expect(self.says.length() > 0, "nobody expected " + q.text);
+                let first = self.says[0];
+                self.says.remove(0);
+                q.answer(OutsideAnswer(first, ""));
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    pub func last(): string { return self.asked[self.asked.length() - 1]; }
+}
+class Got {
+    pub let user: User?;
+    pub let refusal: string;
+    pub func constructor(user: User?, refusal: string) { self.user = user; self.refusal = refusal; }
+}
+safe func login(site: Site, t: LoginTry): Got {
+    let s = site;
+    for (i in 0..10) {
+        try {
+            let o = s.access.checkLogin(t, s.book);
+            let b = s.book;
+            b.finished();
+            return Got(o.user, o.refusal);
+        } catch (NotYet as e) { expect(s.serve(), "it waits for nothing"); }
+    }
+    throw AdminError("it never ends");
+}
+safe func tried(name: string, password: string): LoginTry { return passwordTry(name, password, "10.0.0.7"); }
+safe func may(site: Site, of: User, what: int, kind: string, name: string): bool {
+    let s = site;
+    let u = of;
+    for (i in 0..10) {
+        try {
+            let is_ = u.may(what, kind, "/", name);
+            let b = s.book;
+            b.finished();
+            return is_;
+        } catch (NotYet as e) { expect(s.serve(), "it waits for nothing"); }
+    }
+    throw AdminError("it never ends");
+}
+safe func enters(site: Site, of: User, vhost: string): bool {
+    let s = site;
+    let u = of;
+    for (i in 0..10) {
+        try {
+            let is_ = u.mayEnter(vhost);
+            let b = s.book;
+            b.finished();
+            return is_;
+        } catch (NotYet as e) { expect(s.serve(), "it waits for nothing"); }
+    }
+    throw AdminError("it never ends");
+}
+safe func refusedConfig(text: string): string {
+    try { let s = settingsOf(text); } catch (AdminError as e) { return e.message; }
+    return "";
+}
+
+safe func test_chain_of_the_configuration() {
+    let s = settingsOf("auth_backends.2 = internal\nauth_backends.1.authn = http\nauth_backends.1.authz = internal\n"
+        + "auth_backends.3 = cache\n");
+    expectEq(s.auth.chain.shown(), "[{rabbit_auth_backend_http,rabbit_auth_backend_internal},rabbit_auth_backend_internal,"
+        + "rabbit_auth_backend_cache]", "in their order");
+    let one = settingsOf("auth_backends.1.authn = http\n");
+    expectEq(one.auth.chain.shown(), "[rabbit_auth_backend_http]", "what is left out is as the other");
+    expectEq(settingsOf("").auth.chain.shown(), "[rabbit_auth_backend_internal]", "without any");
+    expect(refusedConfig("auth_backends.x = internal\n").contains("Auth backend position in the chain should be an integer x"), "x");
+}
+
+safe func test_backends_whose_plugin_is_off() {
+    let s = settingsOf("auth_backends.1 = http\nauth_backends.2 = internal\n");
+    let r = keepUsable(s.auth.chain, ["rabbitmq_mqtt"]);
+    expectEq(r.all.length(), 2, "two remarks");
+    expectEq(r.all[0].text, "The `rabbit_auth_backend_http` auth backend module is configured. However, the "
+        + "`rabbitmq_auth_backend_http` plugin must be enabled in order to use this auth backend. Until then it will be skipped "
+        + "during authentication/authorization", "which one");
+    expect(r.all[1].text.endsWith("kept after filering:\n[rabbit_auth_backend_internal]"), r.all[1].text);
+    expectEq(r.why, "", "it starts");
+    let all = settingsOf("auth_backends.1 = http\nauth_backends.2 = my_own_module\n");
+    let none = keepUsable(all.auth.chain, []);
+    expect(none.all[1].text.contains("no plugins available provide this module"), none.all[1].text);
+    expectEq(none.why, "Authentication/authorization backends require plugins to be enabled; see logs for details", "none is left");
+    let on = settingsOf("auth_backends.1 = http\n");
+    expectEq(keepUsable(on.auth.chain, ["rabbitmq_auth_backend_http"]).all.length(), 0, "nothing to say");
+}
+
+safe func test_internal_backend() {
+    let s = Site("");
+    let ok = login(s, tried("guest", "guest"));
+    expect(ok.user != None, "in");
+    expect(not ok.user!.isForeign(), "one of the broker's own");
+    expectEq(login(s, tried("guest", "x")).refusal, "user 'guest' - invalid credentials", "wrong");
+    expectEq(login(s, tried("nobody", "x")).refusal, "user 'nobody' - invalid credentials", "unknown");
+    expect(login(s, tried("guest", "")).refusal.contains("blank password"), "blank");
+    expect(login(s, LoginTry("guest", "")).user != None, "somebody else vouches for it");
+}
+
+safe func test_internal_loopback() {
+    let s = Site("auth_backends.1 = internal_loopback\n");
+    expect(login(s, tried("guest", "guest")).refusal.contains("no socket or address was provided"), "unknown place");
+    let far = tried("guest", "guest");
+    far.comesFrom(false);
+    expect(login(s, far).refusal.contains("was not from loopback/localhost, which is prohibited"), "from elsewhere");
+    let near = tried("guest", "guest");
+    near.comesFrom(true);
+    expect(login(s, near).user != None, "from here");
+}
+
+safe func test_http_login_and_checks() {
+    let s = Site("auth_backends.1 = http\n");
+    s.answers("Allow management Policymaker");
+    let g = login(s, tried("ann", "p w&=/"));
+    expectEq(s.last(), "user_path\nusername=ann&password=p+w%26%3D%2F", "the question");
+    let u = g.user!;
+    expect(u.isForeign(), "not one of the broker's");
+    expectEq(u.tags.join(","), "management,policymaker", "its tags");
+    s.answers("allow");
+    expect(enters(s, u, "/"), "in");
+    expectEq(s.last(), "vhost_path\nusername=ann&vhost=%2F&ip=10.0.0.7&tags=management+policymaker", "of a vhost");
+    s.answers("deny");
+    expect(not enters(s, u, "other"), "out");
+    s.answers("allow");
+    expect(may(s, u, CONFIGURE, "queue", "q"), "queue");
+    expectEq(s.last(), "resource_path\nusername=ann&vhost=%2F&resource=queue&name=q&permission=configure&tags=management+policymaker",
+        "of a queue");
+    let before = s.asked.length();
+    expect(may(s, u, CONFIGURE, "queue", "q"), "queue");
+    expectEq(s.asked.length(), before, "what was allowed is not asked again");
+    s.answers("deny not for you");
+    expect(not may(s, u, WRITE, "exchange", "x"), "exchange");
+    expectEq(u.whyNot(), "", "it does not tell why");
+}
+
+safe func test_http_tells_why() {
+    let s = Site("auth_backends.1 = http\nauth_http.authorization_failure_disclosure = true\n");
+    s.answers("allow");
+    let u = login(s, tried("ann", "x")).user!;
+    s.answers("deny not for you");
+    expect(not may(s, u, WRITE, "exchange", "x"), "exchange");
+    expectEq(u.whyNot(), " by backend rabbit_auth_backend_http: not for you", "why");
+    s.answers("maybe");
+    expect(not may(s, u, WRITE, "exchange", "y"), "nonsense is no yes");
+    expectEq(u.whyNot(), ", backend rabbit_auth_backend_http returned an error: {bad_response,\"maybe\"}", "what it said");
+}
+
+safe func test_http_refusals_and_failures() {
+    let s = Site("auth_backends.1 = http\n");
+    s.answers("deny go away");
+    expectEq(login(s, tried("ann", "x")).refusal, "Denied by the backing HTTP service", "no");
+    expect(s.clock.said.all.contains("HTTP authentication denied for user 'ann': go away"), "logged");
+    s.answers("what?");
+    expectEq(login(s, tried("ann", "x")).refusal, "rabbit_auth_backend_http failed authenticating ann: {bad_response,\"what?\"}", "?");
+    s.breaks("timeout");
+    expectEq(login(s, tried("ann", "x")).refusal, "rabbit_auth_backend_http failed authenticating ann: timeout", "no server");
+}
+
+safe func test_one_after_the_other() {
+    let s = Site("auth_backends.1 = http\nauth_backends.2 = internal\n");
+    s.answers("deny");
+    expect(not login(s, tried("guest", "guest")).user!.isForeign(), "the second knows it");
+    s.answers("allow");
+    expect(login(s, tried("guest", "guest")).user!.isForeign(), "the first is enough");
+}
+
+safe func test_one_says_who_and_another_what() {
+    let s = Site("auth_backends.1.authn = http\nauth_backends.1.authz = internal\n");
+    s.answers("allow management");
+    let u = login(s, tried("guest", "of the web")).user!;
+    expectEq(u.tags.join(","), "management,administrator", "the tags of both");
+    expect(may(s, u, CONFIGURE, "queue", "abc"), "of the broker's own permissions");
+    expect(not may(s, u, CONFIGURE, "queue", "xyz"), "not among them");
+    s.answers("allow");
+    expectEq(login(s, tried("ann", "x")).refusal, "user 'ann' - invalid credentials", "the broker does not know it");
+}
+
+safe func test_topics_and_clients() {
+    let s = Site("auth_backends.1 = http\n");
+    s.answers("allow");
+    let t = tried("ann", "x");
+    t.with_("client_id", "c1");
+    let u = login(s, t).user!;
+    s.answers("allow");
+    for (i in 0..2) {
+        try { expect(u.mayTopic(READ, "/", "amq.topic", "a.b"), "topic"); } catch (NotYet as e) { let is_ = s.serve(); }
+    }
+    expectEq(s.last(), "topic_path\nusername=ann&vhost=%2F&resource=topic&name=amq.topic&permission=read&tags=&routing_key=a.b"
+        + "&variable_map.client_id=c1&variable_map.username=ann&variable_map.vhost=%2F", "of a topic");
+}
+
+safe func test_cache() {
+    let s = Site("auth_backends.1 = cache\nauth_cache.cached_backend = http\nauth_cache.cache_ttl = 5000\n");
+    s.answers("allow management");
+    let u = login(s, tried("ann", "x")).user!;
+    # (one question says who it is, and another that it may be so: they are the same here)
+    let n = s.asked.length();
+    expectEq(login(s, tried("ann", "x")).user!.tags.join(","), "management", "it is remembered");
+    expectEq(s.asked.length(), n, "without a question");
+    s.answers("deny");
+    expect(login(s, tried("ann", "y")).user == None, "another password is another question");
+    s.answers("deny");
+    expect(login(s, tried("ann", "y")).user == None, "refusals are not kept");
+    s.answers("allow");
+    expect(may(s, u, READ, "queue", "q"), "may");
+    let c = s.clock;
+    c.pass(5001);
+    s.answers("deny");
+    expect(login(s, tried("ann", "x")).user == None, "until it is too old");
+    let strict = Site("auth_backends.1 = cache\nauth_cache.cached_backend = http\nauth_cache.cache_refusals = true\n");
+    strict.answers("deny");
+    expect(login(strict, tried("ann", "y")).user == None, "no");
+    expect(login(strict, tried("ann", "y")).user == None, "no, from memory");
+    let k = strict.access.cache;
+    k.clear();
+    strict.answers("allow");
+    expect(login(strict, tried("ann", "y")).user != None, "forgotten");
+}
+
+safe func test_web_has_a_chain_of_its_own() {
+    let s = Site("auth_backends.1 = http\nhttp_dispatch.auth_backends.1 = internal\n");
+    let o = s.access.checkWebLogin(tried("guest", "guest"), s.book);
+    expect(o.user != None, "without the web server");
+}
+
+safe func test_requests() {
+    let s = settingsOf("auth_http.user_path = http://auth.example:81/u\nauth_http.http_method = post\n");
+    let a = httpQuestion(s.auth.http, "user_path\nusername=ann");
+    expectEq(a.target.host, "auth.example", "host");
+    expectEq(a.target.port, 81, "port");
+    let b = httpQuestion(settingsOf("").auth.http, "vhost_path\nusername=ann");
+    expectEq(b.target.path, "/auth/vhost?username=ann", "get");
+    let l = Site("auth_backends.1 = http\nauth_http.max_get_query_size = 20\n");
+    expect(login(l, tried("ann", "xxxxxxxxxxxxxxxxxxxxx")).refusal.contains("{query_too_long,"), "too long");
+    expect(refusedConfig("auth_http.http_method = put\n") != "", "neither get nor post");
+}

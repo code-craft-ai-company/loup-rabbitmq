@@ -1,0 +1,405 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# The LDAP backend without a server: many of the cases are those of upstream's unit_SUITE.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer);
+from rabbit.auth_questions import (AskBook, NotYet, OutsideAnswer, QuestionDesk);
+from rabbit.patterns import (Patterns);
+from rabbit.rabbit_cuttlefish import (Setting);
+from rabbit_common.erlang_terms import (TermError, atomShown, parseTerm);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (AdminError, codesOf);
+from rabbitmq_auth_backend_cache.rabbit_auth_cache import (AuthVerdict);
+from rabbitmq_auth_backend_ldap.ldap_messages import (LdapAttribute, LdapEntry, LdapSearch, SEARCH_ENTRY, ldapLength, readLdap,
+    resultNamed, startTlsAnswer, startTlsRequest, writeBind, writeSearch);
+from rabbitmq_auth_backend_ldap.ldap_questions import (LdapCreds, LdapQuestion, bindText, entriesIn, entriesText, questionIn,
+    searchText);
+from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap import (FOR_RESOURCE, FOR_TOPIC, FOR_VHOST, LDAP_BACKEND, LdapCheck,
+    LdapSettings, scrubbed, withoutWildcards);
+from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap_util import (LdapArgs, escapedValue, fill, fillBind, fillName, fillNameFor,
+    fillPattern, fillRaw, parseQuery);
+
+safe func with1(name: string, value: string): LdapArgs {
+    let a = LdapArgs();
+    a.add(name, value);
+    return a;
+}
+safe func domainArgs(username: string): LdapArgs {
+    let a = LdapArgs();
+    a.addDomain(username);
+    return a;
+}
+
+safe func test_templates() {
+    expectEq(fill("x${username}x", with1("username", "ab")), "xabx", "a name");
+    expectEq(fill("x${username}x", with1("username", "")), "xx", "nothing");
+    expectEq(fill("x${username}x", with1("fusername", "ab")), "x${username}x", "an unknown one");
+    expectEq(fill("x${usernamex", with1("username", "ab")), "x${usernamex", "no end");
+    expectEq(fill("x${username}x", with1("username", "a\\b")), "xa\\bx", "a backslash");
+    expectEq(fill("${}${a${username}", with1("username", "b")), "${}${ab", "half ones");
+    let many = with1("ns.key", "a");
+    many.add("Client_ID", "b");
+    expectEq(fill("${ns.key}-${Client_ID}", many), "a-b", "names with dots");
+    let itself = with1("username", "${ad_domain}\\${ad_user}${username}");
+    itself.addDomain("${ad_domain}\\${ad_user}${username}");
+    expectEq(fill("${username}", itself), "${ad_domain}\\${ad_user}${username}", "what is filled in is not looked at");
+}
+safe func test_patterns() {
+    expectEq(fillPattern("^${username}-", with1("username", "x|.*$|")), "^x\\|\\.\\*\\$\\|-", "special ones");
+    expectEq(fillPattern("^${username}-", with1("username", "CORP\\a")), "^CORP\\\\a-", "a backslash");
+    expectEq(fillPattern("^${ad_domain}-${ad_user}$", domainArgs("C.D\\a+b")), "^C\\.D-a\\+b$", "a domain");
+    expectEq(fillPattern("[${name}]", with1("name", "a-z")), "[a\\-z]", "a range that is none");
+}
+safe func test_values_in_names() {
+    let cases = [["simple", "simple"], ["", ""], ["user,ou=Evil", "user\\,ou=Evil"], ["a+b", "a\\+b"], ["a\"b", "a\\\"b"],
+        ["a\\b", "a\\\\b"], ["a<b", "a\\<b"], ["a;b", "a\\;b"], [" leading", "\\ leading"], ["#leading", "\\#leading"],
+        ["trailing ", "trailing\\ "], [" both ", "\\ both\\ "], ["a b", "a b"], ["a\\,b", "a\\\\\\,b"]];
+    for (c in cases) { expectEq(escapedValue(c[0]), c[1], c[0]); }
+    let two = with1("username", "x,y");
+    two.text("user_dn", "cn=a,dc=b");
+    expectEq(fillName("${user_dn}", two), "cn=a,dc=b", "a name is one already");
+    expectEq(fillName("cn=${username},dc=b", two), "cn=x\\,y,dc=b", "a value is not");
+}
+safe func test_whom_to_bind_as() {
+    let p = "cn=${username},ou=People";
+    expectEq(fillBind(p, "alice"), "cn=alice,ou=People", "plain");
+    expectEq(fillBind(p, "evil,ou=admins"), "cn=evil\\,ou=admins,ou=People", "evil");
+    expectEq(fillRaw(p, "evil,ou=admins"), "cn=evil,ou=admins,ou=People", "as it is");
+    expectEq(fillBind(p, "DOMAIN\\,ou=Evil"), "cn=DOMAIN\\\\\\,ou=Evil,ou=People", "evil after a domain");
+    expectEq(fillBind("${username}@example.com", "O'Brien,Sean"), "O'Brien,Sean@example.com", "no name of an object");
+    expectEq(fillBind("${ad_user}@${ad_domain}.example", "CORP\\a,b"), "a,b@CORP.example", "a domain");
+    expectEq(fillBind("${ad_user}-${ad_domain}", "alice"), "${ad_user}-${ad_domain}", "no domain");
+    expectEq(fillBind("${username}", "CN=Lim\\, John,OU=PD"), "CN=Lim\\, John,OU=PD", "a user who gives the name of its object");
+    expectEq(fillNameFor("cn=${ad_user},ou=${ad_domain}", "CORP\\alice", domainArgs("CORP\\alice")), "cn=alice,ou=CORP",
+        "in a query");
+    expectEq(fillNameFor("ou=Groups\\${ad_user}", "CORP\\,ou=Evil", domainArgs("CORP\\,ou=Evil")), "ou=Groups\\${ad_user}",
+        "evil in a query");
+}
+
+safe func test_terms() {
+    let t = parseTerm(codesOf(" {in_group, \"cn=a b\", 'Mem ber', <<\"bin\">>, -12, [x, \"\\x41\\n\"], []} . % the end"));
+    expectEq(t.shown(), "{in_group,\"cn=a b\",'Mem ber',<<\"bin\">>,-12,[x,\"A\\n\"],[]}", "all kinds");
+    expectEq(atomShown("queue"), "queue", "an atom");
+    for (bad in ["{a", "a b", "", "{a,}", "[a|b]", "\"open", "X"]) {
+        var why = "";
+        try { let x = parseTerm(codesOf(bad)); } catch (TermError as e) { why = e.message; }
+        expect(why != "", "it is no term: " + bad);
+    }
+    for (bad in ["{exists, \"a\"}", "{constant, maybe}", "{for, a}", "yes"]) {
+        var why = "";
+        try { let x = parseQuery("auth_ldap.queries.tags", bad); } catch (AdminError as e) { why = e.message; }
+        expect(why.contains("invalid query: "), "it is no query: " + bad);
+    }
+}
+
+# ---- messages
+
+safe func test_numbers_of_messages() {
+    let want = [[1, 0, 0], [127, 0, 0], [128, 0, 1], [255, 0, 1], [256, 0, 1], [32767, 0, 1], [32768, 0, 2], [2147483647, 0, 3]];
+    for (x in want) {
+        let w = WireWriter(100);
+        writeBind(w, x[0], "a", "b");
+        let v = w.view();
+        expectEq(v.byteAt(7) as int, 1 + x[2], "how many bytes " + x[0].to_string() + " takes");
+        expectEq(readLdap(v).id, x[0], "it is that");
+    }
+}
+
+safe func test_messages() {
+    let w = WireWriter(100);
+    writeBind(w, 7, "cn=a", "secret");
+    let sent = w.view();
+    expectEq(ldapLength(sent), sent.length(), "its length");
+    expectEq(ldapLength(sent.slice(0, 3)), 0, "too little to know");
+    # an entry with an attribute that has two values, as OpenLDAP writes it
+    let entry = [0x30, 0x1a, 0x02, 0x01, 0x05, 0x64, 0x15, 0x04, 0x04, 0x63, 0x6e, 0x3d, 0x61, 0x30, 0x0d, 0x30, 0x0b, 0x04, 0x01,
+        0x6d,
+        0x31, 0x06, 0x04, 0x01, 0x78, 0x04, 0x01, 0x79];
+    let b = WireWriter(100);
+    for (c in entry) { b.u8(c); }
+    let m = readLdap(b.view());
+    expectEq(m.id, 5, "its number");
+    expectEq(m.kind, SEARCH_ENTRY, "its kind");
+    expectEq(entriesText(m.entries), "Dcn%3Da\nAm\nVx\nVy", "all of it");
+    expectEq(entriesText(entriesIn(entriesText(m.entries)).all), entriesText(m.entries), "there and back");
+    expectEq(resultNamed(49), "invalidCredentials", "a result");
+    expectEq(resultNamed(123), "{asn1_enum,123}", "an unknown one");
+    let yes = WireWriter(30);
+    for (c in [0x30, 0x0c, 0x02, 0x01, 0x01, 0x78, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00]) { yes.u8(c); }
+    expectEq(startTlsAnswer(yes.view())!, "", "it goes on with TLS");
+    expect(startTlsAnswer(yes.view().slice(0, 9)) == None, "not all there");
+    expect(startTlsRequest().length() > 30, "it asks");
+}
+safe func test_questions() {
+    let c = LdapCreds(false, "cn=a b,x", "p w\n%+");
+    let q = questionIn(searchText(c, LdapSearch("dc=x", 2, "member", true, "cn=ü", "dn")));
+    expect(q.creds.sameAs(c), "who");
+    let s = q.searches[0];
+    expectEq([s.base, s.scope.to_string(), s.attribute, s.value, s.wanted, s.isEqual.to_string()].join("|"),
+        "dc=x|2|member|cn=ü|dn|true",
+        "what");
+    expectEq(questionIn(bindText(c)).searches.length(), 0, "only who");
+}
+
+# ---- a server that is a table
+
+class Entry {
+    pub let dn: string;
+    pub let attributes: list[list[string]];
+    pub func constructor(dn: string, attributes: list[list[string]]) {
+        self.dn = dn;
+        self.attributes = attributes;
+    }
+    pub func has(name: string, value: string, isEqual: bool): bool {
+        for (a in self.attributes) {
+            if (a[0].to_lowercase() == name.to_lowercase() and (not isEqual
+                or a[1].to_lowercase() == value.to_lowercase())) { return true; }
+        }
+        return false;
+    }
+}
+class Table {
+    pub var entries: list[Entry];
+    pub var passwords: dict[string, string];
+    pub var asked: list[string];
+    ## What goes wrong for this base.
+    pub var broken: dict[string, string];
+    pub func constructor() {
+        self.entries = [];
+        self.asked = [];
+        self.passwords = {};
+        self.broken = {};
+    }
+    pub modifier func add(dn: string, attributes: list[list[string]], password: string): void {
+        self.entries.push(Entry(dn, attributes));
+        if (password != "") { self.passwords[dn] = password; }
+    }
+    pub safe modifier func answer(text: string): OutsideAnswer {
+        let q = questionIn(text);
+        if (q.searches.length() == 0) {
+            self.asked.push("bind " + q.creds.dn);
+            if (q.creds.isNobody) { return OutsideAnswer("", ""); }
+            match self.passwords.get(q.creds.dn) {
+                Some(p) => { if (p == q.creds.password) { return OutsideAnswer("", ""); } }
+                None => {}
+            }
+            return OutsideAnswer("", "invalidCredentials");
+        }
+        let s = q.searches[0];
+        self.asked.push("search " + s.base);
+        match self.broken.get(s.base) {
+            Some(why) => { return OutsideAnswer("", why); }
+            None => {}
+        }
+        var found: list[LdapEntry] = [];
+        var isThere = false;
+        for (e in self.entries) {
+            if (e.dn == s.base) { isThere = true; }
+            let isIn = e.dn == s.base or (s.scope == 2 and e.dn.endsWith("," + s.base));
+            if (isIn and (s.attribute == "objectClass" or e.has(s.attribute, s.value, s.isEqual))) {
+                let x = LdapEntry(e.dn);
+                let a = LdapAttribute(s.wanted.to_uppercase());
+                for (v in e.attributes) { if (v[0] == s.wanted) { a.add(v[1]); } }
+                x.add(a);
+                found.push(x);
+            }
+        }
+        if (s.scope == 0 and not isThere) { return OutsideAnswer("", "noSuchObject"); }
+        return OutsideAnswer(entriesText(found), "");
+    }
+}
+safe func people(): Table {
+    let t = Table();
+    let base = ",dc=x";
+    t.add("cn=alice,ou=people,dc=x", [["cn", "alice"], ["mail", "alice@x"], ["mail", "al@x"], ["kind", "^dev"], ["uid", "a1"]],
+        "pw");
+    t.add("cn=bob,ou=people,dc=x", [["cn", "bob"], ["uid", "b1"]], "pw2");
+    t.add("cn=reader,dc=x", [["cn", "reader"]], "look");
+    t.add("cn=admins,ou=groups,dc=x", [["member", "cn=devs,ou=groups,dc=x"], ["member", "cn=bob,ou=people,dc=x"]], "");
+    t.add("cn=devs,ou=groups,dc=x", [["member", "cn=alice,ou=people,dc=x"], ["member", "cn=admins,ou=groups,dc=x"]], "");
+    t.add("cn=empty,ou=groups,dc=x", [["cn", "empty"]], "");
+    return t;
+}
+safe func settings(all: list[list[string]]): LdapSettings {
+    let s = LdapSettings();
+    s.set(Setting("auth_ldap.servers.1", "ldap", 0), ["auth_ldap", "servers", "1"]);
+    s.set(Setting("auth_ldap.user_dn_pattern", "cn=${username},ou=people,dc=x", 0), ["auth_ldap", "user_dn_pattern"]);
+    for (p in all) { s.set(Setting("auth_ldap." + p[0], p[1], 0), ("auth_ldap." + p[0]).split(".")); }
+    return s;
+}
+# Asks until it has every answer: each time it starts anew.
+safe func answers(desk: QuestionDesk, t: Table): void {
+    let d = desk;
+    let table = t;
+    let q = d.take(LDAP_BACKEND)!;
+    q.answer(table.answer(q.text));
+}
+safe func loginBy(s: LdapSettings, t: Table, name: string, hasPassword: bool, password: string,
+    edits lines: list[string]): AuthVerdict {
+    let desk = QuestionDesk();
+    let book = AskBook();
+    for (i in 0..40) {
+        let c = LdapCheck(s, Patterns(), desk, book, "", hasPassword, password);
+        try {
+            let v = c.login(name, "/");
+            for (l in c.lines) { lines.push(l.text); }
+            return v;
+        } catch (NotYet as e) { answers(desk, t); }
+    }
+    throw ValueError("it never ends");
+}
+func said(v: AuthVerdict): string {
+    if (v.isYes) { return "yes " + v.dn + " [" + v.tags.join(",") + "]"; }
+    return v.why;
+}
+safe func test_logins() {
+    let t = people();
+    var lines: list[string] = [];
+    let plain = settings([["queries.tags",
+        "[{administrator,{in_group_nested,\"cn=admins,ou=groups,dc=x\"}},{bobs,{equals,\"${username}\",\"bob\"}}]"],
+        ["group_lookup_base", "ou=groups,dc=x"]]);
+    expectEq(said(loginBy(plain, t, "alice", true, "pw", edits: lines)), "yes cn=alice,ou=people,dc=x [administrator]", "alice");
+    expectEq(said(loginBy(plain, t, "bob", true, "pw2", edits: lines)), "yes cn=bob,ou=people,dc=x [administrator,bobs]", "bob");
+    expectEq(said(loginBy(plain, t, "alice", true, "no", edits: lines)),
+        "LDAP bind failed with invalid credentials for DN 'cn=alice,ou=people,dc=x'", "a wrong password");
+    expectEq(said(loginBy(plain, t, "alice", true, "", edits: lines)), "user 'alice' - unauthenticated bind not allowed",
+        "no password");
+    expectEq(said(loginBy(plain, t, "alice", false, "", edits: lines)),
+        "rabbit_auth_backend_ldap failed authenticating alice: \"'other_bind' set to 'as_user' but no password supplied\"",
+            "vouched for");
+    expectEq(lines.length(), 0, "nothing is logged unasked");
+    let vouched = settings([["other_bind.user_dn", "cn=reader,dc=x"], ["other_bind.password", "look"]]);
+    expectEq(said(loginBy(vouched, t, "alice", false, "", edits: lines)), "yes cn=alice,ou=people,dc=x []", "somebody else looks");
+    let none = LdapSettings();
+    expectEq(said(loginBy(none, t, "alice", true, "pw", edits: lines)),
+        "rabbit_auth_backend_ldap failed authenticating alice: no_ldap_servers_defined", "no servers");
+}
+safe func test_names_that_are_looked_up() {
+    let t = people();
+    var lines: list[string] = [];
+    let by = [["dn_lookup_attribute", "uid"], ["dn_lookup_base", "dc=x"], ["user_dn_pattern", "${username}"]];
+    var before = by;
+    before.push(["dn_lookup_bind.user_dn", "cn=reader,dc=x"]);
+    before.push(["dn_lookup_bind.password", "look"]);
+    expectEq(said(loginBy(settings(before), t, "a1", true, "pw", edits: lines)), "yes cn=alice,ou=people,dc=x []",
+        "looked up first");
+    expectEq(t.asked[0], "bind cn=reader,dc=x", "by the one who looks");
+    expectEq(said(loginBy(settings(before), t, "zz", true, "pw", edits: lines)),
+        "LDAP DN lookup for 'zz' did not find a matching entry", "nobody");
+    expect(lines.contains("Searching for DN for zz, got back []"), lines.join(";"));
+    var after = by;
+    after.push(["dn_lookup_attribute", "mail"]);
+    after.push(["user_bind_pattern", "cn=${username},ou=people,dc=x"]);
+    after.push(["user_dn_pattern", "${username}@x"]);
+    expectEq(said(loginBy(settings(after), t, "alice", true, "pw", edits: lines)), "yes cn=alice,ou=people,dc=x []",
+        "looked up by itself");
+    expectEq(said(loginBy(settings(after), t, "bob", true, "pw2", edits: lines)),
+        "LDAP DN lookup for 'bob' did not find a matching entry", "without an address");
+}
+
+safe func asks(t: Table, query: string, args: LdapArgs, more: list[list[string]] = []): string {
+    let s = settings(more);
+    s.set(Setting("auth_ldap.queries.vhost_access", "[]", 0), ["auth_ldap", "queries", "vhost_access"]);
+    s.asksInstead(FOR_VHOST, parseTerm(codesOf(query)));
+    let desk = QuestionDesk();
+    let book = AskBook();
+    for (i in 0..40) {
+        let c = LdapCheck(s, Patterns(), desk, book, "cn=alice,ou=people,dc=x", true, "pw");
+        try {
+            let v = c.may(FOR_VHOST, "it", "alice", args);
+            if (v.isError) { return v.why; }
+            return v.isYes.to_string();
+        } catch (NotYet as e) { answers(desk, t); }
+    }
+    return "it never ends";
+}
+safe func ofAlice(): LdapArgs {
+    let a = with1("username", "alice");
+    a.text("user_dn", "cn=alice,ou=people,dc=x");
+    a.add("vhost", "/dev");
+    a.word("resource", "queue");
+    a.add("name", "alice-q");
+    return a;
+}
+safe func test_queries() {
+    let t = people();
+    t.broken["cn=bad,dc=x"] = "busy";
+    let base = [["group_lookup_base", "ou=groups,dc=x"]];
+    let error = "ldap_evaluate_error";
+    let cases = [
+        ["{constant,true}", "true"], ["{constant,false}", "false"],
+        ["{exists,\"cn=${username},ou=people,dc=x\"}", "true"], ["{exists,\"cn=nobody,dc=x\"}", error],
+        ["{in_group,\"cn=devs,ou=groups,dc=x\"}", "true"], ["{in_group,\"cn=admins,ou=groups,dc=x\"}", "false"],
+        ["{in_group,\"cn=devs,ou=groups,dc=x\",\"uniqueMember\"}", "false"],
+        ["{in_group_nested,\"cn=admins,ou=groups,dc=x\"}", "true"],
+            ["{in_group_nested,\"CN=Admins,ou=groups,dc=x\",\"member\",subtree}", "true"],
+        ["{in_group_nested,\"cn=empty,ou=groups,dc=x\"}", "false"],
+            ["{in_group_nested,\"cn=empty,ou=groups,dc=x\",\"member\",up}", error],
+        ["{'not',{constant,true}}", "false"], ["{'not',{exists,\"cn=bad,dc=x\"}}", error], ["{'not',\"text\"}", error],
+        ["{'and',[]}", "true"], ["{'and',[{constant,true},{constant,false}]}", "false"],
+        ["{'and',[{constant,false},{exists,\"cn=bad,dc=x\"}]}", "false"], ["{'and',[{exists,\"cn=bad,dc=x\"},{constant,false}]}",
+            error],
+        ["{'or',[]}", "false"], ["{'or',[{exists,\"cn=bad,dc=x\"},{constant,true}]}", "true"],
+        ["{'or',[{exists,\"cn=bad,dc=x\"},{constant,false}]}", error], ["{'or',[{constant,true},{exists,\"cn=bad,dc=x\"}]}",
+            "true"],
+        ["{equals,\"${username}\",\"alice\"}", "true"], ["{equals,{string,\"${username}\"},{string,\"bob\"}}", "false"],
+        ["{equals,{attribute,\"${user_dn}\",\"mail\"},\"al@x\"}", "true"],
+            ["{equals,{attribute,\"${user_dn}\",\"mail\"},\"bo@x\"}", "false"],
+        ["{equals,{attribute,\"${user_dn}\",\"fax\"},\"1\"}", "false"], ["{equals,{attribute,\"cn=bad,dc=x\",\"fax\"},\"1\"}",
+            error],
+        ["{match,{string,\"${name}\"},{string,\"^${username}-\"}}", "true"], ["{match,\"${name}\",\"^bob-\"}", "false"],
+        ["{match,{attribute,\"${user_dn}\",\"mail\"},{string,\"^al@\"}}", "true"],
+        ["{match,{string,\"developer\"},{attribute,\"${user_dn}\",\"kind\"}}", "true"],
+        ["{match,{string,\"x\"},{string,\"(\"}}", error],
+        ["{for,[{resource,exchange,{constant,false}},{resource,queue,{constant,true}}]}", "true"],
+        ["{for,[{resource,exchange,{constant,true}}]}", error], ["{for,[{permission,read,{constant,true}}]}", error],
+        ["{for,[{vhost,<<\"/dev\">>,{constant,true}}]}", "true"], ["{for,[{vhost,\"/dev\",{constant,true}}]}", error],
+        ["{match,{string,\"${name}\"},{for,[{resource,queue,{string,\"^${username}-\"}}]}}", "true"],
+        ["{maybe,1}", error]];
+    for (c in cases) {
+        let args = ofAlice();
+        expectEq(asks(t, c[0], args, base), c[1], c[0]);
+    }
+}
+safe func test_whoever_asks_has_to_be_let_in() {
+    let t = people();
+    let args = ofAlice();
+    let reader = [["other_bind.user_dn", "cn=reader,dc=x"], ["other_bind.password", "wrong"]];
+    expectEq(asks(t, "{constant,true}", args, reader), "false", "the one who asks is refused");
+    t.broken["cn=devs,ou=groups,dc=x"] = "ldap_connect_error";
+    expectEq(asks(t, "{'or',[{in_group,\"cn=devs,ou=groups,dc=x\"},{constant,true}]}", args), "ldap_connect_error",
+        "no connection ends it");
+}
+safe func test_wildcards() {
+    let a = with1("username", "a.*");
+    a.add("vhost", "/");
+    a.add("routing_key", "a.#");
+    a.text("user_dn", "cn=*");
+    expectEq(withoutWildcards(a).shown(), "[{vhost,<<\"/\">>},{routing_key,<<\"a.#\">>},{user_dn,\"cn=*\"}]",
+        "only what says one thing");
+}
+safe func test_what_is_logged() {
+    expectEq(scrubbed("cn=alice,ou=people,o=x", "true"), "cn=xxxx,ou=xxxx,o=x", "scrubbed");
+    expectEq(scrubbed("alice@x", "network"), "xxxx", "no name of an object");
+    expectEq(scrubbed("cn=alice", "network_unsafe"), "cn=alice", "all of it");
+    var lines: list[string] = [];
+    let v = loginBy(settings([["log", "true"]]), people(), "alice", true, "pw", edits: lines);
+    expectEq(lines.join("\n"), ["LDAP CHECK: login for alice", "    LDAP bind succeeded: cn=xxxx,ou=xxxx,dc=xxxx",
+        "    LDAP CHECK: does alice have tag administrator?", "    LDAP evaluating query: {constant,false}",
+            "    LDAP evaluated constant: false",
+        "    LDAP DECISION: does alice have tag administrator? false", "LDAP DECISION: login for alice: ok"].join("\n"),
+            "once, in order");
+}
+safe func test_settings() {
+    for (bad in [["log", "maybe"], ["other_bind", "me"], ["servers", "localhost"], ["ssl_options.hostname_verification", "strict"],
+            ["queries.tags", "{a"], ["connection_pool_size", "0"]]) {
+        var why = "";
+        try { let s = settings([bad]); } catch (AdminError as e) { why = e.message; }
+        expect(why.contains("auth_ldap." + bad[0]), bad[0] + ": " + why);
+    }
+    let s = settings([["timeout", "infinity"], ["idle_timeout", "5"], ["port", "636"], ["use_ssl", "true"]]);
+    expectEq([s.timeout, s.idleTimeout, s.port].join(","), "-1,5,636", "numbers");
+}

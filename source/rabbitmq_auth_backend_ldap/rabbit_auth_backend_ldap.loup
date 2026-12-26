@@ -1,0 +1,760 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_ldap/src/rabbit_auth_backend_ldap.erl (partial)
+# Ports: deps/rabbitmq_auth_backend_ldap/priv/schema/rabbitmq_auth_backend_ldap.schema
+
+# Whether an LDAP server knows somebody, and what its answers to the queries of the configuration let them do. Whatever is asked of
+# the server is a question of its own (rabbit/auth_questions.loup): a check runs from its start again when the answer is there, so
+# what it says for the log is kept until it is through.
+
+from rabbit.auth_questions import (AskBook, OutsideAnswer, QuestionDesk);
+from rabbit.patterns import (BadPattern, Patterns);
+from rabbit.rabbit_cuttlefish import (Setting, flagOf, integerOf);
+from rabbit.tls_options import (TlsOptions);
+from rabbit_common.erlang_terms import (ATOM, BINARY, LIST, STRING, TUPLE, Term, parseTerm);
+from rabbit_common.rabbit_misc import (AdminError, codesOf);
+from rabbitmq_auth_backend_cache.rabbit_auth_cache import (AuthVerdict);
+from rabbitmq_auth_backend_ldap.ldap_messages import (BASE_OBJECT, LdapEntry, LdapSearch, SINGLE_LEVEL, WHOLE_SUBTREE);
+from rabbitmq_auth_backend_ldap.ldap_questions import (LdapCreds, LdapEntries, bindText, entriesIn, searchText);
+from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap_util import (LdapArg, LdapArgs, fill, fillBind, fillNameFor, fillPattern,
+    fillRaw, parseQuery);
+
+pub const LDAP_BACKEND: string = "rabbit_auth_backend_ldap";
+pub const FOR_VHOST: string = "vhost_access";
+pub const FOR_RESOURCE: string = "resource_access";
+pub const FOR_TOPIC: string = "topic_access";
+const FOR_TAGS: string = "tags";
+
+const AS_USER: string = "as_user";
+const ANONYMOUS: string = "anon";
+
+# Whom to bind as for something: as the user, as nobody, or as somebody of the configuration.
+class BindAs {
+    var word: string;
+    var dn: string;
+    var password: string;
+    var hasDn: bool;
+    var hasPassword: bool;
+    pub func constructor() {
+        self.word = "";
+        self.dn = "";
+        self.password = "";
+        self.hasDn = false;
+        self.hasPassword = false;
+    }
+    ## `what` is the last word of the key.
+    pub modifier func set(s: Setting, what: string): void {
+        if (what == "user_dn") {
+            self.dn = s.value;
+            self.hasDn = true;
+        } else if (what == "password") {
+            if (s.value.startsWith("encrypted:")) { throw AdminError(s.key + ": encrypted values are not ported to loup-rabbitmq yet"); }
+            self.password = s.value;
+            self.hasPassword = true;
+        } else {
+            if (s.value != AS_USER and s.value != ANONYMOUS) { throw AdminError(s.key + " must be one of as_user, anon"); }
+            self.word = s.value;
+        }
+    }
+    pub func isAsUser(): bool { return self.word == AS_USER or (self.word == "" and not (self.hasDn and self.hasPassword)); }
+    pub func creds(): LdapCreds { return LdapCreds(self.word == ANONYMOUS, self.dn, self.password); }
+}
+# A name that may be left out.
+class MaybeText {
+    pub var text: string;
+    pub var isThere: bool;
+    pub func constructor() {
+        self.text = "";
+        self.isThere = false;
+    }
+    pub modifier func set(text: string): void {
+        self.text = text;
+        self.isThere = true;
+    }
+    ## As upstream says it.
+    pub func orNone(): string { if (self.isThere) { return self.text; } return "none"; }
+}
+
+pub class LdapSettings {
+    ## Whether anything is said of servers, and which there are.
+    pub var hasServers: bool;
+    pub var servers: list[string];
+    pub var port: int;
+    pub var pool: int;
+    ## In milliseconds, -1 for no end.
+    pub var timeout: int;
+    pub var idleTimeout: int;
+    ## "false", "true", "network" or "network_unsafe".
+    pub var log: string;
+    pub let bindPattern: MaybeText;
+    pub var dnPattern: string;
+    pub let lookupAttribute: MaybeText;
+    pub let lookupBase: MaybeText;
+    pub let groupBase: MaybeText;
+    pub let lookupBind: BindAs;
+    pub let otherBind: BindAs;
+    pub var isTls: bool;
+    pub var startsTls: bool;
+    pub let tls: TlsOptions;
+    var queries: dict[string, Term];
+    pub safe func constructor() {
+        self.hasServers = false;
+        self.servers = [];
+        self.port = 389;
+        self.pool = 64;
+        self.timeout = -1;
+        self.idleTimeout = 300000;
+        self.log = "false";
+        self.bindPattern = MaybeText();
+        self.dnPattern = "${username}";
+        self.lookupAttribute = MaybeText();
+        self.lookupBase = MaybeText();
+        self.groupBase = MaybeText();
+        self.lookupBind = BindAs();
+        self.otherBind = BindAs();
+        self.isTls = false;
+        self.startsTls = false;
+        self.tls = TlsOptions("auth_ldap.ssl_options");
+        self.queries = {};
+        for (q in [FOR_VHOST, FOR_RESOURCE, FOR_TOPIC]) { self.queries[q] = parseTerm(codesOf("{constant,true}")); }
+        self.queries[FOR_TAGS] = parseTerm(codesOf("[{administrator,{constant,false}}]"));
+    }
+    pub func query(what: string): Term { return self.queries[what]; }
+    pub modifier func asksInstead(what: string, q: Term): void { self.queries[what] = q; }
+    pub safe modifier func set(s: Setting, w: list[string]): void {
+        let what = w[1];
+        let v = s.value;
+        if (what == "servers") {
+            self.hasServers = true;
+            if (w.length() > 2) { self.servers.push(v); } else if (v != "none") { throw AdminError(s.key + " can only be none"); }
+        } else if (what == "port") { self.port = integerOf(s); } else if (what == "connection_pool_size") {
+            self.pool = integerOf(s);
+            if (self.pool < 1) { throw AdminError(s.key + ": number should be greater than zero"); }
+        } else if (what == "timeout") { self.timeout = millisIn(s); } else if (what == "idle_timeout") {
+            self.idleTimeout = millisIn(s);
+        } else if (what == "log") {
+            if (not ["true", "false", "network", "network_unsafe"].contains(v)) {
+                throw AdminError(s.key + " must be one of true, false, network, network_unsafe");
+            }
+            self.log = v;
+        } else if (what == "user_bind_pattern") { self.bindPattern.set(v); } else if (what == "user_dn_pattern") {
+            self.dnPattern = v;
+        } else if (what == "dn_lookup_attribute") { maybe(self.lookupAttribute, v); } else if (what == "dn_lookup_base") {
+            maybe(self.lookupBase, v);
+        } else if (what == "group_lookup_base") { maybe(self.groupBase, v); } else if (what == "dn_lookup_bind") {
+            self.lookupBind.set(s, w[w.length() - 1]);
+        } else if (what == "other_bind") { self.otherBind.set(s, w[w.length() - 1]); } else if (what == "use_ssl") {
+            self.isTls = flagOf(s);
+        } else if (what == "use_starttls") { self.startsTls = flagOf(s); } else if (what == "queries") {
+            self.queries[w[2]] = parseQuery(s.key, v);
+        } else if (what == "ssl_options") {
+            if (w.length() == 2) {
+                if (v != "none") { throw AdminError(s.key + " can only be none"); }
+                return;
+            }
+            if (w[2] == "hostname_verification") {
+                if (v != "wildcard" and v != "none") { throw AdminError(s.key + " must be one of wildcard, none"); }
+                return;
+            }
+            let t = self.tls;
+            if (not t.set(s, w[2])) { throw AdminError(s.key + " is not ported to loup-rabbitmq yet"); }
+        }
+    }
+}
+safe func maybe(m: MaybeText, v: string): void {
+    let to = m;
+    if (v != "none") { to.set(v); }
+}
+func millisIn(s: Setting): int {
+    if (s.value == "infinity") { return -1; }
+    return integerOf(s);
+}
+
+# ---- what the log may say of a name
+
+const HIDDEN: string = "xxxx";
+func wordsBetween(text: string, by: string): list[string] {
+    var out: list[string] = [];
+    for (w in text.split(by)) { if (w != "") { out.push(w); } }
+    return out;
+}
+pub func scrubbed(dn: string, log: string): string {
+    if (log == "false" or log == "network_unsafe") { return dn; }
+    let of = wordsBetween(dn, "=");
+    if (of.length() < 2) { return HIDDEN; }
+    var out: list[string] = [];
+    for (part in wordsBetween(dn, ",")) {
+        let both = wordsBetween(part, "=");
+        if (both.length() != 2) { out.push(HIDDEN + "=" + HIDDEN); } else if (["cn", "dc", "ou", "uid"].contains(both[0].to_lowercase())) {
+            out.push(both[0] + "=" + HIDDEN);
+        } else { out.push(both[0] + "=" + both[1]); }
+    }
+    return out.join(",");
+}
+
+# ---- what a query comes to
+
+const FLAG: int = 0;
+const TEXT: int = 1;
+const TEXTS: int = 2;
+const WRONG: int = 3;
+const NOT_FOUND: string = "not_found";
+
+class LdapValue {
+    pub let kind: int;
+    pub let flag: bool;
+    pub let text: string;
+    pub let texts: list[string];
+    pub func constructor(kind: int, flag: bool, text: string, texts: list[string]) {
+        self.kind = kind;
+        self.flag = flag;
+        self.text = text;
+        self.texts = texts;
+    }
+    pub func isYes(): bool { return self.kind == FLAG and self.flag; }
+    pub func isWrong(): bool { return self.kind == WRONG; }
+    pub func shown(): string {
+        if (self.kind == FLAG) { return self.flag.to_string(); }
+        if (self.kind == TEXT) { return self.text; }
+        if (self.kind == TEXTS) { return self.texts.join("; "); }
+        return "{error," + self.text + "}";
+    }
+    ## For a decision: `ok`, `denied`, or what went wrong.
+    pub func decision(): string {
+        if (self.kind != FLAG) { return self.shown(); }
+        if (self.flag) { return "ok"; }
+        return "denied";
+    }
+}
+func flagValue(b: bool): LdapValue { return LdapValue(FLAG, b, "", []); }
+func textValue(s: string): LdapValue { return LdapValue(TEXT, false, s, []); }
+func wrongValue(why: string): LdapValue { return LdapValue(WRONG, false, why, []); }
+
+# It goes no further: the server does not let the user in, or something is wrong.
+class LdapStop : Exception {
+    pub let isRefusal: bool;
+    pub func constructor(isRefusal: bool, why: string) {
+        self.isRefusal = isRefusal;
+        super(why);
+    }
+}
+# A query that makes no sense where it stands. (Upstream's process fails there.)
+class SenselessQuery : Exception {
+    pub func constructor(message: string) { super(message); }
+}
+const EVALUATE_ERROR: string = "ldap_evaluate_error";
+
+class LogLine {
+    pub let level: string;
+    pub let text: string;
+    pub func constructor(level: string, text: string) {
+        self.level = level;
+        self.text = text;
+    }
+}
+
+## One login, or one check of what somebody may do.
+pub class LdapCheck {
+    let settings: LdapSettings;
+    let patterns: Patterns;
+    let desk: QuestionDesk;
+    let book: AskBook;
+    ## The name that the server knows the user by.
+    pub var dn: string;
+    let password: string;
+    let hasPassword: bool;
+    # Whom its connection is bound as.
+    var creds: LdapCreds;
+    pub var lines: list[LogLine];
+    pub func constructor(settings: LdapSettings, patterns: Patterns, desk: QuestionDesk, book: AskBook, dn: string,
+            hasPassword: bool, password: string) {
+        self.settings = settings;
+        self.patterns = patterns;
+        self.desk = desk;
+        self.book = book;
+        self.dn = dn;
+        self.hasPassword = hasPassword;
+        self.password = password;
+        self.creds = LdapCreds(true, "", "");
+        self.lines = [];
+    }
+    modifier func _says(text: string): void {
+        if (self.settings.log != "false") { self.lines.push(LogLine("info", text)); }
+    }
+    modifier func _warns(text: string): void { self.lines.push(LogLine("warning", text)); }
+
+    # ---- the server
+
+    safe func _asked(text: string): OutsideAnswer {
+        let b = self.book;
+        return b.ask(self.desk, LDAP_BACKEND, text);
+    }
+    # From here on it is somebody else who asks.
+    safe modifier func _bind(c: LdapCreds): void {
+        if (not self.settings.hasServers) { throw LdapStop(false, "no_ldap_servers_defined"); }
+        let a = self._asked(bindText(c));
+        if (c.isNobody and a.problem == "") { self._says("    LDAP anonymous bind"); }
+        let name = scrubbed(c.dn, self.settings.log);
+        if (a.problem == "invalidCredentials") {
+            self._says("    LDAP bind returned \"invalid credentials\": " + name);
+            throw LdapStop(true, "LDAP bind failed with invalid credentials for DN '" + c.dn + "'");
+        }
+        if (a.problem == "ldap_connect_error") {
+            self._says("    LDAP connect error: " + a.problem);
+            throw LdapStop(false, a.problem);
+        }
+        if (a.problem != "") {
+            self._says("    LDAP bind error: \"" + name + "\" " + a.problem);
+            throw LdapStop(false, "ldap_bind_error");
+        }
+        if (not c.isNobody) { self._says("    LDAP bind succeeded: " + name); }
+        self.creds = c;
+    }
+    safe modifier func _bindOther(): void {
+        let o = self.settings.otherBind;
+        if (o.isAsUser()) { self._bind(LdapCreds(false, self.dn, self.password)); } else { self._bind(o.creds()); }
+    }
+    # (`ldap_connect_error` ends it all: every connection that was tried broke)
+    safe func _search(s: LdapSearch): OutsideAnswer {
+        let a = self._asked(searchText(self.creds, s));
+        if (a.problem == "ldap_connect_error") { throw LdapStop(false, a.problem); }
+        return a;
+    }
+
+    # ---- names
+
+    safe func _known(username: string): LdapArgs {
+        let a = LdapArgs();
+        a.add("username", username);
+        return a;
+    }
+    func _nameOf(username: string): string { return fillBind(self.settings.dnPattern, username); }
+    func _bindName(username: string): string {
+        if (self.settings.bindPattern.isThere) { return fillBind(self.settings.bindPattern.text, username); }
+        return self._nameOf(username);
+    }
+    modifier func _set(what: string, m: MaybeText): string {
+        if (not m.isThere) {
+            self._warns("rabbitmq_auth_backend_ldap configuration key '" + what
+                + "' is set to the default value of 'none', expected to get a non-default value");
+        }
+        return m.orNone();
+    }
+    # The name of the user's object, found by an attribute.
+    safe modifier func _lookUp(username: string, isBefore: bool): string {
+        let filled = fillRaw(self.settings.dnPattern, username);
+        let base = self._set("dn_lookup_base", self.settings.lookupBase);
+        let attribute = self._set("dn_lookup_attribute", self.settings.lookupAttribute);
+        let a = self._search(LdapSearch(base, WHOLE_SUBTREE, attribute, true, filled, "distinguishedName"));
+        if (a.problem != "") {
+            self._says("    LDAP evaluate error: " + scrubbed(self.creds.dn, self.settings.log) + " " + a.problem);
+            throw LdapStop(false, EVALUATE_ERROR);
+        }
+        let found = entriesIn(a.text);
+        if (found.all.length() == 1) {
+            let dn = found.all[0].dn;
+            self._says("    LDAP DN lookup: " + username + " -> " + dn);
+            return dn;
+        }
+        var names: list[string] = [];
+        for (e in found.all) { names.push("\"" + e.dn + "\""); }
+        self._warns("Searching for DN for " + filled + ", got back [" + names.join(",") + "]");
+        if (found.all.length() == 0 and (isBefore or not self.settings.bindPattern.isThere)) {
+            let there = self._search(LdapSearch(self._nameOf(username), BASE_OBJECT, "objectClass", false, "", "objectClass"));
+            if (there.problem == "") {
+                let one = entriesIn(there.text);
+                if (one.all.length() == 1) { return one.all[0].dn; }
+            }
+        }
+        throw LdapStop(true, "LDAP DN lookup for '" + username + "' did not find a matching entry");
+    }
+
+    # ---- logins
+
+    pub safe modifier func login(username: string, vhost: string): AuthVerdict {
+        if (self.hasPassword and self.password == "") {
+            self._says("LDAP CHECK: unauthenticated login for " + username);
+            self._says("LDAP DECISION: unauthenticated login for " + username + ": denied");
+            return AuthVerdict(false, "", [], "user '" + username + "' - unauthenticated bind not allowed", false);
+        }
+        var what = "login for " + username;
+        if (not self.hasPassword) { what = "passwordless " + what; }
+        self._says("LDAP CHECK: " + what);
+        var tags: list[string] = [];
+        try {
+            self._enter(username);
+            self._tagsOf(username, vhost, edits: tags);
+        } catch (LdapStop as e) {
+            if (e.isRefusal) { self._says("LDAP DECISION: " + what + ": denied"); } else {
+                self._says("LDAP DECISION: " + what + ": {error," + e.message + "}");
+            }
+            if (e.isRefusal) { return AuthVerdict(false, "", [], e.message, false); }
+            return AuthVerdict(false, username, [], LDAP_BACKEND + " failed authenticating " + username + ": " + e.message, true);
+        }
+        self._says("LDAP DECISION: " + what + ": ok");
+        let v = AuthVerdict(true, username, tags, "", false);
+        v.knownAs(self.dn);
+        return v;
+    }
+    safe modifier func _enter(username: string): void {
+        let looks = self.settings.lookupAttribute.isThere;
+        let asUser = self.settings.lookupBind.isAsUser();
+        if (not self.hasPassword) {
+            if (self.settings.otherBind.isAsUser()) {
+                throw LdapStop(false, "\"'other_bind' set to 'as_user' but no password supplied\"");
+            }
+            self._bind(self.settings.otherBind.creds());
+        }
+        var isKnown = false;
+        if (looks and not asUser) {
+            self._bind(self.settings.lookupBind.creds());
+            self.dn = self._lookUp(username, true);
+            isKnown = true;
+        }
+        if (self.hasPassword) {
+            var name = self.dn;
+            if (not isKnown) { name = self._bindName(username); }
+            self._bind(LdapCreds(false, name, self.password));
+        }
+        if (not isKnown) {
+            if (looks) { self.dn = self._lookUp(username, false); } else { self.dn = self._nameOf(username); }
+        }
+    }
+    safe modifier func _tagsOf(username: string, vhost: string, edits to: list[string]): void {
+        if (not self.settings.otherBind.isAsUser()) { self._bindOther(); }
+        let args = self._known(username);
+        args.text("user_dn", self.dn);
+        if (vhost != "") { args.add("vhost", vhost); }
+        args.addDomain(username);
+        let all = self.settings.query(FOR_TAGS);
+        try {
+            if (not all.isList()) { throw SenselessQuery("no list of tags"); }
+            for (t in all.items) {
+                if (t.length() != 2 or t.at(0).kind != ATOM) { throw SenselessQuery("no tag with its query"); }
+                let tag = t.at(0).text;
+                self._says("    LDAP CHECK: does " + username + " have tag " + tag + "?");
+                let v = self._evaluate(t.at(1), args);
+                self._says("    LDAP DECISION: does " + username + " have tag " + tag + "? " + v.shown());
+                if (v.isYes()) { to.push(tag); }
+            }
+        } catch (SenselessQuery as e) {
+            self._failed(e.message);
+            throw LdapStop(false, EVALUATE_ERROR);
+        }
+    }
+    modifier func _failed(why: string): void { self.lines.push(LogLine("error", "LDAP operation failed: error:" + why)); }
+
+    # ---- what somebody may do
+
+    ## `of`: FOR_VHOST, FOR_RESOURCE or FOR_TOPIC. `about` says in the log what it is.
+    pub safe modifier func may(of: string, about: string, username: string, args: LdapArgs): AuthVerdict {
+        self._says("LDAP CHECK: " + about + " for \"" + username + "\"");
+        var v = wrongValue(EVALUATE_ERROR);
+        var why = "";
+        try {
+            self._bindOther();
+            v = self._evaluate(self.settings.query(of), args);
+            if (v.isWrong()) {
+                self._says("    LDAP evaluate error: " + scrubbed(self.creds.dn, self.settings.log) + " " + v.text);
+                why = EVALUATE_ERROR;
+            } else if (v.kind != FLAG) { why = EVALUATE_ERROR; }
+        } catch (LdapStop as e) {
+            v = flagValue(false);
+            if (not e.isRefusal) { why = e.message; }
+        } catch (SenselessQuery as e) {
+            self._failed(e.message);
+            why = EVALUATE_ERROR;
+        }
+        if (why != "") { v = wrongValue(why); }
+        self._says("LDAP DECISION: " + about + " for \"" + username + "\": " + v.decision() + " (" + v.decision() + ")");
+        return AuthVerdict(why == "" and v.flag, "", [], why, why != "");
+    }
+
+    # ---- queries
+
+    safe modifier func _evaluate(q: Term, args: LdapArgs): LdapValue {
+        if (self.settings.log != "false") { self._says("    LDAP evaluating query: " + q.shown()); }
+        return self._evaluated(q, args);
+    }
+    safe modifier func _evaluated(q: Term, args: LdapArgs): LdapValue {
+        let w = q.tag();
+        let n = q.length();
+        if (q.kind == STRING or q.kind == LIST) { return self._string(q, args); }
+        if (w == "constant" and n == 2) { return self._constant(q.at(1)); }
+        if (w == "for" and n == 2) {
+            match self._chosen(q.at(1), args) {
+                Some(one) => { return self._evaluate(one, args); }
+                None => { return self._noChoice(q.at(1), args); }
+            }
+        }
+        if (w == "exists" and n == 2) { return self._exists(q.at(1), args); }
+        if (w == "in_group" and (n == 2 or n == 3)) { return self._inGroup(q, args); }
+        if (w == "in_group_nested" and n >= 2 and n <= 4) { return self._inNestedGroup(q, args); }
+        if (w == "not" and n == 2) {
+            let v = self._evaluate(q.at(1), args);
+            if (v.isWrong()) { return v; }
+            self._says("    LDAP negated result to " + v.shown());
+            if (v.kind != FLAG) { throw SenselessQuery("not " + v.shown()); }
+            return flagValue(not v.flag);
+        }
+        if (w == "and" and n == 2) { return self._all(q.at(1), args); }
+        if (w == "or" and n == 2) { return self._any(q.at(1), args); }
+        if (w == "equals" and n == 3) { return self._equal(q, args); }
+        if (w == "match" and n == 3) { return self._matches(q, args); }
+        if (w == "string" and n == 2) { return self._string(q.at(1), args); }
+        if (w == "attribute" and n == 3) { return self._attribute(q, args); }
+        return wrongValue("{unrecognised_query," + q.shown() + "," + args.shown() + "}");
+    }
+    modifier func _constant(t: Term): LdapValue {
+        self._says("    LDAP evaluated constant: " + t.shown());
+        if (t.kind != ATOM or (t.text != "true" and t.text != "false")) { return wrongValue(t.shown()); }
+        return flagValue(t.text == "true");
+    }
+    # The query for what the arguments are; None if there is none.
+    safe modifier func _chosen(all: Term, args: LdapArgs): Term? {
+        if (not all.isList()) { throw SenselessQuery("for without a list"); }
+        for (t in all.items) {
+            if (t.kind != TUPLE or t.length() != 3) { throw SenselessQuery("for without a name, a value and a query"); }
+            match args.find(t.at(0).text) {
+                Some(a) => {
+                    if (isSame(t.at(1), a)) {
+                        self._says("    LDAP selecting subquery " + a.name + " = " + a.value);
+                        return Some(t.at(2));
+                    }
+                }
+                None => { return None; }
+            }
+        }
+        return None;
+    }
+    func _noChoice(all: Term, args: LdapArgs): LdapValue {
+        for (t in all.items) {
+            if (args.find(t.at(0).text) == None) {
+                return wrongValue("{args_do_not_contain," + t.at(0).text + "," + args.shown() + "}");
+            }
+        }
+        return wrongValue("{for_query_incomplete}");
+    }
+    func _named(pattern: Term, args: LdapArgs): string {
+        var username = "undefined";
+        match args.find("username") {
+            Some(a) => { username = a.value; }
+            None => {}
+        }
+        return fillNameFor(charactersOf(pattern), username, args);
+    }
+    # Whether there is an object with this name, and with this value if there is one.
+    safe func _isThere(s: LdapSearch): LdapValue {
+        let a = self._search(s);
+        if (a.problem != "") { return wrongValue(a.problem); }
+        return flagValue(a.text != "");
+    }
+    safe modifier func _exists(pattern: Term, args: LdapArgs): LdapValue {
+        let dn = self._named(pattern, args);
+        let v = self._isThere(LdapSearch(dn, BASE_OBJECT, "objectClass", false, "", "objectClass"));
+        self._says("    LDAP evaluated exists for \"" + dn + "\": " + v.shown());
+        return v;
+    }
+    safe modifier func _inGroup(q: Term, args: LdapArgs): LdapValue {
+        var by = "member";
+        if (q.length() == 3) { by = charactersOf(q.at(2)); }
+        let dn = self._named(q.at(1), args);
+        let v = self._isThere(LdapSearch(dn, BASE_OBJECT, by, true, self.dn, "objectClass"));
+        self._says("    LDAP evaluated in_group for \"" + dn + "\": " + v.shown());
+        return v;
+    }
+    safe modifier func _inNestedGroup(q: Term, args: LdapArgs): LdapValue {
+        var by = "member";
+        if (q.length() > 2) { by = charactersOf(q.at(2)); }
+        var scope = WHOLE_SUBTREE;
+        if (q.length() > 3) {
+            let word = q.at(3).text;
+            if (["singlelevel", "single_level", "onelevel", "one_level"].contains(word)) { scope = SINGLE_LEVEL; } else if (word != "subtree") {
+                throw SenselessQuery("no scope: " + word);
+            }
+        }
+        var base = "";
+        if (self.settings.groupBase.isThere) { base = self.settings.groupBase.text; } else {
+            base = self._set("dn_lookup_base", self.settings.lookupBase);
+        }
+        let group = self._named(q.at(1), args);
+        let path: list[string] = [];
+        return self._isBelow(by, base, scope, self.dn, group, path);
+    }
+    # Whether `dn` is in the group, or in one that is; `path` is how it came here.
+    safe modifier func _isBelow(by: string, base: string, scope: int, dn: string, group: string, path: list[string]): LdapValue {
+        for (p in path) {
+            if (p == dn.to_lowercase()) {
+                self._says("LDAP recursive cycle on DN " + dn + " while searching for group " + group);
+                return flagValue(false);
+            }
+        }
+        let a = self._search(LdapSearch(base, scope, by, true, dn, "dn"));
+        if (a.problem != "") {
+            self._says("LDAP error searching for parent groups for \"" + dn + "\": {error," + a.problem + "}");
+            return wrongValue(a.problem);
+        }
+        let above = entriesIn(a.text);
+        for (g in above.all) { if (g.dn.to_lowercase() == group.to_lowercase()) { return flagValue(true); } }
+        var next: list[string] = [dn.to_lowercase()];
+        for (p in path) { next.push(p); }
+        var out = flagValue(false);
+        for (g in above.all) {
+            let v = self._isBelow(by, base, scope, g.dn, group, next);
+            if (v.isYes()) { return v; }
+            if (v.isWrong()) { out = v; }
+        }
+        return out;
+    }
+    safe modifier func _all(all: Term, args: LdapArgs): LdapValue {
+        if (not all.isList()) { return wrongValue("{unrecognised_query,and}"); }
+        var v = flagValue(true);
+        for (q in all.items) {
+            if (v.isYes()) { v = self._evaluate(q, args); } else if (not v.isWrong()) { v = flagValue(false); }
+        }
+        self._says("    LDAP 'and' result: " + v.shown());
+        return v;
+    }
+    safe modifier func _any(all: Term, args: LdapArgs): LdapValue {
+        if (not all.isList()) { return wrongValue("{unrecognised_query,or}"); }
+        var v = flagValue(false);
+        for (q in all.items) {
+            if (v.isYes()) { break; }
+            let next = self._evaluate(q, args);
+            if (next.isYes() or not v.isWrong()) { v = next; }
+        }
+        self._says("    LDAP 'or' result: " + v.shown());
+        return v;
+    }
+    safe modifier func _equal(q: Term, args: LdapArgs): LdapValue {
+        let a = self._evaluate(q.at(1), args);
+        let b = self._evaluate(q.at(2), args);
+        match unusable(a, b) {
+            Some(v) => { return v; }
+            None => {}
+        }
+        var isSo = false;
+        if (a.kind == FLAG or b.kind == FLAG) {
+            if (a.kind != b.kind or a.flag != b.flag) { throw SenselessQuery("equals " + a.shown() + ", " + b.shown()); }
+            isSo = true;
+        } else if (a.kind == TEXT and b.kind == TEXT) { isSo = a.text == b.text; } else if (a.kind == TEXT) {
+            isSo = b.texts.contains(a.text);
+        } else if (b.kind == TEXT) { isSo = a.texts.contains(b.text); } else { isSo = a.texts.join("\0") == b.texts.join("\0"); }
+        self._says("    LDAP evaluated equals \"" + a.shown() + "\", \"" + b.shown() + "\": " + isSo.to_string());
+        return flagValue(isSo);
+    }
+    safe modifier func _string(t: Term, args: LdapArgs): LdapValue {
+        let text = fill(charactersOf(t), args);
+        self._says("    LDAP evaluated string for \"" + text + "\"");
+        return textValue(text);
+    }
+    # As a regular expression, in which what is filled in stands for itself.
+    safe modifier func _pattern(q: Term, args: LdapArgs): LdapValue {
+        if (q.kind == STRING or q.kind == LIST or (q.tag() == "string" and q.length() == 2)) {
+            var of = q;
+            if (q.kind == TUPLE) { of = q.at(1); }
+            let text = fillPattern(charactersOf(of), args);
+            self._says("    LDAP evaluated regular expression for \"" + text + "\"");
+            return textValue(text);
+        }
+        if (q.tag() == "for" and q.length() == 2) {
+            match self._chosen(q.at(1), args) {
+                Some(one) => { return self._pattern(one, args); }
+                None => { return self._noChoice(q.at(1), args); }
+            }
+        }
+        return self._evaluate(q, args);
+    }
+    safe modifier func _matches(q: Term, args: LdapArgs): LdapValue {
+        let a = self._evaluate(q.at(1), args);
+        let b = self._pattern(q.at(2), args);
+        match unusable(a, b) {
+            Some(v) => { return v; }
+            None => {}
+        }
+        if (a.kind == FLAG or b.kind == FLAG) { return wrongValue("badarg"); }
+        # (two plain texts are matched even if they are empty)
+        let isPlain = isPlainText(q.at(1)) and isPlainText(q.at(2));
+        if (a.kind == TEXT and b.kind == TEXT) {
+            if (not isPlain and (a.text == "" or b.text == "")) { return self._matched(a.text, b.text, flagValue(false)); }
+            return self._match(a.text, b.text);
+        }
+        if (a.kind == TEXTS and b.kind == TEXT) {
+            for (one in a.texts) {
+                let v = self._match(one, b.text);
+                if (v.isYes() or v.isWrong()) { return v; }
+            }
+        } else if (a.kind == TEXT) {
+            for (one in b.texts) {
+                let v = self._match(a.text, one);
+                if (v.isYes() or v.isWrong()) { return v; }
+            }
+        }
+        return flagValue(false);
+    }
+    safe modifier func _match(text: string, pattern: string): LdapValue {
+        var v = flagValue(false);
+        try {
+            let all = self.patterns;
+            let r = all.compiled(pattern);
+            v = flagValue(r.isMatch(text));
+        } catch (BadPattern as e) { v = wrongValue("{compile," + e.message + "}"); }
+        return self._matched(text, pattern, v);
+    }
+    modifier func _matched(text: string, pattern: string, v: LdapValue): LdapValue {
+        self._says("    LDAP evaluated match \"" + text + "\" against RE \"" + pattern + "\": " + v.shown());
+        return v;
+    }
+    safe modifier func _attribute(q: Term, args: LdapArgs): LdapValue {
+        let dn = self._named(q.at(1), args);
+        let name = charactersOf(q.at(2));
+        let a = self._search(LdapSearch(dn, BASE_OBJECT, "objectClass", false, "", name));
+        var v = wrongValue("noSuchObject");
+        if (a.problem != "") { v = wrongValue(a.problem); } else if (a.text != "") { v = attributeIn(entriesIn(a.text), name); }
+        self._says("    LDAP evaluated attribute \"" + name + "\" for \"" + dn + "\": " + v.shown());
+        return v;
+    }
+}
+
+func isSame(t: Term, a: LdapArg): bool { return t.kind == a.kind and t.text == a.value; }
+func isPlainText(q: Term): bool { return q.kind == STRING or q.kind == LIST or q.tag() == "string"; }
+# The characters of a text; what is none has no business there.
+func charactersOf(t: Term): string {
+    if (t.kind == STRING or t.kind == BINARY) { return t.text; }
+    if (t.kind == LIST and t.length() == 0) { return ""; }
+    throw SenselessQuery("no text: " + t.shown());
+}
+# What to say instead of a comparison: an error is one, but an attribute that is not there is like nothing.
+func unusable(a: LdapValue, b: LdapValue): LdapValue? {
+    if (a.isWrong() and a.text != NOT_FOUND) { return Some(a); }
+    if (b.isWrong() and b.text != NOT_FOUND) { return Some(b); }
+    if (a.isWrong() or b.isWrong()) { return Some(flagValue(false)); }
+    return None;
+}
+func attributeIn(all: LdapEntries, name: string): LdapValue {
+    for (e in all.all) {
+        for (a in e.attributes) {
+            if (a.name.to_lowercase() != name.to_lowercase()) { continue; }
+            if (a.values.length() == 1) { return textValue(a.values[0]); }
+            if (a.values.length() > 1) { return LdapValue(TEXTS, false, "", a.values); }
+            # (none: another entry may have some)
+            break;
+        }
+    }
+    return wrongValue(NOT_FOUND);
+}
+
+## What the wildcards of a topic filter are in is not known to a query.
+pub safe func withoutWildcards(args: LdapArgs): LdapArgs {
+    let out = LdapArgs();
+    for (a in args.all) {
+        var isWild = false;
+        if (a.kind == BINARY and a.name != "routing_key") {
+            for (w in a.value.split(".")) { if (w == "*" or w == "#") { isWild = true; } }
+        }
+        if (not isWild) { out.all.push(a); }
+    }
+    return out;
+}
