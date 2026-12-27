@@ -114,6 +114,75 @@ async function main(address, pictures) {
     await send(f);
     await shows('#/queues', 'invoices-0', 'invoices-1');
 
+    // shovels: one with each protocol's fields, that is started again and deleted
+    await shows('#/shovels', '... no shovels ...');
+    await go('#/dynamic-shovels', 'Dynamic Shovels');
+    f = await form('Add a new shovel');
+    await f.locator('input[name=name]').fill('mover/1');
+    await f.locator('input[name=amqp091-src-queue]').fill('move from');
+    await f.locator('input[name=amqp091-src-prefetch-count]').fill('20');
+    await f.locator('input[name=amqp091-dest-queue]').fill('move to');
+    await f.locator('input[name=reconnect-delay]').fill('3');
+    await f.locator('select[name=ack-mode]').selectOption('on-publish');
+    await send(f);
+    await until(async () => (await text()).includes('mover/1'), 'the shovel is in the list');
+    f = await form('Add a new shovel');
+    await f.locator('input[name=name]').fill('near');
+    await f.locator('select[name=src-protocol-selector]').selectOption('local-src');
+    await f.locator('input[name=local-src-queue]').fill('near from');
+    await f.locator('select[name=dest-protocol-selector]').selectOption('local-dest');
+    await f.locator('input[name=local-dest-queue]').fill('near to');
+    await send(f);
+    await until(async () => (await text()).includes('near'), 'the local one, too');
+    await shows('#/shovels', 'mover/1 dynamic', 'near dynamic', 'move from queue', 'near to queue', 'unlimited');
+    await until(async () => (await text()).split('running').length === 3, 'both run');
+    await page.locator('#main tr', { hasText: 'mover/1' }).locator('input[value=Restart]').click();
+    await until(async () => (await text()).split('running').length === 3, 'both run again');
+    none('shovel restart');
+    await shows('#/connections', 'Direct 0-9-1', 'Shovel');
+    const row = page.locator('#main table.list tr', { hasText: 'Direct 0-9-1' }).first();
+    await row.locator('a[href^="#/connections/"]').first().click();
+    await until(async () => (await text()).includes('Channels (1)') && (await text()).includes('Direct 0-9-1'), 'its connection');
+    none('direct connection');
+    await shows('#/channels', 'rabbit@localhost');
+    await shows('#/dynamic-shovels/%2F/mover%2F1', 'Dynamic Shovel: mover/1', 'move from', 'move to', '20', 'on-publish', 'never');
+    f = await form('Delete this shovel');
+    await f.locator('input[type=submit]').click();
+    await title('Dynamic Shovels');
+    await until(async () => !(await text()).includes('mover/1'), 'the shovel is gone');
+    none('shovels');
+
+    // the messages of a queue are moved by a shovel that deletes itself
+    await go('#/queues/%2F/quorum', 'Queue quorum');
+    f = await form('Move messages');
+    await f.locator('input[name=dest-queue]').fill('moved');
+    await send(f);
+    await shows('#/queues', 'moved');
+    await until(async () => (await page.locator('#main tr', { hasText: 'moved' }).first().innerText()).includes('100'), 'all are moved');
+
+    // federation
+    await go('#/federation', 'Federation Status');
+    await until(async () => (await text()).includes('... no links ...'), 'nothing is federated');
+    await go('#/federation-upstreams', 'Federation Upstreams');
+    f = await form('Add a new upstream');
+    await f.locator('input[name=name]').fill('origin');
+    await f.locator('input[name=uri]').fill('amqp://');
+    await f.locator('input[name=exchange]').fill('amq.topic');
+    await f.locator('input[name=max-hops]').fill('2');
+    await send(f);
+    await until(async () => (await text()).includes('origin'), 'the upstream is in the list');
+    await shows('#/federation', 'origin', 'federated exchange', 'running');
+    await page.locator('#main input[value=Restart]').first().click();
+    await page.waitForTimeout(500);
+    await until(async () => (await text()).includes('running'), 'the link runs again');
+    none('federation restart');
+    await shows('#/federation-upstreams/%2F/origin', 'Federation Upstream: origin', 'amq.topic', 'on-confirm');
+    f = await form('Delete this upstream');
+    await f.locator('input[type=submit]').click();
+    await title('Federation Upstreams');
+    await until(async () => !(await text()).includes('origin'), 'the upstream is gone');
+    await shows('#/federation', '... no links ...');
+
     // a user, a virtual host, a policy and an exchange
     await go('#/users', 'Users');
     f = await form('Add a user');

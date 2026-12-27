@@ -221,9 +221,10 @@ def exchange_upstream_settings():
                                      "x-internal-purpose": "federation"}
         c = [c for c in api("GET", "/consumers/up")[1]]
         assert [k["prefetch_count"] for k in c] == [7, 7]
-        n = sorted(k["client_properties"].get("connection_name", "") for k in api("GET", "/connections")[1])
-        n = [x for x in n if x]
-        assert n == ["Federation link (upstream: up, policy: fed)"] * 2, n
+        # (each link has one over the network and one within the broker)
+        n = sorted((k["type"], k["client_properties"].get("connection_name", "")) for k in api("GET", "/connections")[1])
+        n = [x for x in n if x[1]]
+        assert n == [(t, "Federation link (upstream: up, policy: fed)") for t in ("direct", "direct", "network", "network")], n
 
 
 @test
@@ -897,6 +898,11 @@ def management():
         r = [x for x in l if x["status"] == "running"][0]
         assert r["exchange"] == "fed" and r["type"] == "exchange" and r["vhost"] == "/" and r["upstream"] == "up" and "error" not in r and \
             len(r["timestamp"].split(" ")) == 2, r
+        # (its connection within the broker is listed, and so is the channel of that)
+        ch = until(lambda: [x for x in api("GET", "/federation-links")[1] if "local_channel" in x])
+        assert len(ch) == 1 and ch[0]["id"] == r["id"], ch
+        ch = ch[0]["local_channel"]
+        assert ch["connection_details"]["name"] == r["local_connection"] and ch["name"] == r["local_connection"] + " (1)", ch
         assert len(api("GET", "/federation-links/%2f")[1]) == 2 and api("GET", "/federation-links/up")[1] == []
         assert api("GET", "/federation-links/nowhere")[0] == 404
         for p in ("/federation-links/state/down/", "/federation-links/%2f/state/down"):

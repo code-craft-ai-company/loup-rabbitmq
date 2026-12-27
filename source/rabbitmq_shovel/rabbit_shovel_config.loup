@@ -14,8 +14,9 @@ from rabbit_common.erlang_terms import (ATOM, BINARY, LIST, NUMBER, STRING, TUPL
 from rabbit_common.numbers import (parseInt);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_BINARY, TAG_BYTE, TAG_LONG, TAG_SHORT, TAG_SIGNEDINT,
     TAG_TIMESTAMP, TAG_UNSIGNEDBYTE, TAG_UNSIGNEDINT, TAG_UNSIGNEDSHORT, TAG_VOID);
-from rabbit_common.rabbit_framing_amqp_0_9_1 import (ExchangeBind, ExchangeDeclare, ExchangeDelete, ExchangeUnbind, QueueBind,
-    QueueDeclare, QueueDelete, QueuePurge, QueueUnbind);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AccessRequest, BasicQos, BasicRecover, ChannelFlow, ConfirmSelect,
+    ExchangeBind, ExchangeDeclare, ExchangeDelete, ExchangeUnbind, QueueBind, QueueDeclare, QueueDelete, QueuePurge, QueueUnbind,
+    TxCommit, TxRollback, TxSelect);
 from rabbit_common.rabbit_misc import (AdminError);
 from rabbit_common.terms import (ListOf, MapOf, boolOf, intOf, textOf);
 from rabbitmq_shovel.rabbit_shovel_parameters import (AMQP091, AMQP10, Declaration, FixedParts, LOCAL, ShovelConfig);
@@ -31,7 +32,16 @@ const DECLARED: list[string] = [
     "queue.bind ticket queue exchange routing_key nowait arguments",
     "queue.unbind ticket queue exchange routing_key arguments",
     "queue.purge ticket queue nowait",
-    "queue.delete ticket queue if_unused if_empty nowait"];
+    "queue.delete ticket queue if_unused if_empty nowait",
+    "access.request realm exclusive passive active write read",
+    "basic.qos prefetch_size prefetch_count global",
+    "basic.recover requeue",
+    "channel.flow active",
+    "confirm.select nowait",
+    "tx.select", "tx.commit", "tx.rollback"];
+# Methods that upstream takes, too, though none of them can do any good there.
+const NOT_DECLARED: list[string] = ["basic.ack", "basic.cancel", "basic.consume", "basic.get", "basic.nack", "basic.publish",
+    "basic.recover_async", "basic.reject"];
 const PUBLISH_FIELDS: string = "ticket exchange routing_key mandatory immediate";
 const PUBLISH_PROPERTIES: string = "content_type content_encoding headers delivery_mode priority correlation_id reply_to expiration "
     + "message_id timestamp type user_id app_id cluster_id";
@@ -140,11 +150,26 @@ class Given091 {
         self.props = props;
     }
     pub func on(key: string): bool { return isTrueTerm(propIn(self.props, key)); }
+    func _unfit(key: string, x: Term): AdminError {
+        return badShovel("{invalid_field," + self.method + "," + key + "," + x.shown() + "}");
+    }
+    pub func number(key: string): int {
+        match propIn(self.props, key) {
+            Some(x) => {
+                match wholeTerm(x) {
+                    Some(n) => { if (n >= 0) { return n; } }
+                    None => {}
+                }
+                throw self._unfit(key, x);
+            }
+            None => { return 0; }
+        }
+    }
     pub func text(key: string, otherwise: string): string {
         match propIn(self.props, key) {
             Some(x) => {
                 if (x.kind == BINARY) { return x.text; }
-                throw badShovel("{invalid_field," + self.method + "," + key + "," + x.shown() + "}");
+                throw self._unfit(key, x);
             }
             None => { return otherwise; }
         }
@@ -164,7 +189,6 @@ safe func declarationOf(method: string, g: Given091): Declaration {
     let key = g.text("routing_key", "");
     let to = g.text("destination", "");
     let from_ = g.text("source", "");
-    let reply = method + "_ok";
     if (method == "'exchange.declare'") {
         return Declaration(ExchangeDeclare(0, exchange, g.text("type", "direct"), g.on("passive"), g.on("durable"),
             g.on("auto_delete"),
@@ -177,6 +201,19 @@ safe func declarationOf(method: string, g: Given091): Declaration {
     if (method == "'queue.unbind'") { return Declaration(QueueUnbind(0, queue, exchange, key, args)); }
     if (method == "'queue.purge'") { return Declaration(QueuePurge(0, queue, false)); }
     if (method == "'queue.delete'") { return Declaration(QueueDelete(0, queue, g.on("if_unused"), g.on("if_empty"), false)); }
+    if (method == "'access.request'") {
+        return Declaration(AccessRequest(g.text("realm", "/data"), g.on("exclusive"), g.on("passive"), g.on("active"),
+            g.on("write"), g.on("read")));
+    }
+    if (method == "'basic.qos'") {
+        return Declaration(BasicQos(g.number("prefetch_size"), g.number("prefetch_count"), g.on("global")));
+    }
+    if (method == "'basic.recover'") { return Declaration(BasicRecover(g.on("requeue"))); }
+    if (method == "'channel.flow'") { return Declaration(ChannelFlow(g.on("active"))); }
+    if (method == "'confirm.select'") { return Declaration(ConfirmSelect(false)); }
+    if (method == "'tx.select'") { return Declaration(TxSelect()); }
+    if (method == "'tx.commit'") { return Declaration(TxCommit()); }
+    if (method == "'tx.rollback'") { return Declaration(TxRollback()); }
     # A queue that others can use, too, outlives a restart.
     let isDurable = g.on("durable") or not g.on("exclusive");
     return Declaration(QueueDeclare(0, queue, g.on("passive"), isDurable, g.on("exclusive"), g.on("auto_delete"), false, args));
@@ -197,6 +234,9 @@ safe func declarationsIn(endpoint: Term): list[Declaration] {
                 for (d in DECLARED) {
                     let words = d.split(" ");
                     if ("'" + words[0] + "'" == method) { for (w in words) { known.push(w); } }
+                }
+                for (n in NOT_DECLARED) {
+                    if ("'" + n + "'" == method) { throw wrongValueOf("declarations", "{" + method + ",is_not_ported}"); }
                 }
                 if (known.length() == 0) { throw badShovel("{unknown_method_name," + method + "}"); }
                 if (not props.isList()) {
@@ -356,7 +396,7 @@ safe func destIn(to: MapOf, d: Term): void {
         if (propIn(fields, "routing_key") != None) { m.text("dest-exchange-key", binaryAt(fields, "routing_key",
             "publish_fields")); }
         for (key in ["mandatory", "immediate"]) {
-            if (isTrueTerm(propIn(fields, key))) { throw wrongValueOf("publish_fields", key + "_is_not_ported"); }
+            if (isTrueTerm(propIn(fields, key))) { m.flag("dest-" + key, true); }
         }
     }
     flagIn(m, "dest-add-forward-headers", d, "add_forward_headers");

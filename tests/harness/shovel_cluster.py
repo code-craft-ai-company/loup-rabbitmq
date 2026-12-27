@@ -2,7 +2,7 @@
 """Shovels with a cluster of brokers, after upstream's local_dynamic_cluster_SUITE and what its tools do across nodes.
 
     shovel_cluster.py [LOGDIR] [test...]"""
-import base64, json, sys, time, traceback, urllib.request
+import base64, json, sys, time, traceback, urllib.parse, urllib.request
 
 import cluster
 from broker import Broker
@@ -27,6 +27,12 @@ def rows(n):
     r = urllib.request.Request("http://127.0.0.1:%d/api/shovels" % n.management_port)
     r.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
     with urllib.request.urlopen(r, timeout=10) as a: return json.load(a)
+
+
+def api(n, method, path):
+    r = urllib.request.Request("http://127.0.0.1:%d/api%s" % (n.management_port, path), method=method)
+    r.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
+    with urllib.request.urlopen(r, timeout=10) as a: return json.loads(a.read() or b"null")
 
 
 def shovel(n, name="test", **d):
@@ -166,6 +172,30 @@ def one_node_runs_it(c):
     until(lambda: "s1" not in [r["name"] for r in rows(left[1])])
     for s in names[2:] + ["s0"]: ctl(left[0], "clear_parameter", "shovel", s)
     for n in c.nodes: until(lambda: rows(n) == [])
+
+
+@test
+def connections_within(c):
+    """Every node lists the connections of all shovels, and may close them."""
+    a = c.nodes[0]
+    ctl(a, "add_user", "mover", "mover")
+    ctl(a, "set_permissions", "mover", ".*", ".*", ".*")
+    names = ["s%d" % i for i in range(4)]
+    uri = "amqp://mover:mover@/%2f"
+    more = {"src_uri": uri, "dest_uri": uri, "reconnect_delay": 1}
+    for s in names: shovel(a, s, src_queue="src-" + s, dest_queue="dst-" + s, **more)
+    at = sorted(runs(a, s) for s in names for _ in range(2))
+    assert len(set(at)) > 1, at
+
+    def listed(n): return [x for x in api(n, "GET", "/connections") if x["user"] == "mover"]
+    for n in c.nodes:
+        until(lambda: sorted(x["node"] for x in listed(n)) == at)
+        assert {(x["type"], x["protocol"]) for x in listed(n)} == {("direct", "Direct 0-9-1")}
+        assert ctl(n, "list_connections", "-q", "--no-table-headers", "user").strip() == ""
+    far = [x for x in listed(a) if x["node"] != a.name][0]
+    api(a, "DELETE", "/connections/" + urllib.parse.quote(far["name"], safe=""))
+    until(lambda: far["name"] not in [x["name"] for x in listed(a)], 15)
+    until(lambda: len(listed(a)) == 8, 20)
 
 
 @test

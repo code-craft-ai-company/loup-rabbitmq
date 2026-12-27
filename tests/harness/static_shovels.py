@@ -88,6 +88,47 @@ def queue_named_by_the_server():
 
 
 @test
+def other_methods():
+    """Whatever may be called on a channel can be among the declarations."""
+    d = (", {declarations, [{'queue.declare', [{queue, <<\"src\">>}]}, {'basic.qos', [{prefetch_count, 3}]}, {'channel.flow', [active]}, "
+         "{'access.request', [active, read]}, {'basic.recover', [requeue]}, {'queue.purge', [{queue, <<\"src\">>}]}]}")
+    with Amqp() as q: q.queue("dst")
+    for kind in "amqp091", "local":
+        shovels(test=now(kind, "amqp091", d + ', {queue, <<"src">>}', ", {declarations, ['confirm.select']}, "
+                         '{publish_fields, [{exchange, <<>>}, {routing_key, <<"dst">>}]}'))
+        runs()
+        with Amqp() as q:
+            q.publish("src", "a", "b")
+            assert q.bodies("dst", 2) == ["a", "b"]
+
+
+@test
+def mandatory_and_immediate():
+    """What nobody takes comes back, and only the log hears of it; nothing takes messages that must be delivered at once."""
+    for to in uri(), "amqp://":
+        with Amqp() as q: q.queue("src")
+        f = ', {publish_fields, [{exchange, <<>>}, {routing_key, <<"nowhere">>}, {%s, true}]}'
+        shovels(test=now(source=', {queue, <<"src">>}', dest=f % "mandatory", more=", {ack_mode, on_confirm}")
+                .replace('{destination, [{protocol, amqp091}, {uris, ["%s"]}' % uri(), '{destination, [{protocol, amqp091}, {uris, ["%s"]}' % to))
+        runs()
+        was = len(log())
+        with Amqp() as q:
+            q.publish("src", "lost")
+            until(lambda: status()["forwarded"] == 1 and q.count("src") == 0)
+        until(lambda: "received {{'basic.return',312,<<\"NO_ROUTE\">>,<<>>,<<\"nowhere\">>},...} but there is no return handler registered"
+              in log()[was:])
+        assert state() == "running"
+    shovels(test=now(source=', {queue, <<"src">>}', dest=f % "immediate", more=", {ack_mode, on_confirm}, {reconnect_delay, 0}"))
+    runs()
+    with Amqp() as q:
+        q.publish("src", "kept", delivery_mode=2)
+        until(lambda: state() == "terminated")
+        assert "540" in status()["termination_reason"] and "immediate=true" in status()["termination_reason"], status()
+        until(lambda: q.count("src") == 1)
+        q.ch.queue_purge("src")
+
+
+@test
 def between_kinds():
     kinds = "amqp091", "amqp10", "local"
     source = {"amqp10": ', {source_address, <<"/queues/src">>}'}

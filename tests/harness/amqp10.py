@@ -953,8 +953,12 @@ def management_links():
     ids = [m.ask("GET", "/queues/none%d" % i) for i in range(8)]
     for i, id in enumerate(ids): assert m.answer(id) == (404, "queue 'none%d' in vhost '/' not found" % i)
     f = s.expect(FLOW)
-    assert f[4] == m.sender.handle and f[5] == 8 and f[6] == 8, f
-    m.sender.credit = 8
+    # (credit is renewed once half of it is used: when that is depends on how many of the requests come at once)
+    assert f[4] == m.sender.handle and 4 <= f[5] <= 8 and f[6] == 8, f
+    if f[5] == 4:  # (the other four use half of it again)
+        f = s.expect(FLOW)
+        assert f[4] == m.sender.handle and f[5] == 8 and f[6] == 8, f
+    m.sender.credit = f[5]
     m.receiver.flow(20, drain=True)
     f = s.expect(FLOW)
     assert f[4] == m.receiver.handle and f[5] == 28 and f[6] == 0 and f[7] == 0 and f[8] is True, f

@@ -706,6 +706,106 @@ def pages():
         assert urllib.request.urlopen("http://127.0.0.1:%d/js/%s" % (B.management_port, f)).status == 200
 
 
+def connections(): return api("GET", "/connections")[1]
+
+
+@test
+def direct_connections():
+    """The connections of a shovel within the broker are listed, as those that upstream calls direct."""
+    ctl("add_user", "worker", "worker")
+    ctl("set_permissions", "worker", ".*", ".*", ".*")
+    begin(shovel("direct", user="worker"))
+    mine = until(lambda: len(connections()) == 2 and connections())
+    for c in mine:
+        assert (c["protocol"], c["type"], c["user"], c["vhost"], c["node"], c["user_provided_name"], c["user_who_performed_action"]) == \
+            ("Direct 0-9-1", "direct", "worker", "/", "rabbit@localhost", "Shovel", "worker"), c
+        assert c["name"] == c.get("pid", c["name"]) and c["name"].startswith("<rabbit@localhost."), c
+        assert not {"peer_host", "peer_port", "host", "port", "state", "ssl"} & set(c), c
+        one = api("GET", "/connections/" + urllib.parse.quote(c["name"], safe=""))
+        assert one[0] == 200 and one[1]["name"] == c["name"], one
+    chans = until(lambda: len(api("GET", "/channels")[1]) == 2 and api("GET", "/channels")[1])
+    assert {c["connection_details"]["name"] for c in chans} == {c["name"] for c in mine}, chans
+    assert chans[0]["connection_details"]["peer_host"] == "undefined", chans[0]
+    code, its = api("GET", "/connections/%s/channels" % urllib.parse.quote(mine[0]["name"], safe=""))
+    assert code == 200 and len(its) == 1, its
+    totals = api("GET", "/overview")[1]["object_totals"]
+    assert (totals["connections"], totals["channels"]) == (2, 2), totals
+    # (`list_connections` has only those that came over the network)
+    assert ctl("list_connections", "-q", "pid").split("\n")[1:] in ([], [""]), ctl("list_connections", "-q", "pid")
+    assert len(ctl("list_channels", "-q", "--no-table-headers", "pid").split()) == 2
+    # one of them is closed by name: the shovel starts again
+    assert api("DELETE", "/connections/" + urllib.parse.quote(mine[0]["name"], safe=""))[0] == 204
+    until(lambda: mine[0]["name"] not in [c["name"] for c in connections()], 15)
+    until(lambda: state() == "running" and len(connections()) == 2, 15)
+    # limits hold for them
+    clear()
+    until(lambda: connections() == [])
+    ctl("set_user_limits", "worker", json.dumps({"max-connections": 1}))
+    set_(shovel("direct", user="worker", reconnect_delay=0))
+    until(lambda: state() == "terminated")
+    assert "user connection limit (1) is reached" in open(B.log.name).read()
+    ctl("clear_user_limits", "worker", "all")
+    ctl("set_vhost_limits", json.dumps({"max-connections": 0}))
+    clear()
+    set_(shovel("direct", user="worker", reconnect_delay=0))
+    until(lambda: state() == "terminated")
+    assert "access to vhost '/' refused for user 'worker': vhost connection limit (0) is reached" in open(B.log.name).read()
+    ctl("clear_vhost_limits")
+    clear()
+    # a local one has none
+    begin(shovel("local"))
+    time.sleep(0.5)
+    assert connections() == [] and api("GET", "/channels")[1] == []
+    clear()
+    ctl("delete_user", "worker")
+
+
+@test
+def slow_destination():
+    """More goes out than the other side takes: `flow`, until it does."""
+    here = socket.create_server(("127.0.0.1", 0))
+    go = threading.Event()
+    go.set()
+
+    def pump(a, b, waits):
+        try:
+            while True:
+                if waits: go.wait()
+                d = a.recv(65536)
+                if not d: break
+                b.sendall(d)
+        except OSError: pass
+        for x in (a, b):
+            try: x.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+
+    def serve():
+        while True:
+            try: a = here.accept()[0]
+            except OSError: return
+            b = socket.create_connection(("127.0.0.1", B.port))
+            threading.Thread(target=pump, args=(a, b, True), daemon=True).start()
+            threading.Thread(target=pump, args=(b, a, False), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    with Amqp() as q:
+        q.queue("src")
+        q.queue("dst")
+        for source in "net", "direct":
+            d = shovel(source, ack_mode="on-publish")
+            d["dest-uri"] = "amqp://127.0.0.1:%d" % here.getsockname()[1]
+            begin(d)
+            go.clear()
+            q.publish("src", *([b"x" * 100000] * 200))
+            until(lambda: state() == "flow", 20)
+            go.set()
+            until(lambda: q.count("dst") == 200, 30)
+            until(lambda: state() == "running")
+            q.ch.queue_purge("dst")
+            clear()
+    here.close()
+
+
 @test
 def prometheus():
     def of(name):

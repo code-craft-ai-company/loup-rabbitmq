@@ -14,7 +14,7 @@ from amqp_client.amqp_uri import (AmqpParams, AmqpUriError, parseAmqpUri, withou
 from amqp10_common.amqp10_binary_parser import (V_LONG, Value10, number10, utf810);
 from rabbit.mc import (propertyList, rerouted);
 from rabbit.mc_convert import (NoteList, annotated);
-from rabbit.outgoing import (OutgoingLine);
+from rabbit.outgoing import (FULL, OutgoingLine);
 from rabbit.rabbit_basic import (FieldSet, encodeProperties);
 from rabbit.uri_check import (localCredentials);
 from rabbit_common.erlang_terms import (atomShown);
@@ -66,8 +66,9 @@ pub func connectionError(why: string): string {
     return why;
 }
 
-func shownBlocked(on: bool): string {
-    if (on) { return "blocked"; }
+func shownBlocked(isAlarmed: bool, isBehind: bool): string {
+    if (isAlarmed) { return "blocked"; }
+    if (isBehind) { return "flow"; }
     return "running";
 }
 
@@ -92,6 +93,9 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     var oldest: int;
     # What messages are given that go there.
     var shovelled: FieldValue;
+    # Whether the broker takes nothing for now, and whether more waits to be sent than it should.
+    var isAlarmed: bool;
+    var isBehind: bool;
     pub func constructor(number: int, isSource: bool, config: ShovelConfig, home: ShovelHome, events: ShovelEvents) {
         self.number = number;
         self.isSource = isSource;
@@ -114,6 +118,8 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         self.remaining = UNLIMITED;
         self.unconfirmed = {};
         self.oldest = 1;
+        self.isAlarmed = false;
+        self.isBehind = false;
         let nothing = MapOf();
         self.shovelled = nothing.value();
     }
@@ -289,7 +295,10 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             s.consumerArgs));
     }
     pub safe modifier func replied(channel: int, what: ClientReply): void {
-        if (what.name == "channel.open_ok") {
+        if (what.name == "basic.return") {
+            self.home.log("warning", "Channel of shovel " + self.config.called("vhost") + ": received {" + what.told
+                + ",...} but there is no return handler registered");
+        } else if (what.name == "channel.open_ok") {
             if (channel == MAIN and self.phase == TO_CONNECT) {
                 self.phase = TO_GO_ON;
                 let e = self.events;
@@ -374,7 +383,8 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     }
     pub safe modifier func connectionBlocked(on: bool): void {
         let e = self.events;
-        if (not self.isSource) { e.destBlocked(self.number, on, shownBlocked(on)); }
+        self.isAlarmed = on;
+        if (not self.isSource) { e.destBlocked(self.number, on, shownBlocked(on, self.isBehind)); }
     }
 
     # ---- from the source
@@ -400,7 +410,17 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     pub func oversize(): int { return 0; }
     pub func isFull(): bool { return false; }
     pub func lacksCredit(): bool { return false; }
-    pub func tick(now: int): void {}
+    ## (Only messages that nothing is waited for are sent faster than they go. Its line
+    ## holds up the source: see `OutgoingLines.lead`.)
+    pub safe modifier func tick(now: int): void {
+        if (self.isSource or self.isLocal or self.phase != AT_WORK or self.config.ackMode != "on-publish") { return; }
+        let left = self.home.outgoing().backlog(self.connection);
+        let was = self.isBehind;
+        if (left > FULL) { self.isBehind = true; } else if (left < FULL / 2) { self.isBehind = false; }
+        if (was == self.isBehind) { return; }
+        let e = self.events;
+        e.destShows(self.number, shownBlocked(self.isAlarmed, self.isBehind));
+    }
 
     # ---- to the destination
 
@@ -486,8 +506,10 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             }
         } else {
             match self._client() {
-                Some(c) => { seq = c.publish(MAIN, BasicPublish(0, exchange, key, false, false), self._properties(m.props),
-                    m.body); }
+                Some(c) => { 
+                    seq = c.publish(MAIN, BasicPublish(0, exchange, key, d.isMandatory, d.isImmediate),
+                        self._properties(m.props), m.body);
+                }
                 None => {}
             }
         }

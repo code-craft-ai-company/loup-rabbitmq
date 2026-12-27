@@ -17,7 +17,7 @@ from io.buffer import (Buffer, BufferView);
 from rabbit_common.line_client import (ClientWaker, LineClient);
 from rabbit_common.rabbit_binary_generator import (FRAME_BODY, FRAME_END, FRAME_HEADER, FRAME_HEARTBEAT, FRAME_METHOD, WireWriter,
     emptyView, viewOf, writeContentFrames, writeHeartbeatFrame);
-from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireError, WireReader);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireError, WireReader, bytesOfView);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, BasicDeliver, BasicPublish, ChannelClose, ChannelCloseOk,
     ChannelFlowOk, ChannelOpen, ConnectionClose, ConnectionCloseOk, ConnectionOpen, ConnectionStart, ConnectionStartOk,
     ConnectionTune, ConnectionTuneOk, MethodRecord, amqpErrorCode, amqpMethodHasContent, amqpMethodName, decodeAmqpMethod);
@@ -58,12 +58,16 @@ pub class ClientReply {
     pub var messages: int;
     ## Of basic.consume_ok.
     pub var tag: string;
+    ## Of basic.return: the method as upstream prints it.
+    pub var told: string;
     pub func constructor(name: string) {
         self.name = name;
         self.queue = "";
         self.messages = 0;
         self.tag = "";
+        self.told = "";
     }
+    pub modifier func returned(told: string): void { self.told = told; }
     pub modifier func declared(queue: string, messages: int): void {
         self.queue = queue;
         self.messages = messages;
@@ -93,6 +97,8 @@ class ClientChannel {
     pub var nextSeq: int;
     pub var isBegun: bool;
     pub var delivery: BasicDeliver?;
+    # Why the message came back, "" if it did not.
+    pub var returned: string;
     var props: BufferView;
     var body: WireWriter?;
     var left: int;
@@ -101,6 +107,7 @@ class ClientChannel {
         self.nextSeq = 0;
         self.isBegun = false;
         self.delivery = None;
+        self.returned = "";
         self.props = emptyView();
         self.body = None;
         self.left = -1;
@@ -117,6 +124,11 @@ class ClientChannel {
         self.left = -1;
         match m {
             AmqpMethod.BasicDeliver(d) => { self.delivery = Some(d); }
+            AmqpMethod.BasicReturn(r) => {
+                self.delivery = None;
+                self.returned = "{'basic.return'," + r.replyCode.to_string() + "," + formatFieldTerm(textOf(r.replyText)) + ","
+                    + formatFieldTerm(textOf(r.exchange)) + "," + formatFieldTerm(textOf(r.routingKey)) + "}";
+            }
             _ => { self.delivery = None; }
         }
     }
@@ -146,11 +158,13 @@ class ClientChannel {
     pub modifier func done(): void {
         self.isBegun = false;
         self.delivery = None;
+        self.returned = "";
         self.body = None;
     }
 }
 
-safe func clientProperties(name: string): list[TableEntry] {
+## What a client says of itself; `name` is what its connection is called, "" for nothing.
+pub safe func clientProperties(name: string): list[TableEntry] {
     let can = MapOf();
     for (k in ["publisher_confirms", "exchange_exchange_bindings", "basic.nack", "consumer_cancel_notify", "connection.blocked",
             "authentication_failure_close"]) { can.flag(k, true); }
@@ -355,14 +369,20 @@ pub class AmqpClient implements LineClient {
         let props = c.wholeProps();
         let body = c.wholeBody();
         let m = c.delivery;
+        let back = c.returned;
         c.done();
         if (c.isClosing) { return; }
         match self.user {
             Some(u) => {
                 match m {
                     Some(d) => { u.of.delivered(number, d.deliveryTag, d.exchange, d.routingKey, d.redelivered, props, body); }
-                    # (nothing is published here with `mandatory`, or got)
-                    None => {}
+                    None => {
+                        if (back != "") {
+                            let r = ClientReply("basic.return");
+                            r.returned(back);
+                            u.of.replied(number, r);
+                        }
+                    }
                 }
             }
             None => {}
@@ -491,7 +511,10 @@ pub class AmqpClient implements LineClient {
         for (m in p.mechanisms) {
             if (offered.contains(" " + m + " ")) {
                 let known = clientProperties(self.name);
-                self.cast(0, ConnectionStartOk(known, m, firstWord(p, m), "en_US"));
+                # (bound first: made within the call it is never freed in Loup 1.36.1)
+                let word = firstWord(p, m);
+                let answer = ConnectionStartOk(known, m, word, "en_US");
+                self.cast(0, answer);
                 self.state = OF_TUNE;
                 return;
             }
@@ -634,5 +657,6 @@ safe func firstWord(p: AmqpParams, mechanism: string): bytes {
     } else if (mechanism == "RABBIT-CR-DEMO") {
         w.text(p.user);
     }
-    return w.view().toBytes();
+    let v = w.view();
+    return bytesOfView(v);
 }

@@ -24,7 +24,7 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, amqpErrorCode, 
     ConnectionUpdateSecretOk);
 from rabbit_common.rabbit_misc import (AmqpError, fieldIsTrue, lookupField, sortFields, SERVER_VERSION);
 from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED, CoreMetrics);
-from rabbit_common.terms import (ListOf, MapOf, intOf);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, intOf);
 from rabbit_common.numbers import (parseInt);
 from rabbit.pid import (pidOfKey);
 from rabbit.rabbit_alarm import (blockedBy);
@@ -93,8 +93,8 @@ pub interface ConnectionHome {
     func checkConnectionLimits(user: User, vhost: string): void;
     ## Throws when the user may have no further channel.
     func checkChannelLimits(user: User): void;
-    ## A client within the broker is gone.
-    func leftWithin(key: string): void;
+    ## A client within the broker is gone; `id` is its connection's.
+    func leftWithin(key: string, id: int): void;
     func submit(op: BufferView, waiter: OpWaiter): int;
     func deleteQueue(q: AmqQueue): void;
     func homeNode(): string;
@@ -269,6 +269,8 @@ pub class Connection implements ChannelHome, OpWaiter {
     # As one that was opened.
     var isCounted: bool;
     var isWithin: bool;
+    # Within the broker, but one that is listed.
+    var isDirect: bool;
     var receives: int;
     var channelMax: int;
     var frameMax: int;
@@ -332,6 +334,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.bytesIn = 0;
         self.isCounted = false;
         self.isWithin = false;
+        self.isDirect = false;
         self.receives = 0;
         let settings = home.brokerSettings();
         self.settings = settings;
@@ -358,8 +361,27 @@ pub class Connection implements ChannelHome, OpWaiter {
     pub func channelCount(): int { return self.slots.length(); }
     pub func pid(): string { return pidOfKey(self.key, 0); }
 
+    # (amqp_direct_connection: what it does not know is left out.)
+    safe func _directInfo(): FieldValue {
+        let m = MapOf();
+        m.atom("pid", self.pid());
+        let v = ListOf();
+        for (n in [0, 9, 1]) { v.add(intOf(n)); }
+        let p = ListOf();
+        p.add(atomOf("Direct"));
+        p.add(v.value());
+        m.add("protocol", p.value());
+        m.text("name", self.name);
+        m.text("user", self._userName());
+        m.text("vhost", self.vhostName);
+        m.add("client_properties", FieldValue.table(self.clientProperties));
+        m.atom("type", "direct");
+        m.number("connected_at", self.connectedAt);
+        return m.value();
+    }
     ## By the names of `rabbitmqctl list_connections`.
     pub safe func info(): FieldValue {
+        if (self.isDirect) { return self._directInfo(); }
         let m = MapOf();
         m.atom("pid", self.pid());
         m.text("name", self.name);
@@ -610,10 +632,11 @@ pub class Connection implements ChannelHome, OpWaiter {
         }
         let v: VHost = self.vhost!;
         let u: User = self.user!;
-        if (not self.isWithin) { self.home.checkChannelLimits(u); }
+        let isSeen = self.isDirect or not self.isWithin;
+        if (isSeen) { self.home.checkChannelLimits(u); }
         let c = Channel(number, self.id, self.key, self, self.host, v, u, self.settings, self.out,
             fieldIsTrue(self.capabilityTable, "consumer_cancel_notify"), self.home.coreMetrics());
-        if (not self.isWithin) { c.announce(self.name); }
+        if (isSeen) { c.announce(self.name); }
         for (t in self.trays) { c.publishFrom(t); }
         let s = ChannelSlot(c);
         self.slots[number] = s;
@@ -977,7 +1000,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         if (self.isWithin) {
             # (nobody else saw it come)
             let h = self.home;
-            h.leftWithin(self.key);
+            h.leftWithin(self.key, self.id);
         } else if (self.state == RUNNING) {
             self._log("warning", "closing AMQP connection " + self._what()
                 + ":\nclient unexpectedly closed TCP connection");
@@ -988,7 +1011,9 @@ pub class Connection implements ChannelHome, OpWaiter {
         if (self.isCounted) {
             self.isCounted = false;
             let n = self.home.coreMetrics();
-            n.connectionClosed(self.id, self.vhostName, self.bytesIn, self.out.bytesOut);
+            if (self.isDirect) { n.connectionClosed(self.id, self.vhostName, 0, 0); } else {
+                n.connectionClosed(self.id, self.vhostName, self.bytesIn, self.out.bytesOut);
+            }
             let e = n.events;
             if (e.isOn) { e.closed(self.info(), self.home.homeNode()); }
         }
@@ -1213,6 +1238,17 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.deadline = -1;
         let o = self.out;
         o.setFrameMax(WITHIN_FRAME);
+    }
+
+    ## From now on it is listed as one of those that upstream calls direct: a client of the plugins, with what it says of itself.
+    pub safe modifier func beginDirect(properties: list[TableEntry]): void {
+        self.isDirect = true;
+        self.clientProperties = properties;
+        let n = self.home.coreMetrics();
+        n.count(CONNECTION_CREATED);
+        self.isCounted = true;
+        let e = n.events;
+        if (e.isOn) { e.opened(self.info(), self.home.homeNode(), self._userName()); }
     }
 
     safe modifier func _open(name: string): void {

@@ -211,7 +211,7 @@ links inside the broker. There are `internal`, `http`, `ldap`, `cache` and `inte
 parameters, with `src-protocol` and `dest-protocol` `amqp091`, `amqp10` or `local`, by the network or within the broker (`amqp://` without a
 host; not for `amqp10`).
 Each runs on one node of a cluster and moves to another if that one goes. `shovel_status`, `restart_shovel` and `delete_shovel`, the
-management API and its pages (which are not yet tested in a browser), and the metrics are there. `source/amqp_client`, `source/amqp10_client`
+management API and its pages, and the metrics are there. `source/amqp_client`, `source/amqp10_client`
 and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`,
 `static_shovels.py`).
 
@@ -219,16 +219,17 @@ Static shovels are written in `advanced.config` (`/etc/rabbitmq/advanced.config`
 now and as before 3.7. One of the nodes that have a shovel of that name runs it. Of that file only `rabbitmq_shovel` (`shovels` and
 `topology.predeclared`) and the queries of `rabbitmq_auth_backend_ldap` are ported; a node does not start with anything else in it.
 
+The connections of shovels and federation links within the broker are listed as upstream's direct ones are: in the management API, its
+overview, the metrics, `list_channels`, the events and the limits of users and virtual hosts, but not in `list_connections`. Those of `local`
+shovels are not, as there.
+
 Missing, and refused:
 
-- `mandatory` and `immediate` in the `publish_fields` of a static shovel; methods other than those of exchanges and queues in its
-  `declarations`.
-- The connections of shovels within the broker are not in the lists of connections, and the status `flow` is only
-  reported for a destination over AMQP 1.0.
+- In the `declarations` of a static shovel: methods that get, take, acknowledge or publish messages. (All others of a channel work.)
 - A shovel from `amqp10` to `amqp091` or `local` that is not told an exchange or a queue to send to ends with
   `no_destination_exchange`, and starts again after its delay; upstream's crashes.
 - The client for AMQP 1.0 has no WebSockets, puts no checksums into footers and does not tell its user the properties of flows.
-- A shovel over AMQP 1.0 that starts again leaves 2 to 4 KB behind. In the broker, a client of AMQP 1.0 that detaches a receiver right
+- A shovel that starts again leaves 1 to 3 KB behind. In the broker, a client of AMQP 1.0 that detaches a receiver right
   after giving it credit leaves about 600 bytes.
 
 ## Federation
@@ -237,20 +238,20 @@ Missing, and refused:
 `rabbitmq_federation_management` and `rabbitmq_federation_prometheus`): upstreams and sets of them as parameters, and policies with
 `federation-upstream`, `-set` or `-pattern`. Links of exchanges carry bindings to the upstream and messages back, as far as `max-hops` says;
 those of queues take messages only while there is a consumer here and none there. An exchange's links run on one node of a cluster, a
-queue's where it is led, and both move. `federation_status`, `restart_federation_link`, the management API and its pages (not yet tested in a
-browser), the metrics and the events are there. Cases of upstream's suites were written again (`tests/harness/federation.py`,
+queue's where it is led, and both move. `federation_status`, `restart_federation_link`, the management API and its pages, the metrics and the events are there. Cases of upstream's suites were written again (`tests/harness/federation.py`,
 `federation_cluster.py`). What to know:
 
 - As upstream, the queue that a link keeps there has the cluster's name in it, and before `set_cluster_name` each node has another one: a
   link that moves then begins a new queue, and what is left in the old one stays there.
 - As upstream, exported definitions of a broker that others federate from have bindings whose exchanges are not in the file; importing them
   where these exchanges are not fails.
-- The connections of links within the broker are not in the lists of connections, and `local_channel` is not in the rows of the API.
 - A link that starts again leaves about 4 KB behind, and setting a policy about 2 KB.
 
 ## Does not work yet
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
+- In a cluster, the limits of connections and channels of a user or a virtual host are counted by each node for itself; upstream counts
+  those of all nodes.
 - No consumer timeouts of classic queues or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
@@ -279,6 +280,8 @@ browser), the metrics and the events are there. Cases of upstream's suites were 
 Each of these leaks memory; the code works around them.
 
 - An enum with an object in it, held in an optional field of a class.
+- `return w.view().toBytes()` loses the buffer; bytes in a variable that is then returned, and what `toBytes()` gives when a function returns
+  it, are never released either. `bytesOfView` in `rabbit_binary_parser` is what works.
 - A class that an enum's case holds, as a parameter or the result of any method of any interface: nothing that this enum holds is ever
   released again, anywhere in the program. `tools/check_payloads.py` finds such methods.
 - An enum itself as a parameter of a method of an interface: each value passed stays.

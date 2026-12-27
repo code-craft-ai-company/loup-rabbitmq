@@ -13,7 +13,7 @@ from io.buffer import (Buffer);
 from amqp10_client.amqp10_client import (Params10);
 from amqp10_client.amqp10_client_connection import (Client10);
 from amqp10_client.amqp10_client_session import (ClientUser10);
-from amqp_client.amqp_connection import (AmqpClient, ClientUser);
+from amqp_client.amqp_connection import (AmqpClient, ClientUser, clientProperties);
 from amqp_client.amqp_uri import (AmqpParams, socketParams);
 from amqp10_common.amqp10_binary_parser import (Value10);
 from rabbit.mc import (Message, MessageTray);
@@ -21,6 +21,7 @@ from rabbit.rabbit import (Broker, BrokerPart);
 from rabbit.auth_questions import (AnswerWaiter, AskBook, NotYet);
 from rabbit.rabbit_access_control import (LoginTry, User, anyoneIn);
 from rabbit.rabbit_reader import (Connection);
+from rabbit.rabbit_vhost import (VHost);
 from rabbit.rabbit_writer import (Waker);
 from rabbit_common.line_client import (ClientWaker, LineClient);
 from rabbit_common.rabbit_binary_parser import (FieldValue);
@@ -31,12 +32,13 @@ from rabbitmq_auth_backend_ldap.ldap_client import (LdapClient, LdapUser);
 from rabbitmq_auth_backend_ldap.ldap_questions import (LdapQuestion);
 from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap import (LdapSettings);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicPublish);
+from rabbit_common.rabbit_misc import (AmqpError);
 from rabbit_common.terms import (ListOf);
 
 const FRAME_WITHIN: int = 131072;
 const CHANNELS_WITHIN: int = 2047;
 ## A client that has this much to send lets nobody hear more that would add to it.
-const FULL: int = 1048576;
+pub const FULL: int = 1048576;
 
 ## The socket of a line.
 pub interface LineSocket {
@@ -115,6 +117,8 @@ pub class OutgoingLine {
     pub var isClosing: bool;
     ## Within the broker, messages can go as they are.
     pub let tradesMessages: bool;
+    # What the connection is called.
+    let title: string;
     let toBroker: MessageTray;
     let fromBroker: MessageTray;
     var isBlocked: bool;
@@ -127,7 +131,7 @@ pub class OutgoingLine {
     var unread: WireWriter;
     var spare: Buffer;
     pub func constructor(number: int, params: AmqpParams, client: LineClient, clients: list[AmqpClient],
-            clients10: list[Client10], bell: LineBell, tradesMessages: bool) {
+            clients10: list[Client10], bell: LineBell, tradesMessages: bool, title: string = "") {
         self.number = number;
         self.params = params;
         self.client = client;
@@ -139,6 +143,7 @@ pub class OutgoingLine {
         self.isPaused = false;
         self.isClosing = false;
         self.tradesMessages = tradesMessages;
+        self.title = title;
         self.toBroker = MessageTray();
         self.fromBroker = MessageTray();
         self.isBlocked = false;
@@ -244,10 +249,20 @@ pub class OutgoingLine {
                 match b.realm.vhostNamed(self.params.vhost) {
                     Some(v) => {
                         if (not u.mayEnter(v.name)) { c.failed("not_allowed"); return; }
+                        if (not self.tradesMessages) {
+                            let why = overLimit(b, u, v.name);
+                            if (why != "") {
+                                b.log("error", why);
+                                c.failed("not_allowed");
+                                return;
+                            }
+                        }
                         self.userName = u.name;
-                        let made = b.connectWithin(u, v, self.bell, CHANNELS_WITHIN);
-                        if (self.tradesMessages) { made.tradeMessages(self.toBroker, self.fromBroker); }
-                        self.connection = Some(made);
+                        if (self.tradesMessages) { self._connectAsItIs(b, u, v); } else {
+                            let properties = clientProperties(self.title);
+                            let made = b.connectDirect(u, v, self.bell, CHANNELS_WITHIN, properties);
+                            self.connection = Some(made);
+                        }
                     }
                     None => { c.failed("not_allowed"); return; }
                 }
@@ -256,6 +271,13 @@ pub class OutgoingLine {
         }
         c.knows(b.clusterName(), true);
         c.within(FRAME_WITHIN);
+    }
+    # A local shovel: upstream's has no connection at all.
+    safe modifier func _connectAsItIs(broker: Broker, u: User, v: VHost): void {
+        let b = broker;
+        let made = b.connectWithin(u, v, self.bell, CHANNELS_WITHIN);
+        made.tradeMessages(self.toBroker, self.fromBroker);
+        self.connection = Some(made);
     }
     safe modifier func _exchange(to: Connection, isHeld: bool): void {
         let c = self.client;
@@ -317,6 +339,8 @@ pub class OutgoingLine {
             None => { return false; }
         }
     }
+    ## Bytes that did not go yet.
+    pub func backlog(): int { return self.client.length() + self.unread.length(); }
     ## Whether there is more for either end to hear.
     pub func hasMore(isHeld: bool): bool {
         match self.connection {
@@ -332,6 +356,17 @@ safe func hang(c: Connection): void {
     let x = c;
     x.lost();
 }
+# What the log says if the user may have no further connection, "" if they may.
+func overLimit(b: Broker, u: User, vhost: string): string {
+    try { b.checkUserLimits(u, vhost); } catch (AmqpError as e) {
+        if (e.explanation.startsWith("access to vhost")) {
+            return "Error on direct client connection\n"
+                + e.explanation.replace("': connection limit (", "': vhost connection limit (");
+        }
+        return "Error on Direct connection\n" + e.explanation.replace("connection refused for user", "access refused for user");
+    }
+    return "";
+}
 # Who a client within the broker is; None if it may not be let in.
 safe func directUser(b: Broker, p: AmqpParams, book: AskBook): User? {
     let a = b.realm.accessControl();
@@ -340,6 +375,8 @@ safe func directUser(b: Broker, p: AmqpParams, book: AskBook): User? {
     if (p.hasPassword) { t.with_("password", p.password); }
     t.with_("vhost", p.vhost);
     let outcome = a.checkLogin(t, book);
+    let e = b.coreMetrics().events;
+    if (outcome.user != None) { e.directLogin(p.user, ""); } else { e.directLogin(p.user, outcome.refusal); }
     return outcome.user;
 }
 class LineMay implements AnswerWaiter {
@@ -396,7 +433,7 @@ pub class OutgoingLines implements BrokerPart {
         let c = AmqpClient(params, name, user, bell);
         let mine = [c];
         let none: list[Client10] = [];
-        self.lines[n] = OutgoingLine(n, params, c, mine, none, bell, tradesMessages);
+        self.lines[n] = OutgoingLine(n, params, c, mine, none, bell, tradesMessages, name);
         self._ring(n);
         return n;
     }
@@ -461,6 +498,12 @@ pub class OutgoingLines implements BrokerPart {
         }
     }
     pub func line(n: int): OutgoingLine? { return self.lines.get(n); }
+    pub func backlog(n: int): int {
+        match self.lines.get(n) {
+            Some(l) => { return l.backlog(); }
+            None => { return 0; }
+        }
+    }
     ## The user hears no more of what comes, or goes on to.
     pub safe modifier func pause(n: int, on: bool): void {
         match self.lines.get(n) {

@@ -8,7 +8,7 @@ from cluster import Cluster
 
 X = "amq.rabbitmq.event"
 NODE = "rabbit@localhost"
-PLUGINS = ["rabbitmq_event_exchange", "rabbitmq_management"]
+PLUGINS = ["rabbitmq_event_exchange", "rabbitmq_management", "rabbitmq_shovel"]
 B = None
 TESTS, ALONE = [], []
 
@@ -47,6 +47,13 @@ class Ear:
                 return m.routing_key, p
             time.sleep(0.02)
         raise AssertionError("no event")
+
+    def all(self):
+        """What comes until nothing does for a while."""
+        out = [self.next()]
+        while True:
+            try: out.append(self.next(0.7))
+            except AssertionError: return out
 
     def hears(self, key, **want):
         """The next event is this, and says at least so much."""
@@ -228,6 +235,34 @@ def connections_and_channels():
     e.hears("connection.closed", pid=pid, user_provided_name="mine", node=NODE)
     e.nothing()
     e.close()
+
+
+@test
+def direct_connections():
+    """What a shovel within the broker does is told, too."""
+    ctl("add_user", "mover", "mover")
+    ctl("set_permissions", "mover", ".*", ".*", ".*")
+    e = Ear("connection.*", "channel.*", "user.authentication.*")
+    ctl("set_parameter", "shovel", "s", '{"src-uri":"amqp://mover:mover@/%2f","src-queue":"s1","dest-uri":"amqp://mover:mover@/%2f",'
+        '"dest-queue":"s2"}')
+    # (those of its two connections come in any order)
+    told = e.all()
+    of = lambda key: [p.headers for k, p in told if k == key]
+    logins, opened, channels = of("user.authentication.success"), of("connection.created"), of("channel.created")
+    assert len(logins) == len(opened) == 2, told
+    for h in logins: assert (h["connection_type"], h["name"]) == ("direct", "mover"), h
+    for h in opened:
+        assert (h["type"], h["user"], h["vhost"], h["protocol"], h["node"], h["user_provided_name"], h["user_who_performed_action"]) == \
+            ("direct", "mover", "/", "{'Direct',{0,9,1}}", NODE, "Shovel", "mover"), h
+        assert not {"ssl", "peer_host", "port"} & set(h), h
+    pids = {h["pid"] for h in opened}
+    assert {h["connection"] for h in channels} == pids and all(h["user"] == "mover" for h in channels), channels
+    ctl("clear_parameter", "shovel", "s")
+    told += e.all()
+    assert {h["pid"] for h in of("connection.closed")} == pids, told
+    assert sorted(h["pid"] for h in of("channel.closed")) == sorted(h["pid"] for h in of("channel.created")), told
+    e.close()
+    ctl("delete_user", "mover")
 
 
 @test

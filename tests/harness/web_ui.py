@@ -10,7 +10,8 @@ from stream_client import FIRST, StreamClient
 
 LOGS = sys.argv[1] if len(sys.argv) > 1 else None
 
-b = Broker(os.path.join(LOGS, "web-ui.log") if LOGS else None, plugins=["rabbitmq_stream_management"])
+b = Broker(os.path.join(LOGS, "web-ui.log") if LOGS else None, plugins=[
+    "rabbitmq_stream_management", "rabbitmq_shovel_management", "rabbitmq_federation_management"])
 try:
     c = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", b.port, heartbeat=0))
     h = c.channel()
@@ -21,6 +22,9 @@ try:
         h.basic_publish("", "orders", b"1")
         h.basic_publish("", "quorum", b"2")
     c.process_data_events(0.5)
+    # a federated exchange, whose upstream the browser adds
+    h.exchange_declare("federated", "topic", durable=True)
+    assert b.tool("set_policy", "fed", "^federated$", '{"federation-upstream-set":"all"}')[0] == 0
     s = StreamClient(b.stream_port)
     s.create("events")
     s.declare(1, "events", "writer")
