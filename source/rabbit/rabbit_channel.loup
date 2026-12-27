@@ -10,6 +10,7 @@
 # transactions, and direct reply-to.
 
 from io.buffer import (BufferView);
+from rabbit_common.lent import (Lent);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, TAG_LONGSTR);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, MethodRecord, amqpErrorCode, amqpErrorText,
     AccessRequestOk, BasicAck, BasicCancel, BasicCancelOk, BasicConsume, BasicConsumeOk, BasicGetEmpty, BasicGetOk,
@@ -18,7 +19,7 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, MethodRecord, a
     ExchangeUnbindOk, QueueBindOk, QueueDeclare, QueueDeclareOk, QueueDelete, QueueDeleteOk, QueuePurgeOk, QueueUnbindOk,
     TxCommitOk, TxRollbackOk, TxSelectOk);
 from rabbit_common.rabbit_global_counters import (ACKNOWLEDGED, CONFIRMED, CONSUMED_ACK, CONSUMED_NO_ACK, GOT_ACK, GOT_NOTHING,
-    GOT_NO_ACK, ProtocolCounts, ROUTED, UNROUTABLE_DROPPED, UNROUTABLE_RETURNED, VOLATILE);
+    DELIVERED, GOT_NO_ACK, LOCAL_SHOVEL, ProtocolCounts, ROUTED, UNROUTABLE_DROPPED, UNROUTABLE_RETURNED, VOLATILE);
 from rabbit_common.rabbit_misc import (AmqpError, fieldTypeName, guidName, lookupField, rsExchange, rsQueue,
     setField, sortFields, stripCrLf, withoutField);
 from rabbit_common.terms import (MapOf);
@@ -358,6 +359,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     # It is a channel to the client too, and not only a part of a connection that speaks another protocol. What only clients
     # of AMQP 0-9-1 have, such as direct reply-to and shards, is not there otherwise.
     let isAmqp: bool;
+    # The end of a local shovel, which upstream makes without a channel, and counts in its own way.
+    let isShovels: bool;
     pub let number: int;
     # The connection's number, and its name in the definitions.
     let connection: int;
@@ -438,6 +441,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             user: User, settings: Settings, out: ChannelOutput, cancelNotify: bool, metrics: CoreMetrics,
             protocol: string = "amqp091") {
         self.isAmqp = protocol == "amqp091";
+        self.isShovels = protocol == LOCAL_SHOVEL;
         self.key = key;
         self.metrics = metrics;
         self.isKnown = false;
@@ -465,7 +469,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.user = user;
         self.out = out;
         self.cancelNotify = cancelNotify;
-        if (protocol == "amqp091") { self.state = CHANNEL_STARTING; } else { self.state = CHANNEL_RUNNING; }
+        if (self.isAmqp or self.isShovels) { self.state = CHANNEL_STARTING; } else { self.state = CHANNEL_RUNNING; }
         self.nextTag = 1;
         self.unacked = PendingAcks();
         self.prefetch = 0;
@@ -597,11 +601,12 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let all = self.all;
         if (ack) {
             n.delivered(DELIVER, isAgain);
-            all.delivered(kind, CONSUMED_ACK, isAgain);
+            if (not self.isShovels) { all.delivered(kind, CONSUMED_ACK, isAgain); }
         } else {
             n.delivered(DELIVER_NO_ACK, isAgain);
-            all.delivered(kind, CONSUMED_NO_ACK, isAgain);
+            if (not self.isShovels) { all.delivered(kind, CONSUMED_NO_ACK, isAgain); }
         }
+        if (self.isShovels) { all.delivered(kind, DELIVERED, false); }
     }
     safe modifier func _got(queue: int, name: string, kind: int, noAck: bool, isAgain: bool): void {
         let c = self.counts;
@@ -799,9 +804,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                 None => {}
             }
         }
-        self.host.log("warning", "Consumer '" + to.tag + "' on channel " + self.number.to_string() + " and " + c.queue.rs()
+        self.host.log("warning", Lent("Consumer '" + to.tag + "' on channel " + self.number.to_string() + " and " + c.queue.rs()
             + " has timed out waiting for a consumer acknowledgement of a delivery. This timeout value can be configured, "
-            + "see consumers doc guide to learn more");
+            + "see consumers doc guide to learn more").text);
         let h = self.home;
         h.channelFails(self.number, refused("delivery acknowledgement on channel " + self.number.to_string()
             + " timed out. This timeout value can be configured, see consumers doc guide to learn more"));
@@ -1323,7 +1328,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         all.add(ROUTED, to.queues.length() + to.replies.length());
         if (to.isEmpty()) {
             count.unroutable(mandatory);
-            if (mandatory) { all.add(UNROUTABLE_RETURNED, 1); } else { all.add(UNROUTABLE_DROPPED, 1); }
+            # (upstream calls it returned when a local shovel waits for nothing)
+            if (mandatory or (self.isShovels and not self.confirming)) { all.add(UNROUTABLE_RETURNED, 1); } else { all.add(UNROUTABLE_DROPPED, 1); }
             if (mandatory) {
                 let o = self.out;
                 let r = BasicReturn(amqpErrorCode("no_route"), amqpErrorText("no_route"), m.exchange, m.routingKey());
@@ -1826,7 +1832,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             let here = [h.homeNode()];
             return NodeNames(here);
         }
-        return h.placeQueue(kind, groupSizeIn(args), textArg(args, "x-queue-leader-locator"));
+        return h.placeQueue(kind, groupSizeIn(args), Lent(textArg(args, "x-queue-leader-locator")).text);
     }
 
     func _defaultQueueType(): string {

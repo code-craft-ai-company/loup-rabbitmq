@@ -226,7 +226,9 @@ def test_alarms():
         c.process_data_events(1)
         idle.process_data_events(0)
         assert seen == [("publisher", "low on memory"), ("publisher", "free")], seen
-        assert n.rows("list_queues") == [["a", "1"]], "what waited is in"
+        # (the broker says that it goes on before it reads what waited)
+        until = time.time() + 5
+        while n.rows("list_queues") != [["a", "1"]]: assert time.time() < until, "what waited is not in"
         n.ctl("set_vm_memory_high_watermark", "1.5", code=65)
 
 

@@ -221,7 +221,9 @@ now and as before 3.7. One of the nodes that have a shovel of that name runs it.
 
 The connections of shovels and federation links within the broker are listed as upstream's direct ones are: in the management API, its
 overview, the metrics, `list_channels`, the events and the limits of users and virtual hosts, but not in `list_connections`. Those of `local`
-shovels are not, as there.
+shovels are not, as there; what such shovels do is counted as the protocol `local-shovel` of the global counters.
+Limits of connections and channels count those of all nodes of a cluster. Each node tells the others what it has, within about 20 ms, so
+that clients who come to several nodes at the same moment may pass a limit, as with upstream.
 
 Missing, and refused:
 
@@ -229,7 +231,7 @@ Missing, and refused:
 - A shovel from `amqp10` to `amqp091` or `local` that is not told an exchange or a queue to send to ends with
   `no_destination_exchange`, and starts again after its delay; upstream's crashes.
 - The client for AMQP 1.0 has no WebSockets, puts no checksums into footers and does not tell its user the properties of flows.
-- A shovel that starts again leaves 1 to 3 KB behind. In the broker, a client of AMQP 1.0 that detaches a receiver right
+- A shovel that starts again leaves up to 1 KB behind (`local`: 0.2 KB). In the broker, a client of AMQP 1.0 that detaches a receiver right
   after giving it credit leaves about 600 bytes.
 
 ## Federation
@@ -245,14 +247,13 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
   link that moves then begins a new queue, and what is left in the old one stays there.
 - As upstream, exported definitions of a broker that others federate from have bindings whose exchanges are not in the file; importing them
   where these exchanges are not fails.
-- A link that starts again leaves about 4 KB behind, and setting a policy about 2 KB.
+- A link that starts again leaves about 12 KB behind, and one that begins anew because its policy was set about 36 KB.
 
 ## Does not work yet
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
-- In a cluster, the limits of connections and channels of a user or a virtual host are counted by each node for itself; upstream counts
-  those of all nodes.
 - No consumer timeouts of classic queues or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
+- Pages of the management API that ask all nodes for statistics leave 1 to 3 KB behind for each request; the others nothing.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
@@ -291,6 +292,9 @@ Each of these leaks memory; the code works around them.
 - A list or dict that crosses an interface, as argument or result; wrap it in an object, and bind that before use.
 - A list that an early return leaves behind.
 - `self.list = other()`, where the field held a list already: the values of the new one stay. Clear the old one and push into it.
+- A text or `bytes` that the caller owns, given to a method of an interface: `host.log("info", "started " + name)`, also from a variable
+  that was made, also one of a loop or a `match`. It is never freed. Parameters, fields, elements of lists, literals and texts
+  with `#{...}` are fine, so `Lent(text).text` (`rabbit_common/lent.loup`) does it. `tools/check_owned_texts.py` finds such calls.
 - Two objects that refer to each other; break the circle.
 - `let v = self.vhost!; match v.queue(name) { Some(q) => ... }`, where `vhost` is an optional field: what is found keeps a
   reference for good. Give `v` to a function of its own. (For something that lives long, the count of references, 32 bits,

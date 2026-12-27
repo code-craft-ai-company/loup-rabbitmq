@@ -436,6 +436,20 @@ def definition_changes(k):
 
 
 @every
+def stops_at_once(k):
+    """Once `clear` is answered, the shovel takes nothing more."""
+    with Amqp() as q:
+        for i in range(15):
+            begin(shovel(k))
+            assert api("DELETE", "/parameters/shovel/%2F/test")[0] == 204
+            q.publish("src", "m%d" % i)
+            time.sleep(0.05)
+            assert (q.count("src"), q.count("dst")) == (1, 0), i
+            q.ch.queue_purge("src")
+            until(lambda: not rows())
+
+
+@every
 def alarms(k):
     with Amqp() as q:
         q.queue("src")
@@ -818,6 +832,93 @@ def prometheus():
     until(lambda: state("c") == "terminated")
     assert sorted(of("rabbitmq_shovel_dynamic")) == ['rabbitmq_shovel_dynamic{status="running"} 2',
                                                      'rabbitmq_shovel_dynamic{status="terminated"} 1'], of("rabbitmq_shovel_dynamic")
+
+
+@test
+def local_counters():
+    """local_to_local_counters, and the rest that upstream counts of its local shovels."""
+    names = ["consumers", "publishers", "messages_received_total", "messages_received_confirm_total", "messages_routed_total",
+             "messages_unroutable_dropped_total", "messages_unroutable_returned_total", "messages_confirmed_total",
+             "messages_delivered_total", "messages_acknowledged_total", "messages_delivered_consume_auto_ack_total"]
+
+    def of(protocol="local-shovel"):
+        t = urllib.request.urlopen("http://127.0.0.1:%d/metrics" % B.prometheus_port).read().decode()
+        out = []
+        for n in names:
+            rows = [l for l in t.split("\n") if l.startswith('rabbitmq_global_%s{protocol="%s"' % (n, protocol))]
+            assert rows, n
+            out.append(sum(int(float(l.rsplit(" ", 1)[1])) for l in rows))
+        return out
+    assert of() == [0] * 11
+    old = of("amqp091")
+    with Amqp() as q:
+        for s in ("a", "b", "c", "d", "e"): q.queue("s" + s)
+        for s in "abc": q.queue("d" + s)
+        begin(shovel("local", "sa", "da"), "a")
+        until(lambda: of()[:2] == [1, 1])
+        q.publish("sa", *["m"] * 150)
+        until(lambda: of() == [1, 1, 150, 150, 150, 0, 0, 150, 150, 150, 0], 10)
+        begin(shovel("local", "sb", "db", ack_mode="on-publish"), "b")
+        q.publish("sb", *["m"] * 10)
+        until(lambda: of() == [2, 2, 160, 150, 160, 0, 0, 160, 160, 160, 0], 10)
+        begin(shovel("local", "sc", "dc", ack_mode="no-ack"), "c")
+        q.publish("sc", *["m"] * 10)
+        until(lambda: of() == [3, 3, 170, 150, 170, 0, 0, 160, 170, 160, 0], 10)
+        # nobody takes these
+        begin(shovel("local", "sd", None, dest_exchange="", dest_exchange_key="nowhere"), "d")
+        q.publish("sd", *["m"] * 3)
+        until(lambda: of() == [4, 4, 173, 153, 170, 3, 0, 163, 173, 163, 0], 10)
+        begin(shovel("local", "se", None, dest_exchange="", dest_exchange_key="nowhere", ack_mode="on-publish"), "e")
+        q.publish("se", *["m"] * 2)
+        until(lambda: of() == [5, 5, 175, 153, 170, 3, 2, 165, 175, 165, 0], 10)
+        now = of("amqp091")
+        assert now[2] - old[2] == 175 and now[0] == 0 and now[8] == old[8], now
+        for s in "abcde": clear(s)
+        until(lambda: of()[:2] == [0, 0])
+
+
+@test
+def names_like_the_route():
+    """delete_a_dynamic_shovel_whose_name_starts_with_restart, ..._in_a_vhost_named_restart, restart_... and delete_a_starting_..."""
+    ctl("add_vhost", "restart")
+    ctl("set_permissions", "-p", "restart", "guest", ".*", ".*", ".*")
+    d = shovel("local")
+    for vhost, name in (("%2F", "restart-orders"), ("restart", "orders"), ("restart", "restart"), ("%2F", "restart")):
+        assert api("PUT", "/parameters/shovel/%s/%s" % (vhost, name), {"value": d}) == (201, None)
+        until(lambda: [r["state"] for r in api("GET", "/shovels/" + vhost)[1]] == ["running"])
+        assert api("DELETE", "/shovels/vhost/%s/%s/restart" % (vhost, name)) == (204, None)
+        assert api("GET", "/parameters/shovel/%s/%s" % (vhost, name))[0] == 200
+        until(lambda: [r["state"] for r in api("GET", "/shovels/" + vhost)[1]] == ["running"])
+        assert api("DELETE", "/shovels/vhost/%s/%s" % (vhost, name)) == (204, None)
+        until(lambda: api("GET", "/shovels/" + vhost)[1] == [])
+        assert api("GET", "/parameters/shovel/%s/%s" % (vhost, name))[0] == 404
+    with socket.socket() as s:  # it takes connections and says nothing
+        s.bind(("127.0.0.1", 0))
+        s.listen(5)
+        d["src-uri"] = d["dest-uri"] = "amqp://127.0.0.1:%d" % s.getsockname()[1]
+        d["src-protocol"] = d["dest-protocol"] = "amqp091"
+        assert api("PUT", "/parameters/shovel/%2F/starts", {"value": d}) == (201, None)
+        until(lambda: [r["state"] for r in api("GET", "/shovels/%2F")[1]] == ["starting"])
+        assert api("DELETE", "/shovels/vhost/%2F/starts") == (204, None)
+        until(lambda: api("GET", "/shovels/%2F")[1] == [])
+
+
+@test
+def limits_of_uris():
+    """validate_uri_length, validate_uri_connection_timeout"""
+    def put(uri, key="src-uri"):
+        d = shovel("net")
+        d["src-queue"], d["reconnect-delay"] = "none", 0
+        d[key] = uri
+        code, body = api("PUT", "/parameters/shovel/%2F/u", {"value": d})
+        return "" if code in (201, 204) else body["reason"]
+    long = lambda n: "amqp://localhost?" + "&" * (n - 17)
+    assert put(long(65536)) == ""
+    for u in (long(65537), ["amqp://localhost?", long(65537)]): assert "src-uri" in put(u) and "65536" in put(u), put(u)[:200]
+    slow = lambda n: "amqp://localhost?connection_timeout=%d" % n
+    assert put(slow(180000)) == ""
+    assert "src-uri connection_timeout must not exceed 180000 ms" in put(slow(180001))
+    assert "dest-uri connection_timeout must not exceed 180000 ms" in put([slow(1000), slow(180001)], "dest-uri")
 
 
 # ---- AMQP 1.0

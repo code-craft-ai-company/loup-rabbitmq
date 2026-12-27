@@ -45,6 +45,9 @@ def gone(n, name="test"):
     until(lambda: rows(n) == [])
 
 
+def states(n, name): return [r["state"] for r in rows(n) if r["name"] == name]
+
+
 def runs(n, name="test"):
     """The node that it runs on."""
     until(lambda: [r["state"] for r in rows(n) if r["name"] == name] == ["running"], 30)
@@ -176,7 +179,7 @@ def one_node_runs_it(c):
 
 @test
 def connections_within(c):
-    """Every node lists the connections of all shovels, and may close them."""
+    """Every node lists the connections of all shovels, and may close them, and counts them for the limits."""
     a = c.nodes[0]
     ctl(a, "add_user", "mover", "mover")
     ctl(a, "set_permissions", "mover", ".*", ".*", ".*")
@@ -196,6 +199,28 @@ def connections_within(c):
     api(a, "DELETE", "/connections/" + urllib.parse.quote(far["name"], safe=""))
     until(lambda: far["name"] not in [x["name"] for x in listed(a)], 15)
     until(lambda: len(listed(a)) == 8, 20)
+
+    # (as upstream's per_user_connection_tracking and rabbit_connection_tracking suites have it for clients: all nodes count)
+    def ends_over_the_limit(name, why):
+        shovel(a, name, src_queue="src-" + name, dest_queue="dst-" + name, **dict(more, reconnect_delay=0))
+        until(lambda: states(a, name) == ["terminated"], 20)
+        until(lambda: any(why in open(n.log.name, errors="replace").read() for n in c.nodes))
+        ctl(a, "clear_parameter", "shovel", name)
+        until(lambda: states(a, name) == [], 20)
+
+    ctl(a, "set_user_limits", "mover", '{"max-connections": 8}')
+    time.sleep(0.7)
+    ends_over_the_limit("one-more", "access refused for user 'mover': user connection limit (8) is reached")
+    ctl(a, "clear_user_limits", "mover", "max-connections")
+    ctl(a, "set_vhost_limits", '{"max-connections": 8}')
+    time.sleep(0.7)
+    ends_over_the_limit("another", "access to vhost '/' refused for user 'mover': vhost connection limit (8) is reached")
+    # one of them goes, and there is room again, on every node
+    ctl(a, "clear_parameter", "shovel", names[0])
+    until(lambda: len(listed(a)) == 6, 20)
+    shovel(a, "in-its-place", src_queue="src-x", dest_queue="dst-x", **more)
+    until(lambda: states(a, "in-its-place") == ["running"], 20)
+    ctl(a, "clear_vhost_limits")
 
 
 @test

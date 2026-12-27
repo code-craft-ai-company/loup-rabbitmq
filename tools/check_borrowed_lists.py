@@ -13,7 +13,7 @@ MADE = re.compile(r"\b(?:let|var) (\w+)(?:: [\w\[\], ?]+)? = (?:await )?(?!self\
 HARMLESS = {"push", "contains", "FieldValue.table", "if", "for", "while", "match", "return", "and", "or", "not", "Some", "Message", "AmqQueue", "Exchange", "Policy",
             "SqlNode", "SqlParser", "SoleConnections", "SacCoordinator", "MetadataStore", "textList", "textsOf", "listedPlugins", "bytesFromInts", "WireReader",
             "Transfer", "changePlaces", "keepStreams", "readStreams", "cookieOrNew", "StoreFiles", "Machinery", "tenOf", "sendToClient",
-            "changeOp", "say", "withNote", "setField", "add", "_publishError", "open"}
+            "changeOp", "digitsOf", "say", "withNote", "setField", "add", "_publishError", "open"}
 
 
 def files(): return sorted(glob.glob(os.path.join(ROOT, "**", "*.loup"), recursive=True))

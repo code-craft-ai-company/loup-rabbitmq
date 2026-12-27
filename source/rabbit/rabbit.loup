@@ -11,6 +11,7 @@
 # `run` does what has gathered: it is to be called some time after `BrokerHost.wake`, and never from within the broker.
 
 from io.buffer import (BufferView);
+from rabbit_common.lent import (Lent);
 from rabbit_common.numbers import (parseInt);
 from rabbit_common.rabbit_event import (EventLog, INTERNAL_USER);
 from rabbitmq_event_exchange.rabbit_exchange_type_event import (EVENT_EXCHANGE, EVENT_PLUGIN, eventKey, eventMessage);
@@ -56,6 +57,7 @@ from rabbit.rabbit_reader import (Connection, ConnectionHome);
 from rabbit.rabbit_event_consumer import (EventStreams);
 from rabbit.rabbit_realm import (AdminWork, Closing, Realm);
 from rabbit.rabbit_stream_sac_coordinator import (SacCoordinator);
+from rabbit.rabbit_tracking import (CHANNELS_OF_USER, ClusterTally, OF_USER, OF_VHOST, Tally);
 from rabbit.rabbit_sole_conn import (SoleConnections, SoleHome);
 from rabbit.sac_watch import (SacHome, SacWatch);
 from rabbit.rabbit_cuttlefish import (ListenAddress);
@@ -131,7 +133,7 @@ class AdminTask implements OpWaiter {
         } else if (name == "timeout") {
             w.finished("the metadata store operation timed out");
         } else if (name != "") {
-            w.finished(name + ": " + explanation);
+            w.finished(Lent(name + ": " + explanation).text);
         } else {
             b.tell(self.events);
             w.finished("");
@@ -272,6 +274,10 @@ const SAYS_STREAM: int = 28;
 const SAYS_ENDPOINT: int = 29;
 const SAYS_CLIENT: int = 30;
 const SAYS_PLUGINS: int = 31;
+# (32 and 33 are those of desk.loup)
+const SAYS_TALLY: int = 34;
+# How often it looks what it has of whatever is limited, if nothing says that it changed.
+const TALLY_MS: int = 500;
 # Plugins that do something on one node only, out of those that have them.
 const SHARED_PLUGINS: list[string] = ["rabbitmq_shovel", "rabbitmq_exchange_federation", "rabbitmq_queue_federation"];
 
@@ -410,6 +416,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     var sharedToo: list[string];
     var desk: AtDesk?;
     let alarms: Alarms;
+    let tallies: ClusterTally;
+    # What the others know, and when to look again.
+    var tally: Tally;
+    var tallyAt: int;
     pub let monitor: ResourceMonitor;
     var discovery: Discovery?;
     var results: list[OpOutcome];
@@ -545,6 +555,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.sharedToo = [];
         self.desk = None;
         self.alarms = Alarms();
+        self.tallies = ClusterTally();
+        self.tally = Tally();
+        self.tallyAt = 0;
         self.monitor = ResourceMonitor(settings.memoryLimit, settings.diskLimit);
         self.unsettled = {};
         self.membersStart = false;
@@ -849,6 +862,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             Some(d) => { d.tick(); }
             None => {}
         }
+        self._tickTally();
         let ra = self.ra;
         ra.tick();
         let meta = self.meta;
@@ -1592,7 +1606,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             w.finished(e.message);
             return;
         } catch (AmqpError as e) {
-            w.finished(e.name + ": " + e.explanation);
+            w.finished(Lent(e.name + ": " + e.explanation).text);
             return;
         }
         match changeOp(self.realm.definitions, trial.definitions, meta.version) {
@@ -2018,6 +2032,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub safe modifier func linkUp(node: string): void {
         self._sayCluster(node);
         self._sayAlarms(node);
+        self._sayTally(node);
         self._sayEndpoint(node);
         self._sayPlugins(node);
         let ra = self.ra;
@@ -2026,6 +2041,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     pub safe modifier func linkDown(node: string): void {
         self._alarmsAre(node, 0);
+        let there = self.tallies;
+        there.forget(node);
         match self.discovery {
             Some(d) => { d.lose(node); }
             None => {}
@@ -2125,6 +2142,16 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             self._displaceClient(client, r.u8() == 1);
         } else if (kind == SAYS_ALARMS) {
             self._alarmsAre(node, r.u8());
+        } else if (kind == SAYS_TALLY) {
+            let t = Tally();
+            var left = r.u32();
+            while (left > 0) {
+                let name = r.longstr();
+                t.numbers[name] = r.u32();
+                left = left - 1;
+            }
+            let there = self.tallies;
+            there.hear(node, t);
         } else if (kind == SAYS_PLUGINS) {
             self.pluginsOf[node] = r.longstr();
         } else if (kind == SAYS_GONE) {
@@ -2227,16 +2254,16 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let everywhere = a.anywhere();
         if (not a.set(node, bits)) { return; }
         for (s in sourcesOf(bits & (7 - was))) {
-            self.host.log("warning", s + " resource limit alarm set on node " + node + ". Publishers will be blocked until this "
-                + "alarm clears");
+            self.host.log("warning", Lent(s + " resource limit alarm set on node " + node + ". Publishers will be blocked until this "
+                + "alarm clears").text);
             if (node == self.nodeName) { self._alarmTold("alarm_set", s, node); }
         }
         for (s in sourcesOf(was & (7 - bits))) {
-            self.host.log("warning", s + " resource limit alarm cleared on node " + node);
+            self.host.log("warning", Lent(s + " resource limit alarm cleared on node " + node).text);
             if (node == self.nodeName) { self._alarmTold("alarm_cleared", s, node); }
         }
         for (s in sourcesOf(everywhere & (7 - a.anywhere()))) {
-            self.host.log("warning", s + " resource limit alarm cleared across the cluster");
+            self.host.log("warning", Lent(s + " resource limit alarm cleared across the cluster").text);
         }
         for (c in self.connections.values()) {
             c.alarmsChanged();
@@ -2247,6 +2274,59 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             let c = x.connection;
             c.alarmsChanged();
         }
+    }
+
+    # ---- how much of what is limited each node has
+
+    safe func _sayTally(node: string): void {
+        let l = self.links;
+        let w = l.frame(SAYS_TALLY);
+        w.u32(self.tally.numbers.length());
+        for (k in self.tally.numbers.keys()) {
+            w.longstr(k);
+            w.u32(self.tally.numbers.get(k).unwrap_or(0));
+        }
+        l.post(node);
+    }
+    safe func _tallyUp(): Tally {
+        let out = Tally();
+        let a = self.realm.accessControl();
+        for (c in self.listedConnections()) {
+            if (c.isOpen()) {
+                let user = c.userName();
+                if (a.connectionsAllowed(user) >= 0) { out.add(OF_USER, user, 1); }
+                if (a.channelsAllowed(user) >= 0) { out.add(CHANNELS_OF_USER, user, c.channelCount()); }
+                if (self._isLimited(c.vhostName)) { out.add(OF_VHOST, c.vhostName, 1); }
+            }
+        }
+        for (x in self.others.values()) {
+            let user = x.connection.countedUser();
+            if (user != "") {
+                if (a.connectionsAllowed(user) >= 0) { out.add(OF_USER, user, 1); }
+                let vhost = x.connection.openVhost();
+                if (self._isLimited(vhost)) { out.add(OF_VHOST, vhost, 1); }
+            }
+        }
+        return out;
+    }
+    func _isLimited(vhost: string): bool {
+        match self.realm.vhostNamed(vhost) {
+            Some(v) => { return v.maxConnections >= 0; }
+            None => { return false; }
+        }
+    }
+    # Some connection or channel comes or goes.
+    modifier func _tallyChanges(): void { self.tallyAt = 0; }
+    safe modifier func _tickTally(): void {
+        let now = self.nowMs();
+        if (now < self.tallyAt) { return; }
+        self.tallyAt = now + TALLY_MS;
+        let up = self.links.upNodes();
+        if (up.length() == 0) { return; }
+        let t = self._tallyUp();
+        if (t.isLike(self.tally)) { return; }
+        self.tally = t;
+        for (n in up) { self._sayTally(n); }
     }
 
     # ---- what tools and other nodes ask
@@ -2595,7 +2675,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         return n;
     }
 
-    pub func checkConnectionLimits(user: User, vhost: string): void {
+    pub safe modifier func checkConnectionLimits(user: User, vhost: string): void {
         self.checkNodeLimit();
         self.checkUserLimits(user, vhost);
     }
@@ -2610,10 +2690,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         for (x in self.others.values()) { if (x.connection.countedAs().startsWith(protocol)) { n = n + 1; } }
         return n;
     }
-    pub func checkUserLimits(user: User, vhost: string): void {
+    pub safe modifier func checkUserLimits(user: User, vhost: string): void {
+        self._tallyChanges();
+        let t = self.tallies;
         match self.realm.vhostNamed(vhost) {
             Some(v) => {
-                if (v.maxConnections >= 0 and self._count("", vhost) >= v.maxConnections) {
+                if (v.maxConnections >= 0 and self._count("", vhost) + t.elsewhere(OF_VHOST, vhost) >= v.maxConnections) {
                     throw AmqpError("not_allowed", "access to vhost '" + vhost + "' refused for user '" + user.name
                         + "': connection limit (" + v.maxConnections.to_string() + ") is reached");
                 }
@@ -2621,7 +2703,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             None => {}
         }
         let most = self.realm.accessControl().connectionsAllowed(user.name);
-        if (most >= 0 and self._count(user.name, "") >= most) {
+        if (most >= 0 and self._count(user.name, "") + t.elsewhere(OF_USER, user.name) >= most) {
             throw AmqpError("not_allowed", "connection refused for user '" + user.name + "': user connection limit ("
                 + most.to_string() + ") is reached");
         }
@@ -2633,9 +2715,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         return n;
     }
 
-    pub func checkChannelLimits(user: User): void {
+    pub safe modifier func checkChannelLimits(user: User): void {
+        self._tallyChanges();
+        let t = self.tallies;
         let its = self.realm.accessControl().channelsAllowed(user.name);
-        if (its >= 0 and self._channels(user.name) >= its) {
+        if (its >= 0 and self._channels(user.name) + t.elsewhere(CHANNELS_OF_USER, user.name) >= its) {
             throw AmqpError("not_allowed", "number of channels opened for user '" + user.name
                 + "' has reached the maximum allowed user limit of " + its.to_string());
         }
@@ -2671,6 +2755,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.others[id] = ProtocolEntry(id, self.connectionKey(id), c);
     }
     pub safe modifier func dismiss(id: int): void {
+        self._tallyChanges();
         match self.others.remove(id) {
             Some(x) => {
                 let c = x.connection;
@@ -2772,11 +2857,13 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         return c;
     }
     pub modifier func leftWithin(key: string, id: int): void {
+        self._tallyChanges();
         let gone = self.within.remove(key);
         let last = self.directs.remove(id);
     }
 
     pub safe modifier func disconnect(gone: Connection): void {
+        self._tallyChanges();
         let c = gone;
         let last = self.connections.remove(c.id);
         c.lost();
