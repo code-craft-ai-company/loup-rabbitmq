@@ -223,7 +223,53 @@ class Mark {
     }
 }
 
+# A snapshot that is on its way here, and an entry for it.
+class RaArrival {
+    ## Parts of a snapshot that is coming in.
+    pub var incoming: list[LogEntry];
+    pub var nextPart: int;
+    pub var incomingAt: int;
+    pub var held: list[BufferView];
+    ## Entries before a snapshot that stay in memory.
+    pub var tail: int;
+    pub func constructor() {
+        self.incoming = [];
+        self.nextPart = 0;
+        self.incomingAt = 0;
+        self.held = [];
+        self.tail = TAIL;
+    }
+}
+
+# When the others were last heard, and who is to lead next.
+class RaWatch {
+    pub var seenAt: int;
+    pub var since: int;
+    pub var quiet: bool;
+    ## Leading: who is to lead instead, for as long as that is tried.
+    pub var heir: string;
+    pub var heirUntil: int;
+    ## Goes up when the log is given up for a snapshot that it does not match: what the store has from before is void.
+    pub var era: int;
+    pub var votes: dict[string, bool];
+    pub var deadline: int;
+    pub var nextBeat: int;
+    pub func constructor() {
+        self.seenAt = 0;
+        self.since = 0;
+        self.quiet = false;
+        self.heir = "";
+        self.heirUntil = 0;
+        self.era = 0;
+        self.votes = {};
+        self.deadline = 0;
+        self.nextBeat = 0;
+    }
+}
+
 pub class RaServer {
+    let arrival: RaArrival;
+    let watch: RaWatch;
     pub let group: int;
     pub let node: string;
     let store: Store;
@@ -243,14 +289,10 @@ pub class RaServer {
     var snapshotMembers: list[Member];
     # What it refers to: the store must keep that until there is another, though the machine may be done with it.
     var snapshotNeeds: list[LogEntry];
-    var seenAt: int;
     var bytesSince: int;
     # The last entry that changed the members, 0 if the snapshot has it.
     var membersAt: int;
     var peers: dict[string, Peer];
-    var votes: dict[string, bool];
-    var deadline: int;
-    var nextBeat: int;
     # Leading: entries of its own that are not known to be safe, and up to where they are.
     var marks: list[Mark];
     ## Leading: how long it lately took until an entry was committed, in milliseconds. And which one is timed, since when.
@@ -264,23 +306,11 @@ pub class RaServer {
     ## Already on the list of those that want something (kept by the `RaNet`).
     pub var listed: bool;
     pub var gone: bool;
-    # Parts of a snapshot that is coming in.
-    var incoming: list[LogEntry];
-    var nextPart: int;
-    var incomingAt: int;
-    # Goes up when the log is given up for a snapshot that it does not match: what the store has from before is void.
-    var era: int;
-    var since: int;
-    var quiet: bool;
-    # Leading: who is to lead instead, for as long as that is tried.
-    var heir: string;
-    var heirUntil: int;
-    var held: list[BufferView];
-    ## Entries before a snapshot that stay in memory.
-    var tail: int;
 
     ## `members`: who begins the group; none when the store has the server from before.
     pub safe func constructor(group: int, node: string, members: list[Member], store: Store, net: RaNet, machine: RaMachine) {
+        self.arrival = RaArrival();
+        self.watch = RaWatch();
         self.group = group;
         self.node = node;
         self.store = store;
@@ -297,13 +327,9 @@ pub class RaServer {
         self.snapshotAt = 0;
         self.snapshotMembers = members;
         self.snapshotNeeds = [];
-        self.seenAt = 0;
         self.bytesSince = 0;
         self.membersAt = 0;
         self.peers = {};
-        self.votes = {};
-        self.deadline = 0;
-        self.nextBeat = 0;
         self.marks = [];
         self.latency = 0;
         self.timed = 0;
@@ -313,16 +339,6 @@ pub class RaServer {
         self.applying = false;
         self.listed = false;
         self.gone = false;
-        self.incoming = [];
-        self.nextPart = 0;
-        self.incomingAt = 0;
-        self.era = 0;
-        self.since = 0;
-        self.quiet = false;
-        self.heir = "";
-        self.heirUntil = 0;
-        self.held = [];
-        self.tail = TAIL;
         if (store.value(termKey(group)) == None) {
             self._keepTerm();
             let nothing = Buffer.allocate(1);
@@ -349,7 +365,7 @@ pub class RaServer {
         let w = WireWriter(64 + state.length());
         w.u64(index);
         w.u64(term);
-        w.u32(self.era);
+        w.u32(self.watch.era);
         writeMembers(edits: w, self.snapshotMembers);
         w.bytesOf(state);
         let s = self.store;
@@ -366,7 +382,7 @@ pub class RaServer {
         let r = WireReader(s.value(snapshotKey(self.group))!);
         let index = r.u64();
         let term = r.u64();
-        self.era = r.u32();
+        self.watch.era = r.u32();
         let members = readMembers(r);
         self.members = members;
         self.snapshotMembers = members;
@@ -378,7 +394,7 @@ pub class RaServer {
         let found: FoundLog = s.takeLog(self.group);
         var there: dict[int, LogEntry] = {};
         for (e in found.entries.values()) {
-            if (e.live and e.era != self.era) { s.releaseEntry(e); }
+            if (e.live and e.era != self.watch.era) { s.releaseEntry(e); }
             if (e.live and e.index <= index) { there[e.index] = e; }
         }
         for (e in found.kept.values()) {
@@ -515,19 +531,19 @@ pub class RaServer {
         l.reset(0, 0);
         self.snapshotNeeds = [];
         self.marks = [];
-        self.incoming = [];
-        self.held = [];
+        self.arrival.incoming = [];
+        self.arrival.held = [];
         self.peers = {};
     }
-    pub modifier func setSince(n: int): void { self.since = n; }
+    pub safe modifier func setSince(n: int): void { self.watch.since = n; }
     func _knowsItself(): bool {
-        if (self.since == 0) { return true; }
-        for (m in self.members) { if (m.node == self.node) { return m.since == self.since; } }
+        if (self.watch.since == 0) { return true; }
+        for (m in self.members) { if (m.node == self.node) { return m.since == self.watch.since; } }
         return false;
     }
     ## This member alone is the group from now on, whatever the others know: what only they know is lost.
     pub safe modifier func standAlone(): void {
-        let me = [Member(self.node, VOTER, self.since)];
+        let me = [Member(self.node, VOTER, self.watch.since)];
         self.members = me;
         self._stand();
         let w = WireWriter(128);
@@ -562,9 +578,9 @@ pub class RaServer {
         if (self.role != LEADER or not self.isReady or not self._isVoter(node)) { return false; }
         match self.peers.get(node) {
             Some(p) => {
-                if (self.heir == node) { return true; }
-                self.heir = node;
-                self.heirUntil = self.net.nowMs() + HAND_OVER_MS;
+                if (self.watch.heir == node) { return true; }
+                self.watch.heir = node;
+                self.watch.heirUntil = self.net.nowMs() + HAND_OVER_MS;
                 self._handOver(p);
                 p.speak();
                 let n = self.net;
@@ -575,37 +591,37 @@ pub class RaServer {
         }
     }
     safe modifier func _handOver(p: Peer): void {
-        if (p.node != self.heir) { return; }
+        if (p.node != self.watch.heir) { return; }
         if (p.match_ < self.log.last()) { return; }
         let n = self.net;
         n.send(p.node, RaMessage(HAND_OVER, self.group, self.term), 0);
     }
     safe modifier func _keepLeading(): void {
-        self.heir = "";
-        let some = self.held;
-        self.held = [];
+        self.watch.heir = "";
+        let some = self.arrival.held;
+        self.arrival.held = [];
         for (d in some) { let index = self._propose(COMMAND, d); }
     }
     ## Quiet members do not want to lead.
-    pub modifier func setQuiet(on: bool): void { self.quiet = on; }
+    pub safe modifier func setQuiet(on: bool): void { self.watch.quiet = on; }
 
     # ---- time, and who is there
 
-    modifier func _wait(ms: int): void { self.deadline = self.net.nowMs() + ms + self.net.random(ms); }
+    safe modifier func _wait(ms: int): void { self.watch.deadline = self.net.nowMs() + ms + self.net.random(ms); }
 
     ## The group is new and this member is to lead it.
     pub safe modifier func beginElection(): void { if (self.role != LEADER) { self._askForVotes(); } }
 
     pub safe modifier func tick(): void {
         let now = self.net.nowMs();
-        if (now >= self.seenAt + BEAT_MS) {
-            self.seenAt = now;
+        if (now >= self.watch.seenAt + BEAT_MS) {
+            self.watch.seenAt = now;
             if (self.applied - self.snapshotAt >= IDLE_ENTRIES or self.bytesSince >= IDLE_BYTES) { self._maybeSnapshot(); }
         }
         if (self.role == LEADER) {
-            if (self.heir != "" and now >= self.heirUntil) { self._keepLeading(); }
-            if (now >= self.nextBeat) {
-                self.nextBeat = now + BEAT_MS;
+            if (self.watch.heir != "" and now >= self.watch.heirUntil) { self._keepLeading(); }
+            if (now >= self.watch.nextBeat) {
+                self.watch.nextBeat = now + BEAT_MS;
                 for (p in self.peers.values()) {
                     # (a snapshot that got nowhere starts again)
                     match p.transfer {
@@ -617,7 +633,7 @@ pub class RaServer {
                 let n = self.net;
                 n.wants(self);
             }
-        } else if (now >= self.deadline and self._isVoter(self.node) and not self.quiet) {
+        } else if (now >= self.watch.deadline and self._isVoter(self.node) and not self.watch.quiet) {
             self.leader = "";
             self._askForVotes();
         }
@@ -658,9 +674,9 @@ pub class RaServer {
         self.role = FOLLOWER;
         self.leader = leader;
         self.isReady = false;
-        self.heir = "";
+        self.watch.heir = "";
         # (as with commands that are in the log of a leader that is one no more, who gave them has to give them again)
-        self.held = [];
+        self.arrival.held = [];
         if (led) {
             self.peers = {};
             self.marks = [];
@@ -678,10 +694,10 @@ pub class RaServer {
     safe modifier func _askForVotes(): void {
         self.role = PRE_CANDIDATE;
         self.leader = "";
-        self.votes = {};
-        self.votes[self.node] = true;
+        self.watch.votes = {};
+        self.watch.votes[self.node] = true;
         self._wait(ELECTION_MS * 2);
-        if (self._isMajority(self.votes)) {
+        if (self._isMajority(self.watch.votes)) {
             self._stand();
             return;
         }
@@ -696,10 +712,10 @@ pub class RaServer {
         self.votedFor = self.node;
         self._keepTerm();
         self.role = CANDIDATE;
-        self.votes = {};
-        self.votes[self.node] = true;
+        self.watch.votes = {};
+        self.watch.votes[self.node] = true;
         self._wait(ELECTION_MS * 2);
-        if (self._isMajority(self.votes)) {
+        if (self._isMajority(self.watch.votes)) {
             self._lead();
             return;
         }
@@ -718,7 +734,7 @@ pub class RaServer {
         self.marks = [];
         self.timed = 0;
         self.ownMatch = 0;
-        self.nextBeat = self.net.nowMs() + BEAT_MS;
+        self.watch.nextBeat = self.net.nowMs() + BEAT_MS;
         let nothing = Buffer.allocate(1);
         let index = self._propose(NOOP, nothing.filled());
     }
@@ -775,8 +791,8 @@ pub class RaServer {
         } else if (kind == PRE_VOTE_REPLY) {
             if (m.granted) {
                 if (self.role == PRE_CANDIDATE and m.term == self.term + 1) {
-                    self.votes[from_] = true;
-                    if (self._isMajority(self.votes)) { self._stand(); }
+                    self.watch.votes[from_] = true;
+                    if (self._isMajority(self.watch.votes)) { self._stand(); }
                 }
             } else if (m.term > self.term) {
                 self._setTerm(m.term);
@@ -787,8 +803,8 @@ pub class RaServer {
             if (m.term > self.term) {
                 self._setTerm(m.term);
             } else if (m.granted and m.term == self.term and self.role == CANDIDATE) {
-                self.votes[from_] = true;
-                if (self._isMajority(self.votes)) { self._lead(); }
+                self.watch.votes[from_] = true;
+                if (self._isMajority(self.watch.votes)) { self._lead(); }
             }
         } else if (kind == APPEND or kind == SNAPSHOT) {
             if (m.term < self.term) {
@@ -850,7 +866,7 @@ pub class RaServer {
                 }
                 if (not there) {
                     let mine = e;
-                    mine.setEra(self.era);
+                    mine.setEra(self.watch.era);
                     log.push(mine);
                     s.addEntry(mine);
                     self.bytesSince = self.bytesSince + e.data.length();
@@ -891,13 +907,13 @@ pub class RaServer {
             return;
         }
         if (m.part == 0) {
-            self.incoming = [];
-            self.nextPart = 0;
-            self.incomingAt = m.index;
+            self.arrival.incoming = [];
+            self.arrival.nextPart = 0;
+            self.arrival.incomingAt = m.index;
         }
-        if (m.part != self.nextPart or m.index != self.incomingAt) { return; }
-        self.nextPart = m.part + 1;
-        for (e in m.entries) { self.incoming.push(e); }
+        if (m.part != self.arrival.nextPart or m.index != self.arrival.incomingAt) { return; }
+        self.arrival.nextPart = m.part + 1;
+        for (e in m.entries) { self.arrival.incoming.push(e); }
         if (not m.granted) {
             let a = RaMessage(SNAPSHOT_REPLY, self.group, self.term);
             a.at(m.index, 0);
@@ -913,15 +929,15 @@ pub class RaServer {
         let needs = machine.neededEntries();
         let old = needs.all;
         var there: dict[int, LogEntry] = {};
-        for (e in self.incoming) {
+        for (e in self.arrival.incoming) {
             s.keepEntry(e);
             there[e.index] = e;
         }
-        self.incoming = [];
-        self.nextPart = 0;
+        self.arrival.incoming = [];
+        self.arrival.nextPart = 0;
         self.snapshotMembers = m.members;
         let state: BufferView = m.state!;
-        self.era = self.era + 1;
+        self.watch.era = self.watch.era + 1;
         self._keepSnapshot(m.index, m.logTerm, state);
         for (e in old) { s.releaseEntry(e); }
         for (e in self.snapshotNeeds) { s.releaseEntry(e); }
@@ -943,9 +959,9 @@ pub class RaServer {
     ## Leading: takes a command. Its index, or -1 when this member does not lead.
     pub safe modifier func propose(data: BufferView): int {
         if (self.role != LEADER or self.gone) { return -1; }
-        if (self.heir != "") {
-            self.held.push(data);
-            return self.log.last() + self.held.length();
+        if (self.watch.heir != "") {
+            self.arrival.held.push(data);
+            return self.log.last() + self.arrival.held.length();
         }
         return self._propose(COMMAND, data);
     }
@@ -954,7 +970,7 @@ pub class RaServer {
         let log = self.log;
         let index = log.last() + 1;
         let e = LogEntry(self.group, index, self.term, kind, self.net.wallMs(), data);
-        e.setEra(self.era);
+        e.setEra(self.watch.era);
         log.push(e);
         let s = self.store;
         s.addEntry(e);
@@ -1180,7 +1196,7 @@ pub class RaServer {
         for (e in self.snapshotNeeds) { if (not e.needed) { s.releaseEntry(e); } }
         let needs = machine.neededEntries();
         self.snapshotNeeds = needs.all;
-        log.dropTo(self.applied - self.tail);
+        log.dropTo(self.applied - self.arrival.tail);
     }
 
     ## The machine is done with an entry it needed. (The store lets go of it with the next snapshot.)
@@ -1189,7 +1205,7 @@ pub class RaServer {
         e.need(false);
         if (e.index <= self.snapshotAt) { self.bytesSince = self.bytesSince + e.data.length(); }
     }
-    pub modifier func setTail(n: int): void { self.tail = n; }
+    pub safe modifier func setTail(n: int): void { self.arrival.tail = n; }
     pub modifier func list_(on: bool): void { self.listed = on; }
     pub func lastIndex(): int { return self.log.last(); }
     pub func snapshotIndex(): int { return self.snapshotAt; }

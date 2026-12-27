@@ -244,7 +244,60 @@ func capabilities(): FieldValue {
 
 const WITHIN_FRAME: int = 131072;
 
+# Who the client says it is.
+class ConnectionLogin {
+    pub var user: User?;
+    pub var vhost: VHost?;
+    pub var mechanism: string;
+    ## The name that somebody tried to log in with.
+    pub var tried: string;
+    pub var capabilityTable: list[TableEntry];
+    pub var clientProperties: list[TableEntry];
+    ## What the auth backends were asked about its user.
+    pub let book: AskBook;
+    ## The method of the connection that came now has to wait for an answer. (Not told by an exception all the way: what was decoded
+    ## would not be let go of in natively compiled Loup 1.36.1.)
+    pub var comesAgain: bool;
+    pub func constructor() {
+        self.user = None;
+        self.vhost = None;
+        self.mechanism = "";
+        self.tried = "";
+        self.capabilityTable = [];
+        self.clientProperties = [];
+        self.book = AskBook();
+        self.comesAgain = false;
+    }
+}
+
+# What came and is not done with.
+class ConnectionFlow {
+    pub var receives: int;
+    ## At most one: what messages come by, instead of their bytes.
+    pub var trays: list[MessageTray];
+    pub var slots: dict[int, ChannelSlot];
+    pub var confirming: list[ChannelSlot];
+    ## A channel that published more to quorum queues than they have taken yet.
+    pub var crowded: Channel?;
+    pub var heldBytes: int;
+    ## It published while the cluster is low on something: nothing is read from it until that is over. And its client knows.
+    pub var blocked: bool;
+    pub var saidBlocked: bool;
+    pub func constructor() {
+        self.receives = 0;
+        self.trays = [];
+        self.slots = {};
+        self.confirming = [];
+        self.crowded = None;
+        self.heldBytes = 0;
+        self.blocked = false;
+        self.saidBlocked = false;
+    }
+}
+
 pub class Connection implements ChannelHome, OpWaiter {
+    let login: ConnectionLogin;
+    let flow: ConnectionFlow;
     pub let id: int;
     ## Its name in the definitions, which no other has.
     pub let key: string;
@@ -257,14 +310,7 @@ pub class Connection implements ChannelHome, OpWaiter {
     let host: BrokerHost;
     pub let out: ConnOutput;
     var state: int;
-    var user: User?;
-    var vhost: VHost?;
     pub var vhostName: string;
-    var mechanism: string;
-    # The name that somebody tried to log in with.
-    var tried: string;
-    var capabilityTable: list[TableEntry];
-    var clientProperties: list[TableEntry];
     pub let connectedAt: int;
     pub var bytesIn: int;
     # As one that was opened.
@@ -274,30 +320,14 @@ pub class Connection implements ChannelHome, OpWaiter {
     var isDirect: bool;
     # What its messages count for.
     var countedAs: string;
-    var receives: int;
     var channelMax: int;
     var frameMax: int;
     var heartbeat: int;
-    # At most one: what messages come by, instead of their bytes.
-    var trays: list[MessageTray];
-    var slots: dict[int, ChannelSlot];
-    var confirming: list[ChannelSlot];
-    # A channel that published more to quorum queues than they have taken yet.
-    var crowded: Channel?;
-    var heldBytes: int;
     # Until when the client that is leaving waits for what its channels still have to do; -1 if none is.
     var leavesBy: int;
-    # The method of the connection that came now has to wait for an answer. (Not told by an exception all the way: what was decoded
-    # would not be let go of in natively compiled Loup 1.36.1.)
-    var comesAgain: bool;
-    # What the auth backends were asked about its user.
-    let book: AskBook;
     # The client wants to go, but its exclusive queues are still there.
     var closeOkWaits: bool;
     var closeOkOwed: bool;
-    # It published while the cluster is low on something: nothing is read from it until that is over. And its client knows.
-    var blocked: bool;
-    var saidBlocked: bool;
     ## The client speaks AMQP 1.0, for which there is another connection (rabbit_amqp_reader.loup).
     pub var isNewer: bool;
     ## The socket can be closed once `out` is sent.
@@ -309,16 +339,13 @@ pub class Connection implements ChannelHome, OpWaiter {
 
     pub func constructor(id: int, key: string, who: Caller, home: ConnectionHome, host: BrokerHost,
         out: ConnOutput) {
+        self.login = ConnectionLogin();
+        self.flow = ConnectionFlow();
         self.id = id;
         self.key = key;
-        self.heldBytes = 0;
         self.leavesBy = -1;
-        self.comesAgain = false;
-        self.book = AskBook();
         self.closeOkWaits = false;
         self.closeOkOwed = false;
-        self.blocked = false;
-        self.saidBlocked = false;
         self.name = who.name;
         self.loopback = who.loopback;
         self.tls = who.tls;
@@ -326,29 +353,18 @@ pub class Connection implements ChannelHome, OpWaiter {
         self.host = host;
         self.out = out;
         self.state = HANDSHAKE;
-        self.user = None;
-        self.vhost = None;
         self.vhostName = "";
-        self.mechanism = "";
-        self.tried = "";
-        self.capabilityTable = [];
-        self.clientProperties = [];
         self.connectedAt = host.wallMs();
         self.bytesIn = 0;
         self.isCounted = false;
         self.isWithin = false;
         self.isDirect = false;
         self.countedAs = "amqp091";
-        self.receives = 0;
         let settings = home.brokerSettings();
         self.settings = settings;
         self.channelMax = settings.channelMax;
         self.frameMax = FRAME_MIN;
         self.heartbeat = 0;
-        self.slots = {};
-        self.trays = [];
-        self.confirming = [];
-        self.crowded = None;
         self.isNewer = false;
         self.done = false;
         self.receivedAt = host.nowMs();
@@ -363,7 +379,7 @@ pub class Connection implements ChannelHome, OpWaiter {
     pub func userName(): string { return self._userName(); }
     ## Counts for the limits.
     pub func isOpen(): bool { return self.state == RUNNING; }
-    pub func channelCount(): int { return self.slots.length(); }
+    pub func channelCount(): int { return self.flow.slots.length(); }
     pub func pid(): string { return pidOfKey(self.key, 0); }
 
     # (amqp_direct_connection: what it does not know is left out.)
@@ -379,7 +395,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         m.text("name", self.name);
         m.text("user", self._userName());
         m.text("vhost", self.vhostName);
-        m.add("client_properties", FieldValue.table(self.clientProperties));
+        m.add("client_properties", FieldValue.table(self.login.clientProperties));
         m.atom("type", "direct");
         m.number("connected_at", self.connectedAt);
         return m.value();
@@ -400,13 +416,13 @@ pub class Connection implements ChannelHome, OpWaiter {
         let tls = self.tls;
         tls.tell(m);
         var state = stateName(self.state);
-        if (self.blocked) {
+        if (self.flow.blocked) {
             state = "blocked";
         } else if (self.state == RUNNING and self.home.alarmed() != 0) {
             state = "blocking";
         }
         m.atom("state", state);
-        m.number("channels", self.slots.length());
+        m.number("channels", self.flow.slots.length());
         if (self.state == HANDSHAKE) {
             m.atom("protocol", "none");
         } else {
@@ -416,15 +432,15 @@ pub class Connection implements ChannelHome, OpWaiter {
             v.add(intOf(1));
             m.add("protocol", v.value());
         }
-        m.text("auth_mechanism", self.mechanism);
+        m.text("auth_mechanism", self.login.mechanism);
         m.text("user", self._userName());
         m.text("vhost", self.vhostName);
         m.number("timeout", self.heartbeat);
         m.number("frame_max", self.frameMax);
         m.number("channel_max", self.channelMax);
-        m.add("client_properties", FieldValue.table(self.clientProperties));
+        m.add("client_properties", FieldValue.table(self.login.clientProperties));
         m.number("recv_oct", self.bytesIn);
-        m.number("recv_cnt", self.receives);
+        m.number("recv_cnt", self.flow.receives);
         m.number("send_oct", self.out.bytesOut);
         m.number("send_cnt", self.out.sends);
         m.number("send_pend", self.out.length());
@@ -433,20 +449,20 @@ pub class Connection implements ChannelHome, OpWaiter {
     }
     pub func publisherCount(): int {
         var n = 0;
-        for (s in self.slots.values()) { if (s.channel.hasPublished()) { n = n + 1; } }
+        for (s in self.flow.slots.values()) { if (s.channel.hasPublished()) { n = n + 1; } }
         return n;
     }
     pub func consumerCount(): int {
         var n = 0;
-        for (s in self.slots.values()) { n = n + s.channel.consumerCount(); }
+        for (s in self.flow.slots.values()) { n = n + s.channel.consumerCount(); }
         return n;
     }
     pub safe func channelInfo(to: ListOf): void {
         let out = to;
-        for (s in self.slots.values()) { out.add(s.channel.info(self.name)); }
+        for (s in self.flow.slots.values()) { out.add(s.channel.info(self.name)); }
     }
     func _userName(): string {
-        match self.user {
+        match self.login.user {
             Some(u) => { return u.name; }
             None => { return ""; }
         }
@@ -464,7 +480,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         var at = 0;
         let n = data.length();
         var on = true;
-        while (on and not self.done and not self.blocked) {
+        while (on and not self.done and not self.flow.blocked) {
             var used = 0;
             if (self.state == DEAD) {
                 used = n - at;
@@ -476,8 +492,8 @@ pub class Connection implements ChannelHome, OpWaiter {
             } else {
                 # (it comes once more when the answers are there)
                 used = self._frame(data, at, n);
-                if (self.comesAgain) {
-                    self.comesAgain = false;
+                if (self.login.comesAgain) {
+                    self.login.comesAgain = false;
                     used = 0;
                 }
             }
@@ -486,15 +502,15 @@ pub class Connection implements ChannelHome, OpWaiter {
         }
         self._flush();
         self.bytesIn = self.bytesIn + at;
-        self.receives = self.receives + 1;
+        self.flow.receives = self.flow.receives + 1;
         return at;
     }
 
     # Sends the confirms of the channels that have some.
     safe modifier func _flush(): void {
-        if (self.confirming.length() == 0) { return; }
-        let xs = self.confirming;
-        self.confirming = [];
+        if (self.flow.confirming.length() == 0) { return; }
+        let xs = self.flow.confirming;
+        self.flow.confirming = [];
         for (s in xs) {
             s.list(false);
             let c = s.channel;
@@ -551,7 +567,7 @@ pub class Connection implements ChannelHome, OpWaiter {
 
     func _offered(): string {
         var out: list[string] = [];
-        for (m in self.settings.mechanisms) { if (self.settings.offers(m, self.tls)) { out.push(m); } }
+        for (m in self.settings.logins.mechanisms) { if (self.settings.offers(m, self.tls)) { out.push(m); } }
         return out.join(" ");
     }
 
@@ -627,24 +643,24 @@ pub class Connection implements ChannelHome, OpWaiter {
     # ---- channels
 
     safe modifier func _slot(number: int): ChannelSlot {
-        match self.slots.get(number) {
+        match self.flow.slots.get(number) {
             Some(s) => { return s; }
             None => {}
         }
-        if (self.channelMax != 0 and self.slots.length() >= self.channelMax) {
-            throw AmqpError("not_allowed", "number of channels opened (" + self.slots.length().to_string()
+        if (self.channelMax != 0 and self.flow.slots.length() >= self.channelMax) {
+            throw AmqpError("not_allowed", "number of channels opened (" + self.flow.slots.length().to_string()
                 + ") has reached the negotiated channel_max (" + self.channelMax.to_string() + ")");
         }
-        let v: VHost = self.vhost!;
-        let u: User = self.user!;
+        let v: VHost = self.login.vhost!;
+        let u: User = self.login.user!;
         let isSeen = self.isDirect or not self.isWithin;
         if (isSeen) { self.home.checkChannelLimits(u); }
         let c = Channel(number, self.id, self.key, self, self.host, v, u, self.settings, self.out,
-            fieldIsTrue(self.capabilityTable, "consumer_cancel_notify"), self.home.coreMetrics(), self.countedAs);
+            fieldIsTrue(self.login.capabilityTable, "consumer_cancel_notify"), self.home.coreMetrics(), self.countedAs);
         if (isSeen) { c.announce(self.name); }
-        for (t in self.trays) { c.publishFrom(t); }
+        for (t in self.flow.trays) { c.publishFrom(t); }
         let s = ChannelSlot(c);
-        self.slots[number] = s;
+        self.flow.slots[number] = s;
         return s;
     }
 
@@ -768,7 +784,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         if (c.isPaused() or s.isAsking) {
             let h = HeldMethod(id, m, props, body);
             s.hold(h);
-            self.heldBytes = self.heldBytes + h.size();
+            self.flow.heldBytes = self.flow.heldBytes + h.size();
             return;
         }
         s.run(id);
@@ -777,44 +793,44 @@ pub class Connection implements ChannelHome, OpWaiter {
         if (isAsked) {
             let h = HeldMethod(id, m, props, body);
             s.ask(h);
-            self.heldBytes = self.heldBytes + h.size();
+            self.flow.heldBytes = self.flow.heldBytes + h.size();
             let desk = self.home.accessControl().desk;
-            desk.waitFor(self.user!.book(), AskingChannel(self, c.number));
+            desk.waitFor(self.login.user!.book(), AskingChannel(self, c.number));
             return;
         }
         if (c.state == CHANNEL_GONE) {
-            let gone = self.slots.remove(c.number);
+            let gone = self.flow.slots.remove(c.number);
         } else {
             self._list(s);
-            if (c.isCrowded()) { self.crowded = Some(c); }
+            if (c.isCrowded()) { self.flow.crowded = Some(c); }
         }
     }
 
     # ---- alarms: who publishes is held up
 
-    pub func isBlocked(): bool { return self.blocked and self.state == RUNNING and not self.done; }
+    pub func isBlocked(): bool { return self.flow.blocked and self.state == RUNNING and not self.done; }
     safe modifier func _publishing(): void {
         let low = self.home.alarmed();
         # (a client within the broker is told otherwise, and holds itself up)
         if (low == 0 or self.state != RUNNING or self.isWithin) { return; }
-        self.blocked = true;
-        if (not self.saidBlocked and fieldIsTrue(self.capabilityTable, "connection.blocked")) {
-            self.saidBlocked = true;
+        self.flow.blocked = true;
+        if (not self.flow.saidBlocked and fieldIsTrue(self.login.capabilityTable, "connection.blocked")) {
+            self.flow.saidBlocked = true;
             let o = self.out;
             o.method(0, ConnectionBlocked(blockedBy(low)));
         }
     }
     ## An alarm was set or cleared.
     pub safe modifier func alarmsChanged(): void {
-        if (not self.blocked or self.home.alarmed() != 0) { return; }
-        self.blocked = false;
+        if (not self.flow.blocked or self.home.alarmed() != 0) { return; }
+        self.flow.blocked = false;
         # (its heartbeats were not read either)
         self.receivedAt = self.host.nowMs();
-        if (self.saidBlocked and self.state == RUNNING) {
+        if (self.flow.saidBlocked and self.state == RUNNING) {
             let o = self.out;
             o.method(0, ConnectionUnblocked());
         }
-        self.saidBlocked = false;
+        self.flow.saidBlocked = false;
     }
 
     pub func isLeaving(): bool { return self.leavesBy >= 0; }
@@ -822,7 +838,7 @@ pub class Connection implements ChannelHome, OpWaiter {
     pub modifier func lingers(): bool {
         if (self.state != RUNNING or self.done) { return false; }
         var some = false;
-        for (s in self.slots.values()) { if (s.held.length() > 0) { some = true; } }
+        for (s in self.flow.slots.values()) { if (s.held.length() > 0) { some = true; } }
         if (not some) { return false; }
         let now = self.host.nowMs();
         if (self.leavesBy < 0) { self.leavesBy = now + CLOSING_TIMEOUT * 1000; }
@@ -830,9 +846,9 @@ pub class Connection implements ChannelHome, OpWaiter {
     }
     ## So much waits for channels that the client should.
     pub func isHeld(): bool {
-        if (self.book.isWaiting()) { return true; }
-        if (self.heldBytes > MOST_HELD) { return true; }
-        match self.crowded {
+        if (self.login.book.isWaiting()) { return true; }
+        if (self.flow.heldBytes > MOST_HELD) { return true; }
+        match self.flow.crowded {
             Some(c) => { return c.isCrowded(); }
             None => { return false; }
         }
@@ -859,7 +875,7 @@ pub class Connection implements ChannelHome, OpWaiter {
     }
 
     pub safe modifier func channelHasNews(number: int): void {
-        match self.slots.get(number) {
+        match self.flow.slots.get(number) {
             Some(s) => { self._list(s); }
             None => {}
         }
@@ -871,12 +887,12 @@ pub class Connection implements ChannelHome, OpWaiter {
         if (slot.listed) { return; }
         let s = slot;
         s.list(true);
-        self.confirming.push(s);
+        self.flow.confirming.push(s);
     }
 
     ## What a channel waited for has come: it goes on, and then with what came for it meanwhile.
     pub safe modifier func channelReady(number: int): void {
-        match self.slots.get(number) {
+        match self.flow.slots.get(number) {
             Some(s) => {
                 let c = s.channel;
                 try { c.goOn(); } catch (AmqpError as e) { self._channelFailed(number, e, s.runningId, false); }
@@ -890,7 +906,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         let x = s;
         let all = x.takeHeld();
         for (h in all) {
-            self.heldBytes = self.heldBytes - h.size();
+            self.flow.heldBytes = self.flow.heldBytes - h.size();
             if (self.state == RUNNING) {
                 try {
                     self._run(s, h.id, h.method, h.props, h.body);
@@ -902,7 +918,7 @@ pub class Connection implements ChannelHome, OpWaiter {
     }
     ## The auth backends told what the channel's method needs.
     pub safe modifier func channelMay(number: int): void {
-        match self.slots.get(number) {
+        match self.flow.slots.get(number) {
             Some(s) => {
                 if (not s.isAsking) { return; }
                 s.answered();
@@ -924,12 +940,12 @@ pub class Connection implements ChannelHome, OpWaiter {
             self._fail(number, e, id);
             return;
         }
-        match self.slots.get(number) {
+        match self.flow.slots.get(number) {
             Some(s) => {
                 let c = s.channel;
                 c.flushConfirms();
                 c.release();
-                for (h in s.takeHeld()) { self.heldBytes = self.heldBytes - h.size(); }
+                for (h in s.takeHeld()) { self.flow.heldBytes = self.flow.heldBytes - h.size(); }
             }
             None => {}
         }
@@ -965,12 +981,12 @@ pub class Connection implements ChannelHome, OpWaiter {
     # Everything the client had goes; the connection only waits for the client to go too.
     safe modifier func _shutDown(): void {
         self._flush();
-        for (s in self.slots.values()) {
+        for (s in self.flow.slots.values()) {
             let c = s.channel;
             c.release();
         }
-        self.slots = {};
-        match self.vhost {
+        self.flow.slots = {};
+        match self.login.vhost {
             Some(v) => {
                 if (self._hasExclusive(v)) {
                     let n = self.submit(ownerGoneOp(self.key, v.name), self);
@@ -1023,7 +1039,7 @@ pub class Connection implements ChannelHome, OpWaiter {
             if (e.isOn) { e.closed(self.info(), self.home.homeNode()); }
         }
         self.done = true;
-        self.vhost = None;
+        self.login.vhost = None;
     }
 
     ## The broker stops or an operator ends the connection.
@@ -1036,11 +1052,11 @@ pub class Connection implements ChannelHome, OpWaiter {
         let o = self.out;
         if (not o.stalled) { return; }
         o.clearStalled();
-        for (s in self.slots.values()) {
+        for (s in self.flow.slots.values()) {
             let c = s.channel;
             c.resume();
         }
-        match self.vhost {
+        match self.login.vhost {
             Some(v) => { v.settle(); }
             None => {}
         }
@@ -1050,7 +1066,7 @@ pub class Connection implements ChannelHome, OpWaiter {
     pub safe modifier func tick(): void {
         let now = self.host.nowMs();
         if (self.state == RUNNING) {
-            for (s in self.slots.values()) {
+            for (s in self.flow.slots.values()) {
                 let c = s.channel;
                 c.tick();
             }
@@ -1069,7 +1085,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         }
         if (self.heartbeat <= 0 or (self.state != RUNNING and self.state != OPENING)) { return; }
         if (now - self.sentAt >= self.heartbeat * 500) { o.heartbeat(); }
-        if (not self.blocked and now - self.receivedAt >= self.heartbeat * 2000) {
+        if (not self.flow.blocked and now - self.receivedAt >= self.heartbeat * 2000) {
             self._log("error", "closing AMQP connection " + self._what() + ":\nmissed heartbeats from client, timeout: "
                 + self.heartbeat.to_string() + "s");
             self._shutDown();
@@ -1107,7 +1123,7 @@ pub class Connection implements ChannelHome, OpWaiter {
         match m {
             AmqpMethod.ConnectionStartOk(x) => {
                 if (self.state == STARTING) {
-                    try { self._startOk(x); } catch (NotYet as e) { self.comesAgain = true; }
+                    try { self._startOk(x); } catch (NotYet as e) { self.login.comesAgain = true; }
                     return;
                 }
             }
@@ -1119,7 +1135,7 @@ pub class Connection implements ChannelHome, OpWaiter {
             }
             AmqpMethod.ConnectionOpen(x) => {
                 if (self.state == OPENING) {
-                    try { self._open(x.virtualHost); } catch (NotYet as e) { self.comesAgain = true; }
+                    try { self._open(x.virtualHost); } catch (NotYet as e) { self.login.comesAgain = true; }
                     return;
                 }
             }
@@ -1127,7 +1143,7 @@ pub class Connection implements ChannelHome, OpWaiter {
                 if (self.state == RUNNING) {
                     # (it comes once more)
                     if (self.lingers()) {
-                        self.comesAgain = true;
+                        self.login.comesAgain = true;
                         return;
                     }
                     self._shutDown();
@@ -1152,14 +1168,14 @@ pub class Connection implements ChannelHome, OpWaiter {
         var login: SaslLogin? = None;
         if (self.settings.offers(x.mechanism, self.tls)) {
             login = Some(saslLogin(self.home.accessControl(), self.settings, x.mechanism, x.response, self.tls, self.loopback,
-                hostOf(self.name.split(" -> ")[0]), self.book));
+                hostOf(self.name.split(" -> ")[0]), self.login.book));
         }
-        self.clientProperties = x.clientProperties;
+        self.login.clientProperties = x.clientProperties;
         match lookupField(x.clientProperties, "capabilities") {
-            Some(v) => { if (v.tag == TAG_TABLE) { self.capabilityTable = v.items; } }
+            Some(v) => { if (v.tag == TAG_TABLE) { self.login.capabilityTable = v.items; } }
             None => {}
         }
-        self.mechanism = x.mechanism;
+        self.login.mechanism = x.mechanism;
         self.state = SECURING;
         let access = self.home.accessControl();
         if (not self.settings.offers(x.mechanism, self.tls)) {
@@ -1170,7 +1186,7 @@ pub class Connection implements ChannelHome, OpWaiter {
             throw AmqpError("command_invalid", what + " authentication mechanism '" + x.mechanism + "'");
         }
         let l: SaslLogin = login!;
-        self.tried = l.name;
+        self.login.tried = l.name;
         let outcome = l.outcome;
         match outcome.user {
             Some(u) => {
@@ -1178,7 +1194,7 @@ pub class Connection implements ChannelHome, OpWaiter {
                     self._refuseLogin("user '" + u.name + "' can only connect via localhost");
                     return;
                 }
-                self.user = Some(u);
+                self.login.user = Some(u);
                 self._attempted(true);
             }
             None => {
@@ -1194,17 +1210,17 @@ pub class Connection implements ChannelHome, OpWaiter {
     safe modifier func _attempted(isIn: bool): void {
         let metrics = self.home.coreMetrics();
         let a = metrics.attempts;
-        a.add(hostOf(self.name.split(" -> ")[0]), self.tried, "amqp091", isIn);
+        a.add(hostOf(self.name.split(" -> ")[0]), self.login.tried, "amqp091", isIn);
         let e = metrics.events;
-        if (e.isOn) { e.login(self.info(), self.tried, isIn); }
+        if (e.isOn) { e.login(self.info(), self.login.tried, isIn); }
     }
     safe modifier func _refuseLogin(why: string): void {
         self._attempted(false);
-        self._log("error", "Error on AMQP connection (" + self.name + ", state: starting):\n" + self.mechanism
+        self._log("error", "Error on AMQP connection (" + self.name + ", state: starting):\n" + self.login.mechanism
             + " login refused: " + why);
-        if (fieldIsTrue(self.capabilityTable, "authentication_failure_close")) {
+        if (fieldIsTrue(self.login.capabilityTable, "authentication_failure_close")) {
             let o = self.out;
-            let e = AmqpError("access_refused", "Login was refused using authentication mechanism " + self.mechanism
+            let e = AmqpError("access_refused", "Login was refused using authentication mechanism " + self.login.mechanism
                 + ". For details see the broker logfile.");
             o.method(0, ConnectionClose(amqpErrorCode(e.name), replyText(e), 0, 0));
         }
@@ -1224,7 +1240,7 @@ pub class Connection implements ChannelHome, OpWaiter {
 
     ## Messages come from its client by `incoming`, and go to it by `outgoing`, instead of their bytes.
     pub safe modifier func tradeMessages(incoming: MessageTray, outgoing: MessageTray): void {
-        self.trays.push(incoming);
+        self.flow.trays.push(incoming);
         self.countedAs = LOCAL_SHOVEL;
         let o = self.out;
         o.deliverInto(outgoing);
@@ -1232,13 +1248,13 @@ pub class Connection implements ChannelHome, OpWaiter {
     ## A client within the broker: there is nothing left to say about who it is. (No limits hold for it, and it is no connection
     ## that anyone sees.)
     pub safe modifier func beginWithin(user: User, vhost: VHost, channels: int = 1): void {
-        self.user = Some(user);
-        self.vhost = Some(vhost);
+        self.login.user = Some(user);
+        self.login.vhost = Some(vhost);
         self.vhostName = vhost.name;
         self.isWithin = true;
         self.channelMax = channels;
         # (a client that has more than one hears of everything)
-        if (channels > 1) { self.capabilityTable = [TableEntry("consumer_cancel_notify", FieldValue.bool(true))]; }
+        if (channels > 1) { self.login.capabilityTable = [TableEntry("consumer_cancel_notify", FieldValue.bool(true))]; }
         self.frameMax = WITHIN_FRAME;
         self.state = RUNNING;
         self.deadline = -1;
@@ -1249,7 +1265,7 @@ pub class Connection implements ChannelHome, OpWaiter {
     ## From now on it is listed as one of those that upstream calls direct: a client of the plugins, with what it says of itself.
     pub safe modifier func beginDirect(properties: list[TableEntry]): void {
         self.isDirect = true;
-        self.clientProperties = properties;
+        self.login.clientProperties = properties;
         let n = self.home.coreMetrics();
         n.count(CONNECTION_CREATED);
         self.isCounted = true;
@@ -1258,13 +1274,13 @@ pub class Connection implements ChannelHome, OpWaiter {
     }
 
     safe modifier func _open(name: string): void {
-        let u: User = self.user!;
+        let u: User = self.login.user!;
         let v = self.home.vhostNamed(name);
         self.home.checkConnectionLimits(u, name);
         checkVhostAccess(u, name, v != None);
-        let b = self.book;
+        let b = self.login.book;
         b.finished();
-        self.vhost = v;
+        self.login.vhost = v;
         self.vhostName = name;
         self.state = RUNNING;
         let n = self.home.coreMetrics();
@@ -1327,8 +1343,8 @@ safe func externalLogin(access: AccessControl, settings: Settings, tls: TlsFacts
 pub safe func saslLogin(access: AccessControl, settings: Settings, mechanism: string, response: bytes, tls: TlsFacts, isLoopback: bool,
         address: string, book: AskBook): SaslLogin {
     if (mechanism == "EXTERNAL") { return externalLogin(access, settings, tls, address, book); }
-    var name = settings.anonymousUser;
-    var password = settings.anonymousPassword;
+    var name = settings.logins.anonymousUser;
+    var password = settings.logins.anonymousPassword;
     if (mechanism == "PLAIN") {
         let parts = plainParts(response);
         name = parts[0];

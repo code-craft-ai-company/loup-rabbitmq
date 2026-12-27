@@ -211,7 +211,135 @@ pub func optionsOf(args: list[TableEntry], qos: int): SubscriptionOptions {
     }
 }
 
+# What the client asked for when it connected, and its session.
+class MqttSession {
+    ## 0 as long as there was no CONNECT.
+    pub var version: int;
+    pub var clientId: string;
+    pub var isIdOurs: bool;
+    pub var isClean: bool;
+    ## In seconds, -1 for no limit.
+    pub var expiry: int;
+    pub var keepAlive: int;
+    pub var checkAt: int;
+    pub var checked: int;
+    pub var isSilent: bool;
+    pub var maxPacket: int;
+    pub var maxAlias: int;
+    pub var will: MqttMessage?;
+    pub var userProperties: list[string];
+    pub var registered: string;
+    pub func constructor() {
+        self.version = 0;
+        self.clientId = "";
+        self.isIdOurs = false;
+        self.isClean = true;
+        self.expiry = 0;
+        self.keepAlive = 0;
+        self.checkAt = -1;
+        self.checked = 0;
+        self.isSilent = false;
+        self.maxPacket = -1;
+        self.maxAlias = 0;
+        self.will = None;
+        self.userProperties = [];
+        self.registered = "";
+    }
+}
+
+# The messages under way to and from a client.
+class MqttFlow {
+    pub var bytesIn: int;
+    pub var receives: int;
+    pub let unanswered: PacketIds;
+    pub var wasReturned: bool;
+    ## The messages that the client is to acknowledge: the channel's tag of each packet.
+    pub let sent: dict[int, int];
+    pub var packetId: int;
+    ## Of messages that need no answer of the client's: those that are settled, and those that are given up.
+    pub let settled: list[int];
+    pub let discarded: list[int];
+    pub let aliasesIn: dict[int, string];
+    pub let aliasesOut: dict[string, int];
+    ## Packets that wait for their turn.
+    pub let held: list[WaitingPacket];
+    pub var nextHeld: int;
+    pub var heldBytes: int;
+    pub var hasPublished: bool;
+    pub func constructor() {
+        self.bytesIn = 0;
+        self.receives = 0;
+        self.unanswered = PacketIds();
+        self.wasReturned = false;
+        self.sent = {};
+        self.packetId = 1;
+        self.settled = [];
+        self.discarded = [];
+        self.aliasesIn = {};
+        self.aliasesOut = {};
+        self.held = [];
+        self.nextHeld = 0;
+        self.heldBytes = 0;
+        self.hasPublished = false;
+    }
+}
+
+# What a connection is waiting for, and what is to be done then.
+class MqttWork {
+    pub var asking: list[WaitingPacket];
+    pub var connecting: list[ConnectPacket];
+    ## The steps, last first, and the operation that is waited for.
+    pub let steps: list[MqttStep];
+    pub var awaited: int;
+    pub var isPresent: bool;
+    pub var wanted: list[WantedSubscription];
+    pub var unwanted: list[string];
+    pub var at: int;
+    pub var askedId: int;
+    pub var codes: list[int];
+    pub let retained: list[WantedSubscription];
+    pub func constructor() {
+        self.asking = [];
+        self.connecting = [];
+        self.steps = [];
+        self.awaited = -1;
+        self.isPresent = false;
+        self.wanted = [];
+        self.unwanted = [];
+        self.at = 0;
+        self.askedId = 0;
+        self.codes = [];
+        self.retained = [];
+    }
+}
+
+# How a connection ends.
+class MqttEnd {
+    pub var failure: string;
+    pub var sendsWill: bool;
+    ## Consumers wait until the client has its answer.
+    pub var isQuiet: bool;
+    pub var wasQuiet: bool;
+    ## When it is told that it may not come in, and with which code.
+    pub var rejectAt: int;
+    pub var rejectCode: int;
+    pub var closeCode: int;
+    pub func constructor() {
+        self.failure = "";
+        self.sendsWill = false;
+        self.isQuiet = false;
+        self.wasQuiet = false;
+        self.rejectAt = -1;
+        self.rejectCode = 0;
+        self.closeCode = 1000;
+    }
+}
+
 pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHome, ChannelOutput, OpWaiter {
+    let session: MqttSession;
+    let flow: MqttFlow;
+    let work: MqttWork;
+    let end: MqttEnd;
     pub let id: int;
     let key: string;
     pub let name: string;
@@ -231,76 +359,26 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     var certifiedName: string;
     var vhost: VHost?;
     var vhostName: string;
-    ## 0 as long as there was no CONNECT.
-    var version: int;
-    var clientId: string;
-    var isIdOurs: bool;
-    var isClean: bool;
-    # In seconds, -1 for no limit.
-    var expiry: int;
-    var keepAlive: int;
-    var checkAt: int;
-    var checked: int;
-    var isSilent: bool;
     var prefetch: int;
-    var maxPacket: int;
-    var maxAlias: int;
-    var will: MqttMessage?;
-    var userProperties: list[string];
-    var registered: string;
     # Its only channel, by the number 0.
     let channels: dict[int, Channel];
     var isCounted: bool;
-    var hasPublished: bool;
     var blocked: bool;
-    var bytesIn: int;
-    var receives: int;
     let subscriptions: dict[string, SubscriptionOptions];
     let consumes: dict[string, bool];
-    let unanswered: PacketIds;
-    var wasReturned: bool;
-    # The messages that the client is to acknowledge: the channel's tag of each packet.
-    let sent: dict[int, int];
-    var packetId: int;
-    # Of messages that need no answer of the client's: those that are settled, and those that are given up.
-    let settled: list[int];
-    let discarded: list[int];
-    let aliasesIn: dict[int, string];
-    let aliasesOut: dict[string, int];
     # What was found to be allowed; forgotten soon.
     let allowed: dict[string, bool];
-    # Packets that wait for their turn.
-    let held: list[WaitingPacket];
-    var nextHeld: int;
-    var heldBytes: int;
     # What the auth backends were asked, and the packet that waits for what they tell; while it logs in, the first one.
     let book: AskBook;
-    var asking: list[WaitingPacket];
-    var connecting: list[ConnectPacket];
-    # The steps, last first, and the operation that is waited for.
-    let steps: list[MqttStep];
-    var awaited: int;
-    var isPresent: bool;
-    var wanted: list[WantedSubscription];
-    var unwanted: list[string];
-    var at: int;
-    var askedId: int;
-    var codes: list[int];
-    var failure: string;
-    let retained: list[WantedSubscription];
-    var sendsWill: bool;
-    # Consumers wait until the client has its answer.
-    var isQuiet: bool;
-    var wasQuiet: bool;
-    # When it is told that it may not come in, and with which code.
-    var rejectAt: int;
-    var rejectCode: int;
-    var closeCode: int;
     var closeReason: string;
 
     pub safe func constructor(id: int, key: string, who: Caller, home: ProtocolHome, host: BrokerHost,
         out: ConnOutput,
             settings: MqttSettings) {
+        self.session = MqttSession();
+        self.flow = MqttFlow();
+        self.work = MqttWork();
+        self.end = MqttEnd();
         self.id = id;
         self.key = key;
         self.name = who.name;
@@ -319,60 +397,14 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         self.certifiedName = "";
         self.vhost = None;
         self.vhostName = "";
-        self.version = 0;
-        self.clientId = "";
-        self.isIdOurs = false;
-        self.isClean = true;
-        self.expiry = 0;
-        self.keepAlive = 0;
-        self.checkAt = -1;
-        self.checked = 0;
-        self.isSilent = false;
         self.prefetch = settings.prefetch;
-        self.maxPacket = -1;
-        self.maxAlias = 0;
-        self.will = None;
-        self.userProperties = [];
-        self.registered = "";
         self.channels = {};
         self.isCounted = false;
-        self.hasPublished = false;
         self.blocked = home.alarmed() != 0;
-        self.bytesIn = 0;
-        self.receives = 0;
         self.subscriptions = {};
         self.consumes = {};
-        self.unanswered = PacketIds();
-        self.wasReturned = false;
-        self.sent = {};
-        self.packetId = 1;
-        self.settled = [];
-        self.discarded = [];
-        self.aliasesIn = {};
-        self.aliasesOut = {};
         self.allowed = {};
-        self.held = [];
-        self.nextHeld = 0;
-        self.heldBytes = 0;
         self.book = AskBook();
-        self.asking = [];
-        self.connecting = [];
-        self.steps = [];
-        self.awaited = -1;
-        self.isPresent = false;
-        self.wanted = [];
-        self.unwanted = [];
-        self.at = 0;
-        self.askedId = 0;
-        self.codes = [];
-        self.failure = "";
-        self.retained = [];
-        self.sendsWill = false;
-        self.isQuiet = false;
-        self.wasQuiet = false;
-        self.rejectAt = -1;
-        self.rejectCode = 0;
-        self.closeCode = 1000;
         self.closeReason = "MQTT died";
     }
     pub modifier func comesByWeb(): void { self.isWeb = true; }
@@ -391,8 +423,8 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
 
     pub func protocolName(): string { if (self.isWeb) { return "http/web-mqtt"; } return "mqtt"; }
     pub func countedAs(): string {
-        if (self.version == 0) { return ""; }
-        return versionName(self.version);
+        if (self.session.version == 0) { return ""; }
+        return versionName(self.session.version);
     }
     pub func isOf(user: string, vhost: string): bool {
         return self.isCounted and (user == "" or self._userName() == user) and (vhost == "" or self.vhostName == vhost);
@@ -409,15 +441,15 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     pub safe modifier func terminate(why: string): void {
         if (self.done) { return; }
         if (self.isWeb) {
-            self._log("warning", "Web MQTT disconnecting client with ID '" + self.clientId + "' (" + asErlangText(self.name)
+            self._log("warning", "Web MQTT disconnecting client with ID '" + self.session.clientId + "' (" + asErlangText(self.name)
                 + "), reason: " + why);
         } else {
-            self._log("warning", "MQTT disconnecting client " + asErlangText(self.name) + " with client ID '" + self.clientId
+            self._log("warning", "MQTT disconnecting client " + asErlangText(self.name) + " with client ID '" + self.session.clientId
                 + "', reason: " + why);
         }
         if (why.contains("maintenance")) {
             self._sayGoodbye(RC_SERVER_SHUTTING_DOWN);
-            self.closeCode = 1001;
+            self.end.closeCode = 1001;
             self.closeReason = "server_initiated_disconnect";
         }
         self._leave(true);
@@ -426,28 +458,28 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     pub safe modifier func displaced(isQuiet: bool): void {
         if (self.done) { return; }
         if (self.isWeb) {
-            self._log("warning", "Web MQTT disconnecting a client with duplicate ID '" + self.clientId + "' ("
+            self._log("warning", "Web MQTT disconnecting a client with duplicate ID '" + self.session.clientId + "' ("
                 + asErlangText(self.name) + ")");
         } else {
             self._log("warning", "MQTT disconnecting client " + asErlangText(self.name) + " with duplicate id '"
-                + self.clientId + "'");
+                + self.session.clientId + "'");
         }
         self._sayGoodbye(RC_SESSION_TAKEN_OVER);
         self.closeReason = "server_initiated_disconnect";
         self._leave(not isQuiet);
     }
-    pub func bytesReceived(): int { return self.bytesIn; }
+    pub func bytesReceived(): int { return self.flow.bytesIn; }
     pub func bytesSent(): int { return self.out.bytesOut; }
     pub func isBlocked(): bool { return self.blocked and not self.done; }
     pub func isHeld(): bool {
         if (self.done) { return false; }
-        if (self.rejectAt >= 0 or self.heldBytes > MOST_WAITING) { return true; }
+        if (self.end.rejectAt >= 0 or self.flow.heldBytes > MOST_WAITING) { return true; }
         for (c in self.channels.values()) { return c.isCrowded(); }
         return false;
     }
     # One that has not published goes on reading while there is an alarm, and so does it once there is none.
     modifier func _throttle(): void {
-        let must = self.home.alarmed() != 0 and (self.version == 0 or self.hasPublished);
+        let must = self.home.alarmed() != 0 and (self.session.version == 0 or self.flow.hasPublished);
         if (self.blocked and not must) { self._startChecks(); }
         self.blocked = must;
     }
@@ -489,10 +521,10 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     safe modifier func _leave(sendsWill: bool): void {
         if (self.done) { return; }
         self.done = true;
-        self.steps.clear();
-        self.awaited = -1;
+        self.work.steps.clear();
+        self.work.awaited = -1;
         let o = self.out;
-        o.closeWeb(self.closeCode, self.closeReason);
+        o.closeWeb(self.end.closeCode, self.closeReason);
         o.nudge();
         for (c in self.channels.values()) {
             # (what the client acknowledged just before does not come again)
@@ -501,10 +533,10 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
             c.release();
         }
         self.channels.clear();
-        self.held.clear();
-        self.sent.clear();
-        self.settled.clear();
-        self.discarded.clear();
+        self.flow.held.clear();
+        self.flow.sent.clear();
+        self.flow.settled.clear();
+        self.flow.discarded.clear();
         let h = self.home;
         match self.vhost {
             Some(v) => {
@@ -512,31 +544,31 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
             }
             None => {}
         }
-        if (self.registered != "") { h.leaveClientId(self.id, self.registered); }
+        if (self.session.registered != "") { h.leaveClientId(self.id, self.session.registered); }
         if (self.isCounted) {
             let row = self.info();
             self.isCounted = false;
             let n = h.coreMetrics();
-            n.connectionClosed(self.id, self.vhostName, self.bytesIn, self.out.bytesOut);
+            n.connectionClosed(self.id, self.vhostName, self.flow.bytesIn, self.out.bytesOut);
             let e = n.events;
             if (e.isOn) { e.closed(row, h.homeNode()); }
             self.subscriptions.clear();
             if (sendsWill) { self._sendWill(); }
         }
-        if (self.steps.length() == 0) { self._gone(); }
+        if (self.work.steps.length() == 0) { self._gone(); }
     }
     safe modifier func _gone(): void {
         self._settle();
         self.vhost = None;
-        self.will = None;
+        self.session.will = None;
     }
 
     pub safe modifier func tick(): void {
         if (self.done) { return; }
         let now = self.host.nowMs();
         self.allowed.clear();
-        if (self.rejectAt >= 0) {
-            if (now >= self.rejectAt) { self._rejected(); }
+        if (self.end.rejectAt >= 0) {
+            if (now >= self.end.rejectAt) { self._rejected(); }
             return;
         }
         if (not self.isCounted) {
@@ -549,18 +581,18 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         for (c in self.channels.values()) { c.tick(); }
         self._checkAlive(now);
     }
-    modifier func _startChecks(): void {
-        if (self.keepAlive == 0) { return; }
-        self.checkAt = self.host.nowMs() + self.keepAlive * 750;
+    safe modifier func _startChecks(): void {
+        if (self.session.keepAlive == 0) { return; }
+        self.session.checkAt = self.host.nowMs() + self.session.keepAlive * 750;
     }
     # Twice in a row nothing came.
     safe modifier func _checkAlive(now: int): void {
-        if (self.checkAt < 0 or now < self.checkAt or self.blocked or self.isHeld()) { return; }
-        if (self.receives != self.checked) {
-            self.checked = self.receives;
-            self.isSilent = false;
-        } else if (not self.isSilent) {
-            self.isSilent = true;
+        if (self.session.checkAt < 0 or now < self.session.checkAt or self.blocked or self.isHeld()) { return; }
+        if (self.flow.receives != self.session.checked) {
+            self.session.checked = self.flow.receives;
+            self.session.isSilent = false;
+        } else if (not self.session.isSilent) {
+            self.session.isSilent = true;
         } else {
             if (self.isWeb) {
                 self._log("error", "keepalive timeout in Web MQTT connection " + asErlangText(self.name));
@@ -612,13 +644,13 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     ## A consumer took too long.
     pub safe modifier func channelFails(number: int, e: AmqpError): void {
         self._log("info", "Terminating " + self._title() + " connection because consumer on "
-            + rsQueue(self.vhostName, mqttQueueName(self.clientId, 1)) + " timed out");
+            + rsQueue(self.vhostName, mqttQueueName(self.session.clientId, 1)) + " timed out");
         self._leave(true);
     }
     pub func actor(): string { return self._userName(); }
     pub safe modifier func opDone(number: int, name: string, explanation: string): void {
-        if (number != self.awaited or self.awaited < 0) { return; }
-        self.awaited = -1;
+        if (number != self.work.awaited or self.work.awaited < 0) { return; }
+        self.work.awaited = -1;
         if (name != "") { self._failed(name, explanation); }
         self._goOn();
         self._flush();
@@ -633,7 +665,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     pub safe modifier func answersCame(): void {
         self._goOn();
         self._flush();
-        if (self.done and self.steps.length() == 0) { self._gone(); } else { self._settle(); }
+        if (self.done and self.work.steps.length() == 0) { self._gone(); } else { self._settle(); }
         let o = self.out;
         o.nudge();
     }
@@ -649,12 +681,12 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     safe modifier func _settleAll(of: Channel): void {
         let c = of;
         # (settling one makes room for the next)
-        while (self.settled.length() > 0 or self.discarded.length() > 0) {
-            if (self.settled.length() > 0) {
-                let tag = self.settled.pop();
+        while (self.flow.settled.length() > 0 or self.flow.discarded.length() > 0) {
+            if (self.flow.settled.length() > 0) {
+                let tag = self.flow.settled.pop();
                 c.handle(AmqpMethod.BasicAck(BasicAck(tag, false)), emptyView(), emptyView());
             } else {
-                let tag = self.discarded.pop();
+                let tag = self.flow.discarded.pop();
                 c.handle(AmqpMethod.BasicReject(BasicReject(tag, false)), emptyView(), emptyView());
             }
         }
@@ -665,7 +697,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     # A packet whose body is `rest` and then `payload`; whether it is not too large for the client.
     safe modifier func _put(kind: int, flags: int, rest: BufferView, payload: BufferView): bool {
         let n = rest.length() + payload.length();
-        if (self.maxPacket >= 0 and packetSize(n) > self.maxPacket) { return false; }
+        if (self.session.maxPacket >= 0 and packetSize(n) > self.session.maxPacket) { return false; }
         let w = WireWriter(rest.length() + 5);
         writeHead(edits: w, kind, flags, n);
         w.bytesOf(rest);
@@ -675,7 +707,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         return true;
     }
     safe modifier func _sayGoodbye(code: int): void {
-        if (self.version != 5) { return; }
+        if (self.session.version != 5) { return; }
         let w = WireWriter(2);
         w.u8(code);
         # (no properties)
@@ -685,14 +717,14 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     }
     safe modifier func _answerPublish(id: int, code: int): void {
         let w = WireWriter(8);
-        writePuback(edits: w, self.version, id, code);
+        writePuback(edits: w, self.session.version, id, code);
         let v = w.view();
         let sent_ = self._put(PUBACK, 0, v, emptyView());
     }
-    modifier func _nextPacketId(): int {
-        let id = self.packetId;
-        self.packetId = id + 1;
-        if (id >= 65535) { self.packetId = 1; }
+    safe modifier func _nextPacketId(): int {
+        let id = self.flow.packetId;
+        self.flow.packetId = id + 1;
+        if (id >= 65535) { self.flow.packetId = 1; }
         return id;
     }
     # `tag`: that of the channel, 0 if the client's answer does not matter. Whether it was not too large.
@@ -701,29 +733,29 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         let p = p0;
         var shownTopic = topic;
         var isNew = false;
-        if (self.maxAlias > 0) {
-            let known = self.aliasesOut.get(topic).unwrap_or(0);
+        if (self.session.maxAlias > 0) {
+            let known = self.flow.aliasesOut.get(topic).unwrap_or(0);
             if (known > 0) {
                 shownTopic = "";
                 p.topicAlias = known;
-            } else if (self.aliasesOut.length() < self.maxAlias and topic.byteLength() > 1) {
+            } else if (self.flow.aliasesOut.length() < self.session.maxAlias and topic.byteLength() > 1) {
                 isNew = true;
-                p.topicAlias = self.aliasesOut.length() + 1;
+                p.topicAlias = self.flow.aliasesOut.length() + 1;
             }
         }
         var flags = qos << 1;
         if (isAgain) { flags = flags | 8; }
         if (isRetained) { flags = flags | 1; }
         var id = 0;
-        if (qos > 0) { id = self.packetId; }
+        if (qos > 0) { id = self.flow.packetId; }
         let w = WireWriter(topic.length() + 32);
-        writePublishStart(edits: w, self.version, shownTopic, id, p);
+        writePublishStart(edits: w, self.session.version, shownTopic, id, p);
         let v = w.view();
         if (not self._put(PUBLISH, flags, v, payload)) { return false; }
-        if (isNew) { self.aliasesOut[topic] = p.topicAlias; }
+        if (isNew) { self.flow.aliasesOut[topic] = p.topicAlias; }
         if (qos > 0) {
             let used = self._nextPacketId();
-            if (tag > 0) { self.sent[used] = tag; }
+            if (tag > 0) { self.flow.sent[used] = tag; }
         }
         return true;
     }
@@ -731,8 +763,8 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     # ---- what the channel says
 
     pub safe modifier func isFull(): bool {
-        if (self.isQuiet) {
-            self.wasQuiet = true;
+        if (self.end.isQuiet) {
+            self.end.wasQuiet = true;
             return true;
         }
         let o = self.out;
@@ -750,14 +782,14 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         let v = w.view();
         var seq = 0;
         for (i in 0..8) { seq = seq * 256 + v.byteAt(i); }
-        let u = self.unanswered;
+        let u = self.flow.unanswered;
         let ids = u.take(seq, (v.byteAt(8) & 1) != 0);
         for (x in ids) {
             if (id == NACK_NUMBER) {
                 # (it is a full queue that refuses a message, or one that is down; before MQTT 5.0 there is no way to say so)
                 var code = RC_QUOTA_EXCEEDED;
                 if (wasDown(x)) { code = RC_IMPLEMENTATION_SPECIFIC_ERROR; }
-                if (self.version == 5) { self._answerPublish(packetIdOf(x), code); }
+                if (self.session.version == 5) { self._answerPublish(packetIdOf(x), code); }
             } else if (wasRouted(x)) {
                 self._answerPublish(packetIdOf(x), RC_SUCCESS);
             } else {
@@ -766,16 +798,16 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         }
     }
     ## (a message that no queue got)
-    pub modifier func content(channel: int, m: MethodRecord, message: Message): void { self.wasReturned = true; }
+    pub safe modifier func content(channel: int, m: MethodRecord, message: Message): void { self.flow.wasReturned = true; }
     pub safe modifier func deliver(channel: int, consumer: string, tag: int, redelivered: bool, message: Message): void {
         let s = self.settings;
-        let is5 = self.version == 5;
+        let is5 = self.session.version == 5;
         let m = toMqtt(message, s.exchange, s.sparkplug, self.host.wallMs(), is5);
         let acks = consumer == FROM_QOS1;
         var qos = m.qos;
         if (not acks) { qos = 0; }
         if (qos == 0 and redelivered) {
-            if (acks) { self.settled.push(tag); }
+            if (acks) { self.flow.settled.push(tag); }
             return;
         }
         let p = m.props;
@@ -792,8 +824,8 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         var answered = 0;
         if (acks) { answered = tag; }
         if (not self._sendMessage(m.topic, p, qos, redelivered, isRetained, m.payload, answered)) {
-            if (acks) { self.discarded.push(tag); }
-        } else if (acks and qos == 0) { self.settled.push(tag); }
+            if (acks) { self.flow.discarded.push(tag); }
+        } else if (acks and qos == 0) { self.flow.settled.push(tag); }
     }
     ## The queue is gone.
     pub safe modifier func cancelled(channel: int, consumer: string): void {
@@ -801,17 +833,17 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         var qos = 1;
         if (consumer == FROM_QOS0) { qos = 0; }
         self._log("info", "Terminating " + self._title() + " connection because consuming "
-            + rsQueue(self.vhostName, mqttQueueName(self.clientId, qos)) + " is down.");
+            + rsQueue(self.vhostName, mqttQueueName(self.session.clientId, qos)) + " is down.");
         self._leave(true);
     }
 
     # ---- what comes in
 
     pub safe modifier func feed(data: BufferView): int {
-        self.receives = self.receives + 1;
+        self.flow.receives = self.flow.receives + 1;
         var at = 0;
         let n = data.length();
-        if (self.version == 0 and n > 1 and data.byteAt(0) == 22 and data.byteAt(1) == 3 and not self.isWeb) {
+        if (self.session.version == 0 and n > 1 and data.byteAt(0) == 22 and data.byteAt(1) == 3 and not self.isWeb) {
             self._log("error", "MQTT detected TLS ClientHello from " + self.name
                 + ": TLS-enabled client is connecting to a non-TLS MQTT listener");
             self._leave(false);
@@ -826,8 +858,8 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
                     at = p.stop;
                     let body = data.slice(p.start, p.stop);
                     if (self._isBusy()) {
-                        self.held.push(WaitingPacket(p, kept(body)));
-                        self.heldBytes = self.heldBytes + body.length() + 1;
+                        self.flow.held.push(WaitingPacket(p, kept(body)));
+                        self.flow.heldBytes = self.flow.heldBytes + body.length() + 1;
                     } else {
                         self._begin(p, body);
                         self._goOn();
@@ -837,12 +869,12 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         } catch (MqttError as e) { self._unreadable(e); }
         self._flush();
         self._settle();
-        self.bytesIn = self.bytesIn + at;
+        self.flow.bytesIn = self.flow.bytesIn + at;
         if (self.done) { return n; }
         return at;
     }
     safe modifier func _unreadable(e: MqttError): void {
-        self.closeCode = 1002;
+        self.end.closeCode = 1002;
         if (e.code >= 0) {
             self._sayGoodbye(e.code);
             self.closeReason = "server_initiated_disconnect";
@@ -855,62 +887,62 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         self._leave(true);
     }
     func _isPaused(): bool {
-        if (self.awaited >= 0 or self.book.isWaiting()) { return true; }
+        if (self.work.awaited >= 0 or self.book.isWaiting()) { return true; }
         for (c in self.channels.values()) { return c.isPaused(); }
         return false;
     }
-    func _isBusy(): bool { return not self.done and (self.steps.length() > 0 or self.awaited >= 0 or self.asking.length() > 0
-        or self.nextHeld < self.held.length()); }
+    func _isBusy(): bool { return not self.done and (self.work.steps.length() > 0 or self.work.awaited >= 0 or self.work.asking.length() > 0
+        or self.flow.nextHeld < self.flow.held.length()); }
 
     # Goes on with what is to be done, until something has to be waited for.
     safe modifier func _goOn(): void {
-        while (not self._isPaused() and (self.steps.length() > 0 or (not self.done and self._isBusy()))) {
-            if (self.steps.length() > 0) {
-                let s = self.steps.pop();
+        while (not self._isPaused() and (self.work.steps.length() > 0 or (not self.done and self._isBusy()))) {
+            if (self.work.steps.length() > 0) {
+                let s = self.work.steps.pop();
                 self._tryStep(s);
-            } else if (self.asking.length() > 0) {
-                let p = self.asking[0];
-                self.asking.clear();
+            } else if (self.work.asking.length() > 0) {
+                let p = self.work.asking[0];
+                self.work.asking.clear();
                 try {
                     self._begin(p.place, p.body);
                 } catch (MqttError as e) { self._unreadable(e); }
             } else {
-                let p = self.held[self.nextHeld];
-                self.nextHeld = self.nextHeld + 1;
-                self.heldBytes = self.heldBytes - p.body.length() - 1;
-                if (self.nextHeld == self.held.length()) {
-                    self.held.clear();
-                    self.nextHeld = 0;
+                let p = self.flow.held[self.flow.nextHeld];
+                self.flow.nextHeld = self.flow.nextHeld + 1;
+                self.flow.heldBytes = self.flow.heldBytes - p.body.length() - 1;
+                if (self.flow.nextHeld == self.flow.held.length()) {
+                    self.flow.held.clear();
+                    self.flow.nextHeld = 0;
                 }
                 try {
                     self._begin(p.place, p.body);
                 } catch (MqttError as e) { self._unreadable(e); }
             }
         }
-        if (self.isQuiet and self.steps.length() == 0 and self.awaited < 0) { self._hush(); }
+        if (self.end.isQuiet and self.work.steps.length() == 0 and self.work.awaited < 0) { self._hush(); }
     }
     # The client has its answer.
     safe modifier func _hush(): void {
-        self.isQuiet = false;
-        if (not self.wasQuiet or self.done) { return; }
-        self.wasQuiet = false;
+        self.end.isQuiet = false;
+        if (not self.end.wasQuiet or self.done) { return; }
+        self.end.wasQuiet = false;
         self._resume();
     }
     safe modifier func _begin(place: PacketPlace, body: BufferView): void {
         let kind = place.kind;
         let limits = self.settings.limits();
-        if (self.version == 0) {
+        if (self.session.version == 0) {
             if (kind != CONNECT) { throw MqttError(-1, "expected_connect_packet"); }
             let b = kept(body);
             self._connect(readConnect(b, limits));
             return;
         }
-        let v = self.version;
+        let v = self.session.version;
         try {
             if (kind == PUBLISH) {
                 let qos = place.qos;
                 if (qos == 2 and v == 5) {
-                    self._log("warning", "Received a PUBLISH with QoS2. Disconnecting MQTT client " + self.clientId);
+                    self._log("warning", "Received a PUBLISH with QoS2. Disconnecting MQTT client " + self.session.clientId);
                     self._refuse(RC_QOS_NOT_SUPPORTED);
                     return;
                 }
@@ -918,19 +950,19 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
                 self._published(p.topic, p.id, p.props, p.payload, one(qos), place.isRetained);
             } else if (kind == PUBACK) {
                 let p = readPuback(body, v, limits);
-                match self.sent.remove(p.id) {
-                    Some(tag) => { if (p.code < 128) { self.settled.push(tag); } else { self.discarded.push(tag); } }
+                match self.flow.sent.remove(p.id) {
+                    Some(tag) => { if (p.code < 128) { self.flow.settled.push(tag); } else { self.flow.discarded.push(tag); } }
                     None => {}
                 }
             } else if (kind == SUBSCRIBE) {
                 let p = readSubscribe(body, place.qos, v, limits);
-                self.askedId = p.id;
-                self.wanted = p.all;
+                self.work.askedId = p.id;
+                self.work.wanted = p.all;
                 self._ask(NEXT_WANTED);
             } else if (kind == UNSUBSCRIBE) {
                 let p = readUnsubscribe(body, place.qos, v, limits);
-                self.askedId = p.id;
-                self.unwanted = p.filters;
+                self.work.askedId = p.id;
+                self.work.unwanted = p.filters;
                 self._ask(NEXT_UNWANTED);
             } else if (kind == PINGREQ) {
                 let sent_ = self._put(PINGRESP, 0, emptyView(), emptyView());
@@ -940,23 +972,23 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
             } else {
                 self._log("error", self._title() + " packet processing failed on connection " + self.name + ": packet type "
                     + kind.to_string());
-                self.closeCode = 1011;
+                self.end.closeCode = 1011;
                 self.closeReason = "";
                 self._leave(true);
             }
         } catch (NotYet as e) {
             let k = kept(body);
-            self.asking.push(WaitingPacket(place, k));
+            self.work.asking.push(WaitingPacket(place, k));
             self._waitForAnswers();
         } catch (AmqpError as e) { self._mayNot(e); }
     }
-    modifier func _ask(what: int): void {
-        self.at = 0;
-        self.failure = "";
-        self.codes = [];
-        self.retained.clear();
-        self.isQuiet = true;
-        self.steps.push(step(what, 0, ""));
+    safe modifier func _ask(what: int): void {
+        self.work.at = 0;
+        self.end.failure = "";
+        self.work.codes = [];
+        self.work.retained.clear();
+        self.end.isQuiet = true;
+        self.work.steps.push(step(what, 0, ""));
     }
     # The client has done what MQTT 5.0 has a code for.
     safe modifier func _refuse(code: int): void {
@@ -964,7 +996,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
             self._log("error", "MQTT protocol error on connection " + self.name + ": {disconnect,server_initiated}");
         }
         self._sayGoodbye(code);
-        self.closeCode = 1002;
+        self.end.closeCode = 1002;
         self.closeReason = "server_initiated_disconnect";
         self._leave(true);
     }
@@ -977,7 +1009,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         } else {
             self._log("error", "MQTT protocol error on connection " + self.name + ": " + e.name);
         }
-        self.closeCode = 1002;
+        self.end.closeCode = 1002;
         self.closeReason = e.name;
         self._leave(true);
     }
@@ -1006,7 +1038,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         try {
             checkTopicAccessFor(self.user!, what, self.vhostName, self.settings.exchange, mqttToAmqp(topic,
                 self.settings.sparkplug),
-                self.clientId);
+                self.session.clientId);
         } catch (AmqpError as e) {
             self._log("error", "MQTT topic access refused: " + e.explanation);
             throw e;
@@ -1025,28 +1057,28 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     }
     # It may not come in, which it hears at once, or if someone may be trying out names after a while.
     safe modifier func _reject(code: int, isAttempt: bool): void {
-        self.steps.clear();
-        self.rejectCode = code;
-        self.rejectAt = self.host.nowMs();
+        self.work.steps.clear();
+        self.end.rejectCode = code;
+        self.end.rejectAt = self.host.nowMs();
         if (isAttempt) {
             self._attempted(false);
-            self.rejectAt = self.rejectAt + SILENT_CLOSE_MS;
+            self.end.rejectAt = self.end.rejectAt + SILENT_CLOSE_MS;
         } else { self._rejected(); }
     }
     safe modifier func _rejected(): void {
-        var code = self.rejectCode;
-        if (self.version < 5) { code = returnCode(code); }
+        var code = self.end.rejectCode;
+        if (self.session.version < 5) { code = returnCode(code); }
         let w = WireWriter(8);
-        writeConnack(edits: w, self.version, false, code, MqttProps());
+        writeConnack(edits: w, self.session.version, false, code, MqttProps());
         let v = w.view();
         let sent_ = self._put(CONNACK, 0, v, emptyView());
         if (self.isWeb) {
-            self._log("error", "Rejected Web MQTT connection " + self.name + ": " + self.rejectCode.to_string());
+            self._log("error", "Rejected Web MQTT connection " + self.name + ": " + self.end.rejectCode.to_string());
         } else {
             self._log("error", "Rejected MQTT connection " + self.name + " with Connect Reason Code "
-                + self.rejectCode.to_string());
+                + self.end.rejectCode.to_string());
         }
-        self.closeCode = 1002;
+        self.end.closeCode = 1002;
         self.closeReason = "connect_packet_rejected";
         self._leave(false);
     }
@@ -1054,21 +1086,21 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         let c = c0;
         let s = self.settings;
         let p = c.props;
-        self.version = c.version;
-        self.isClean = c.isClean;
-        self.keepAlive = c.keepAlive;
-        self.maxPacket = p.maxPacket;
-        self.userProperties = p.user;
+        self.session.version = c.version;
+        self.session.isClean = c.isClean;
+        self.session.keepAlive = c.keepAlive;
+        self.session.maxPacket = p.maxPacket;
+        self.session.userProperties = p.user;
         if (p.topicAliasMax > 0) {
-            self.maxAlias = p.topicAliasMax;
-            if (s.maxAlias < self.maxAlias) { self.maxAlias = s.maxAlias; }
+            self.session.maxAlias = p.topicAliasMax;
+            if (s.maxAlias < self.session.maxAlias) { self.session.maxAlias = s.maxAlias; }
         }
         if (p.receiveMax > 0 and p.receiveMax < s.prefetch) { self.prefetch = p.receiveMax; }
-        self.expiry = s.maxExpiry;
+        self.session.expiry = s.maxExpiry;
         if (c.version == 5) {
-            self.expiry = self._shorter(p.sessionExpiry);
-            if (p.sessionExpiry < 0) { self.expiry = 0; }
-        } else if (c.isClean) { self.expiry = 0; }
+            self.session.expiry = self._shorter(p.sessionExpiry);
+            if (p.sessionExpiry < 0) { self.session.expiry = 0; }
+        } else if (c.isClean) { self.session.expiry = 0; }
         match p.authMethod {
             Some(m) => {
                 self._log("error", "Extended authentication (method " + asErlangText(m) + ") is not supported");
@@ -1077,7 +1109,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
             }
             None => {}
         }
-        self.clientId = c.clientId;
+        self.session.clientId = c.clientId;
         let ids = self.settings.clientIds;
         if (ids.from_ != "") {
             let wanted = self._certified(ids);
@@ -1094,11 +1126,11 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
                 self._reject(RC_CLIENT_IDENTIFIER_NOT_VALID, false);
                 return;
             }
-            self.clientId = base64url(self.host.randomBytes(16));
-            self.isIdOurs = true;
+            self.session.clientId = base64url(self.host.randomBytes(16));
+            self.session.isIdOurs = true;
         }
-        self.connecting.push(c);
-        self.steps.push(step(LOG_IN, 0, ""));
+        self.work.connecting.push(c);
+        self.work.steps.push(step(LOG_IN, 0, ""));
     }
     # What a client asks for, as far as the settings let it.
     func _shorter(seconds: int): int {
@@ -1125,8 +1157,8 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         self.certifiedName = certified.name;
         let isCertified = certified.isFound and self.settings.takesCertificates and c.user == None and c.password == None;
         if (isCertified) { name = certified.name; } else if (c.user == None and c.password == None) {
-            name = h.brokerSettings().anonymousUser;
-            password = h.brokerSettings().anonymousPassword;
+            name = h.brokerSettings().logins.anonymousUser;
+            password = h.brokerSettings().logins.anonymousPassword;
             if (not self.settings.allowsAnonymous or name == "") {
                 self._log("error", "MQTT login failed: no credentials provided");
                 self._reject(RC_BAD_USER_NAME_OR_PASSWORD, true);
@@ -1205,7 +1237,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         let access = h.accessControl();
         let t = LoginTry(name, hostOf(self.name.split(" -> ")[0]));
         t.with_("vhost", self.vhostName);
-        t.with_("client_id", self.clientId);
+        t.with_("client_id", self.session.clientId);
         if (not isCertified) { t.with_("password", password); }
         let outcome = access.checkLogin(t, self.book);
         match outcome.user {
@@ -1245,8 +1277,8 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         }
         self.user = Some(u);
         self._attempted(true);
-        self.registered = self.vhostName.byteLength().to_string() + ":" + self.vhostName + self.clientId;
-        h.takeClientId(self.id, self.registered, not c.isClean and c.willProps.willDelay > 0);
+        self.session.registered = self.vhostName.byteLength().to_string() + ":" + self.vhostName + self.session.clientId;
+        h.takeClientId(self.id, self.session.registered, not c.isClean and c.willProps.willDelay > 0);
         if (c.hasWill) {
             if (c.willQos == 2 and c.version == 5) {
                 self._reject(RC_QOS_NOT_SUPPORTED, false);
@@ -1254,20 +1286,20 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
             }
             let p = c.willProps;
             if (p.messageExpiry > MOST_EXPIRY_S) { p.messageExpiry = MOST_EXPIRY_S; }
-            self.will = Some(MqttMessage(c.isWillRetained, one(c.willQos), c.willTopic, c.willPayload, p));
+            self.session.will = Some(MqttMessage(c.isWillRetained, one(c.willQos), c.willTopic, c.willPayload, p));
         }
         self.vhost = Some(v);
         let n = h.coreMetrics();
         let channel = Channel(0, self.id, self.key, self, self.host, v, u, h.brokerSettings(), self, true, n,
-            versionName(self.version));
+            versionName(self.session.version));
         channel.showTagsAs(FROM_QOS1, FROM_QOS0);
         self.channels[0] = channel;
         if (self.settings.retainStore != RETAIN_NOTHING) { startRetainer(h.keptFor(self.vhostName), self.settings, self.host); }
-        self.isQuiet = true;
+        self.end.isQuiet = true;
         # (the last one is the first one)
         for (s in [step(WELCOME, 0, ""), step(FIND_SUBSCRIPTIONS, 0, ""), step(START_SESSION, 1, ""), step(START_SESSION, 0, ""),
-                step(CHECK_TOPICS, 0, ""), step(DROP_QUEUE, 0, willQueueName(self.clientId))]) {
-            self.steps.push(s);
+                step(CHECK_TOPICS, 0, ""), step(DROP_QUEUE, 0, willQueueName(self.session.clientId))]) {
+            self.work.steps.push(s);
         }
     }
     safe modifier func _welcome(): void {
@@ -1277,11 +1309,11 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         p.topicAliasMax = s.maxAlias;
         p.maxPacket = s.maxPacket;
         p.sharedSubscriptions = 0;
-        p.sessionExpiry = self.expiry;
-        if (self.expiry < 0) { p.sessionExpiry = UINT_MAX; }
-        if (self.isIdOurs) { p.assignedClientId = Some(self.clientId); }
+        p.sessionExpiry = self.session.expiry;
+        if (self.session.expiry < 0) { p.sessionExpiry = UINT_MAX; }
+        if (self.session.isIdOurs) { p.assignedClientId = Some(self.session.clientId); }
         let w = WireWriter(64);
-        writeConnack(edits: w, self.version, self.isPresent, RC_SUCCESS, p);
+        writeConnack(edits: w, self.session.version, self.work.isPresent, RC_SUCCESS, p);
         let v = w.view();
         let sent_ = self._put(CONNACK, 0, v, emptyView());
         self.isCounted = true;
@@ -1292,25 +1324,25 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         n.count(CONNECTION_CREATED);
         let e = n.events;
         if (e.isOn) { e.opened(self.info(), h.homeNode(), self._userName()); }
-        self._log("info", "Accepted " + self._title() + " connection " + self.name + " for client ID " + self.clientId);
+        self._log("info", "Accepted " + self._title() + " connection " + self.name + " for client ID " + self.session.clientId);
     }
     # A DISCONNECT may ask for the session to be kept longer or less long.
     safe modifier func _disconnect(code: int, sessionExpiry: int): void {
-        self.sendsWill = code > 0;
-        self.steps.push(step(LEAVE, 0, ""));
+        self.end.sendsWill = code > 0;
+        self.work.steps.push(step(LEAVE, 0, ""));
         var asked = sessionExpiry;
         if (asked == UINT_MAX) { asked = -1; }
-        if (sessionExpiry < 0 or asked == self.expiry) { return; }
-        if (self.expiry == 0) {
+        if (sessionExpiry < 0 or asked == self.session.expiry) { return; }
+        if (self.session.expiry == 0) {
             var text = "infinity";
             if (asked >= 0) { text = asked.to_string(); }
             self._log("warning", "MQTT protocol error: Ignoring requested Session Expiry Interval " + text
                 + " in DISCONNECT because it was 0 in CONNECT.");
             return;
         }
-        self.expiry = self._shorter(sessionExpiry);
-        self.steps.push(step(SET_EXPIRY, 1, ""));
-        self.steps.push(step(SET_EXPIRY, 0, ""));
+        self.session.expiry = self._shorter(sessionExpiry);
+        self.work.steps.push(step(SET_EXPIRY, 1, ""));
+        self.work.steps.push(step(SET_EXPIRY, 0, ""));
     }
 
     # ---- step by step
@@ -1319,14 +1351,14 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         try {
             self._do(s);
         } catch (NotYet as e) {
-            self.steps.push(s);
+            self.work.steps.push(s);
             self._waitForAnswers();
         } catch (AmqpError as e) { self._failed(e.name, e.explanation); }
     }
     # What the packet asked for did not work.
     safe modifier func _failed(why: string, explanation: string): void {
         if (self.done) {
-            self.steps.clear();
+            self.work.steps.clear();
             return;
         }
         var name = why;
@@ -1337,43 +1369,43 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         if (not self.isCounted) {
             var code = RC_IMPLEMENTATION_SPECIFIC_ERROR;
             if (name == "access_refused") { code = RC_NOT_AUTHORIZED; } else {
-                self._log("error", "MQTT cannot start the session of client ID " + self.clientId + ": " + name + " " + explanation);
+                self._log("error", "MQTT cannot start the session of client ID " + self.session.clientId + ": " + name + " " + explanation);
             }
             self._reject(code, false);
             return;
         }
         # The next filter, or what comes after all of them.
         var next = 0;
-        while (self.steps.length() > 0 and next == 0) {
-            let s = self.steps.pop();
+        while (self.work.steps.length() > 0 and next == 0) {
+            let s = self.work.steps.pop();
             if (s.what == NEXT_WANTED or s.what == NEXT_UNWANTED or s.what == LEAVE) {
                 next = s.what;
-                self.steps.push(s);
+                self.work.steps.push(s);
             }
         }
         if (next == LEAVE or next == 0) { return; }
-        if (next == NEXT_WANTED) { self.failure = name; }
-        self.codes.push(self._codeFor(name));
+        if (next == NEXT_WANTED) { self.end.failure = name; }
+        self.work.codes.push(self._codeFor(name));
     }
     func _codeFor(name: string): int {
-        if (self.version == 5 and name == "access_refused") { return RC_NOT_AUTHORIZED; }
-        if (self.version == 5 and name == "queue_limit_exceeded") { return RC_QUOTA_EXCEEDED; }
+        if (self.session.version == 5 and name == "access_refused") { return RC_NOT_AUTHORIZED; }
+        if (self.session.version == 5 and name == "queue_limit_exceeded") { return RC_QUOTA_EXCEEDED; }
         return RC_UNSPECIFIED_ERROR;
     }
     safe modifier func _await(op: BufferView): void {
         let h = self.home;
-        self.awaited = h.submit(op, self);
+        self.work.awaited = h.submit(op, self);
     }
     # Its queue, if no other connection has it.
     func _hasQueue(qos: int): bool {
         let v = self.vhost!;
-        return v.queueIdFor(mqttQueueName(self.clientId, qos), self.key) > 0;
+        return v.queueIdFor(mqttQueueName(self.session.clientId, qos), self.key) > 0;
     }
     safe modifier func _do(s: MqttStep): void {
         let what = s.what;
         if (what == LOG_IN) {
-            self._login(self.connecting[0]);
-            self.connecting.clear();
+            self._login(self.work.connecting[0]);
+            self.work.connecting.clear();
         } else if (what == SEND_WILL) {
             self._sendWill();
         } else if (what == DROP_QUEUE) {
@@ -1385,7 +1417,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         } else if (what == SET_EXPIRY) {
             self._setExpiry(s.qos);
         } else if (what == FIND_SUBSCRIPTIONS) {
-            if (self.isPresent) {
+            if (self.work.isPresent) {
                 self._findSubscriptions(1);
                 self._findSubscriptions(0);
             }
@@ -1395,10 +1427,10 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
             self._nextWanted();
         } else if (what == HAVE_QUEUE) {
             if (self._hasQueue(s.qos)) { return; }
-            self.steps.push(step(MAKE_QUEUE, s.qos, ""));
-            let name = mqttQueueName(self.clientId, s.qos);
+            self.work.steps.push(step(MAKE_QUEUE, s.qos, ""));
+            let name = mqttQueueName(self.session.clientId, s.qos);
             let v = self.vhost!;
-            if (v.queueIdFor(name, "") != 0) { self.steps.push(step(DROP_QUEUE, 0, name)); }
+            if (v.queueIdFor(name, "") != 0) { self.work.steps.push(step(DROP_QUEUE, 0, name)); }
         } else if (what == MAKE_QUEUE) {
             self._makeQueue(s.qos);
         } else if (what == LOOK_AT_QUEUE) {
@@ -1406,28 +1438,28 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         } else if (what == ADD_BINDING or what == DROP_BINDING) {
             self._changeBinding(what == ADD_BINDING, s.qos, s.text, s.args);
         } else if (what == SUBSCRIBED) {
-            let w = self.wanted[self.at - 1];
+            let w = self.work.wanted[self.work.at - 1];
             self.subscriptions[s.text] = self._optionsFor(w);
         } else if (what == CONSUME_FROM) {
             self._consume(s.qos);
-            if (self.isCounted) { self.codes.push(s.qos); }
+            if (self.isCounted) { self.work.codes.push(s.qos); }
         } else if (what == ALL_SUBSCRIBED) {
             self._allSubscribed();
         } else if (what == NEXT_UNWANTED) {
             self._nextUnwanted();
         } else if (what == UNSUBSCRIBED) {
             let gone = self.subscriptions.remove(s.text);
-            self.codes.push(RC_SUCCESS);
+            self.work.codes.push(RC_SUCCESS);
         } else if (what == ALL_UNSUBSCRIBED) {
             let w = WireWriter(16);
-            writeUnsuback(edits: w, self.version, self.askedId, self.codes);
+            writeUnsuback(edits: w, self.session.version, self.work.askedId, self.work.codes);
             let v = w.view();
             let sent_ = self._put(UNSUBACK, 0, v, emptyView());
         } else if (what == SEND_LATER) {
             self._sendLater();
         } else {
             if (not self.isWeb) { self._log("info", "closing MQTT connection " + asErlangText(self.name) + " (normal)"); }
-            self._leave(self.sendsWill);
+            self._leave(self.end.sendsWill);
         }
     }
     safe modifier func _dropQueue(name: string): void {
@@ -1441,10 +1473,10 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     }
     # The bindings of its queue to the exchange of the settings.
     safe func _bindingsOf(qos: int): list[Binding] {
-        return bindingsBetween(self.vhost!, self.settings.exchange, mqttQueueName(self.clientId, qos));
+        return bindingsBetween(self.vhost!, self.settings.exchange, mqttQueueName(self.session.clientId, qos));
     }
     safe modifier func _checkTopics(): void {
-        if (self.isClean) { return; }
+        if (self.session.isClean) { return; }
         for (qos in [0, 1]) {
             let all = self._bindingsOf(qos);
             for (b in all) { self._mayTopic(READ, amqpToMqtt(b.key, self.settings.sparkplug)); }
@@ -1452,19 +1484,19 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     }
     safe modifier func _startSession(qos: int): void {
         if (not self._hasQueue(qos)) { return; }
-        if (self.isClean) {
-            self.steps.push(step(DROP_QUEUE, 0, mqttQueueName(self.clientId, qos)));
+        if (self.session.isClean) {
+            self.work.steps.push(step(DROP_QUEUE, 0, mqttQueueName(self.session.clientId, qos)));
             return;
         }
-        self.isPresent = true;
-        self.steps.push(step(SET_EXPIRY, qos, ""));
+        self.work.isPresent = true;
+        self.work.steps.push(step(SET_EXPIRY, qos, ""));
         self._consume(qos);
     }
     safe modifier func _setExpiry(qos: int): void {
         let v = self.vhost!;
         var ms = -1;
-        if (self.expiry >= 0) { ms = self.expiry * 1000; }
-        let op = expiryOp(v, mqttQueueName(self.clientId, qos), ms);
+        if (self.session.expiry >= 0) { ms = self.session.expiry * 1000; }
+        let op = expiryOp(v, mqttQueueName(self.session.clientId, qos), ms);
         if (op.length() > 0) { self._await(op); }
     }
     # What an earlier connection subscribed to. Its bindings are made anew where another version of MQTT has other ones.
@@ -1475,11 +1507,11 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
             let filter = amqpToMqtt(b.key, sparkplug);
             var o = SubscriptionOptions(qos, false, false, 0, -1);
             let args = b.args;
-            if (self.version == 5) { o = optionsOf(args, qos); }
+            if (self.session.version == 5) { o = optionsOf(args, qos); }
             let hasOptions = lookupField(args, "x-mqtt-subscription-opts") != None;
-            if (hasOptions != (self.version == 5)) {
-                self.steps.push(MqttStep(DROP_BINDING, qos, filter, args));
-                self.steps.push(MqttStep(ADD_BINDING, qos, filter, subscriptionArguments(self.version, filter, o, sparkplug)));
+            if (hasOptions != (self.session.version == 5)) {
+                self.work.steps.push(MqttStep(DROP_BINDING, qos, filter, args));
+                self.work.steps.push(MqttStep(ADD_BINDING, qos, filter, subscriptionArguments(self.session.version, filter, o, sparkplug)));
             }
             self.subscriptions[filter] = o;
         }
@@ -1493,57 +1525,57 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     }
     safe modifier func _nextWanted(): void {
         # What failed last fails for all that come after it.
-        if (self._isFatal(self.failure)) {
-            while (self.at < self.wanted.length()) {
-                self.codes.push(self._codeFor(self.failure));
-                self.at = self.at + 1;
+        if (self._isFatal(self.end.failure)) {
+            while (self.work.at < self.work.wanted.length()) {
+                self.work.codes.push(self._codeFor(self.end.failure));
+                self.work.at = self.work.at + 1;
             }
         }
-        if (self.at >= self.wanted.length()) {
-            self.steps.push(step(ALL_SUBSCRIBED, 0, ""));
+        if (self.work.at >= self.work.wanted.length()) {
+            self.work.steps.push(step(ALL_SUBSCRIBED, 0, ""));
             return;
         }
-        self.failure = "";
-        self.steps.push(step(NEXT_WANTED, 0, ""));
-        let w = self.wanted[self.at];
-        self.at = self.at + 1;
+        self.end.failure = "";
+        self.work.steps.push(step(NEXT_WANTED, 0, ""));
+        let w = self.work.wanted[self.work.at];
+        self.work.at = self.work.at + 1;
         let o = self._optionsFor(w);
         let filter = w.filter;
         let was = self.subscriptions.get(filter);
-        if (o.retainHandling == 0 or (o.retainHandling == 1 and was == None)) { self.retained.push(WantedSubscription(filter, o)); }
-        self.steps.push(step(CONSUME_FROM, o.qos, ""));
-        self.steps.push(step(SUBSCRIBED, 0, filter));
+        if (o.retainHandling == 0 or (o.retainHandling == 1 and was == None)) { self.work.retained.push(WantedSubscription(filter, o)); }
+        self.work.steps.push(step(CONSUME_FROM, o.qos, ""));
+        self.work.steps.push(step(SUBSCRIBED, 0, filter));
         match was {
             Some(x) => {
                 if (x.isLike(o)) {
-                    let c = self.steps.pop();
-                    let d = self.steps.pop();
-                    self.codes.push(o.qos);
+                    let c = self.work.steps.pop();
+                    let d = self.work.steps.pop();
+                    self.work.codes.push(o.qos);
                     return;
                 }
-                self.steps.push(MqttStep(DROP_BINDING, x.qos, filter, subscriptionArguments(self.version, filter, x,
+                self.work.steps.push(MqttStep(DROP_BINDING, x.qos, filter, subscriptionArguments(self.session.version, filter, x,
                     self.settings.sparkplug)));
             }
             None => {}
         }
-        self.steps.push(MqttStep(ADD_BINDING, o.qos, filter, subscriptionArguments(self.version, filter, o,
+        self.work.steps.push(MqttStep(ADD_BINDING, o.qos, filter, subscriptionArguments(self.session.version, filter, o,
             self.settings.sparkplug)));
-        self.steps.push(step(HAVE_QUEUE, o.qos, ""));
+        self.work.steps.push(step(HAVE_QUEUE, o.qos, ""));
     }
     safe modifier func _allSubscribed(): void {
         let w = WireWriter(16);
-        writeSuback(edits: w, self.version, self.askedId, self.codes);
+        writeSuback(edits: w, self.session.version, self.work.askedId, self.work.codes);
         let v = w.view();
         let sent_ = self._put(SUBACK, 0, v, emptyView());
-        if (self._isFatal(self.failure)) {
+        if (self._isFatal(self.end.failure)) {
             self._mayNot(AmqpError("subscribe_error", ""));
             return;
         }
         if (self.settings.retainStore == RETAIN_NOTHING) { return; }
         let h = self.home;
         let k = h.keptFor(self.vhostName);
-        for (r in self.retained) { self._sendRetained(k, r.filter, r.options.qos); }
-        self.retained.clear();
+        for (r in self.work.retained) { self._sendRetained(k, r.filter, r.options.qos); }
+        self.work.retained.clear();
     }
     safe modifier func _sendRetained(k: KeptRecords, filter: string, most: int): void {
         match retainedAt(k, amqpToMqtt(filter, self.settings.sparkplug), self.host.wallMs()) {
@@ -1556,26 +1588,26 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         }
     }
     safe modifier func _nextUnwanted(): void {
-        if (self.at >= self.unwanted.length()) {
-            self.steps.push(step(ALL_UNSUBSCRIBED, 0, ""));
+        if (self.work.at >= self.work.unwanted.length()) {
+            self.work.steps.push(step(ALL_UNSUBSCRIBED, 0, ""));
             return;
         }
-        self.steps.push(step(NEXT_UNWANTED, 0, ""));
-        let filter = self.unwanted[self.at];
-        self.at = self.at + 1;
+        self.work.steps.push(step(NEXT_UNWANTED, 0, ""));
+        let filter = self.work.unwanted[self.work.at];
+        self.work.at = self.work.at + 1;
         match self.subscriptions.get(filter) {
             Some(o) => {
-                self.steps.push(step(UNSUBSCRIBED, 0, filter));
-                self.steps.push(MqttStep(DROP_BINDING, o.qos, filter,
-                    subscriptionArguments(self.version, filter, o, self.settings.sparkplug)));
+                self.work.steps.push(step(UNSUBSCRIBED, 0, filter));
+                self.work.steps.push(MqttStep(DROP_BINDING, o.qos, filter,
+                    subscriptionArguments(self.session.version, filter, o, self.settings.sparkplug)));
             }
-            None => { self.codes.push(RC_NO_SUBSCRIPTION_EXISTED); }
+            None => { self.work.codes.push(RC_NO_SUBSCRIPTION_EXISTED); }
         }
     }
     safe modifier func _changeBinding(adds: bool, qos: int, filter: string, args: list[TableEntry]): void {
         let v = self.vhost!;
         let from_ = self.settings.exchange;
-        let name = mqttQueueName(self.clientId, qos);
+        let name = mqttQueueName(self.session.clientId, qos);
         try {
             self._mayQueue(WRITE, name);
             self._mayExchange(READ, from_);
@@ -1593,12 +1625,12 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     }
     safe modifier func _makeQueue(qos: int): void {
         var args: list[TableEntry] = [];
-        if (self.expiry != 0) {
+        if (self.session.expiry != 0) {
             if (qos == 1 and self.settings.isQuorum) { args.push(TableEntry("x-queue-type", FieldValue.longstr("quorum"))); }
-            if (self.expiry > 0) { args.push(TableEntry("x-expires", FieldValue.number(TAG_LONG, self.expiry * 1000))); }
+            if (self.session.expiry > 0) { args.push(TableEntry("x-expires", FieldValue.number(TAG_LONG, self.session.expiry * 1000))); }
         }
-        self._declare(mqttQueueName(self.clientId, qos), args, self.expiry == 0, qos == 0 and self.expiry == 0);
-        self.steps.push(step(LOOK_AT_QUEUE, qos, ""));
+        self._declare(mqttQueueName(self.session.clientId, qos), args, self.session.expiry == 0, qos == 0 and self.session.expiry == 0);
+        self.work.steps.push(step(LOOK_AT_QUEUE, qos, ""));
     }
     safe modifier func _declare(name: string, args: list[TableEntry], isExclusive: bool, isQos0: bool): void {
         let h = self.home;
@@ -1607,14 +1639,14 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         let n = h.coreMetrics();
         n.count(QUEUE_DECLARED);
         let its = h.brokerSettings();
-        if (its.queueMax >= 0 and v.queueCount() >= its.queueMax) {
-            self._log("error", "cannot declare queue '" + name + "': queue limit in cluster (" + its.queueMax.to_string()
+        if (its.most.queueMax >= 0 and v.queueCount() >= its.most.queueMax) {
+            self._log("error", "cannot declare queue '" + name + "': queue limit in cluster (" + its.most.queueMax.to_string()
                 + ") is reached");
             throw AmqpError("queue_limit_exceeded", "");
         }
         var typed = args;
         if (not isQos0 and lookupField(args, "x-queue-type") == None) {
-            typed = [TableEntry("x-queue-type", FieldValue.longstr(its.defaultQueueType))];
+            typed = [TableEntry("x-queue-type", FieldValue.longstr(its.defaults.queueType))];
         }
         let kind = kindFor(typed);
         var owner = "";
@@ -1631,7 +1663,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     }
     # Whether the queue that is there now is its own.
     safe modifier func _lookAtQueue(qos: int): void {
-        let name = mqttQueueName(self.clientId, qos);
+        let name = mqttQueueName(self.session.clientId, qos);
         if (not self._hasQueue(qos)) {
             self._log("warning", "MQTT could not declare " + rsQueue(self.vhostName, name)
                 + " due to a concurrent declaration by another connection");
@@ -1643,7 +1675,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         v.holdAtMost(name, self.settings.mailboxLimit);
     }
     safe modifier func _consume(qos: int): void {
-        let name = mqttQueueName(self.clientId, qos);
+        let name = mqttQueueName(self.session.clientId, qos);
         self._mayQueue(READ, name);
         if (self.consumes.contains(name)) { return; }
         var tag = FROM_QOS1;
@@ -1665,18 +1697,18 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         if (p.topicAlias >= 0) {
             let a = p.topicAlias;
             if (a == 0 or a > self.settings.maxAlias) {
-                self._log("warning", "Invalid Topic Alias: " + a.to_string() + ". Disconnecting MQTT client " + self.clientId);
+                self._log("warning", "Invalid Topic Alias: " + a.to_string() + ". Disconnecting MQTT client " + self.session.clientId);
                 self._refuse(RC_TOPIC_ALIAS_INVALID);
                 return;
             }
             if (topic != "") {
-                self.aliasesIn[a] = topic;
+                self.flow.aliasesIn[a] = topic;
             } else {
-                match self.aliasesIn.get(a) {
+                match self.flow.aliasesIn.get(a) {
                     Some(t) => { topic = t; }
                     None => {
                         self._log("warning", "Unknown Topic Alias: " + a.to_string() + ". Disconnecting MQTT client "
-                            + self.clientId);
+                            + self.session.clientId);
                         self._refuse(RC_PROTOCOL_ERROR);
                         return;
                     }
@@ -1684,11 +1716,11 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
             }
             p.topicAlias = -1;
         }
-        self.hasPublished = true;
+        self.flow.hasPublished = true;
         if (p.messageExpiry > MOST_EXPIRY_S) { p.messageExpiry = MOST_EXPIRY_S; }
         self._throttle();
         # (it comes again, and is not answered yet)
-        if (qos == 1 and self.unanswered.has(id)) { return; }
+        if (qos == 1 and self.flow.unanswered.has(id)) { return; }
         for (c in self.channels.values()) { self._publish(c, MqttMessage(isRetained, qos, topic, payload, p), id); }
     }
     # `id` 0 for one that is not answered: with QoS 0, or a will.
@@ -1717,11 +1749,11 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
                 let message = fromMqtt(m, s.exchange, s.sparkplug, self.host.wallMs());
                 let all = v.route(x, message);
                 let to = self._withoutLocal(all, m.topic);
-                self.wasReturned = false;
+                self.flow.wasReturned = false;
                 let seq = c.publishMessage(message, to, id > 0, id > 0);
                 if (id > 0) {
-                    let u = self.unanswered;
-                    u.add(id, not self.wasReturned, c.lastDown == seq);
+                    let u = self.flow.unanswered;
+                    u.add(id, not self.flow.wasReturned, c.lastDown == seq);
                 }
             }
             None => {
@@ -1732,7 +1764,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     }
     # Without its own queues, if it does not want what it publishes itself.
     safe func _withoutLocal(all: Route, topic: string): Route {
-        if (self.version != 5 or self.subscriptions.length() == 0) { return all; }
+        if (self.session.version != 5 or self.subscriptions.length() == 0) { return all; }
         var isNone = true;
         for (o in self.subscriptions.values()) { if (o.noLocal) { isNone = false; } }
         if (isNone) { return all; }
@@ -1740,7 +1772,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         for (r in all.replies) { to.addReply(r); }
         for (q in all.queues) {
             var isWanted = true;
-            for (qos in [0, 1]) { if (q.name == mqttQueueName(self.clientId, qos)) { isWanted = self._wantsLocal(topic, qos); } }
+            for (qos in [0, 1]) { if (q.name == mqttQueueName(self.session.clientId, qos)) { isWanted = self._wantsLocal(topic, qos); } }
             if (isWanted) { to.addQueue(q); }
         }
         return to;
@@ -1764,18 +1796,18 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         let h = self.home;
         let n = h.coreMetrics();
         return Channel(0, self.id, self.key, self, self.host, self.vhost!, self.user!, h.brokerSettings(), self, true, n,
-            versionName(self.version));
+            versionName(self.session.version));
     }
     safe modifier func _sendWill(): void {
         try { self._sendsWill(); } catch (NotYet as e) {
-            self.steps.push(step(SEND_WILL, 0, ""));
+            self.work.steps.push(step(SEND_WILL, 0, ""));
             self._waitForAnswers();
         }
     }
     safe modifier func _sendsWill(): void {
-        match self.will {
+        match self.session.will {
             Some(w) => {
-                if (w.props.willDelay > 0 and self.expiry != 0) {
+                if (w.props.willDelay > 0 and self.session.expiry != 0) {
                     self._keepWill(w);
                     return;
                 }
@@ -1784,7 +1816,7 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
                     self._publish(c, w, 0);
                 } catch (AmqpError as e) {
                     self._log("debug", "failed to send Will Message to topic " + w.topic + " for MQTT client ID "
-                        + self.clientId + ": " + e.name);
+                        + self.session.clientId + ": " + e.name);
                 } catch (NotYet as e) {
                     c.release();
                     throw e;
@@ -1798,10 +1830,10 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
     # It waits in a queue of its own, from where it is dead-lettered.
     safe modifier func _keepWill(w: MqttMessage): void {
         let s = self.settings;
-        let name = willQueueName(self.clientId);
+        let name = willQueueName(self.session.clientId);
         var args: list[TableEntry] = [];
-        if (self.expiry > 0) {
-            args.push(TableEntry("x-expires", FieldValue.number(TAG_LONG, self.expiry * 1000 + WILL_QUEUE_MARGIN_MS)));
+        if (self.session.expiry > 0) {
+            args.push(TableEntry("x-expires", FieldValue.number(TAG_LONG, self.session.expiry * 1000 + WILL_QUEUE_MARGIN_MS)));
         }
         args.push(TableEntry("x-dead-letter-exchange", FieldValue.longstr(s.exchange)));
         args.push(TableEntry("x-dead-letter-routing-key", FieldValue.longstr(mqttToAmqp(w.topic, s.sparkplug))));
@@ -1810,22 +1842,22 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
             self._mayQueue(READ, name);
             self._mayExchange(WRITE, s.exchange);
             self._declare(name, args, false, false);
-            self.steps.push(step(SEND_LATER, 0, ""));
+            self.work.steps.push(step(SEND_LATER, 0, ""));
             # (from now on, for how long it waits)
-            self.checkAt = self.host.nowMs();
+            self.session.checkAt = self.host.nowMs();
         } catch (AmqpError as e) { self._willFailed(w.topic, e.name); }
     }
     func _willFailed(topic: string, why: string): void {
-        self._log("debug", "failed to schedule delayed Will Message to topic " + topic + " for MQTT client ID " + self.clientId
+        self._log("debug", "failed to schedule delayed Will Message to topic " + topic + " for MQTT client ID " + self.session.clientId
             + ": " + why);
     }
     safe modifier func _sendLater(): void {
-        let w = self.will!;
+        let w = self.session.will!;
         let v = self.vhost!;
-        let name = willQueueName(self.clientId);
+        let name = willQueueName(self.session.clientId);
         var delay = w.props.willDelay * 1000;
-        if (self.expiry > 0) {
-            var left = self.expiry * 1000 - (self.host.nowMs() - self.checkAt) - 5;
+        if (self.session.expiry > 0) {
+            var left = self.session.expiry * 1000 - (self.host.nowMs() - self.session.checkAt) - 5;
             if (left < 0) { left = 0; }
             if (left < delay) { delay = left; }
         }
@@ -1866,39 +1898,39 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         m.text("vhost", self.vhostName);
         m.text("user", self._userName());
         m.text("name", self.name);
-        m.text("client_id", self.clientId);
+        m.text("client_id", self.session.clientId);
         m.text("conn_name", self.name);
         var properties: list[TableEntry] = [];
-        for ((i, u) in self.userProperties.enumerate()) {
-            if (i % 2 == 0) { properties.push(TableEntry(u, FieldValue.longstr(self.userProperties[i + 1]))); }
+        for ((i, u) in self.session.userProperties.enumerate()) {
+            if (i % 2 == 0) { properties.push(TableEntry(u, FieldValue.longstr(self.session.userProperties[i + 1]))); }
         }
         m.add("user_property", FieldValue.table(properties));
         var state = "running";
-        if (self.version == 0) { state = "starting"; } else if (self.blocked) { state = "blocked"; }
+        if (self.session.version == 0) { state = "starting"; } else if (self.blocked) { state = "blocked"; }
         m.atom("connection_state", state);
         m.atom("state", state);
         m.atom("connection", pidOfKey(self.key, 0));
         if (self.certifiedName == "") { m.atom("ssl_login_name", "none"); } else { m.text("ssl_login_name", self.certifiedName); }
-        m.number("recv_cnt", self.receives);
-        m.number("recv_oct", self.bytesIn);
+        m.number("recv_cnt", self.flow.receives);
+        m.number("recv_oct", self.flow.bytesIn);
         m.number("send_cnt", self.out.sends);
         m.number("send_oct", self.out.bytesOut);
         m.number("send_pend", self.out.length());
-        m.flag("clean_sess", self.isClean and self.expiry == 0);
-        match self.will {
+        m.flag("clean_sess", self.session.isClean and self.session.expiry == 0);
+        match self.session.will {
             Some(w) => { m.text("will_msg", w.topic); }
             None => { m.atom("will_msg", "undefined"); }
         }
         m.text("exchange", self.settings.exchange);
         m.number("prefetch", self.prefetch);
-        m.number("messages_unconfirmed", self.unanswered.count);
-        m.number("messages_unacknowledged", self.sent.length());
+        m.number("messages_unconfirmed", self.flow.unanswered.count);
+        m.number("messages_unacknowledged", self.flow.sent.length());
         var client: list[TableEntry] = [];
-        client.push(TableEntry("client_id", FieldValue.longstr(self.clientId)));
+        client.push(TableEntry("client_id", FieldValue.longstr(self.session.clientId)));
         if (properties.length() > 0) { client.push(TableEntry("user_property", FieldValue.table(properties))); }
         m.add("client_properties", FieldValue.table(client));
         m.atom("auth_mechanism", "none");
-        m.number("timeout", self.keepAlive);
+        m.number("timeout", self.session.keepAlive);
         m.number("frame_max", 0);
         m.number("channel_max", 0);
         m.number("channels", 0);
@@ -1906,22 +1938,22 @@ pub class MqttConnection implements AnswerWaiter, ProtocolConnection, ChannelHom
         return m.value();
     }
     safe func _protocol(): FieldValue {
-        if (self.version == 0) { return atomOf("unknown"); }
+        if (self.session.version == 0) { return atomOf("unknown"); }
         let numbers = ListOf();
-        if (self.version == 5) {
+        if (self.session.version == 5) {
             numbers.add(intOf(5));
             numbers.add(intOf(0));
         } else {
             numbers.add(intOf(3));
             numbers.add(intOf(1));
-            numbers.add(intOf(self.version - 3));
+            numbers.add(intOf(self.session.version - 3));
         }
         let l = ListOf();
         l.atom(self._title());
         l.add(numbers.value());
         return l.value();
     }
-    pub func publisherCount(): int { if (self.hasPublished and not self.done) { return 1; } return 0; }
+    pub func publisherCount(): int { if (self.flow.hasPublished and not self.done) { return 1; } return 0; }
     pub func consumerCount(): int { if (self.subscriptions.length() > 0) { return 1; } return 0; }
     pub func rows(what: string, to: ListOf): void {}
 }

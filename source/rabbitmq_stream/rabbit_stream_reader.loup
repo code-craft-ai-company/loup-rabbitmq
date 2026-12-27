@@ -262,7 +262,53 @@ class Awaited {
 
 func referenceKey(stream: string, reference: string): string { return stream.byteLength().to_string() + ":" + stream + reference; }
 
+# Who publishes and who reads.
+class StreamFlow {
+    pub var deliverVersion: int;
+    pub var publishers: dict[int, StreamPublisher];
+    ## Ids of publishers by stream and name.
+    pub var references: dict[string, int];
+    pub var links: dict[string, LeaderLink];
+    pub var subscriptions: dict[int, StreamSubscription];
+    pub var updates: dict[int, UpdateRequest];
+    pub var lastUpdate: int;
+    pub var lastSerial: int;
+    pub func constructor() {
+        self.deliverVersion = 1;
+        self.publishers = {};
+        self.references = {};
+        self.links = {};
+        self.subscriptions = {};
+        self.updates = {};
+        self.lastUpdate = -1;
+        self.lastSerial = 0;
+    }
+}
+
+# Who the client says it is.
+class StreamLogin {
+    pub var clientProperties: dict[string, string];
+    pub var mechanism: string;
+    pub var user: User?;
+    pub var tried: string;
+    ## What the auth backends were asked.
+    pub let book: AskBook;
+    pub var vhost: VHost?;
+    pub var vhostName: string;
+    pub func constructor() {
+        self.clientProperties = {};
+        self.mechanism = "";
+        self.user = None;
+        self.tried = "";
+        self.book = AskBook();
+        self.vhost = None;
+        self.vhostName = "";
+    }
+}
+
 pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter, StreamWorkWaiter, ChunkSink {
+    let flow: StreamFlow;
+    let login: StreamLogin;
     pub let id: int;
     let key: string;
     pub let name: string;
@@ -280,14 +326,6 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     var lastWords: BufferView;
     # A frame was too large: where the next one starts, nobody knows.
     var isDeaf: bool;
-    var clientProperties: dict[string, string];
-    var mechanism: string;
-    var user: User?;
-    var tried: string;
-    # What the auth backends were asked.
-    let book: AskBook;
-    var vhost: VHost?;
-    var vhostName: string;
     var isCounted: bool;
     # What holds for frames now, and what was agreed on for later.
     var frameMax: int;
@@ -302,15 +340,6 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     var credits: int;
     var blocked: bool;
     var alarm: bool;
-    var deliverVersion: int;
-    var publishers: dict[int, StreamPublisher];
-    # Ids of publishers by stream and name.
-    var references: dict[string, int];
-    var links: dict[string, LeaderLink];
-    var subscriptions: dict[int, StreamSubscription];
-    var updates: dict[int, UpdateRequest];
-    var lastUpdate: int;
-    var lastSerial: int;
     let awaited: Awaited;
     # Of all connections of the plugin.
     let all: ProtocolCounts;
@@ -318,6 +347,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     pub safe func constructor(id: int, key: string, who: Caller, home: ProtocolHome, host: BrokerHost,
         out: ConnOutput,
             settings: StreamSettings) {
+        self.flow = StreamFlow();
+        self.login = StreamLogin();
         self.id = id;
         self.key = key;
         self.name = who.name;
@@ -333,13 +364,6 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         self.deadline = host.nowMs() + STEP_MS;
         self.lastWords = emptyView();
         self.isDeaf = false;
-        self.clientProperties = {};
-        self.mechanism = "";
-        self.user = None;
-        self.tried = "";
-        self.book = AskBook();
-        self.vhost = None;
-        self.vhostName = "";
         self.isCounted = false;
         self.agreedMax = settings.frameMax;
         self.frameMax = negotiated(settings.initialFrameMax, settings.frameMax);
@@ -352,14 +376,6 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         self.credits = settings.initialCredits;
         self.blocked = false;
         self.alarm = (home.alarmed() & 1) != 0;
-        self.deliverVersion = 1;
-        self.publishers = {};
-        self.references = {};
-        self.links = {};
-        self.subscriptions = {};
-        self.updates = {};
-        self.lastUpdate = -1;
-        self.lastSerial = 0;
         self.awaited = Awaited();
         let g = home.coreMetrics().counters;
         self.all = g.of("stream", false, 17);
@@ -367,7 +383,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
 
     func _log(level: string, text: string): void { self.host.log(level, text); }
     func _userName(): string {
-        match self.user {
+        match self.login.user {
             Some(u) => { return u.name; }
             None => { return ""; }
         }
@@ -379,7 +395,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     pub func countedAs(): string { return "stream"; }
     pub func isOf(user: string, vhost: string): bool {
         if (self.step != OPENED and self.step != CLOSE_SENT) { return false; }
-        return (user == "" or self._userName() == user) and (vhost == "" or self.vhostName == vhost);
+        return (user == "" or self._userName() == user) and (vhost == "" or self.login.vhostName == vhost);
     }
     pub func countedUser(): string {
         if (not self.isOf("", "")) { return ""; }
@@ -387,7 +403,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     }
     pub func openVhost(): string {
         if (self.done or self.step != OPENED) { return ""; }
-        return self.vhostName;
+        return self.login.vhostName;
     }
     pub func isDone(): bool { return self.done; }
     pub safe modifier func terminate(why: string): void {
@@ -405,12 +421,12 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     ## The client cannot publish now, and is not listened to.
     pub func isBlocked(): bool { return self.blocked and self.step == OPENED and not self.done; }
     ## It waits for an answer.
-    pub func isHeld(): bool { return self._awaits() or (self.book.isWaiting() and not self.done); }
+    pub func isHeld(): bool { return self._awaits() or (self.login.book.isWaiting() and not self.done); }
     func _awaits(): bool { return self.awaited.what != FOR_NOTHING and not self.done; }
     # Only publishers are held up.
     modifier func _weigh(): void {
         let was = self.blocked;
-        if (self.publishers.length() == 0) {
+        if (self.flow.publishers.length() == 0) {
             self.blocked = false;
         } else if (self.alarm or self.credits <= 0) {
             self.blocked = true;
@@ -438,16 +454,16 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let o = self.out;
         if (not o.stalled) { return; }
         o.clearStalled();
-        for (s in self.subscriptions.values()) { s.feed(); }
+        for (s in self.flow.subscriptions.values()) { s.feed(); }
     }
 
     ## The socket is closed.
     pub safe modifier func lost(): void {
         self.done = true;
         self._letGo();
-        for (s in self.subscriptions.values()) { s.close(); }
+        for (s in self.flow.subscriptions.values()) { s.close(); }
         var isInGroup = false;
-        for (s in self.subscriptions.values()) { if (s.isSingle) { isInGroup = true; } }
+        for (s in self.flow.subscriptions.values()) { if (s.isSingle) { isInGroup = true; } }
         match self.awaited.subscription {
             Some(s) => { isInGroup = true; }
             None => {}
@@ -459,18 +475,18 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let a = self.awaited;
         a.end();
         let h = self.home;
-        for (l in self.links.values()) { h.dropStreamClient(l.client); }
-        for (s in self.subscriptions.values()) { self._unsubscribed(s); }
-        self.subscriptions = {};
-        self.links = {};
-        self.publishers = {};
-        self.references = {};
-        self.updates = {};
-        self.vhost = None;
+        for (l in self.flow.links.values()) { h.dropStreamClient(l.client); }
+        for (s in self.flow.subscriptions.values()) { self._unsubscribed(s); }
+        self.flow.subscriptions = {};
+        self.flow.links = {};
+        self.flow.publishers = {};
+        self.flow.references = {};
+        self.flow.updates = {};
+        self.login.vhost = None;
         if (self.isCounted) {
             self.isCounted = false;
             let n = h.coreMetrics();
-            n.connectionClosed(self.id, self.vhostName, self.bytesIn, self.out.bytesOut);
+            n.connectionClosed(self.id, self.login.vhostName, self.bytesIn, self.out.bytesOut);
             let e = n.events;
             if (e.isOn) { e.closed(self.info(), h.homeNode()); }
         }
@@ -491,7 +507,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             return;
         }
         if (self._awaits() and now >= self.awaited.until) { self._gaveUp(); }
-        for (u in self.updates.values()) {
+        for (u in self.flow.updates.values()) {
             if (now - u.since > REQUEST_MS) {
                 self._log("info", "Closing stream connection " + pidOfKey(self.key, 0) + " (" + self.name
                     + "): client did not respond within "
@@ -568,9 +584,9 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     }
     pub safe func sendsChunk(s: StreamSubscription, c: Chunk): void {
         let f = self.frame;
-        f.command(DELIVER, self.deliverVersion);
+        f.command(DELIVER, self.flow.deliverVersion);
         f.u8(s.id);
-        if (self.deliverVersion == 2) { f.u64(s.member.committedChunk()); }
+        if (self.flow.deliverVersion == 2) { f.u64(s.member.committedChunk()); }
         let head = c.head();
         let data = c.data();
         let parts = [head, data];
@@ -613,7 +629,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
                 var isLater = false;
                 try { self._take(command); } catch (NotYet as e) { isLater = true; }
                 if (isLater) { break; }
-                let b = self.book;
+                let b = self.login.book;
                 b.finished();
                 at = at + 4 + size;
             }
@@ -667,7 +683,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         }
         if (not c.isResponse) {
             if (k == PEER_PROPERTIES) {
-                self.clientProperties = c.properties;
+                self.login.clientProperties = c.properties;
                 self._sayProperties(c.correlation);
                 if (self.step != TCP_CONNECTED) { self._wrongStep(PROPERTIES_EXCHANGED); } else { self._goTo(PROPERTIES_EXCHANGED); }
                 return;
@@ -675,7 +691,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             if (k == SASL_HANDSHAKE) {
                 let main = self.home.brokerSettings();
                 var offered: list[string] = [];
-                for (m in main.mechanisms) { if (main.offers(m, self.tls)) { offered.push(m); } }
+                for (m in main.logins.mechanisms) { if (main.offers(m, self.tls)) { offered.push(m); } }
                 self._respondTexts(SASL_HANDSHAKE, c.correlation, STREAM_OK, offered);
                 if (self.step != PROPERTIES_EXCHANGED and self.step != AUTHENTICATING) {
                     self._wrongStep(AUTHENTICATING);
@@ -724,9 +740,9 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     safe modifier func _attempted(isIn: bool): void {
         let metrics = self.home.coreMetrics();
         let a = metrics.attempts;
-        a.add(hostOf(self.name.split(" -> ")[0]), self.tried, "stream", isIn);
+        a.add(hostOf(self.name.split(" -> ")[0]), self.login.tried, "stream", isIn);
         let e = metrics.events;
-        if (e.isOn) { e.login(self.info(), self.tried, isIn); }
+        if (e.isOn) { e.login(self.info(), self.login.tried, isIn); }
     }
     # Who it is; None if that was not to be, and the client was told.
     safe modifier func _login(c: StreamCommand): User? {
@@ -734,8 +750,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let main = self.home.brokerSettings();
         try {
             let said = c.data.toBytes();
-            let login = saslLogin(access, main, c.name, said, self.tls, self.loopback, hostOf(self.name.split(" -> ")[0]), self.book);
-            self.tried = login.name;
+            let login = saslLogin(access, main, c.name, said, self.tls, self.loopback, hostOf(self.name.split(" -> ")[0]), self.login.book);
+            self.login.tried = login.name;
             match login.outcome.user {
                 Some(u) => { return Some(u); }
                 None => {
@@ -745,7 +761,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
                 }
             }
         } catch (AmqpError as e) {
-            self.tried = "";
+            self.login.tried = "";
             self._attempted(false);
             self._log("warning", e.explanation);
             self._respond(SASL_AUTHENTICATE, c.correlation, SASL_ERROR);
@@ -754,8 +770,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         return None;
     }
     safe modifier func _authenticate(c: StreamCommand): void {
-        if (self.mechanism != "" and c.name != self.mechanism) {
-            self._log("warning", "Cannot change initial auth mechanism " + self.mechanism + " for " + c.name
+        if (self.login.mechanism != "" and c.name != self.login.mechanism) {
+            self._log("warning", "Cannot change initial auth mechanism " + self.login.mechanism + " for " + c.name
                 + " during authentication");
             self._closeSilently(SASL_AUTHENTICATE, c.correlation, CANNOT_CHANGE_MECHANISM);
             return;
@@ -766,7 +782,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             self._end();
             return;
         }
-        self.mechanism = c.name;
+        self.login.mechanism = c.name;
         match self._login(c) {
             Some(u) => {
                 if (not self.home.accessControl().mayComeFrom(u.name, self.loopback)) {
@@ -776,7 +792,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
                     self._end();
                     return;
                 }
-                self.user = Some(u);
+                self.login.user = Some(u);
                 self._attempted(true);
                 self._respond(SASL_AUTHENTICATE, c.correlation, STREAM_OK);
                 let f = self.frame;
@@ -790,7 +806,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         }
     }
     safe modifier func _open(c: StreamCommand): void {
-        let u: User = self.user!;
+        let u: User = self.login.user!;
         let h = self.home;
         let v = h.vhostNamed(c.name);
         try {
@@ -817,8 +833,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let values = [host, port.to_string()];
         f.properties(names, values);
         self._send();
-        self.vhost = v;
-        self.vhostName = c.name;
+        self.login.vhost = v;
+        self.login.vhostName = c.name;
         self.frameMax = self.agreedMax;
         self._goTo(OPENED);
         self.isCounted = true;
@@ -851,7 +867,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         } else if (k == SUBSCRIBE) {
             self._subscribe(c);
         } else if (k == UNSUBSCRIBE) {
-            if (self.subscriptions.contains(c.id)) {
+            if (self.flow.subscriptions.contains(c.id)) {
                 self._dropSubscription(c.id);
                 self._respond(k, c.correlation, STREAM_OK);
             } else {
@@ -867,7 +883,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             let code = self._manage(c);
             if (code != STREAM_OK) { self._respond(k, c.correlation, code); }
         } else if (k == EXCHANGE_COMMAND_VERSIONS) {
-            if (c.deliver == 2) { self.deliverVersion = 2; }
+            if (c.deliver == 2) { self.flow.deliverVersion = 2; }
             let f = self.frame;
             f.response(k, c.correlation, STREAM_OK);
             let all = commandVersions();
@@ -896,11 +912,11 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         self._refuseFrames(UNKNOWN_FRAME, "unknown frame");
     }
     safe func _may(what: int, stream: string): bool {
-        let u: User = self.user!;
-        return u.may(what, "queue", self.vhostName, stream);
+        let u: User = self.login.user!;
+        return u.may(what, "queue", self.login.vhostName, stream);
     }
     func _stream(name: string): AmqQueue? {
-        match self.vhost {
+        match self.login.vhost {
             Some(v) => { return findStream(v, name); }
             None => { return None; }
         }
@@ -909,8 +925,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     # Credentials that expire are given anew; the user stays the same, but may have other permissions.
     safe modifier func _renew(c: StreamCommand): void {
         let name = self._userName();
-        if (c.name != self.mechanism) {
-            self._log("warning", "User '" + name + "' cannot change initial auth mechanism '" + self.mechanism + "' for '"
+        if (c.name != self.login.mechanism) {
+            self._log("warning", "User '" + name + "' cannot change initial auth mechanism '" + self.login.mechanism + "' for '"
                 + c.name + "'");
             self._closeSilently(SASL_AUTHENTICATE, c.correlation, CANNOT_CHANGE_MECHANISM);
             return;
@@ -918,28 +934,28 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         match self._login(c) {
             Some(u) => {
                 if (u.name != name) {
-                    self.tried = name;
+                    self.login.tried = name;
                     self._attempted(false);
                     self._log("warning", "Not allowed to change username '" + name + "'. Only password");
                     self._closeSilently(SASL_AUTHENTICATE, c.correlation, CANNOT_CHANGE_USERNAME);
                     return;
                 }
-                let entry = u.mayEnter(self.vhostName);
+                let entry = u.mayEnter(self.login.vhostName);
                 var lost: list[string] = [];
                 if (entry) {
-                    for (l in self.links.values()) { if (not u.may(WRITE, "queue", self.vhostName, l.stream)) { lost.push(l.stream); } }
-                    for (s in self.subscriptions.values()) {
-                        if (not u.may(READ, "queue", self.vhostName, s.stream) and not lost.contains(s.stream)) { lost.push(s.stream); }
+                    for (l in self.flow.links.values()) { if (not u.may(WRITE, "queue", self.login.vhostName, l.stream)) { lost.push(l.stream); } }
+                    for (s in self.flow.subscriptions.values()) {
+                        if (not u.may(READ, "queue", self.login.vhostName, s.stream) and not lost.contains(s.stream)) { lost.push(s.stream); }
                     }
                 }
                 self._attempted(true);
                 if (not entry) {
                     self._log("warning", "Stream connection no longer has the permissions to access its target virtual host ('"
-                        + self.vhostName + "') after a secret (token) update");
+                        + self.login.vhostName + "') after a secret (token) update");
                     self._closeSilently(SASL_AUTHENTICATE, c.correlation, VHOST_ACCESS_FAILURE);
                     return;
                 }
-                self.user = Some(u);
+                self.login.user = Some(u);
                 self._respond(SASL_AUTHENTICATE, c.correlation, STREAM_OK);
                 for (x in lost) {
                     let any = self._clean(x);
@@ -958,24 +974,24 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
                 + "\">>, connection is blocked because of resource alarm");
             return STREAM_PRECONDITION_FAILED;
         }
-        if (self.publishers.length() >= MAX_PUBLISHERS) { return STREAM_PRECONDITION_FAILED; }
+        if (self.flow.publishers.length() >= MAX_PUBLISHERS) { return STREAM_PRECONDITION_FAILED; }
         if (not self._may(WRITE, c.name)) { return STREAM_ACCESS_REFUSED; }
         if (isLongReference(c.reference)) { return STREAM_PRECONDITION_FAILED; }
         let key = referenceKey(c.name, c.reference);
-        if (self.publishers.contains(c.id) or self.references.contains(key)) {
+        if (self.flow.publishers.contains(c.id) or self.flow.references.contains(key)) {
             self._log("warning", "Error while declaring publisher " + c.id.to_string() + " for stream '" + c.name
                 + "', with reference '"
-                + c.reference + "'. ID already taken: " + self.publishers.contains(c.id).to_string() + ". Reference already taken: "
-                + self.references.contains(key).to_string() + ".");
+                + c.reference + "'. ID already taken: " + self.flow.publishers.contains(c.id).to_string() + ". Reference already taken: "
+                + self.flow.references.contains(key).to_string() + ".");
             return STREAM_PRECONDITION_FAILED;
         }
         match self._stream(c.name) {
             Some(q) => {
                 match self._link(q) {
                     Some(l) => {
-                        self.lastSerial = self.lastSerial + 1;
-                        self.publishers[c.id] = StreamPublisher(c.id, self.lastSerial, c.reference, l);
-                        if (c.reference != "") { self.references[key] = c.id; }
+                        self.flow.lastSerial = self.flow.lastSerial + 1;
+                        self.flow.publishers[c.id] = StreamPublisher(c.id, self.flow.lastSerial, c.reference, l);
+                        if (c.reference != "") { self.flow.references[key] = c.id; }
                         return STREAM_OK;
                     }
                     None => { return STREAM_NOT_AVAILABLE; }
@@ -985,7 +1001,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         }
     }
     safe modifier func _link(q: AmqQueue): LeaderLink? {
-        match self.links.get(q.name) {
+        match self.flow.links.get(q.name) {
             Some(l) => { return Some(l); }
             None => {}
         }
@@ -994,22 +1010,22 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         if (node == "") { return None; }
         let l = LeaderLink(q.name, q, node);
         l.call(h.openStreamClient(q.id, self));
-        self.links[q.name] = l;
+        self.flow.links[q.name] = l;
         return Some(l);
     }
     safe modifier func _dropPublisher(p: StreamPublisher): void {
-        let gone = self.publishers.remove(p.id);
+        let gone = self.flow.publishers.remove(p.id);
         if (p.reference != "") {
-            let its = self.references.remove(referenceKey(p.link.stream, p.reference));
+            let its = self.flow.references.remove(referenceKey(p.link.stream, p.reference));
             let l = p.link;
             l.forget(p.serial);
         }
     }
     safe modifier func _deletePublisher(id: int): int {
-        match self.publishers.get(id) {
+        match self.flow.publishers.get(id) {
             Some(p) => {
                 self._dropPublisher(p);
-                for (x in self.publishers.values()) { if (x.link.stream == p.link.stream) { return STREAM_OK; } }
+                for (x in self.flow.publishers.values()) { if (x.link.stream == p.link.stream) { return STREAM_OK; } }
                 self._dropLink(p.link);
                 return STREAM_OK;
             }
@@ -1018,7 +1034,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     }
     safe modifier func _dropLink(of: LeaderLink): void {
         let l = of;
-        let gone = self.links.remove(l.stream);
+        let gone = self.flow.links.remove(l.stream);
         let h = self.home;
         h.dropStreamClient(l.client);
         # what it had on its way is not in anybody's way any more
@@ -1028,7 +1044,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
 
     safe modifier func _publish(c: StreamCommand): void {
         let scan = scanMessages(c.data, c.version, self.settings.maxBatch);
-        match self.publishers.get(c.id) {
+        match self.flow.publishers.get(c.id) {
             Some(p) => {
                 let l = p.link;
                 let n = scan.ids.length();
@@ -1095,12 +1111,12 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         var id = l.at(1);
         if (name != "") {
             # (one that has the name now, if the one that published is no more)
-            match self.references.get(referenceKey(l.stream, name)) {
+            match self.flow.references.get(referenceKey(l.stream, name)) {
                 Some(now) => { id = now; }
                 None => { return; }
             }
         }
-        match self.publishers.get(id) {
+        match self.flow.publishers.get(id) {
             Some(p) => {
                 if (name == "" and p.serial != serial) { return; }
                 p.confirms(n);
@@ -1122,14 +1138,14 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     # Publishers and subscriptions of the stream are no more; whether there were any.
     safe modifier func _clean(stream: string): bool {
         var any = false;
-        for (s in self.subscriptions.values()) {
+        for (s in self.flow.subscriptions.values()) {
             if (s.stream == stream) {
                 self._dropSubscription(s.id);
                 any = true;
             }
         }
-        for (p in self.publishers.values()) { if (p.link.stream == stream) { self._dropPublisher(p); } }
-        match self.links.get(stream) {
+        for (p in self.flow.publishers.values()) { if (p.link.stream == stream) { self._dropPublisher(p); } }
+        match self.flow.links.get(stream) {
             Some(l) => {
                 self._dropLink(l);
                 any = true;
@@ -1163,7 +1179,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             }
             return;
         }
-        for (l in self.links.values()) {
+        for (l in self.flow.links.values()) {
             if (l.client == client) {
                 if (e.kind == TAKEN) {
                     self._confirm(l, e.second);
@@ -1180,7 +1196,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             self._notAnswered();
             return;
         }
-        for (l in self.links.values()) { if (l.client == client and l.node == node) { self.streamLost(l.stream); } }
+        for (l in self.flow.links.values()) { if (l.client == client and l.node == node) { self.streamLost(l.stream); } }
     }
 
     # ---- subscriptions
@@ -1195,7 +1211,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         let m = self.home.streamMember(q.id)!;
         let s = StreamSubscription(c.id, c.name, m, c.offsetType - 1, c.offset, c.number, c.properties, self);
         if (not s.isSingle) {
-            self.subscriptions[c.id] = s;
+            self.flow.subscriptions[c.id] = s;
             s.begin(pidOfKey(self.key, 0));
             self._subscribed(s);
             self._respond(SUBSCRIBE, c.correlation, STREAM_OK);
@@ -1205,13 +1221,13 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         s.setActive(false);
         let super_ = propertyOf(c.properties, "super-stream");
         var index = -1;
-        if (super_ != "") { index = partitionIndex(self.vhost!, super_, c.name); }
+        if (super_ != "") { index = partitionIndex(self.login.vhost!, super_, c.name); }
         let a = self.awaited;
         a.begin(FOR_GROUP, c, self.host.nowMs() + ANSWER_MS);
         a.submitted(self._group(c.name, s.name, registerCommand(index, self.key, c.id, self.name, self.host.wallMs())), s);
     }
     func _maySubscribe(c: StreamCommand): int {
-        if (self.subscriptions.length() >= MAX_SUBSCRIPTIONS or c.properties.length() > MAX_SUBSCRIPTION_PROPERTIES) {
+        if (self.flow.subscriptions.length() >= MAX_SUBSCRIPTIONS or c.properties.length() > MAX_SUBSCRIPTION_PROPERTIES) {
             return STREAM_PRECONDITION_FAILED;
         }
         if (not self._may(READ, c.name)) { return STREAM_ACCESS_REFUSED; }
@@ -1225,7 +1241,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             }
             None => { return STREAM_DOES_NOT_EXIST; }
         }
-        if (self.subscriptions.contains(c.id)) { return SUBSCRIPTION_ID_ALREADY_EXISTS; }
+        if (self.flow.subscriptions.contains(c.id)) { return SUBSCRIPTION_ID_ALREADY_EXISTS; }
         if (propertyOf(c.properties, "single-active-consumer") == "true" and not c.properties.contains("name")) {
             self._log("warning", "Cannot create subcription " + c.id.to_string() + ", a single active consumer must have a name");
             return STREAM_PRECONDITION_FAILED;
@@ -1234,7 +1250,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     }
     safe modifier func _credit(c: StreamCommand): void {
         var code = SUBSCRIPTION_ID_DOES_NOT_EXIST;
-        match self.subscriptions.get(c.id) {
+        match self.flow.subscriptions.get(c.id) {
             Some(s) => {
                 let isOpen = s.isOpen();
                 s.give(c.number);
@@ -1252,23 +1268,23 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         if (e.isOn) {
             var args: list[TableEntry] = [];
             for (k in s.properties.keys()) { args.push(TableEntry(k, FieldValue.longstr(s.properties[k]))); }
-            e.consumes(streamTag(s.id), false, false, pidOfKey(self.key, 0), self.vhostName, s.stream, 0, args, self._userName());
+            e.consumes(streamTag(s.id), false, false, pidOfKey(self.key, 0), self.login.vhostName, s.stream, 0, args, self._userName());
         }
     }
     safe func _unsubscribed(s: StreamSubscription): void {
         let e = self.home.coreMetrics().events;
-        if (e.isOn) { e.consumesNoMore(streamTag(s.id), pidOfKey(self.key, 0), self.vhostName, s.stream, self._userName()); }
+        if (e.isOn) { e.consumesNoMore(streamTag(s.id), pidOfKey(self.key, 0), self.login.vhostName, s.stream, self._userName()); }
     }
     safe modifier func _dropSubscription(id: int): void {
-        match self.subscriptions.remove(id) {
+        match self.flow.subscriptions.remove(id) {
             Some(s) => {
                 self._unsubscribed(s);
                 s.close();
                 if (not s.isSingle) { return; }
-                for (u in self.updates.values()) {
+                for (u in self.flow.updates.values()) {
                     if (u.subscription == id and not u.active and u.steppingDown) {
                         # it had stopped, but not said so yet
-                        let gone = self.updates.remove(u.correlation);
+                        let gone = self.flow.updates.remove(u.correlation);
                         self._activate(s.stream, s.name);
                     }
                 }
@@ -1282,7 +1298,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
 
     safe modifier func _group(stream: string, name: string, command: BufferView): int {
         let h = self.home;
-        return h.submit(consumerGroupOp(self.vhostName, stream, name, command), self);
+        return h.submit(consumerGroupOp(self.login.vhostName, stream, name, command), self);
     }
     safe modifier func _activate(stream: string, name: string): void {
         let n = self._group(stream, name, activateCommand(self.host.wallMs()));
@@ -1291,7 +1307,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     pub safe modifier func displaced(isQuiet: bool): void {}
     pub safe modifier func groupTells(n: SacNews): void {
         if (self.done or self.step != OPENED) { return; }
-        match self.subscriptions.get(n.subscription) {
+        match self.flow.subscriptions.get(n.subscription) {
             Some(s) => {
                 if (not s.isSingle) {
                     self._log("warning", "Received SAC event for subscription " + s.id.to_string()
@@ -1300,10 +1316,10 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
                 }
                 s.setActive(n.active);
                 if (not n.active) { s.shut(); }
-                self.lastUpdate = self.lastUpdate + 1;
-                self.updates[self.lastUpdate] = UpdateRequest(self.lastUpdate, self.host.nowMs(), n);
+                self.flow.lastUpdate = self.flow.lastUpdate + 1;
+                self.flow.updates[self.flow.lastUpdate] = UpdateRequest(self.flow.lastUpdate, self.host.nowMs(), n);
                 let f = self.frame;
-                f.request(CONSUMER_UPDATE, self.lastUpdate);
+                f.request(CONSUMER_UPDATE, self.flow.lastUpdate);
                 f.u8(s.id);
                 if (n.active) { f.u8(1); } else { f.u8(0); }
                 self._send();
@@ -1314,9 +1330,9 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     # The client knows that its consumer is active, and says from where it goes on; or that it is not.
     safe modifier func _updated(c: StreamCommand): void {
         if (c.code != STREAM_OK) { self._log("info", "Unexpected consumer update response code: " + c.code.to_string()); }
-        match self.updates.remove(c.correlation) {
+        match self.flow.updates.remove(c.correlation) {
             Some(u) => {
-                match self.subscriptions.get(u.subscription) {
+                match self.flow.subscriptions.get(u.subscription) {
                     Some(s) => {
                         if (s.active) {
                             if (c.offsetType == OFFSET_NONE) { s.open(s.from_, s.value); } else { s.open(c.offsetType - 1,
@@ -1352,7 +1368,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             self._respond(SUBSCRIBE, correlation, STREAM_NOT_AVAILABLE);
             return;
         }
-        self.subscriptions[s.id] = s;
+        self.flow.subscriptions[s.id] = s;
         s.begin(pidOfKey(self.key, 0));
         self._subscribed(s);
         self._respond(SUBSCRIBE, correlation, STREAM_OK);
@@ -1362,7 +1378,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
 
     safe modifier func _storeOffset(c: StreamCommand): void {
         var may = self._may(READ, c.name);
-        for (s in self.subscriptions.values()) { if (s.stream == c.name) { may = true; } }
+        for (s in self.flow.subscriptions.values()) { if (s.stream == c.name) { may = true; } }
         if (not may) {
             self._log("warning", "Not authorized to store offset on stream <<\"" + c.name + "\">>");
             return;
@@ -1493,8 +1509,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
 
     # STREAM_OK if it is under way.
     safe modifier func _manage(c: StreamCommand): int {
-        let u: User = self.user!;
-        let v: VHost = self.vhost!;
+        let u: User = self.login.user!;
+        let v: VHost = self.login.vhost!;
         let k = c.kind;
         let h = self.home;
         let a = self.awaited;
@@ -1577,8 +1593,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     }
 
     safe modifier func _superStream(c: StreamCommand): void {
-        let u: User = self.user!;
-        let v: VHost = self.vhost!;
+        let u: User = self.login.user!;
+        let v: VHost = self.login.vhost!;
         var none: list[string] = [];
         var code = STREAM_ACCESS_REFUSED;
         if (c.kind == ROUTE and u.may(WRITE, "exchange", v.name, c.name)) {
@@ -1608,14 +1624,14 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
 
     # Where streams are.
     safe modifier func _metadata(c: StreamCommand): void {
-        let u: User = self.user!;
+        let u: User = self.login.user!;
         let h = self.home;
         var streams: list[string] = [];
         var nodes: list[string] = [];
         for (x in c.names) {
             if (streams.contains(x)) { continue; }
             streams.push(x);
-            if (mayReadOrWrite(u, "queue", self.vhostName, x)) {
+            if (mayReadOrWrite(u, "queue", self.login.vhostName, x)) {
                 match self._stream(x) {
                     Some(q) => { for (n in q.nodes) { if (not nodes.contains(n)) { nodes.push(n); } } }
                     None => {}
@@ -1655,7 +1671,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             var code = STREAM_ACCESS_REFUSED;
             var leader = 65535;
             var replicas: list[int] = [];
-            if (mayReadOrWrite(u, "queue", self.vhostName, x)) {
+            if (mayReadOrWrite(u, "queue", self.login.vhostName, x)) {
                 code = STREAM_DOES_NOT_EXIST;
                 match self._stream(x) {
                     Some(q) => {
@@ -1687,8 +1703,8 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
 
     func _properties(): list[TableEntry] {
         var out: list[TableEntry] = [];
-        for (k in sortedTexts(self.clientProperties.keys())) { out.push(TableEntry(k,
-            FieldValue.longstr(self.clientProperties[k]))); }
+        for (k in sortedTexts(self.login.clientProperties.keys())) { out.push(TableEntry(k,
+            FieldValue.longstr(self.login.clientProperties[k]))); }
         return out;
     }
     pub safe func info(): FieldValue {
@@ -1707,13 +1723,13 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
         if (self.isBlocked()) { m.atom("state", "blocked"); } else { m.atom("state", "running"); }
         m.number("channels", 0);
         m.text("protocol", "stream");
-        m.text("auth_mechanism", self.mechanism);
+        m.text("auth_mechanism", self.login.mechanism);
         m.text("user", self._userName());
-        m.text("vhost", self.vhostName);
+        m.text("vhost", self.login.vhostName);
         m.number("timeout", self.heartbeat);
         m.number("frame_max", self.agreedMax);
         m.number("channel_max", 0);
-        m.number("subscriptions", self.subscriptions.length());
+        m.number("subscriptions", self.flow.subscriptions.length());
         m.add("client_properties", FieldValue.table(self._properties()));
         m.number("recv_oct", self.bytesIn);
         m.number("recv_cnt", self.receives);
@@ -1726,19 +1742,19 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
     safe func _row(stream: string): MapOf {
         let m = MapOf();
         m.text("stream", stream);
-        m.text("vhost", self.vhostName);
+        m.text("vhost", self.login.vhostName);
         m.atom("connection_pid", pidOfKey(self.key, 0));
         m.text("connection_name", self.name);
         m.atom("node", self.home.homeNode());
         return m;
     }
-    pub func publisherCount(): int { return self.publishers.length(); }
-    pub func consumerCount(): int { return self.subscriptions.length(); }
+    pub func publisherCount(): int { return self.flow.publishers.length(); }
+    pub func consumerCount(): int { return self.flow.subscriptions.length(); }
     ## `consumers` or `publishers`.
     pub safe func rows(what: string, to: ListOf): void {
         let out = to;
         if (what == "publishers") {
-            for (p in self.publishers.values()) {
+            for (p in self.flow.publishers.values()) {
                 let m = self._row(p.link.stream);
                 m.number("publisher_id", p.id);
                 m.text("reference", p.reference);
@@ -1749,7 +1765,7 @@ pub class StreamConnection implements ProtocolConnection, StreamClient, OpWaiter
             }
         }
         if (what == "consumers") {
-            for (s in self.subscriptions.values()) {
+            for (s in self.flow.subscriptions.values()) {
                 let m = self._row(s.stream);
                 m.number("subscription_id", s.id);
                 m.number("credits", s.credit);

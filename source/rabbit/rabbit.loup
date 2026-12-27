@@ -184,8 +184,8 @@ class FirstWork implements AdminWork {
         if (r.globalParameter("internal_cluster_id") == None) {
             r.setGlobal("internal_cluster_id", FieldValue.longstr(guidName("rabbitmq-cluster-id", r.randomBytes(16))));
         }
-        r.setGlobalIfNew("cluster_tags", tagsValue(t.clusterTags));
-        if (t.clusterName != "") { r.setGlobal("cluster_name", FieldValue.longstr(t.clusterName)); }
+        r.setGlobalIfNew("cluster_tags", tagsValue(t.nodes.clusterTags));
+        if (t.nodes.clusterName != "") { r.setGlobal("cluster_name", FieldValue.longstr(t.nodes.clusterName)); }
     }
     pub safe modifier func finished(why: string): void {
         let b = self.broker;
@@ -387,9 +387,159 @@ class ClientList {
 # Clients of quorum queues look after what they have sent this often.
 const CLIENT_TICK_MS: int = 100;
 
+# The members of quorum queues here, and who sends to those anywhere.
+class BrokerQuorum {
+    ## Quorum queues: this node's members, by queue; the workers of those that lead; the clients on this node.
+    pub var members: dict[int, QuorumMember];
+    pub var workers: dict[int, DeadLetterWorker];
+    pub var workersByName: dict[string, DeadLetterWorker];
+    pub var clients: dict[string, FifoClient];
+    pub var clientsOf: dict[int, ClientList];
+    pub var lastClient: int;
+    pub var clientsTickAt: int;
+    ## What quorum queues say, until `run` hands it out: which messages they took, by client, and the rest.
+    pub var taken: dict[string, Letter];
+    pub var letters: list[Letter];
+    ## Whether members may start: not before it is known which queues there still are.
+    pub var membersStart: bool;
+    ## Nodes that the definitions forgot, until the metadata store's group is without them.
+    pub var leaving: dict[string, bool];
+    pub var strangersAt: int;
+    pub func constructor() {
+        self.members = {};
+        self.workers = {};
+        self.workersByName = {};
+        self.clients = {};
+        self.clientsOf = {};
+        self.lastClient = 0;
+        self.clientsTickAt = 0;
+        self.taken = {};
+        self.letters = [];
+        self.membersStart = false;
+        self.leaving = {};
+        self.strangersAt = 0;
+    }
+}
+
+# The streams here, and the clients of streams.
+class BrokerFlows {
+    pub var streamClients: dict[string, StreamClientEntry];
+    ## Where nodes take clients of the stream protocol.
+    pub var endpoints: dict[string, StreamEndpoint];
+    ## Streams, by number: all there are, this node's members, and those of them that have something to do.
+    pub var streamQueues: dict[int, AmqQueue];
+    pub var streams: dict[int, StreamMember];
+    pub var busy: dict[int, StreamMember];
+    pub var mail: list[Mail];
+    pub func constructor() {
+        self.streamClients = {};
+        self.endpoints = {};
+        self.streamQueues = {};
+        self.streams = {};
+        self.busy = {};
+        self.mail = [];
+    }
+}
+
+# The classic queues here, and what waits for others.
+class BrokerWaits {
+    ## Classic queues here, by number, and the channels of other nodes that use them.
+    pub var classics: dict[int, AmqQueue];
+    pub var visitors: dict[string, ClassicVisitor];
+    pub var held: list[Held];
+    pub var early: list[Early];
+    ## Virtual hosts with dead letters to send on.
+    pub var unsettled: dict[string, bool];
+    pub func constructor() {
+        self.classics = {};
+        self.visitors = {};
+        self.held = [];
+        self.early = [];
+        self.unsettled = {};
+    }
+}
+
+# What was last known about plugins and events.
+class BrokerExtras {
+    ## Which of the shared plugins nodes have, each with a space between.
+    pub var pluginsOf: dict[string, string];
+    pub var sharedPlugins: string;
+    pub var sharedToo: list[string];
+    ## The keys of the clients within the broker.
+    pub var within: dict[string, bool];
+    pub var keepsHistories: bool;
+    ## The exchange that events go to is there, or is being made or taken away.
+    pub var hasEventExchange: bool;
+    pub var isChangingEvents: bool;
+    ## The exchange that was made last is a sharded one.
+    pub var getsShards: bool;
+    pub var hadSharding: bool;
+    pub func constructor() {
+        self.pluginsOf = {};
+        self.sharedPlugins = "";
+        self.sharedToo = [];
+        self.within = {};
+        self.keepsHistories = false;
+        self.hasEventExchange = false;
+        self.isChangingEvents = false;
+        self.getsShards = false;
+        self.hadSharding = false;
+    }
+}
+
+# What the broker is in the middle of.
+class BrokerDoing {
+    pub var results: list[OpOutcome];
+    ## Those of them that want to go on.
+    pub var called: list[int];
+    pub var later: list[BufferView];
+    pub var lastId: int;
+    pub var isQuiet: bool;
+    ## An operation is being carried out: others have to wait.
+    pub var isApplying: bool;
+    ## What the others know, and when to look again.
+    pub var tally: Tally;
+    pub var tallyAt: int;
+    pub func constructor() {
+        self.results = [];
+        self.called = [];
+        self.later = [];
+        self.lastId = 0;
+        self.isQuiet = false;
+        self.isApplying = false;
+        self.tally = Tally();
+        self.tallyAt = 0;
+    }
+}
+
+# Who is connected.
+class BrokerDoors {
+    pub var connections: dict[int, Connection];
+    ## Those of plugins, and who of them has to do with streams, by name.
+    pub var others: dict[int, ProtocolEntry];
+    ## Those of them that are listed, by their numbers.
+    pub var directs: dict[int, Connection];
+    ## Which connection has a client id of MQTT, and what plugins keep at this node by virtual host.
+    pub var clientIds: dict[string, int];
+    pub var keeps: dict[string, KeptRecords];
+    pub func constructor() {
+        self.connections = {};
+        self.others = {};
+        self.directs = {};
+        self.clientIds = {};
+        self.keeps = {};
+    }
+}
+
 pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWaiter, QueueLinks, QuorumHome, FifoPost,
     DeadLetterHome,
         NodeHome, DiscoveryHome, VisitorHome, StoreWaiter, StreamHome, CoordinatorHome, ProtocolHome, SacHome, SoleHome {
+    let quorum: BrokerQuorum;
+    let flows: BrokerFlows;
+    let waits: BrokerWaits;
+    let extras: BrokerExtras;
+    let doing: BrokerDoing;
+    let doors: BrokerDoors;
     let host: BrokerHost;
     pub let nodeName: string;
     ## Which run of the node this is.
@@ -404,78 +554,21 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     # Who answers what administrators ask.
     let metrics: CoreMetrics;
     var parts: list[PartOf];
-    # The keys of the clients within the broker.
-    var within: dict[string, bool];
-    # Those of them that are listed, by their numbers.
-    var directs: dict[int, Connection];
     ## Parts can keep each other busy for good: `run` stopped, so that others get their turn, and wants to be called again.
     pub var isBreathless: bool;
-    # Which of the shared plugins nodes have, each with a space between.
-    var pluginsOf: dict[string, string];
-    var sharedPlugins: string;
-    var sharedToo: list[string];
     var desk: AtDesk?;
     let alarms: Alarms;
     let tallies: ClusterTally;
-    # What the others know, and when to look again.
-    var tally: Tally;
-    var tallyAt: int;
     pub let monitor: ResourceMonitor;
     var discovery: Discovery?;
-    var results: list[OpOutcome];
     let going: Going;
-    var connections: dict[int, Connection];
-    # Those of plugins, and who of them has to do with streams, by name.
-    var others: dict[int, ProtocolEntry];
-    # Those of them that want to go on.
-    var called: list[int];
-    var streamClients: dict[string, StreamClientEntry];
-    # Where nodes take clients of the stream protocol.
-    var endpoints: dict[string, StreamEndpoint];
     ## The groups of single active consumers of streams.
     pub let groups: SacCoordinator;
     let groupWatch: SacWatch;
     let containers: SoleConnections;
-    # Which connection has a client id of MQTT, and what plugins keep at this node by virtual host.
-    var clientIds: dict[string, int];
-    var keeps: dict[string, KeptRecords];
-    # Quorum queues: this node's members, by queue; the workers of those that lead; the clients on this node.
-    var members: dict[int, QuorumMember];
-    var workers: dict[int, DeadLetterWorker];
-    var workersByName: dict[string, DeadLetterWorker];
-    var clients: dict[string, FifoClient];
-    var clientsOf: dict[int, ClientList];
-    var lastClient: int;
-    var clientsTickAt: int;
-    # What quorum queues say, until `run` hands it out: which messages they took, by client, and the rest.
-    var taken: dict[string, Letter];
-    var letters: list[Letter];
-    # Streams, by number: all there are, this node's members, and those of them that have something to do.
-    var streamQueues: dict[int, AmqQueue];
-    var streams: dict[int, StreamMember];
-    var busy: dict[int, StreamMember];
-    var mail: list[Mail];
     let coordinator: StreamCoordinator;
     ## What is to be done with their files.
     pub let disk: StreamDisk;
-    # Classic queues here, by number, and the channels of other nodes that use them.
-    var classics: dict[int, AmqQueue];
-    var visitors: dict[string, ClassicVisitor];
-    var held: list[Held];
-    var early: list[Early];
-    # Virtual hosts with dead letters to send on.
-    var unsettled: dict[string, bool];
-    # Whether members may start: not before it is known which queues there still are.
-    var membersStart: bool;
-    var lastId: int;
-    # Nodes that the definitions forgot, until the metadata store's group is without them.
-    var leaving: dict[string, bool];
-    var strangersAt: int;
-    var isQuiet: bool;
-    # An operation is being carried out: others have to wait.
-    var isApplying: bool;
-    var later: list[BufferView];
-    var keepsHistories: bool;
     ## Everything is there: clients may come.
     pub var isReady: bool;
     ## They can: every port that they were promised is open. (What connects to this node itself waits for it.)
@@ -483,15 +576,15 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     ## Why the broker cannot be; "" if nothing is wrong.
     pub var failure: string;
 
-    # The exchange that events go to is there, or is being made or taken away.
-    var hasEventExchange: bool;
-    var isChangingEvents: bool;
-    # The exchange that was made last is a sharded one.
-    var getsShards: bool;
-    var hadSharding: bool;
     pub let eventStreams: EventStreams;
     pub safe func constructor(host: BrokerHost, nodeName: string, store: Store, settings: Settings,
             links: NodeLinks? = None) {
+        self.quorum = BrokerQuorum();
+        self.flows = BrokerFlows();
+        self.waits = BrokerWaits();
+        self.extras = BrokerExtras();
+        self.doing = BrokerDoing();
+        self.doors = BrokerDoors();
         self.host = host;
         self.nodeName = nodeName;
         let random = host.randomBytes(12);
@@ -503,71 +596,26 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.boot = boot;
         self.store = store;
         self.settings = settings;
-        self.metrics = CoreMetrics(settings.collectsMetrics(), settings.tracksLogins);
+        self.metrics = CoreMetrics(settings.collectsMetrics(), settings.logins.tracksLogins);
         let realm = Realm(host, nodeName, nodeName, store, settings, self);
         self.realm = realm;
         let metrics = self.metrics;
         metrics.tellIn(realm.definitions.events);
-        self.isChangingEvents = false;
-        self.getsShards = false;
-        self.hadSharding = false;
-        self.hasEventExchange = false;
         self.eventStreams = EventStreams();
-        self.results = [];
         self.going = Going();
-        self.connections = {};
-        self.others = {};
-        self.called = [];
-        self.streamClients = {};
-        self.endpoints = {};
         let groups = SacCoordinator(realm.definitions);
         self.groups = groups;
         self.groupWatch = SacWatch(self, groups);
         self.containers = SoleConnections(realm.definitions);
-        self.clientIds = {};
-        self.keeps = {};
-        self.members = {};
-        self.workers = {};
-        self.workersByName = {};
-        self.clients = {};
-        self.clientsOf = {};
-        self.lastClient = 0;
-        self.clientsTickAt = 0;
-        self.taken = {};
-        self.letters = [];
-        self.classics = {};
-        self.streamQueues = {};
-        self.streams = {};
-        self.busy = {};
-        self.mail = [];
         self.coordinator = StreamCoordinator(self);
         self.disk = StreamDisk();
-        self.visitors = {};
-        self.held = [];
-        self.early = [];
         self.discovery = None;
         self.parts = [];
-        self.within = {};
-        self.directs = {};
         self.isBreathless = false;
-        self.pluginsOf = {};
-        self.sharedPlugins = "";
-        self.sharedToo = [];
         self.desk = None;
         self.alarms = Alarms();
         self.tallies = ClusterTally();
-        self.tally = Tally();
-        self.tallyAt = 0;
-        self.monitor = ResourceMonitor(settings.memoryLimit, settings.diskLimit);
-        self.unsettled = {};
-        self.membersStart = false;
-        self.lastId = 0;
-        self.leaving = {};
-        self.strangersAt = 0;
-        self.isQuiet = false;
-        self.isApplying = false;
-        self.later = [];
-        self.keepsHistories = false;
+        self.monitor = ResourceMonitor(settings.machine.memoryLimit, settings.machine.diskLimit);
         self.isReady = false;
         self.hasOpened = false;
         self.failure = "";
@@ -588,37 +636,37 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     ## The broker has stopped, and nothing calls it any more. It and its parts refer to each other, so that they must be told to
     ## let go for the memory to be free.
     pub safe modifier func letGo(): void {
-        for (m in self.members.values()) { m.end(); }
-        for (m in self.streams.values()) { m.end(); }
-        self.streams = {};
-        self.busy = {};
-        self.streamQueues = {};
-        self.mail = [];
+        for (m in self.quorum.members.values()) { m.end(); }
+        for (m in self.flows.streams.values()) { m.end(); }
+        self.flows.streams = {};
+        self.flows.busy = {};
+        self.flows.streamQueues = {};
+        self.flows.mail = [];
         let sc = self.coordinator;
         sc.letGo();
         let sd = self.disk;
         sd.letGo();
-        self.members = {};
-        self.workers = {};
-        self.workersByName = {};
-        self.clients = {};
-        self.clientsOf = {};
-        self.classics = {};
-        self.visitors = {};
-        self.connections = {};
-        self.others = {};
-        self.called = [];
-        self.clientIds = {};
-        self.keeps = {};
-        self.streamClients = {};
+        self.quorum.members = {};
+        self.quorum.workers = {};
+        self.quorum.workersByName = {};
+        self.quorum.clients = {};
+        self.quorum.clientsOf = {};
+        self.waits.classics = {};
+        self.waits.visitors = {};
+        self.doors.connections = {};
+        self.doors.others = {};
+        self.doing.called = [];
+        self.doors.clientIds = {};
+        self.doors.keeps = {};
+        self.flows.streamClients = {};
         let gw = self.groupWatch;
         gw.letGo();
-        self.held = [];
-        self.early = [];
-        self.letters = [];
-        self.taken = {};
-        self.results = [];
-        self.unsettled = {};
+        self.waits.held = [];
+        self.waits.early = [];
+        self.quorum.letters = [];
+        self.quorum.taken = {};
+        self.doing.results = [];
+        self.waits.unsettled = {};
         self.discovery = None;
         for (p in self.parts) { p.of.letGo(); }
         self.parts.clear();
@@ -645,7 +693,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     safe modifier func _begin(): void {
         let l = self.links;
-        for (n in self.settings.clusterNodes) { l.configure(n.host, n.port); }
+        for (n in self.settings.nodes.clusterNodes) { l.configure(n.host, n.port); }
         for (k in self.store.keys()) {
             if (isPlaceKey(k)) {
                 let r = WireReader(self.store.value(k)!);
@@ -657,7 +705,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             return;
         }
         var others: list[string] = [];
-        for (n in self.settings.clusterNodes) { if (n.host != self.nodeName) { others.push(n.host); } }
+        for (n in self.settings.nodes.clusterNodes) { if (n.host != self.nodeName) { others.push(n.host); } }
         if (others.length() == 0) { self.beginCluster(); } else { self._discover(others); }
     }
     safe modifier func _discover(others: list[string]): void {
@@ -667,8 +715,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             return;
         }
         var nodes = others;
-        for (n in self.settings.clusterNodes) { if (n.host == self.nodeName) { nodes.push(self.nodeName); } }
-        self.discovery = Some(Discovery(self.nodeName, nodes, self.settings.discoveryLimit, self.settings.discoveryInterval, self));
+        for (n in self.settings.nodes.clusterNodes) { if (n.host == self.nodeName) { nodes.push(self.nodeName); } }
+        self.discovery = Some(Discovery(self.nodeName, nodes, self.settings.nodes.discoveryLimit, self.settings.nodes.discoveryInterval, self));
     }
     safe modifier func _startMetadata(members: list[Member]): RaServer {
         let ra = self.ra;
@@ -715,7 +763,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             self.failure = "the data is not of node " + self.nodeName + " but of a cluster of " + all;
         } else {
             # it stopped while it was joining
-            for (n in self.settings.clusterNodes) { if (n.host != self.nodeName) { others.push(n.host); } }
+            for (n in self.settings.nodes.clusterNodes) { if (n.host != self.nodeName) { others.push(n.host); } }
             if (others.length() > 0) { self._discover(others); }
         }
     }
@@ -752,7 +800,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let s = self.store;
         s.recovered(queues);
         self.discovery = None;
-        self.membersStart = true;
+        self.quorum.membersStart = true;
         for (v in self.realm.allVhosts()) { for (q in v.allQueues()) { if (q.kind == QUORUM
             and q.isOn(self.nodeName)) { self._startMember(q); } } }
         s.releaseLogs();
@@ -780,9 +828,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         while (on) {
             ra.run();
             meta.sendPending();
-            if (self.later.length() > 0) {
-                for (op in self.later) { let n = self.submit(op, NoWaiter()); }
-                self.later.clear();
+            if (self.doing.later.length() > 0) {
+                for (op in self.doing.later) { let n = self.submit(op, NoWaiter()); }
+                self.doing.later.clear();
             }
             self._doEarly();
             self._runStreams();
@@ -801,17 +849,17 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 for (p in self.parts) { p.of.forced(c.user, c.vhost, c.why); }
                 if (c.user == "" and (self.isReady or realm.vhostNamed(c.vhost) == None)) { self._forgetKept(c.vhost); }
             }
-            let some = self.results;
-            self.results = [];
+            let some = self.doing.results;
+            self.doing.results = [];
             for (x in some) {
                 if (x.getsShards) { self.administer(ShardWork(self, Some(x))); } else { x.tell(); }
             }
             let desk = realm.accessControl().desk;
             desk.tell();
-            let called = self.called;
-            self.called = [];
+            let called = self.doing.called;
+            self.doing.called = [];
             for (id in called) {
-                match self.others.get(id) {
+                match self.doors.others.get(id) {
                     Some(o) => {
                         let c = o.connection;
                         c.goOn();
@@ -822,9 +870,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             # (whoever joined a group hears first that it did)
             if (self.groups.hasNews()) { self._tellGroups(); }
             if (self.containers.hasDisplaced()) { self._tellDisplaced(); }
-            on = self.results.length() > 0 or self.called.length() > 0 or self.letters.length() > 0 or self.taken.length() > 0
-                or self.unsettled.length() > 0 or desk.hasNews()
-                or self.metrics.events.all.length() > 0 or self.busy.length() > 0 or self.mail.length() > 0
+            on = self.doing.results.length() > 0 or self.doing.called.length() > 0 or self.quorum.letters.length() > 0 or self.quorum.taken.length() > 0
+                or self.waits.unsettled.length() > 0 or desk.hasNews()
+                or self.metrics.events.all.length() > 0 or self.flows.busy.length() > 0 or self.flows.mail.length() > 0
                     or realm.closings.length() > 0 or ra.hasWork();
             for (p in self.parts) { if (p.of.hasWork()) { on = true; } }
             rounds = rounds + 1;
@@ -839,15 +887,15 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub safe modifier func tickQueues(): void {
         self._lookAtPlugins();
         for (p in self.parts) { p.of.tick(self.nowMs()); }
-        let had = self.keepsHistories;
+        let had = self.extras.keepsHistories;
         if (self.isReady) {
             let there = self.lookAtEvents();
             let hasSharding = self.host.hasPlugin(SHARDING_PLUGIN);
-            if (hasSharding and not self.hadSharding) { self.administer(ShardWork(self, None)); }
-            self.hadSharding = hasSharding;
+            if (hasSharding and not self.extras.hadSharding) { self.administer(ShardWork(self, None)); }
+            self.extras.hadSharding = hasSharding;
         }
-        self.keepsHistories = self.host.hasPlugin("rabbitmq_recent_history_exchange");
-        if (had and not self.keepsHistories) { self.dropHistories(); }
+        self.extras.keepsHistories = self.host.hasPlugin("rabbitmq_recent_history_exchange");
+        if (had and not self.extras.keepsHistories) { self.dropHistories(); }
         match self.desk {
             Some(d) => {
                 let k = d.desk;
@@ -868,13 +916,13 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let meta = self.meta;
         meta.tick();
         self._tickMembers();
-        for (m in self.members.values()) { m.tick(); }
+        for (m in self.quorum.members.values()) { m.tick(); }
         self._tickStreams();
-        for (w in self.workers.values()) { w.tick(); }
+        for (w in self.quorum.workers.values()) { w.tick(); }
         let now = self.nowMs();
-        if (now - self.clientsTickAt >= CLIENT_TICK_MS) {
-            self.clientsTickAt = now;
-            for (c in self.clients.values()) { c.tick(); }
+        if (now - self.quorum.clientsTickAt >= CLIENT_TICK_MS) {
+            self.quorum.clientsTickAt = now;
+            for (c in self.quorum.clients.values()) { c.tick(); }
         }
     }
 
@@ -882,9 +930,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     # Their logs are in the store under the queues' numbers.
     safe modifier func _startMember(q: AmqQueue): void {
-        if (self.members.contains(q.id)) { return; }
+        if (self.quorum.members.contains(q.id)) { return; }
         let m = QuorumMember(q, self, self.settings);
-        self.members[q.id] = m;
+        self.quorum.members[q.id] = m;
         let isNew = not RaServer.isKept(self.store, q.id);
         var nodes: list[Member] = [];
         # (one that comes later hears from the others who they are)
@@ -893,7 +941,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let ra = self.ra;
         let s = ra.start(q.id, nodes, since, m.fifo);
         m.setServer(s);
-        if (self.isQuiet) { self._hush(m); }
+        if (self.doing.isQuiet) { self._hush(m); }
         if ((isNew and since == 0 and q.places[0].node == self.nodeName) or (s.members.length() == 1
             and s.isMember(self.nodeName))) {
             s.beginElection();
@@ -906,11 +954,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         for (k in s.keys()) {
             if (isRaKey(k)) {
                 match parseInt(k.substring(1, k.length())) {
-                    Ok(id) => { if (id != METADATA_GROUP and not self.members.contains(id)) { s.drop(k); } }
+                    Ok(id) => { if (id != METADATA_GROUP and not self.quorum.members.contains(id)) { s.drop(k); } }
                     Err(e) => {}
                 }
             }
-            if (isStreamKey(k) and not self.streams.contains(streamOfKey(k))) { s.drop(k); }
+            if (isStreamKey(k) and not self.flows.streams.contains(streamOfKey(k))) { s.drop(k); }
         }
     }
 
@@ -918,32 +966,32 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     safe modifier func _startStreams(): void {
         var ids: dict[int, bool] = {};
-        for (q in self.streamQueues.values()) { if (q.isOn(self.nodeName)) { ids[q.id] = true; } }
+        for (q in self.flows.streamQueues.values()) { if (q.isOn(self.nodeName)) { ids[q.id] = true; } }
         let d = self.disk;
         d.keep(ids);
-        for (q in self.streamQueues.values()) { self._startStream(q); }
+        for (q in self.flows.streamQueues.values()) { self._startStream(q); }
     }
     safe modifier func _startStream(q: AmqQueue): void {
-        if (not q.isOn(self.nodeName) or self.streams.contains(q.id)) { return; }
+        if (not q.isOn(self.nodeName) or self.flows.streams.contains(q.id)) { return; }
         let m = StreamMember(q, self, self.nodeName, self.boot, self.store);
-        self.streams[q.id] = m;
+        self.flows.streams[q.id] = m;
         m.start();
         self.wake();
     }
     safe modifier func _stopStream(id: int): void {
-        match self.streams.remove(id) {
+        match self.flows.streams.remove(id) {
             Some(m) => {
-                let last = self.busy.remove(id);
+                let last = self.flows.busy.remove(id);
                 m.destroy();
             }
             None => {}
         }
     }
     safe modifier func _streamMoved(q: AmqQueue): void {
-        if (not self.membersStart) { return; }
+        if (not self.quorum.membersStart) { return; }
         let c = self.coordinator;
         c.decided(q);
-        match self.streams.get(q.id) {
+        match self.flows.streams.get(q.id) {
             Some(m) => { if (q.isOn(self.nodeName)) { m.placesChanged(); } else { self._stopStream(q.id); } }
             None => { self._startStream(q); }
         }
@@ -951,19 +999,19 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     # Its clients here go on with that one.
     safe modifier func _tellOfLeader(q: AmqQueue): void {
-        match self.clientsOf.get(q.id) {
-            Some(cs) => { for (c in cs.all.values()) { self.letters.push(Letter(q.id, q.leader, FifoEvent(NEW_LEADER, c.name,
+        match self.quorum.clientsOf.get(q.id) {
+            Some(cs) => { for (c in cs.all.values()) { self.quorum.letters.push(Letter(q.id, q.leader, FifoEvent(NEW_LEADER, c.name,
                 0))); } }
             None => {}
         }
-        for (c in self.streamClients.values()) {
-            if (c.queue == q.id) { self.letters.push(Letter(q.id, q.leader, FifoEvent(NEW_LEADER, c.name, 0))); }
+        for (c in self.flows.streamClients.values()) {
+            if (c.queue == q.id) { self.quorum.letters.push(Letter(q.id, q.leader, FifoEvent(NEW_LEADER, c.name, 0))); }
         }
     }
     safe modifier func _tellGroups(): void {
         let g = self.groups;
         for (n in g.takeNews()) {
-            for (o in self.others.values()) {
+            for (o in self.doors.others.values()) {
                 if (o.key == n.pid) {
                     let c = o.connection;
                     c.groupTells(n);
@@ -974,7 +1022,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     safe modifier func _tellDisplaced(): void {
         let s = self.containers;
         let all = s.takeDisplaced();
-        for (o in self.others.values()) {
+        for (o in self.doors.others.values()) {
             if (all.contains(o.key)) {
                 let c = o.connection;
                 c.displaced(false);
@@ -982,18 +1030,18 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
     }
     safe modifier func _runStreams(): void {
-        let some = self.mail;
-        self.mail = [];
+        let some = self.flows.mail;
+        self.flows.mail = [];
         for (x in some) { self._streamSays(self.nodeName, x.stream, WireReader(x.data)); }
-        if (self.busy.length() == 0) { return; }
-        let all = self.busy;
-        self.busy = {};
+        if (self.flows.busy.length() == 0) { return; }
+        let all = self.flows.busy;
+        self.flows.busy = {};
         for (m in all.values()) { m.run(); }
     }
     safe modifier func _streamSays(node: string, stream: int, r: WireReader): void {
         if (r.left() == 0) { return; }
         if (isForCoordinator(r.view.byteAt(r.position()) as int)) {
-            match self.streamQueues.get(stream) {
+            match self.flows.streamQueues.get(stream) {
                 Some(q) => {
                     let c = self.coordinator;
                     c.hears(node, q, r);
@@ -1002,15 +1050,15 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             }
             return;
         }
-        match self.streams.get(stream) {
+        match self.flows.streams.get(stream) {
             Some(m) => { m.hears(node, r); }
             None => {}
         }
     }
     safe modifier func _tickStreams(): void {
-        for (m in self.streams.values()) { m.tick(); }
+        for (m in self.flows.streams.values()) { m.tick(); }
         let c = self.coordinator;
-        c.tick(self.membersStart and self.meta.leader() == self.nodeName, self.streamQueues);
+        c.tick(self.quorum.membersStart and self.meta.leader() == self.nodeName, self.flows.streamQueues);
         let w = self.groupWatch;
         let s = self.containers;
         if (self.isReady) {
@@ -1020,12 +1068,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     pub safe modifier func streamWakes(m: StreamMember): void {
         if (m.ended) { return; }
-        self.busy[m.queue.id] = m;
+        self.flows.busy[m.queue.id] = m;
         self.wake();
     }
     pub safe modifier func sendStream(node: string, stream: int, data: BufferView): void {
         if (node == self.nodeName) {
-            self.mail.push(Mail(stream, data));
+            self.flows.mail.push(Mail(stream, data));
             self.wake();
             return;
         }
@@ -1058,7 +1106,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let n = self.submit(streamLeaderOp(q, epoch, node, boot), NoWaiter());
     }
     ## This node's member of a stream.
-    pub func streamMember(queue: int): StreamMember? { return self.streams.get(queue); }
+    pub func streamMember(queue: int): StreamMember? { return self.flows.streams.get(queue); }
     ## Asks whoever coordinates the streams for another leader, `preferred` if that can be.
     pub safe modifier func askForLeader(q: AmqQueue, preferred: string): void {
         let to = self.coordinatorNode();
@@ -1076,7 +1124,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     func _isLedHere(q: AmqQueue): bool {
         if (q.classic != None) { return true; }
         if (q.kind == STREAM) { return q.leader == self.nodeName; }
-        match self.members.get(q.id) {
+        match self.quorum.members.get(q.id) {
             Some(m) => { return m.leading_; }
             None => { return false; }
         }
@@ -1089,18 +1137,18 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             Some(c) => { return c.isStarved(); }
             None => {}
         }
-        match self.members.get(q.id) {
+        match self.quorum.members.get(q.id) {
             Some(m) => { return m.leading_ and m.fifo.isStarved(); }
             None => { return false; }
         }
     }
     pub safe modifier func queueHere(q: AmqQueue): void {
         if (q.kind == STREAM) {
-            self.streamQueues[q.id] = q;
-            if (self.membersStart) { self._startStream(q); }
+            self.flows.streamQueues[q.id] = q;
+            if (self.quorum.membersStart) { self._startStream(q); }
             return;
         }
-        if (q.kind == CLASSIC) { self.classics[q.id] = q; } else if (self.membersStart) { self._startMember(q); }
+        if (q.kind == CLASSIC) { self.waits.classics[q.id] = q; } else if (self.quorum.membersStart) { self._startMember(q); }
     }
     pub safe modifier func queueGone(q: AmqQueue): void {
         let counted = self.metrics;
@@ -1110,34 +1158,34 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             n.count(QUEUE_DELETED);
         }
         if (q.kind == STREAM) {
-            let last = self.streamQueues.remove(q.id);
+            let last = self.flows.streamQueues.remove(q.id);
             let sc = self.coordinator;
             sc.forget(q.id);
             self._stopStream(q.id);
         }
         self._stopMember(q.id);
-        match self.classics.remove(q.id) {
-            Some(c) => { for (v in self.visitors.values()) { if (v.queue.id == q.id) { self._visitorGone(v); } } }
+        match self.waits.classics.remove(q.id) {
+            Some(c) => { for (v in self.waits.visitors.values()) { if (v.queue.id == q.id) { self._visitorGone(v); } } }
             None => {}
         }
-        match self.clientsOf.get(q.id) {
-            Some(cs) => { for (c in cs.all.values()) { self.letters.push(Letter(q.id, self.nodeName, FifoEvent(ENDED, c.name,
+        match self.quorum.clientsOf.get(q.id) {
+            Some(cs) => { for (c in cs.all.values()) { self.quorum.letters.push(Letter(q.id, self.nodeName, FifoEvent(ENDED, c.name,
                 0))); } }
             None => {}
         }
-        for (c in self.streamClients.values()) {
-            if (c.queue == q.id) { self.letters.push(Letter(q.id, self.nodeName, FifoEvent(ENDED, c.name, 0))); }
+        for (c in self.flows.streamClients.values()) {
+            if (c.queue == q.id) { self.quorum.letters.push(Letter(q.id, self.nodeName, FifoEvent(ENDED, c.name, 0))); }
         }
         self.wake();
     }
     pub safe modifier func queueMoved(q: AmqQueue): void {
         if (q.kind == STREAM) { self._streamMoved(q); }
-        if (q.kind != QUORUM or not self.membersStart) { return; }
+        if (q.kind != QUORUM or not self.quorum.membersStart) { return; }
         if (q.isOn(self.nodeName)) { self._startMember(q); } else { self._stopMember(q.id); }
         self.wake();
     }
     safe modifier func _stopMember(id: int): void {
-        match self.members.remove(id) {
+        match self.quorum.members.remove(id) {
             Some(m) => {
                 self._stopWorker(id);
                 let ra = self.ra;
@@ -1151,11 +1199,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let n = self.submit(queuePlaceOp(q, p), NoWaiter());
     }
     pub safe modifier func queueSettings(q: AmqQueue): void {
-        match self.members.get(q.id) {
+        match self.quorum.members.get(q.id) {
             Some(m) => { m.settingsChanged(); }
             None => {}
         }
-        match self.streams.get(q.id) {
+        match self.flows.streams.get(q.id) {
             Some(m) => { m.settingsChanged(); }
             None => {}
         }
@@ -1177,12 +1225,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             self._sendEvent(to, queue, e);
             return;
         }
-        self.letters.push(Letter(queue, self.nodeName, e));
+        self.quorum.letters.push(Letter(queue, self.nodeName, e));
         self.wake();
     }
     pub safe modifier func fifoTook(queue: int, client: string, number: int): void {
         if (client == "") { return; }
-        match self.taken.get(client) {
+        match self.quorum.taken.get(client) {
             Some(l) => {
                 let e = l.event;
                 e.say("", true, 0, number);
@@ -1190,7 +1238,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             None => {
                 let e = FifoEvent(TAKEN, client, 0);
                 e.say("", true, 0, number);
-                self.taken[client] = Letter(queue, self.nodeName, e);
+                self.quorum.taken[client] = Letter(queue, self.nodeName, e);
                 self.wake();
             }
         }
@@ -1212,7 +1260,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         match self.realm.vhostNamed(q.vhost) {
             Some(v) => {
                 for (d in messages.all) { v.deadLetterFrom(q.name, settings, letterOf(d), d.reason); }
-                self.unsettled[q.vhost] = true;
+                self.waits.unsettled[q.vhost] = true;
                 self.wake();
             }
             None => {}
@@ -1225,22 +1273,22 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         match self.realm.vhostNamed(m.queue.vhost) {
             Some(v) => {
                 let w = DeadLetterWorker(self._clientName(), m, v, self);
-                self.workers[id] = w;
-                self.workersByName[w.name] = w;
+                self.quorum.workers[id] = w;
+                self.quorum.workersByName[w.name] = w;
             }
             None => {}
         }
-        match self.clientsOf.get(id) {
-            Some(cs) => { for (c in cs.all.values()) { self.letters.push(Letter(id, self.nodeName, FifoEvent(FOUND, c.name,
+        match self.quorum.clientsOf.get(id) {
+            Some(cs) => { for (c in cs.all.values()) { self.quorum.letters.push(Letter(id, self.nodeName, FifoEvent(FOUND, c.name,
                 0))); } }
             None => {}
         }
         self.wake();
     }
     safe modifier func _stopWorker(queue: int): void {
-        match self.workers.remove(queue) {
+        match self.quorum.workers.remove(queue) {
             Some(w) => {
-                let gone = self.workersByName.remove(w.name);
+                let gone = self.quorum.workersByName.remove(w.name);
                 w.stop();
             }
             None => {}
@@ -1254,9 +1302,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
 
     # What clients want.
-    modifier func _clientName(): string {
-        self.lastClient = self.lastClient + 1;
-        return self.connectionPrefix() + self.lastClient.to_string();
+    safe modifier func _clientName(): string {
+        self.quorum.lastClient = self.quorum.lastClient + 1;
+        return self.connectionPrefix() + self.quorum.lastClient.to_string();
     }
     pub safe modifier func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient {
         if (q.kind == CLASSIC and not self.isUp(q.nodes[0])) { throw nodeDown(q); }
@@ -1264,41 +1312,41 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let place = user.place();
         if (place != "") { name = name + "." + place; }
         let c = FifoClient(name, q, user, self);
-        self.clients[c.name] = c;
-        match self.clientsOf.get(q.id) {
+        self.quorum.clients[c.name] = c;
+        match self.quorum.clientsOf.get(q.id) {
             Some(cs) => { cs.add(c); }
             None => {
                 let cs = ClientList();
                 cs.add(c);
-                self.clientsOf[q.id] = cs;
+                self.quorum.clientsOf[q.id] = cs;
             }
         }
         return c;
     }
     pub safe modifier func dropFifo(c: FifoClient): void {
-        let gone = self.clients.remove(c.name);
+        let gone = self.quorum.clients.remove(c.name);
         var last = false;
-        match self.clientsOf.get(c.queue.id) {
+        match self.quorum.clientsOf.get(c.queue.id) {
             Some(cs) => {
                 cs.remove(c);
                 last = cs.all.length() == 0;
             }
             None => {}
         }
-        if (last) { let none = self.clientsOf.remove(c.queue.id); }
+        if (last) { let none = self.quorum.clientsOf.remove(c.queue.id); }
     }
     pub safe modifier func openStreamClient(queue: int, client: StreamClient): string {
         let name = self._clientName();
-        self.streamClients[name] = StreamClientEntry(name, queue, client);
+        self.flows.streamClients[name] = StreamClientEntry(name, queue, client);
         return name;
     }
-    pub safe modifier func dropStreamClient(name: string): void { let gone = self.streamClients.remove(name); }
+    pub safe modifier func dropStreamClient(name: string): void { let gone = self.flows.streamClients.remove(name); }
     pub func fifoLeader(q: AmqQueue): string {
         if (q.kind == STREAM) {
             if (q.epoch > 0 and self.isUp(q.leader) and self.bootOfNode(q.leader) == q.leaderBoot) { return q.leader; }
             return "";
         }
-        match self.members.get(q.id) {
+        match self.quorum.members.get(q.id) {
             Some(m) => {
                 let n = m.leader();
                 if (n != "" and self.isUp(n)) { return n; }
@@ -1320,10 +1368,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             l.post(node);
             return;
         }
-        match self.members.get(queue) {
+        match self.quorum.members.get(queue) {
             Some(m) => { if (not m.propose(data)) { m.sayNotLeader(client); } }
             None => {
-                match self.streams.get(queue) {
+                match self.flows.streams.get(queue) {
                     Some(s) => { s.clientSays(data); }
                     None => { self._sayNoMember(queue, client); }
                 }
@@ -1345,10 +1393,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             l.post(node);
             return;
         }
-        match self.members.get(queue) {
+        match self.quorum.members.get(queue) {
             Some(m) => { m.answer(client, kind, number, tag, last); }
             None => {
-                match self.streams.get(queue) {
+                match self.flows.streams.get(queue) {
                     Some(s) => { s.answer(client, kind, number); }
                     None => { self._sayNoMember(queue, client); }
                 }
@@ -1365,18 +1413,18 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     # What quorum queues said goes to their clients.
     safe modifier func _handOut(): void {
-        for (name in self.unsettled.keys()) {
+        for (name in self.waits.unsettled.keys()) {
             match self.realm.vhostNamed(name) {
                 Some(v) => { v.settle(); }
                 None => {}
             }
         }
-        self.unsettled = {};
-        if (self.taken.length() == 0 and self.letters.length() == 0) { return; }
-        let taken = self.taken;
-        let others = self.letters;
-        self.taken = {};
-        self.letters = [];
+        self.waits.unsettled = {};
+        if (self.quorum.taken.length() == 0 and self.quorum.letters.length() == 0) { return; }
+        let taken = self.quorum.taken;
+        let others = self.quorum.letters;
+        self.quorum.taken = {};
+        self.quorum.letters = [];
         var touched: dict[string, FifoClient] = {};
         for (l in taken.values()) {
             let to = nodeOf(l.event.client);
@@ -1390,7 +1438,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     safe modifier func _deliver(l: Letter, edits touched: dict[string, FifoClient]): void {
         let e = l.event;
-        match self.clients.get(e.client) {
+        match self.quorum.clients.get(e.client) {
             Some(c) => {
                 if (e.kind == FOUND) { c.found(l.from_); } else { c.handle(l.from_, e); }
                 touched[c.name] = c;
@@ -1398,11 +1446,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             }
             None => {}
         }
-        match self.workersByName.get(e.client) {
+        match self.quorum.workersByName.get(e.client) {
             Some(w) => { w.handle(e); }
             None => {}
         }
-        match self.streamClients.get(e.client) {
+        match self.flows.streamClients.get(e.client) {
             Some(x) => {
                 let c = x.client;
                 c.streamSays(x.name, l.from_, e);
@@ -1416,11 +1464,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     ## The nodes for a new queue, the first of which is to lead it.
     pub safe func placeQueue(kind: int, size: int, locator: string, besides: PlacedQueues): NodeNames {
         var how = locator;
-        if (how == "") { how = self.settings.leaderLocator; }
+        if (how == "") { how = self.settings.queues.leaderLocator; }
         var wanted = 1;
         if (kind == QUORUM) {
             wanted = size;
-            if (size == 0) { wanted = self.settings.quorumSize; }
+            if (size == 0) { wanted = self.settings.queues.quorumSize; }
         }
         let all = self.clusterMembers();
         if (kind == STREAM) {
@@ -1485,7 +1533,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         return best;
     }
     func _leaderOf(q: AmqQueue): string {
-        match self.members.get(q.id) {
+        match self.quorum.members.get(q.id) {
             Some(m) => {
                 let n = m.leader();
                 if (n != "") { return n; }
@@ -1513,8 +1561,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     pub safe modifier func keepHistory(vhost: string, exchange: string, most: int, m: Message): void {
         let op = historyOp(vhost, exchange, most, historyEntry(m));
-        if (self.isApplying) {
-            self.later.push(op);
+        if (self.doing.isApplying) {
+            self.doing.later.push(op);
             self.wake();
             return;
         }
@@ -1535,8 +1583,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     # ---- events
 
     pub func eventVhost(): string {
-        let name = self.settings.eventExchange.vhost;
-        if (name == "") { return self.settings.defaultVhost; }
+        let name = self.settings.more.eventExchange.vhost;
+        if (name == "") { return self.settings.defaults.vhost; }
         return name;
     }
     ## What happened is to be told.
@@ -1552,19 +1600,19 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         listeners.tick(self.nowMs());
         let isHeard = on or not listeners.isEmpty();
         if (e.isOn != isHeard) { e.turn(isHeard); }
-        if (self.isChangingEvents) { return false; }
-        if (on and not self.hasEventExchange) {
-            self.isChangingEvents = true;
+        if (self.extras.isChangingEvents) { return false; }
+        if (on and not self.extras.hasEventExchange) {
+            self.extras.isChangingEvents = true;
             self.administer(EventExchange(self, true));
-        } else if (not on and self.hasEventExchange) {
-            self.isChangingEvents = true;
+        } else if (not on and self.extras.hasEventExchange) {
+            self.extras.isChangingEvents = true;
             self.administer(EventExchange(self, false));
         }
-        return on == self.hasEventExchange;
+        return on == self.extras.hasEventExchange;
     }
     pub safe modifier func eventExchangeDone(on: bool, why: string): void {
-        self.isChangingEvents = false;
-        if (why == "") { self.hasEventExchange = on; } else { self.log("warning", "The event exchange cannot be changed: " + why); }
+        self.extras.isChangingEvents = false;
+        if (why == "") { self.extras.hasEventExchange = on; } else { self.log("warning", "The event exchange cannot be changed: " + why); }
     }
     safe modifier func _publishEvents(): void {
         let e = self.metrics.events;
@@ -1574,11 +1622,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             for (h in all) { listeners.hear(h, self.host.wallMs()); }
             self.wake();
         }
-        if (not self.hasEventExchange) { return; }
+        if (not self.extras.hasEventExchange) { return; }
         match self.realm.vhostNamed(self.eventVhost()) {
             Some(v) => {
                 if (not v.isHeard(EVENT_EXCHANGE)) { return; }
-                let t = self.settings.eventExchange;
+                let t = self.settings.more.eventExchange;
                 for (h in all) {
                     try { v.publishEvent(eventMessage(h, t.is10, t.withValues, self.host.wallMs())); } catch (Exception as x) {
                         self.log("warning", "Event exchange failed to publish a " + eventKey(h.kind) + " event: " + x.message);
@@ -1619,12 +1667,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
 
     pub safe modifier func callSoon(connection: int): void {
-        self.called.push(connection);
+        self.doing.called.push(connection);
         self.wake();
     }
     pub safe modifier func opResult(waiter: OpWaiter, number: int, name: string, explanation: string): void {
-        self.results.push(OpOutcome(waiter, number, name, explanation, self.getsShards));
-        self.getsShards = false;
+        self.doing.results.push(OpOutcome(waiter, number, name, explanation, self.extras.getsShards));
+        self.extras.getsShards = false;
         self.wake();
     }
     pub safe modifier func replaceDefinitions(by: Pairs): void {
@@ -1648,8 +1696,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     # On every node the same comes of it: nothing here may depend on anything but the definitions.
     pub safe modifier func applyOp(kind: int, r: WireReader, index: int): void {
-        self.isApplying = true;
-        try { self._apply(kind, r, index); } finally { self.isApplying = false; }
+        self.doing.isApplying = true;
+        try { self._apply(kind, r, index); } finally { self.doing.isApplying = false; }
     }
     safe modifier func _nodeTold(kind: string, node: string): void {
         let m = MapOf();
@@ -1691,7 +1739,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             realm.addNode(name, port, r.shortstr());
             let l = self.links;
             l.setCluster(realm.clusterId());
-            let gone = self.leaving.remove(name);
+            let gone = self.quorum.leaving.remove(name);
             self._learnNode(name, port);
             let s = self.containers;
             s.nodeGone(name);
@@ -1740,7 +1788,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 let x = readExchange(vhost, r);
                 let args = x.args;
                 let made = v.addExchange(name, x.kind, x.durable, x.autoDelete, x.internal, args);
-                self.getsShards = v.isSharded(name);
+                self.extras.getsShards = v.isSharded(name);
             }
         } else if (kind == OP_EXCHANGE_DELETE) {
             match v.exchange(name) {
@@ -1835,7 +1883,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     safe modifier func _forget(node: string): void {
         let realm = self.realm;
         realm.forgetNode(node);
-        self.leaving[node] = true;
+        self.quorum.leaving[node] = true;
         for (v in realm.allVhosts()) {
             for (q in v.allQueues()) {
                 match q.place(node) {
@@ -1863,16 +1911,16 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         match self.meta.server {
             Some(server) => {
                 let s = server;
-                for (n in self.leaving.keys()) {
+                for (n in self.quorum.leaving.keys()) {
                     if (not s.isMember(n)) {
-                        let gone = self.leaving.remove(n);
+                        let gone = self.quorum.leaving.remove(n);
                     } else if (s.leader == self.nodeName) {
                         let done = s.removeMember(n);
                     }
                 }
                 let now = self.nowMs();
-                if (s.leader != self.nodeName or not self.isReady or now < self.strangersAt) { return; }
-                self.strangersAt = now + STRANGERS_MS;
+                if (s.leader != self.nodeName or not self.isReady or now < self.quorum.strangersAt) { return; }
+                self.quorum.strangersAt = now + STRANGERS_MS;
                 let l = self.links;
                 for (n in l.upNodes()) {
                     if (not s.isMember(n)) {
@@ -1916,8 +1964,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub func takesClients(): bool { return self.isReady and not self.isDrained(); }
     ## Members here do not try to lead, as far as there are others.
     pub safe modifier func setQuiet(on: bool): void {
-        self.isQuiet = on;
-        for (m in self.members.values()) { self._hush(m); }
+        self.doing.isQuiet = on;
+        for (m in self.quorum.members.values()) { self._hush(m); }
         match self.meta.server {
             Some(s) => { s.setQuiet(on and s.members.length() > 1); }
             None => {}
@@ -1925,7 +1973,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     safe func _hush(m: QuorumMember): void {
         match m.raft() {
-            Some(s) => { s.setQuiet(self.isQuiet and m.queue.nodes.length() > 1); }
+            Some(s) => { s.setQuiet(self.doing.isQuiet and m.queue.nodes.length() > 1); }
             None => {}
         }
     }
@@ -1948,7 +1996,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             }
             None => {}
         }
-        for (m in self.members.values()) {
+        for (m in self.quorum.members.values()) {
             if (m.leading_) {
                 let heir = self._heir(m.queue.nodes, m.queue.id / ID_ROOM);
                 if (heir != "") {
@@ -1957,7 +2005,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 }
             }
         }
-        for (m in self.streams.values()) {
+        for (m in self.flows.streams.values()) {
             if (m.role == STREAM_LEADS) {
                 let heir = self._heir(m.queue.nodes, m.queue.id / ID_ROOM);
                 if (heir != "") {
@@ -1972,9 +2020,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     # The connection that an exclusive queue is for may have ended before the queue was there.
     safe modifier func _checkOwner(q: AmqQueue): void {
         let mine = self.connectionPrefix();
-        if (not q.owner.startsWith(mine) or self.within.contains(q.owner)) { return; }
-        for (c in self.connections.values()) { if (c.key == q.owner and c.isOpen()) { return; } }
-        for (x in self.others.values()) { if (x.key == q.owner and not x.connection.isDone()) { return; } }
+        if (not q.owner.startsWith(mine) or self.extras.within.contains(q.owner)) { return; }
+        for (c in self.doors.connections.values()) { if (c.key == q.owner and c.isOpen()) { return; } }
+        for (x in self.doors.others.values()) { if (x.key == q.owner and not x.connection.isDone()) { return; } }
         let n = self.submit(ownerGoneOp(q.owner, q.vhost), NoWaiter());
     }
     ## What the names of this node's connections in the definitions begin with.
@@ -2047,10 +2095,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             Some(d) => { d.lose(node); }
             None => {}
         }
-        for (v in self.visitors.values()) { if (nodeOf(v.name) == node) { self._visitorGone(v); } }
+        for (v in self.waits.visitors.values()) { if (nodeOf(v.name) == node) { self._visitorGone(v); } }
         var left: list[Early] = [];
-        for (e in self.early) { if (e.node != node) { left.push(e); } }
-        self.early = left;
+        for (e in self.waits.early) { if (e.node != node) { left.push(e); } }
+        self.waits.early = left;
         let ra = self.ra;
         ra.nodeDown(node);
         let meta = self.meta;
@@ -2058,16 +2106,16 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self._nodeChanged(node, false);
     }
     safe modifier func _nodeChanged(node: string, isUp: bool): void {
-        for (m in self.members.values()) { m.nodeChanged(node); }
-        for (m in self.streams.values()) { m.nodeChanged(node, isUp); }
-        for (c in self.clients.values()) {
+        for (m in self.quorum.members.values()) { m.nodeChanged(node); }
+        for (m in self.flows.streams.values()) { m.nodeChanged(node, isUp); }
+        for (c in self.quorum.clients.values()) {
             c.nodeChanged(node, isUp);
             let u = c.user;
             if (c.isClassic and c.ended) { u.fifoHasNews(); }
         }
         if (not isUp) {
-            let gone = self.endpoints.remove(node);
-            for (x in self.streamClients.values()) {
+            let gone = self.flows.endpoints.remove(node);
+            for (x in self.flows.streamClients.values()) {
                 let c = x.client;
                 c.streamNodeDown(x.name, node);
             }
@@ -2075,8 +2123,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.wake();
     }
     pub safe modifier func linkDrained(node: string): void {
-        for (v in self.visitors.values()) { if (nodeOf(v.name) == node) { v.resume(); } }
-        for (m in self.streams.values()) { m.touch(); }
+        for (v in self.waits.visitors.values()) { if (nodeOf(v.name) == node) { v.resume(); } }
+        for (m in self.flows.streams.values()) { m.touch(); }
         self.wake();
     }
 
@@ -2100,7 +2148,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             ra.handle(node, RaMessage.read(r));
         } else if (kind == SAYS_EVENT) {
             let queue = r.u64();
-            self.letters.push(Letter(queue, node, FifoEvent.read(r)));
+            self.quorum.letters.push(Letter(queue, node, FifoEvent.read(r)));
         } else if (kind == SAYS_COMMAND or kind == SAYS_ASK or kind == SAYS_STREAM) {
             let queue = r.u64();
             let applied = r.u64();
@@ -2111,7 +2159,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 let w = WireWriter(rest.length() + 16);
                 w.u64(queue);
                 w.bytesOf(rest);
-                self.early.push(Early(node, kind, applied, w.view()));
+                self.waits.early.push(Early(node, kind, applied, w.view()));
                 return;
             }
             self._remoteSays(node, kind, queue, WireReader(rest));
@@ -2136,7 +2184,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             let host = r.shortstr();
             let port = r.u32();
             let tlsHost = r.shortstr();
-            self.endpoints[node] = StreamEndpoint(host, port, tlsHost, r.u32());
+            self.flows.endpoints[node] = StreamEndpoint(host, port, tlsHost, r.u32());
         } else if (kind == SAYS_CLIENT) {
             let client = r.longstr();
             self._displaceClient(client, r.u8() == 1);
@@ -2153,7 +2201,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             let there = self.tallies;
             there.hear(node, t);
         } else if (kind == SAYS_PLUGINS) {
-            self.pluginsOf[node] = r.longstr();
+            self.extras.pluginsOf[node] = r.longstr();
         } else if (kind == SAYS_GONE) {
             self._wasForgotten(node, r.u64());
         } else if (kind == SAYS_JOIN) {
@@ -2185,7 +2233,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
 
     safe func _sayEndpoint(node: string): void {
-        match self.endpoints.get(self.nodeName) {
+        match self.flows.endpoints.get(self.nodeName) {
             Some(e) => {
                 let l = self.links;
                 let w = l.frame(SAYS_ENDPOINT);
@@ -2202,20 +2250,20 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub safe modifier func takesStreamClients(host: string, port: int, isTls: bool): void {
         var others = "";
         var othersPort = 0;
-        match self.endpoints.get(self.nodeName) {
+        match self.flows.endpoints.get(self.nodeName) {
             Some(e) => {
                 others = e.hostOver(not isTls);
                 othersPort = e.portOver(not isTls);
             }
             None => {}
         }
-        if (isTls) { self.endpoints[self.nodeName] = StreamEndpoint(others, othersPort, host, port); } else {
-            self.endpoints[self.nodeName] = StreamEndpoint(host, port, others, othersPort);
+        if (isTls) { self.flows.endpoints[self.nodeName] = StreamEndpoint(others, othersPort, host, port); } else {
+            self.flows.endpoints[self.nodeName] = StreamEndpoint(host, port, others, othersPort);
         }
         for (n in self.links.upNodes()) { self._sayEndpoint(n); }
     }
     pub func streamEndpoint(node: string): StreamEndpoint? {
-        match self.endpoints.get(node) {
+        match self.flows.endpoints.get(node) {
             Some(e) => { if (e.portOver(false) + e.portOver(true) > 0) { return Some(e); } }
             None => {}
         }
@@ -2237,7 +2285,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub safe modifier func measured(total: int, used: int, free: int): void {
         let m = self.monitor;
         var all = total;
-        if (self.settings.totalMemory > 0) { all = self.settings.totalMemory; }
+        if (self.settings.machine.totalMemory > 0) { all = self.settings.machine.totalMemory; }
         m.measured(all, used, free);
         self.lookAtResources();
     }
@@ -2265,12 +2313,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         for (s in sourcesOf(everywhere & (7 - a.anywhere()))) {
             self.host.log("warning", Lent(s + " resource limit alarm cleared across the cluster").text);
         }
-        for (c in self.connections.values()) {
+        for (c in self.doors.connections.values()) {
             c.alarmsChanged();
             let o = c.out;
             o.nudge();
         }
-        for (x in self.others.values()) {
+        for (x in self.doors.others.values()) {
             let c = x.connection;
             c.alarmsChanged();
         }
@@ -2281,10 +2329,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     safe func _sayTally(node: string): void {
         let l = self.links;
         let w = l.frame(SAYS_TALLY);
-        w.u32(self.tally.numbers.length());
-        for (k in self.tally.numbers.keys()) {
+        w.u32(self.doing.tally.numbers.length());
+        for (k in self.doing.tally.numbers.keys()) {
             w.longstr(k);
-            w.u32(self.tally.numbers.get(k).unwrap_or(0));
+            w.u32(self.doing.tally.numbers.get(k).unwrap_or(0));
         }
         l.post(node);
     }
@@ -2299,7 +2347,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 if (self._isLimited(c.vhostName)) { out.add(OF_VHOST, c.vhostName, 1); }
             }
         }
-        for (x in self.others.values()) {
+        for (x in self.doors.others.values()) {
             let user = x.connection.countedUser();
             if (user != "") {
                 if (a.connectionsAllowed(user) >= 0) { out.add(OF_USER, user, 1); }
@@ -2316,16 +2364,16 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
     }
     # Some connection or channel comes or goes.
-    modifier func _tallyChanges(): void { self.tallyAt = 0; }
+    safe modifier func _tallyChanges(): void { self.doing.tallyAt = 0; }
     safe modifier func _tickTally(): void {
         let now = self.nowMs();
-        if (now < self.tallyAt) { return; }
-        self.tallyAt = now + TALLY_MS;
+        if (now < self.doing.tallyAt) { return; }
+        self.doing.tallyAt = now + TALLY_MS;
         let up = self.links.upNodes();
         if (up.length() == 0) { return; }
         let t = self._tallyUp();
-        if (t.isLike(self.tally)) { return; }
-        self.tally = t;
+        if (t.isLike(self.doing.tally)) { return; }
+        self.doing.tally = t;
         for (n in up) { self._sayTally(n); }
     }
 
@@ -2359,15 +2407,15 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub safe func seesMost(): bool { return (self.links.upNodes().length() + 1) * 2 > self.realm.clusterNodes().length(); }
     ## The other nodes are to know that this one has these, too; there are no blanks in them.
     pub modifier func share(what: list[string]): void {
-        self.sharedToo.clear();
-        for (w in what) { self.sharedToo.push(w); }
+        self.extras.sharedToo.clear();
+        for (w in what) { self.extras.sharedToo.push(w); }
     }
     ## The nodes that are up and have this plugin, one of `SHARED_PLUGINS`, or what they share besides.
     pub func nodesWith(plugin: string): list[string] {
         var out: list[string] = [];
-        if (self.realm.hasPlugin(plugin) or self.sharedToo.contains(plugin)) { out.push(self.nodeName); }
+        if (self.realm.hasPlugin(plugin) or self.extras.sharedToo.contains(plugin)) { out.push(self.nodeName); }
         for (n in self.links.upNodes()) {
-            match self.pluginsOf.get(n) {
+            match self.extras.pluginsOf.get(n) {
                 Some(all) => { if ((" " + all + " ").contains(" " + plugin + " ")) { out.push(n); } }
                 None => {}
             }
@@ -2377,16 +2425,16 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     safe func _sayPlugins(node: string): void {
         let l = self.links;
         let w = l.frame(SAYS_PLUGINS);
-        w.longstr(self.sharedPlugins);
+        w.longstr(self.extras.sharedPlugins);
         l.post(node);
     }
     safe modifier func _lookAtPlugins(): void {
         var some: list[string] = [];
         for (p in SHARED_PLUGINS) { if (self.realm.hasPlugin(p)) { some.push(p); } }
-        for (p in self.sharedToo) { some.push(p); }
+        for (p in self.extras.sharedToo) { some.push(p); }
         let all = some.join(" ");
-        if (all == self.sharedPlugins) { return; }
-        self.sharedPlugins = all;
+        if (all == self.extras.sharedPlugins) { return; }
+        self.extras.sharedPlugins = all;
         for (n in self.links.upNodes()) { self._sayPlugins(n); }
     }
 
@@ -2468,28 +2516,28 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     # ---- channels of other nodes
 
     # Of a stream it matters who its leader is, too.
-    func _isSettled(queue: int): bool { return self.classics.contains(queue) or self.members.contains(queue); }
+    func _isSettled(queue: int): bool { return self.waits.classics.contains(queue) or self.quorum.members.contains(queue); }
     safe modifier func _remoteSays(node: string, kind: int, queue: int, r: WireReader): void {
         if (kind == SAYS_STREAM) { self._streamSays(node, queue, r); } else { self._clientSays(kind, queue, r); }
     }
     safe modifier func _doEarly(): void {
-        if (self.early.length() == 0) { return; }
+        if (self.waits.early.length() == 0) { return; }
         let applied = self.meta.applied();
-        let all = self.early;
-        self.early = [];
+        let all = self.waits.early;
+        self.waits.early = [];
         for (e in all) {
             let r = WireReader(e.data);
             let queue = r.u64();
             if (e.applied <= applied or self._isSettled(queue)) {
                 self._remoteSays(e.node, e.kind, queue, r);
             } else {
-                self.early.push(e);
+                self.waits.early.push(e);
             }
         }
     }
     safe modifier func _clientSays(kind: int, queue: int, r: WireReader): void {
         let client = r.shortstr();
-        match self.classics.get(queue) {
+        match self.waits.classics.get(queue) {
             Some(q) => {
                 self._visit(kind, q, client, r);
                 return;
@@ -2521,24 +2569,24 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 let tag = r.longstr();
                 x.answer(what, number, r.u64());
             }
-            if (x.ended) { let gone = self.visitors.remove(client); }
+            if (x.ended) { let gone = self.waits.visitors.remove(client); }
         }
         v.settle();
     }
     safe modifier func _visitor(q: AmqQueue, client: string, v: VHost): ClassicVisitor {
-        match self.visitors.get(client) {
+        match self.waits.visitors.get(client) {
             Some(x) => { return x; }
             None => {}
         }
         let made = ClassicVisitor(client, q, q.classic!, v, self);
-        self.visitors[client] = made;
+        self.waits.visitors[client] = made;
         return made;
     }
     safe modifier func _visitorGone(what: ClassicVisitor): void {
         let v = what;
         v.close();
-        let gone = self.visitors.remove(v.name);
-        self.unsettled[v.queue.vhost] = true;
+        let gone = self.waits.visitors.remove(v.name);
+        self.waits.unsettled[v.queue.vhost] = true;
     }
     pub safe modifier func visitorTells(e: FifoEvent): void { self._sendEvent(nodeOf(e.client), 0, e); }
     pub safe modifier func visitorTook(client: string, number: int, lsn: int): void {
@@ -2547,15 +2595,15 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             self.fifoTook(0, client, number);
             return;
         }
-        if (self.held.length() == 0) { s.callWhenSynced(self); }
-        self.held.push(Held(client, number, lsn));
+        if (self.waits.held.length() == 0) { s.callWhenSynced(self); }
+        self.waits.held.push(Held(client, number, lsn));
     }
     pub safe modifier func storeCalls(): void {
         let s = self.store;
-        let all = self.held;
-        self.held = [];
-        for (h in all) { if (h.lsn <= s.synced) { self.fifoTook(0, h.client, h.number); } else { self.held.push(h); } }
-        if (self.held.length() > 0) { s.callWhenSynced(self); }
+        let all = self.waits.held;
+        self.waits.held = [];
+        for (h in all) { if (h.lsn <= s.synced) { self.fifoTook(0, h.client, h.number); } else { self.waits.held.push(h); } }
+        if (self.waits.held.length() > 0) { s.callWhenSynced(self); }
         self.wake();
     }
     pub safe modifier func visitorIsHeld(client: string): bool {
@@ -2595,35 +2643,35 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             None => { return self.nodeName; }
         }
     }
-    pub func allConnections(): list[Connection] { return self.connections.values(); }
-    pub func directConnections(): list[Connection] { return self.directs.values(); }
+    pub func allConnections(): list[Connection] { return self.doors.connections.values(); }
+    pub func directConnections(): list[Connection] { return self.doors.directs.values(); }
     ## With those that upstream calls direct.
     pub func listedConnections(): list[Connection] {
         var out: list[Connection] = [];
-        for (c in self.connections.values()) { out.push(c); }
-        for (c in self.directs.values()) { out.push(c); }
+        for (c in self.doors.connections.values()) { out.push(c); }
+        for (c in self.doors.directs.values()) { out.push(c); }
         return out;
     }
     ## This node's member of a quorum queue.
-    pub func member(queue: int): QuorumMember? { return self.members.get(queue); }
+    pub func member(queue: int): QuorumMember? { return self.quorum.members.get(queue); }
     ## Bytes, about, that the queues here take: classic ones, and quorum queues.
     pub safe func queueMemory(): list[int] {
         var classic = 0;
-        for (q in self.classics.values()) {
+        for (q in self.waits.classics.values()) {
             match q.classic {
                 Some(c) => { classic = classic + numberAt(c.info(), "memory", 0); }
                 None => {}
             }
         }
         var quorum = 0;
-        for (m in self.members.values()) { quorum = quorum + numberAt(m.info(), "memory", 0); }
+        for (m in self.quorum.members.values()) { quorum = quorum + numberAt(m.info(), "memory", 0); }
         var streams = 0;
-        for (m in self.streams.values()) { streams = streams + m.memory(); }
+        for (m in self.flows.streams.values()) { streams = streams + m.memory(); }
         return [classic, quorum, streams];
     }
-    pub func connectionCount(): int { return self.connections.length() + self.others.length(); }
+    pub func connectionCount(): int { return self.doors.connections.length() + self.doors.others.length(); }
     ## Those of plugins, who speak other protocols.
-    pub func otherConnections(): list[ProtocolEntry] { return self.others.values(); }
+    pub func otherConnections(): list[ProtocolEntry] { return self.doors.others.values(); }
 
     # ---- connections
 
@@ -2637,7 +2685,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 o.nudge();
             }
         }
-        for (x in self.others.values()) {
+        for (x in self.doors.others.values()) {
             if (pids.contains(pidOfKey(x.key, 0))) {
                 let c = x.connection;
                 c.terminate(why);
@@ -2652,14 +2700,14 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
                 o.nudge();
             }
         }
-        for (x in self.others.values()) {
+        for (x in self.doors.others.values()) {
             let c = x.connection;
             if (not c.isDone() and c.isOf(user, vhost)) { c.terminate(why); }
         }
     }
     ## All but those of AMQP and of streams.
     pub safe modifier func closeOthers(why: string): void {
-        for (x in self.others.values()) {
+        for (x in self.doors.others.values()) {
             let c = x.connection;
             let name = c.protocolName();
             if (name != "amqp10" and name != "stream" and not c.isDone()) { c.terminate(why); }
@@ -2668,10 +2716,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     func _count(user: string, vhost: string): int {
         var n = 0;
-        for (c in self.connections.values()) { if (c.isOf(user, vhost)) { n = n + 1; } }
+        for (c in self.doors.connections.values()) { if (c.isOf(user, vhost)) { n = n + 1; } }
         # (they do not count for the limit of the node)
-        if (user != "" or vhost != "") { for (c in self.directs.values()) { if (c.isOf(user, vhost)) { n = n + 1; } } }
-        for (x in self.others.values()) { if (x.connection.isOf(user, vhost)) { n = n + 1; } }
+        if (user != "" or vhost != "") { for (c in self.doors.directs.values()) { if (c.isOf(user, vhost)) { n = n + 1; } } }
+        for (x in self.doors.others.values()) { if (x.connection.isOf(user, vhost)) { n = n + 1; } }
         return n;
     }
 
@@ -2680,14 +2728,14 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.checkUserLimits(user, vhost);
     }
     pub func checkNodeLimit(): void {
-        let most = self.settings.connectionMax;
+        let most = self.settings.most.connectionMax;
         if (most >= 0 and self._count("", "") >= most) {
             throw AmqpError("not_allowed", "connection refused: node connection limit (" + most.to_string() + ") is reached");
         }
     }
     pub func connectionsOf(protocol: string): int {
         var n = 0;
-        for (x in self.others.values()) { if (x.connection.countedAs().startsWith(protocol)) { n = n + 1; } }
+        for (x in self.doors.others.values()) { if (x.connection.countedAs().startsWith(protocol)) { n = n + 1; } }
         return n;
     }
     pub safe modifier func checkUserLimits(user: User, vhost: string): void {
@@ -2723,7 +2771,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             throw AmqpError("not_allowed", "number of channels opened for user '" + user.name
                 + "' has reached the maximum allowed user limit of " + its.to_string());
         }
-        let most = self.settings.channelMaxPerNode;
+        let most = self.settings.most.channelMaxPerNode;
         if (most >= 0 and self._channels("") >= most) {
             throw AmqpError("not_allowed", "number of channels opened on node '" + self.nodeName
                 + "' has reached the maximum allowed limit of " + most.to_string());
@@ -2731,32 +2779,32 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
 
     pub safe modifier func connect(who: Caller, waker: Waker): Connection {
-        self.lastId = self.lastId + 1;
-        let c = Connection(self.lastId, self.connectionPrefix() + self.lastId.to_string(), who, self, self.host,
+        self.doing.lastId = self.doing.lastId + 1;
+        let c = Connection(self.doing.lastId, self.connectionPrefix() + self.doing.lastId.to_string(), who, self, self.host,
             ConnOutput(waker, self.store));
-        self.connections[c.id] = c;
+        self.doors.connections[c.id] = c;
         return c;
     }
 
     ## A number for a connection of a plugin, whose name in the definitions is `connectionKey` of it.
-    pub modifier func nextConnection(): int {
-        self.lastId = self.lastId + 1;
-        return self.lastId;
+    pub safe modifier func nextConnection(): int {
+        self.doing.lastId = self.doing.lastId + 1;
+        return self.doing.lastId;
     }
     pub safe func outputFor(waker: Waker): ConnOutput { return ConnOutput(waker, self.store); }
     pub safe modifier func closeProtocol(name: string, why: string): void {
-        for (x in self.others.values()) {
+        for (x in self.doors.others.values()) {
             let c = x.connection;
             if (c.protocolName() == name and not c.isDone()) { c.terminate(why); }
         }
     }
     pub func connectionKey(id: int): string { return self.connectionPrefix() + id.to_string(); }
     pub safe modifier func admit(id: int, c: ProtocolConnection): void {
-        self.others[id] = ProtocolEntry(id, self.connectionKey(id), c);
+        self.doors.others[id] = ProtocolEntry(id, self.connectionKey(id), c);
     }
     pub safe modifier func dismiss(id: int): void {
         self._tallyChanges();
-        match self.others.remove(id) {
+        match self.doors.others.remove(id) {
             Some(x) => {
                 let c = x.connection;
                 let wasDone = c.isDone();
@@ -2773,29 +2821,29 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
     }
     pub func hasConnection(key: string): bool {
-        for (x in self.others.values()) { if (x.key == key) { return true; } }
+        for (x in self.doors.others.values()) { if (x.key == key) { return true; } }
         return false;
     }
     ## What plugins keep here for the virtual host.
     pub safe modifier func keptFor(vhost: string): KeptRecords {
-        match self.keeps.get(vhost) {
+        match self.doors.keeps.get(vhost) {
             Some(k) => { return k; }
             None => {}
         }
         let k = KeptRecords(vhost, self.store);
-        self.keeps[vhost] = k;
+        self.doors.keeps[vhost] = k;
         return k;
     }
     safe modifier func _forgetKept(vhost: string): void {
         let k = self.keptFor(vhost);
         k.clear();
-        let gone = self.keeps.remove(vhost);
+        let gone = self.doors.keeps.remove(vhost);
     }
 
     ## A client of MQTT has come: another connection with its id has to go, wherever it is. `client` says the virtual host, too.
     pub safe modifier func takeClientId(connection: int, client: string, isQuiet: bool): void {
         self._displaceClient(client, isQuiet);
-        self.clientIds[client] = connection;
+        self.doors.clientIds[client] = connection;
         let l = self.links;
         for (n in l.upNodes()) {
             let w = l.frame(SAYS_CLIENT);
@@ -2805,12 +2853,12 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
     }
     pub modifier func leaveClientId(connection: int, client: string): void {
-        if (self.clientIds.get(client).unwrap_or(0) == connection) { let gone = self.clientIds.remove(client); }
+        if (self.doors.clientIds.get(client).unwrap_or(0) == connection) { let gone = self.doors.clientIds.remove(client); }
     }
     safe modifier func _displaceClient(client: string, isQuiet: bool): void {
-        match self.clientIds.remove(client) {
+        match self.doors.clientIds.remove(client) {
             Some(id) => {
-                match self.others.get(id) {
+                match self.doors.others.get(id) {
                     Some(x) => {
                         let c = x.connection;
                         c.displaced(isQuiet);
@@ -2825,7 +2873,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     ## Heartbeats and deadlines; those that are done with come back.
     pub safe modifier func tickOthers(): list[int] {
         var out: list[int] = [];
-        for (x in self.others.values()) {
+        for (x in self.doors.others.values()) {
             let c = x.connection;
             c.tick();
             if (c.isDone()) { out.push(x.id); }
@@ -2835,44 +2883,44 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     ## One of the broker's own (see rabbit_direct.loup).
     pub safe modifier func connectWithin(user: User, vhost: VHost, waker: Waker, channels: int = 1): Connection {
-        self.lastId = self.lastId + 1;
-        let c = Connection(self.lastId, self.connectionPrefix() + self.lastId.to_string(), Caller("<" + self.nodeName
+        self.doing.lastId = self.doing.lastId + 1;
+        let c = Connection(self.doing.lastId, self.connectionPrefix() + self.doing.lastId.to_string(), Caller("<" + self.nodeName
             + ".direct>", true, withoutTls()),
             self, self.host, ConnOutput(waker, self.store));
         c.beginWithin(user, vhost, channels);
-        self.within[self.connectionPrefix() + self.lastId.to_string()] = true;
+        self.extras.within[self.connectionPrefix() + self.doing.lastId.to_string()] = true;
         return c;
     }
     ## One that the lists have, too: of a shovel or a link of a federation. Its name is its pid.
     pub safe modifier func connectDirect(user: User, vhost: VHost, waker: Waker, channels: int,
             properties: list[TableEntry]): Connection {
-        self.lastId = self.lastId + 1;
-        let key = self.connectionPrefix() + self.lastId.to_string();
-        let c = Connection(self.lastId, key, Caller(pidOfKey(key, 0), true, withoutTls()), self, self.host,
+        self.doing.lastId = self.doing.lastId + 1;
+        let key = self.connectionPrefix() + self.doing.lastId.to_string();
+        let c = Connection(self.doing.lastId, key, Caller(pidOfKey(key, 0), true, withoutTls()), self, self.host,
             ConnOutput(waker, self.store));
         c.beginWithin(user, vhost, channels);
         c.beginDirect(properties);
-        self.within[key] = true;
-        self.directs[self.lastId] = c;
+        self.extras.within[key] = true;
+        self.doors.directs[self.doing.lastId] = c;
         return c;
     }
     pub modifier func leftWithin(key: string, id: int): void {
         self._tallyChanges();
-        let gone = self.within.remove(key);
-        let last = self.directs.remove(id);
+        let gone = self.extras.within.remove(key);
+        let last = self.doors.directs.remove(id);
     }
 
     pub safe modifier func disconnect(gone: Connection): void {
         self._tallyChanges();
         let c = gone;
-        let last = self.connections.remove(c.id);
+        let last = self.doors.connections.remove(c.id);
         c.lost();
     }
 
     ## Heartbeats and deadlines; the connections that are done with come back.
     pub safe modifier func tickConnections(): list[Connection] {
         var out: list[Connection] = [];
-        for (c in self.connections.values()) {
+        for (c in self.doors.connections.values()) {
             c.tick();
             if (c.done) { out.push(c); }
         }

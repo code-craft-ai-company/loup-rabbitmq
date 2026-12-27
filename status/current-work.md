@@ -213,7 +213,7 @@ host; not for `amqp10`).
 Each runs on one node of a cluster and moves to another if that one goes. `shovel_status`, `restart_shovel` and `delete_shovel`, the
 management API and its pages, and the metrics are there. `source/amqp_client`, `source/amqp10_client`
 and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`,
-`static_shovels.py`).
+`static_shovels.py`). `shovel_faults.py` kills the source or the destination again and again while messages go: with `on-confirm` none is lost.
 
 Static shovels are written in `advanced.config` (`/etc/rabbitmq/advanced.config` or `RABBITMQ_ADVANCED_CONFIG_FILE`), as upstream has them
 now and as before 3.7. One of the nodes that have a shovel of that name runs it. Of that file only `rabbitmq_shovel` (`shovels` and
@@ -280,6 +280,10 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 
 Each of these leaks memory; the code works around them.
 
+- (This one wastes memory without losing it.) Every object is as large as one of the class with the most fields in the whole program, 8 bytes
+  a field. So wide classes have their fields in parts (`self.quorum.members`), `tools/check_wide_classes.py` finds those that grew, and what
+  every message holds is shared where it is empty (`emptyView()`). A waiting message of 200 bytes takes about 3.5 KB in a classic queue and
+  2.5 KB in a quorum queue.
 - An enum with an object in it, held in an optional field of a class.
 - `return w.view().toBytes()` loses the buffer; bytes in a variable that is then returned, and what `toBytes()` gives when a function returns
   it, are never released either. `bytesOfView` in `rabbit_binary_parser` is what works.
