@@ -33,7 +33,7 @@ from rabbit.mc import (MessageTray);
 from rabbit.auth_questions import (AnswerWaiter, AskBook, NotYet);
 from rabbit.rabbit_access_control import (AccessControl, LoginTry, passwordTry, LoginOutcome, User, checkVhostAccess);
 from rabbit.amqqueue import (AmqQueue, NodeNames, PlacedQueues);
-from rabbit.rabbit_channel import (Channel, ChannelHome, CHANNEL_GONE);
+from rabbit.rabbit_channel import (Channel, ChannelHome, CHANNEL_GONE, HeldMethod);
 from rabbit.rabbit_stream_queue import (StreamMember);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoUser);
 from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
@@ -109,21 +109,6 @@ pub interface ConnectionHome {
 
 # This much may wait for channels that are busy with something else before the client is held up.
 const MOST_HELD: int = 16777216;
-
-# What came for a channel that cannot take it yet.
-class HeldMethod {
-    pub let id: int;
-    pub let method: AmqpMethod;
-    pub let props: BufferView;
-    pub let body: BufferView;
-    pub func constructor(id: int, method: AmqpMethod, props: BufferView, body: BufferView) {
-        self.id = id;
-        self.method = method;
-        self.props = props;
-        self.body = body;
-    }
-    pub func size(): int { return 256 + self.props.length() + self.body.length(); }
-}
 
 # Hears of the answers for a channel's method.
 class AskingChannel implements AnswerWaiter {
@@ -675,14 +660,14 @@ pub class Connection implements ChannelHome, OpWaiter {
             if (kind == FRAME_METHOD and s.expects == 0) {
                 let r = WireReader(payload);
                 id = r.u32();
-                let m = decodeAmqpMethod(id, r);
+                let none = payload.slice(0, 0);
+                let h = HeldMethod(id, decodeAmqpMethod(id, r), none, none);
                 if (amqpMethodHasContent(id)) {
-                    s.beginContent(id, m);
+                    s.beginContent(id, h.method);
                     self._publishing();
                 } else {
-                    let none = payload.slice(0, 0);
                     assembling = false;
-                    self._run(s, id, m, none, none);
+                    self._run(s, h);
                 }
             } else if (s.expects == 0) {
                 throw AmqpError("unexpected_frame", "expected method frame, got non method frame instead");
@@ -775,25 +760,23 @@ pub class Connection implements ChannelHome, OpWaiter {
         let body = all.slice(s.propsLength, all.length());
         s.reset();
         match method {
-            Some(x) => { self._run(s, s.methodId, AmqpMethod.BasicPublish(x), props, body); }
-            None => { self._run(s, s.methodId, AmqpMethod.BasicGetEmpty(BasicGetEmpty("")), props, body); }
+            Some(x) => { self._run(s, HeldMethod(s.methodId, AmqpMethod.BasicPublish(x), props, body)); }
+            None => { self._run(s, HeldMethod(s.methodId, AmqpMethod.BasicGetEmpty(BasicGetEmpty("")), props, body)); }
         }
     }
 
-    safe modifier func _run(slot: ChannelSlot, id: int, m: AmqpMethod, props: BufferView, body: BufferView): void {
+    safe modifier func _run(slot: ChannelSlot, h: HeldMethod): void {
         let s = slot;
         let c = s.channel;
         if (c.isPaused() or s.isAsking) {
-            let h = HeldMethod(id, m, props, body);
             s.hold(h);
             self.flow.heldBytes = self.flow.heldBytes + h.size();
             return;
         }
-        s.run(id);
+        s.run(h.id);
         var isAsked = false;
-        try { c.handle(m, props, body); } catch (NotYet as e) { isAsked = true; }
+        try { c.handle(h); } catch (NotYet as e) { isAsked = true; }
         if (isAsked) {
-            let h = HeldMethod(id, m, props, body);
             s.ask(h);
             self.flow.heldBytes = self.flow.heldBytes + h.size();
             let desk = self.home.accessControl().desk;
@@ -911,7 +894,7 @@ pub class Connection implements ChannelHome, OpWaiter {
             self.flow.heldBytes = self.flow.heldBytes - h.size();
             if (self.state == RUNNING) {
                 try {
-                    self._run(s, h.id, h.method, h.props, h.body);
+                    self._run(s, h);
                 } catch (AmqpError as e) {
                     self._channelFailed(number, e, h.id, false);
                 }
@@ -1102,8 +1085,10 @@ pub class Connection implements ChannelHome, OpWaiter {
         try {
             let r = WireReader(payload);
             id = r.u32();
-            let m = decodeAmqpMethod(id, r);
-            self._handle0(m);
+            let none = payload.slice(0, 0);
+            let h = HeldMethod(id, decodeAmqpMethod(id, r), none, none);
+            let method = h.method;
+            self._handle0(method);
         } catch (AmqpError as e) {
             self._fail(0, e, id);
         } catch (WireError as e) {
@@ -1137,7 +1122,8 @@ pub class Connection implements ChannelHome, OpWaiter {
             }
             AmqpMethod.ConnectionOpen(x) => {
                 if (self.state == OPENING) {
-                    try { self._open(x.virtualHost); } catch (NotYet as e) { self.login.comesAgain = true; }
+                    let vhost = x.virtualHost;
+                    try { self._open(vhost); } catch (NotYet as e) { self.login.comesAgain = true; }
                     return;
                 }
             }
@@ -1169,8 +1155,13 @@ pub class Connection implements ChannelHome, OpWaiter {
         # (who it is may have to be asked elsewhere: nothing is different before that)
         var login: SaslLogin? = None;
         if (self.settings.offers(x.mechanism, self.tls)) {
-            login = Some(saslLogin(self.home.accessControl(), self.settings, x.mechanism, x.response, self.tls, self.loopback,
-                clientHostOf(self.name), self.login.book));
+            let mechanism = x.mechanism;
+            let settings = self.settings;
+            let response = x.response;
+            let tls = self.tls;
+            let book = self.login.book;
+            login = Some(saslLogin(self.home.accessControl(), settings, mechanism, response, tls, self.loopback,
+                clientHostOf(self.name), book));
         }
         self.login.clientProperties = x.clientProperties;
         match lookupField(x.clientProperties, "capabilities") {

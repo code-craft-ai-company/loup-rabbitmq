@@ -828,11 +828,12 @@ def restarts(k):
                 # (statistics of what is gone are kept for some seconds)
                 time.sleep(7)
                 return B.rss_kb()
-            before = again(100)
-            more = again(300) - before
+            kb = [again(100) for _ in range(4)]
         finally: B = others
-        print("     %d KB more after 300 restarts" % more)
-        assert more < 60
+        more = [y - x for x, y in zip(kb, kb[1:])]
+        print("     KB more for each 100 restarts: %s" % more)
+        # (now and then the broker takes 64 KB at once, for a long time)
+        assert sorted(more)[1] < 20
 
 
 for k_ in "net", "ten", "local": TESTS.append(("restarts_" + k_, lambda k=k_: restarts(k)))

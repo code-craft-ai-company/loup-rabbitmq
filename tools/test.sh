@@ -8,4 +8,6 @@ python3 -I tools/gen_schema_keys.py --check
 python3 -I tools/gen_feature_flags.py --check
 python3 -I tools/check_names.py
 python3 -I tools/check_parts_of_calls.py
+python3 -I tools/check_unheld_enums.py
+python3 -I tools/check_thrown_past.py
 exec loup test --strict --jobs "${JOBS:-4}" "${@:-tests/unit}"

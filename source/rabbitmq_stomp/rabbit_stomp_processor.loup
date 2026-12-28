@@ -25,7 +25,7 @@ from rabbit.pid import (pidOfKey);
 from rabbit.protocol_connection import (ProtocolConnection, ProtocolHome);
 from rabbit.auth_questions import (AnswerWaiter, AskBook, NotYet);
 from rabbit.rabbit_access_control import (LoginTry, READ, User, checkTopicAccess, checkVhostAccess);
-from rabbit.rabbit_channel import (Channel, ChannelHome);
+from rabbit.rabbit_channel import (Channel, ChannelHome, HeldMethod, justMethod);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoUser);
 from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
 from rabbit.rabbit_reader import (clientHostOf, hostOf, portOf);
@@ -730,7 +730,8 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
             } else if (what == GO_ON) {
                 for (c in self.channels.values()) { c.goOn(); }
             } else if (what == AN_ACTION) {
-                self._handle(self.frame, false);
+                let frame = self.frame;
+                self._handle(frame, false);
             } else {
                 self._oneStep();
             }
@@ -767,10 +768,12 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
         let gone = self.flow.subscriptions.remove(tagFor(self.frame));
         if (self.work.isBound and was == FINISHED and not self.work.isNew) {
             let none: list[TableEntry] = [];
+            let queue = self.work.queue;
+            let exchange = self.place.exchange(self.settings.topicExchange);
+            let key = self.place.key();
             for (c in self.channels.values()) {
                 try {
-                    c.handle(AmqpMethod.QueueUnbind(QueueUnbind(0, self.work.queue, self.place.exchange(self.settings.topicExchange),
-                        self.place.key(), none)), emptyView(), emptyView());
+                    c.handle(justMethod(AmqpMethod.QueueUnbind(QueueUnbind(0, queue, exchange, key, none))));
                 } catch (AmqpError as e) {} catch (NotYet as e) {}
             }
         }
@@ -1025,7 +1028,8 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
         t.add(f);
     }
     safe modifier func _nextAction(): void {
-        let t = self._transaction(self.work.committing);
+        let committing = self.work.committing;
+        let t = self._transaction(committing);
         if (self.work.nextAction < t.frames.length()) {
             let f = t.frames[self.work.nextAction];
             self.work.nextAction = self.work.nextAction + 1;
@@ -1086,10 +1090,9 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
             }
             self._forgetSettled(tag);
             if (f.command == "ACK") {
-                c.handle(AmqpMethod.BasicAck(BasicAck(tag, multiple)), emptyView(), emptyView());
+                c.handle(justMethod(AmqpMethod.BasicAck(BasicAck(tag, multiple))));
             } else {
-                c.handle(AmqpMethod.BasicNack(BasicNack(tag, multiple, f.flag("requeue", self.settings.nackRequeues))),
-                    emptyView(), emptyView());
+                c.handle(justMethod(AmqpMethod.BasicNack(BasicNack(tag, multiple, f.flag("requeue", self.settings.nackRequeues)))));
             }
         }
     }
@@ -1122,7 +1125,7 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
         self.place = to;
         self.work.replyQueue = "";
         self.work.step = SENDS;
-        if (to.kind == TO_QUEUE) { self._declareNamed(f, to.name); }
+        if (to.kind == TO_QUEUE) { let name = to.name; self._declareNamed(f, name); }
         self._oneStepFrom(SENDS);
     }
     # (Most messages need no step before.)
@@ -1139,9 +1142,8 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
         let v: VHost = self.login.vhost!;
         self.work.isNew = v.queue(name) == None;
         for (c in self.channels.values()) {
-            c.handle(AmqpMethod.QueueDeclare(QueueDeclare(0, name, false, w.durable, w.exclusive, w.autoDelete, false,
-                w.arguments)),
-                emptyView(), emptyView());
+            c.handle(justMethod(AmqpMethod.QueueDeclare(QueueDeclare(0, name, false, w.durable, w.exclusive, w.autoDelete, false,
+                w.arguments))));
         }
     }
 
@@ -1157,9 +1159,9 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
             c.confirmNext(asks);
             if (asks) { r.add(f.header("receipt")); }
             try {
-                c.handle(AmqpMethod.BasicPublish(BasicPublish(0, self.place.exchange(self.settings.topicExchange),
-                    self.place.key(), false,
-                    false)), all.slice(0, n), all.slice(n, all.length()));
+                c.handle(HeldMethod(0, AmqpMethod.BasicPublish(BasicPublish(0,
+                    self.place.exchange(self.settings.topicExchange), self.place.key(), false, false)), all.slice(0, n),
+                    all.slice(n, all.length())));
             } catch (AmqpError as e) {
                 if (asks) { r.dropLast(); }
                 throw e;
@@ -1181,7 +1183,12 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
         checkDurableId(f);
         let to = self._placeOf(f);
         let topics = self.settings.topicExchange;
-        if (to.kind == TO_TOPIC) { checkTopicAccess(self.login.user!, READ, self.login.vhostName, topics, to.name); }
+        if (to.kind == TO_TOPIC) {
+            let theName = to.name;
+            let vhost = self.login.vhostName;
+            let user = self.login.user!;
+            checkTopicAccess(user, READ, vhost, topics, theName);
+        }
         self.work.prefetch = f.number("prefetch-count", 0);
         if (self.work.prefetch > self.settings.prefetchMax) {
             throw StompProblem("Invalid header", "prefetch-count must not exceed " + self.settings.prefetchMax.to_string()
@@ -1204,7 +1211,8 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
         self.work.queue = to.name;
         self.work.step = DECLARED;
         if (to.kind == TO_QUEUE) {
-            self._declareNamed(f, to.name);
+            let itsName = to.name;
+            self._declareNamed(f, itsName);
         } else if (to.kind == TO_TOPIC or to.kind == TO_EXCHANGE) {
             if (self.work.chosen == "") { self.work.chosen = subscriptionQueue(f, to.key(), self.host.randomBytes(16).all); }
             let name = self.work.chosen;
@@ -1220,20 +1228,22 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
         if (was == DECLARED) {
             self.work.step = BOUND;
             let exchange = self.place.exchange(topics);
-            if (exchange != "" or self.place.key() != self.work.queue) {
+            let queue = self.work.queue;
+            let key = self.place.key();
+            if (exchange != "" or key != queue) {
                 let none: list[TableEntry] = [];
                 self.work.isBound = true;
                 for (c in self.channels.values()) {
-                    c.handle(AmqpMethod.QueueBind(QueueBind(0, self.work.queue, exchange, self.place.key(), false, none)), emptyView(),
-                        emptyView());
+                    c.handle(justMethod(AmqpMethod.QueueBind(QueueBind(0, queue, exchange, key, false, none))));
                 }
             }
         } else if (was == BOUND) {
             self.work.step = FINISHED;
             let mode = f.headerOr("ack", "auto");
             let tag = tagFor(f);
-            self._consume(StompSubscription(tag, mode != "auto", mode == "client", describe(f), self.work.queue, self.place),
-                self.work.arguments,
+            let args = self.work.arguments;
+            let queue = self.work.queue;
+            self._consume(StompSubscription(tag, mode != "auto", mode == "client", describe(f), queue, self.place), args,
                 self.work.prefetch);
         } else if (was == SENDS) {
             self.work.step = PUBLISHES;
@@ -1253,7 +1263,7 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
             self.work.step = FINISHED;
             if (self.place.kind == TO_TOPIC and isDurable(f)) {
                 for (c in self.channels.values()) {
-                    c.handle(AmqpMethod.QueueDelete(QueueDelete(0, self.work.queue, false, false, false)), emptyView(), emptyView());
+                    c.handle(justMethod(AmqpMethod.QueueDelete(QueueDelete(0, self.work.queue, false, false, false))));
                 }
             }
         } else {
@@ -1273,9 +1283,8 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
         self.flow.subscriptions[s.tag] = s;
         if (self.flow.formerly.contains(s.tag)) { let gone = self.flow.formerly.remove(s.tag); }
         for (c in self.channels.values()) {
-            c.handle(AmqpMethod.BasicQos(BasicQos(0, prefetch, false)), emptyView(), emptyView());
-            c.handle(AmqpMethod.BasicConsume(BasicConsume(0, s.queue, s.tag, false, not s.acks, false, false, args)), emptyView(),
-                emptyView());
+            c.handle(justMethod(AmqpMethod.BasicQos(BasicQos(0, prefetch, false))));
+            c.handle(justMethod(AmqpMethod.BasicConsume(BasicConsume(0, s.queue, s.tag, false, not s.acks, false, false, args))));
         }
     }
     # A `reply-to` of `/temp-queue/x` stands for a queue that the client gets the replies of.
@@ -1299,7 +1308,7 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
         self.work.step = REPLY_DECLARED;
         let none: list[TableEntry] = [];
         for (c in self.channels.values()) {
-            c.handle(AmqpMethod.QueueDeclare(QueueDeclare(0, "", false, false, true, true, false, none)), emptyView(), emptyView());
+            c.handle(justMethod(AmqpMethod.QueueDeclare(QueueDeclare(0, "", false, false, true, true, false, none))));
         }
     }
 
@@ -1317,7 +1326,7 @@ pub class StompConnection implements AnswerWaiter, ProtocolConnection, ChannelHo
                 self.work.queue = s.queue;
                 self.work.step = CANCELLED;
                 for (c in self.channels.values()) {
-                    c.handle(AmqpMethod.BasicCancel(BasicCancel(tag, false)), emptyView(), emptyView());
+                    c.handle(justMethod(AmqpMethod.BasicCancel(BasicCancel(tag, false))));
                 }
             }
             None => {

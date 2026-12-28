@@ -12,7 +12,9 @@
 from io.buffer import (BufferView);
 from rabbit_common.lent import (Lent);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, TAG_LONGSTR);
-from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, MethodRecord, amqpErrorCode, amqpErrorText,
+from rabbit_common.rabbit_binary_generator import (emptyView);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, ExchangeBind, ExchangeUnbind, MethodRecord, QueueBind,
+    QueuePurge, QueueUnbind, amqpErrorCode, amqpErrorText,
     AccessRequestOk, BasicAck, BasicCancel, BasicCancelOk, BasicConsume, BasicConsumeOk, BasicGetEmpty, BasicGetOk,
     BasicNack, BasicPublish, BasicQosOk, BasicRecoverOk, BasicReturn, ChannelCloseOk, ChannelFlowOk, ChannelOpenOk,
     ConfirmSelectOk, ExchangeBindOk, ExchangeDeclare, ExchangeDeclareOk, ExchangeDelete, ExchangeDeleteOk,
@@ -334,6 +336,25 @@ pub interface ChannelHome {
     ## Something went wrong that no method of the client's led to.
     func channelFails(number: int, e: AmqpError): void;
 }
+
+## A method and its content. (An `AmqpMethod` that is only a variable's or an argument's value is never released when an
+## exception passes, natively in Loup 1.36.1; from an object's field it is.)
+pub class HeldMethod {
+    pub let id: int;
+    pub let method: AmqpMethod;
+    pub let props: BufferView;
+    pub let body: BufferView;
+    pub func constructor(id: int, method: AmqpMethod, props: BufferView, body: BufferView) {
+        self.id = id;
+        self.method = method;
+        self.props = props;
+        self.body = body;
+    }
+    pub func size(): int { return 256 + self.props.length() + self.body.length(); }
+}
+
+## A method without content, of a client that does not speak AMQP 0-9-1.
+pub func justMethod(m: AmqpMethod): HeldMethod { return HeldMethod(0, m, emptyView(), emptyView()); }
 
 # (An interface's value straight in an optional field loses what it is, natively in Loup 1.36.1.)
 class Answer {
@@ -689,7 +710,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     pub safe modifier func resume(): void {
         for (s in self.consumers.values()) {
             match s.queue {
-                Some(q) => { q.resume(s.consumer!); }
+                Some(q) => { let consumer = s.consumer!; q.resume(consumer); }
                 None => {}
             }
             match s.stream {
@@ -785,7 +806,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     pub safe modifier func streamEnded(c: StreamConsumer): void {
         let x = c;
         x.close();
-        self.consumerCancelled(c.tag);
+        let tag = c.tag;
+        self.consumerCancelled(tag);
     }
 
     safe modifier func _isReady(): void {
@@ -815,7 +837,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let last = self.fifos.remove(gone.queue.id);
         for (s in self.consumers.values()) {
             match s.fifo {
-                Some(f) => { if (f.name == gone.name) { self.consumerCancelled(s.tag); } }
+                Some(f) => { if (f.name == gone.name) { let tag = s.tag; self.consumerCancelled(tag); } }
                 None => {}
             }
         }
@@ -849,7 +871,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     pub safe modifier func tick(): void {
         if (self.state != CHANNEL_RUNNING) { return; }
         let now = self.host.nowMs();
-        for (s in self.consumers.values()) { if (s.deadline >= 0 and s.deadline <= now) { self._drop(s.tag); } }
+        for (s in self.consumers.values()) { if (s.deadline >= 0 and s.deadline <= now) { let tag = s.tag; self._drop(tag); } }
     }
 
     ## Sends the acknowledgements to quorum queues that gathered.
@@ -911,13 +933,14 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         if (self.wish.error != "") { throw AmqpError(self.wish.error, self.wish.explanation); }
         if (self.wish.then == THEN_DECLARE_ANEW) {
             let x: QueueDeclare = queue!;
-            self._declareNamed(x, x.queue);
+            let theQueue = x.queue;
+            self._declareNamed(x, theQueue);
         } else if (self.wish.then == THEN_DECLARE_QUEUE) {
             let x: QueueDeclare = queue!;
             let n = self.metrics;
             n.count(QUEUE_CREATED);
             self.wish.isMade = true;
-            try { self._declareNamed(x, x.queue); } finally { self.wish.isMade = false; }
+            try { let itsQueue = x.queue; self._declareNamed(x, itsQueue); } finally { self.wish.isMade = false; }
         } else if (self.wish.then == THEN_DECLARE_EXCHANGE) {
             self.wish.isMade = true;
             try { self._declareExchange(exchange!); } finally { self.wish.isMade = false; }
@@ -941,7 +964,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let a: FifoEvent = e!;
         if (a.kind == FAILED and a.tag == "down") { throw nodeDown(q); }
         if (self.wish.then == THEN_CONSUME) {
-            if (a.kind == FAILED) { self._notConsumed(q, a.tag); }
+            if (a.kind == FAILED) { let theTag = a.tag; self._notConsumed(q, theTag); }
             return;
         }
         if (self.wish.then == THEN_COUNTS and asked != None and (a.tag == GOING or (a.kind == FAILED and a.tag == "ended"))) {
@@ -1064,10 +1087,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
 
     # ---- methods
 
-    ## What the client asks for. `props` and `body` are the content's, empty for methods without one.
-    pub safe modifier func handle(m: AmqpMethod, props: BufferView, body: BufferView): void {
+    ## What the client asks for.
+    pub safe modifier func handle(h: HeldMethod): void {
         if (self.state == CHANNEL_CLOSING) {
-            match m {
+            match h.method {
                 AmqpMethod.ChannelCloseOk(x) => { self.state = CHANNEL_GONE; }
                 AmqpMethod.ChannelClose(x) => { self._send(ChannelCloseOk()); }
                 _ => {}
@@ -1075,7 +1098,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             return;
         }
         if (self.state == CHANNEL_STARTING) {
-            match m {
+            match h.method {
                 AmqpMethod.ChannelOpen(x) => {
                     self.state = CHANNEL_RUNNING;
                     self._send(ChannelOpenOk(""));
@@ -1084,11 +1107,12 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             }
             return;
         }
-        match m {
-            AmqpMethod.BasicPublish(x) => { self._publish(x, props, body); }
+        match h.method {
+            AmqpMethod.BasicPublish(x) => { let props = h.props; let body = h.body; self._publish(x, props, body); }
             _ => {
                 self.flushConfirms();
-                self._other(m);
+                let method = h.method;
+                self._other(method);
             }
         }
         let v = self.vhost;
@@ -1100,10 +1124,13 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             AmqpMethod.BasicAck(x) => { self._settleTag(x.deliveryTag, x.multiple, OP_ACK); }
             AmqpMethod.BasicNack(x) => { self._settleTag(x.deliveryTag, x.multiple, nackOp(x.requeue)); }
             AmqpMethod.BasicReject(x) => { self._settleTag(x.deliveryTag, false, rejectOp(x.requeue)); }
-            AmqpMethod.BasicGet(x) => { self._get(self._queueName(self._shardOf(x.queue)), x.noAck); }
+            AmqpMethod.BasicGet(x) => {
+                let queue = x.queue;
+                self._get(self._queueName(self._shardOf(queue)), x.noAck);
+            }
             AmqpMethod.BasicConsume(x) => { self._consume(x); }
-            AmqpMethod.BasicCancel(x) => { self._cancel(x.consumerTag, x.nowait); }
-            AmqpMethod.BasicCancelOk(x) => { self._cancelOk(x.consumerTag); }
+            AmqpMethod.BasicCancel(x) => { let consumerTag = x.consumerTag; self._cancel(consumerTag, x.nowait); }
+            AmqpMethod.BasicCancelOk(x) => { let theConsumerTag = x.consumerTag; self._cancelOk(theConsumerTag); }
             AmqpMethod.BasicQos(x) => {
                 if (x.prefetchSize != 0) {
                     throw AmqpError("not_implemented", "prefetch_size!=0 (" + x.prefetchSize.to_string() + ")");
@@ -1123,44 +1150,12 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             AmqpMethod.ExchangeDelete(x) => {
                 self._deleteExchange(x);
             }
-            AmqpMethod.ExchangeBind(x) => {
-                self._binding(true, x.source, false, x.destination, x.routingKey, x.arguments, x.nowait,
-                    ExchangeBindOk());
-            }
-            AmqpMethod.ExchangeUnbind(x) => {
-                self._binding(false, x.source, false, x.destination, x.routingKey, x.arguments, x.nowait,
-                    ExchangeUnbindOk());
-            }
+            AmqpMethod.ExchangeBind(x) => { self._bindExchange(x); }
+            AmqpMethod.ExchangeUnbind(x) => { self._unbindExchange(x); }
             AmqpMethod.QueueDeclare(x) => { self._declareQueue(x); }
-            AmqpMethod.QueueBind(x) => {
-                self._refuseShards(x.queue, "bind");
-                self._binding(true, x.exchange, true, self._queueName(x.queue), self._keyFor(x.queue, x.routingKey),
-                    x.arguments, x.nowait, QueueBindOk());
-            }
-            AmqpMethod.QueueUnbind(x) => {
-                self._refuseShards(x.queue, "unbind");
-                self._binding(false, x.exchange, true, self._queueName(x.queue), self._keyFor(x.queue, x.routingKey),
-                    x.arguments, false, QueueUnbindOk());
-            }
-            AmqpMethod.QueuePurge(x) => {
-                self._refuseShards(x.queue, "purge");
-                let name = self._queueName(x.queue);
-                self._allow(READ, "queue", name);
-                let r = self.vhost.queueOrFail(name);
-                r.checkExclusiveAccess(self.key, false);
-                if (r.kind == STREAM) {
-                    throw AmqpError("not_implemented", "queue.purge not supported by stream queues " + r.rs());
-                }
-                if (r.isApart()) {
-                    let f = self._fifo(r);
-                    self._await(f, f.purge(), THEN_PURGE);
-                    self.wish.askedQueue = Some(r);
-                    self.wish.noReply = x.nowait;
-                    return;
-                }
-                let q = here(r);
-                self._reply(x.nowait, QueuePurgeOk(q.purge()));
-            }
+            AmqpMethod.QueueBind(x) => { self._bindQueue(x); }
+            AmqpMethod.QueueUnbind(x) => { self._unbindQueue(x); }
+            AmqpMethod.QueuePurge(x) => { self._purgeQueue(x); }
             AmqpMethod.QueueDelete(x) => { self._deleteQueue(x); }
             AmqpMethod.TxSelect(x) => {
                 if (self.confirms.confirming) { throw refused("cannot switch from confirm to tx mode"); }
@@ -1190,7 +1185,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     }
 
     func _allow(what: int, kind: string, name: string): void {
-        if (not self.wish.isMade) { checkResourceAccess(self.user, what, kind, self.vhost.name, name); }
+        if (self.wish.isMade) { return; }
+        let vhost = self.vhost.name;
+        let user = self.user;
+        checkResourceAccess(user, what, kind, vhost, name);
     }
     pub safe modifier func comesAgain(is_: bool): void { self.wish.isAgain = is_; }
 
@@ -1270,9 +1268,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             throw refused("transaction has reached the maximum of " + self.settings.most.txMessageMax.to_string()
                 + " uncommitted publishes");
         }
-        self._allow(WRITE, "exchange", x.exchange);
+        let exchange = x.exchange;
+        self._allow(WRITE, "exchange", exchange);
         let v = self.vhost;
-        let e = v.exchangeOrFail(x.exchange);
+        let e = v.exchangeOrFail(exchange);
         if (e.internal) { throw AmqpError("access_refused", "cannot publish to internal " + e.rs()); }
         if (self.trays.length() > 0) {
             let t = self.trays[0];
@@ -1289,11 +1288,14 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             props = rebuildProperties(props, parsed.hasHeaders, headers_, self.replyName, false);
             parsed = decodeProperties(props);
         }
-        let m = newMessage(x.exchange, x.routingKey, props, body, parsed);
+        let m = newMessage(exchange, x.routingKey, props, body, parsed);
+        let user = self.user;
         if (e.kind == "topic") {
-            for (k in m.routingKeys) { checkTopicAccess(self.user, WRITE, v.name, x.exchange, k); }
+            let vhost = v.name;
+            let keys = m.routingKeys;
+            for (k in keys) { checkTopicAccess(user, WRITE, vhost, exchange, k); }
         }
-        if (parsed.hasUserId) { checkUserId(self.user, parsed.userId); }
+        if (parsed.hasUserId) { let userId = parsed.userId; checkUserId(user, userId); }
         let to = v.route(e, m);
         let seq = self.publishMessage(m, to, x.mandatory, self.confirms.confirming);
     }
@@ -1400,7 +1402,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             let quorum = queuesApart(p.route);
             if (quorum > 0) {
                 self.tx.txLeft = self.tx.txLeft + 1;
-                self._enqueue(p.message, p.route, Some(Unconfirmed(0, quorum, 0)));
+                let route = p.route;
+                let message = p.message;
+                self._enqueue(message, route, Some(Unconfirmed(0, quorum, 0)));
             }
         }
         for (t in acks) { self._perform(t.op, t.acks); }
@@ -1547,7 +1551,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     safe modifier func _get(name: string, noAck: bool): void {
         self._allow(READ, "queue", name);
         let r = self.vhost.queueOrFail(name);
-        r.checkExclusiveAccess(self.key, false);
+        let key = self.key;
+        r.checkExclusiveAccess(key, false);
         if (r.kind == STREAM) {
             throw AmqpError("not_implemented", "basic.get not supported by stream queues " + r.rs());
         }
@@ -1593,12 +1598,14 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             self._consumeReplies(x);
             return;
         }
-        let name = self._queueName(self._shardOf(x.queue));
+        let queue = x.queue;
+        let name = self._queueName(self._shardOf(queue));
         self._allow(READ, "queue", name);
         var tag = x.consumerTag;
         if (tag == "") { tag = guidName("amq.ctag", self.host.randomBytes(16).all); }
         let r = self.vhost.queueOrFail(name);
-        r.checkExclusiveAccess(self.key, false);
+        let key = self.key;
+        r.checkExclusiveAccess(key, false);
         let queueArgs = r.args;
         let asks = x.arguments;
         checkConsumeArguments(r.rs(), asks, queueArgs);
@@ -1783,9 +1790,12 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             return;
         }
         if (x.passive) {
-            checkAnyResourceAccess(self.user, "queue", v.name, name);
+            let theName = v.name;
+            let user = self.user;
+            checkAnyResourceAccess(user, "queue", theName, name);
             let r = v.queueOrFail(name);
-            r.checkExclusiveAccess(self.key, false);
+            let key = self.key;
+            r.checkExclusiveAccess(key, false);
             if (r.isApart()) {
                 self._queueCounts(r, x.nowait, THEN_COUNTS);
                 return;
@@ -1800,6 +1810,12 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self._declareNamed(x, name);
     }
 
+    # (Done where nothing is thrown: else the first of the lists would stay for ever.)
+    func _declaredArgs(x: QueueDeclare): list[TableEntry] {
+        let given = withoutField(x.arguments, "x-name-prefix");
+        let out = augmentDeclareArgs(given, self._defaultQueueType(), x.durable and not x.exclusive and not x.autoDelete);
+        return out;
+    }
     # `name` is "" if the broker is to choose one. The second time, the queue is there.
     safe modifier func _declareNamed(x: QueueDeclare, given0: string): void {
         var name = given0;
@@ -1807,12 +1823,14 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         var owner = "";
         if (x.exclusive) { owner = self.key; }
         let durable = x.durable and not x.exclusive;
-        let given = withoutField(x.arguments, "x-name-prefix");
-        let args = augmentDeclareArgs(given, self._defaultQueueType(), durable and not x.autoDelete);
+        let args = self._declaredArgs(x);
         if (name == "") {
             if (isQuorum(args)) { throw refused("Cannot declare a server-named queue for type rabbit_quorum_queue"); }
             if (isStream(args)) { throw refused("Cannot declare a server-named queue for type rabbit_stream_queue"); }
-            if (self.wish.chosen == "") { self.wish.chosen = guidName(self._namePrefix(x.arguments), self.host.randomBytes(16).all); }
+            if (self.wish.chosen == "") {
+                let arguments = x.arguments;
+                self.wish.chosen = guidName(self._namePrefix(arguments), self.host.randomBytes(16).all);
+            }
             name = self.wish.chosen;
         } else if (v.queue(name) == None) {
             checkReservedName("queue", name);
@@ -1841,8 +1859,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     func _checkSame(x: QueueDeclare, r: AmqQueue): void {
         var owner = "";
         if (x.exclusive) { owner = self.key; }
-        let given = withoutField(x.arguments, "x-name-prefix");
-        let args = augmentDeclareArgs(given, self._defaultQueueType(), x.durable and not x.exclusive and not x.autoDelete);
+        let args = self._declaredArgs(x);
         r.assertEquivalence(x.durable and not x.exclusive, x.autoDelete, owner, args, self.settings.queues.relaxedQuorum);
     }
     # (Functions of their own: compiled by Loup 1.36.1, one that returns before it would have given `args` away never lets
@@ -1868,7 +1885,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                 self._allow(READ, "queue", name);
                 self._allow(WRITE, "exchange", to);
                 match lookupField(args, "x-dead-letter-routing-key") {
-                    Some(key) => { if (key.tag == TAG_LONGSTR) { self._allowTopic(WRITE, to, key.text); } }
+                    Some(key) => { if (key.tag == TAG_LONGSTR) { let text = key.text; self._allowTopic(WRITE, to, text); } }
                     None => {}
                 }
             }
@@ -1909,8 +1926,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
 
     # On topic exchanges there can be permissions for routing keys too.
     func _allowTopic(what: int, exchange: string, key: string): void {
+        let vhost = self.vhost.name;
         match self.vhost.exchange(exchange) {
-            Some(x) => { if (x.kind == "topic") { checkTopicAccess(self.user, what, self.vhost.name, exchange, key); } }
+            Some(x) => { if (x.kind == "topic") { let user = self.user; checkTopicAccess(user, what, vhost, exchange, key); } }
             None => {}
         }
     }
@@ -1956,15 +1974,71 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         if (self._isSharded(queue)) { throw refused("Can't " + what + " sharded queue: <<\"" + queue + "\">>"); }
     }
 
+    # (What an exception may pass has a name first: natively in Loup 1.36.1, `self._allow(x.queue)` loses the text when it throws.
+    # `tools/check_thrown_past.py` finds such calls.)
+    safe modifier func _bindExchange(x: ExchangeBind): void {
+        let source = x.source;
+        let destination = x.destination;
+        let key = x.routingKey;
+        let args = x.arguments;
+        self._binding(true, source, false, destination, key, args, x.nowait, ExchangeBindOk());
+    }
+    safe modifier func _unbindExchange(x: ExchangeUnbind): void {
+        let source = x.source;
+        let destination = x.destination;
+        let key = x.routingKey;
+        let args = x.arguments;
+        self._binding(false, source, false, destination, key, args, x.nowait, ExchangeUnbindOk());
+    }
+    safe modifier func _bindQueue(x: QueueBind): void {
+        let queue = x.queue;
+        let exchange = x.exchange;
+        let key = x.routingKey;
+        let args = x.arguments;
+        self._refuseShards(queue, "bind");
+        self._binding(true, exchange, true, self._queueName(queue), self._keyFor(queue, key), args, x.nowait, QueueBindOk());
+    }
+    safe modifier func _unbindQueue(x: QueueUnbind): void {
+        let queue = x.queue;
+        let exchange = x.exchange;
+        let key = x.routingKey;
+        let args = x.arguments;
+        self._refuseShards(queue, "unbind");
+        self._binding(false, exchange, true, self._queueName(queue), self._keyFor(queue, key), args, false, QueueUnbindOk());
+    }
+    safe modifier func _purgeQueue(x: QueuePurge): void {
+        let queue = x.queue;
+        self._refuseShards(queue, "purge");
+        let name = self._queueName(queue);
+        self._allow(READ, "queue", name);
+        let r = self.vhost.queueOrFail(name);
+        let key = self.key;
+        r.checkExclusiveAccess(key, false);
+        if (r.kind == STREAM) {
+            throw AmqpError("not_implemented", "queue.purge not supported by stream queues " + r.rs());
+        }
+        if (r.isApart()) {
+            let f = self._fifo(r);
+            self._await(f, f.purge(), THEN_PURGE);
+            self.wish.askedQueue = Some(r);
+            self.wish.noReply = x.nowait;
+            return;
+        }
+        let q = here(r);
+        self._reply(x.nowait, QueuePurgeOk(q.purge()));
+    }
+
     safe modifier func _deleteQueue(x: QueueDelete): void {
-        self._refuseShards(x.queue, "delete");
-        let name = stripCrLf(self._queueName(x.queue));
+        let queue = x.queue;
+        self._refuseShards(queue, "delete");
+        let name = stripCrLf(self._queueName(queue));
         self._allow(CONFIGURE, "queue", name);
         let v = self.vhost;
         var n = 0;
         match v.queue(name) {
             Some(r) => {
-                r.checkExclusiveAccess(self.key, false);
+                let key = self.key;
+                r.checkExclusiveAccess(key, false);
                 self.wish.ifUnused = x.ifUnused;
                 self.wish.ifEmpty = x.ifEmpty;
                 if (r.kind == CLASSIC and r.isApart()) {
@@ -2008,7 +2082,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let name = stripCrLf(x.exchange);
         if (x.passive) {
             notDefaultExchange(name);
-            checkAnyResourceAccess(self.user, "exchange", v.name, name);
+            let theName = v.name;
+            let user = self.user;
+            checkAnyResourceAccess(user, "exchange", theName, name);
             let there = v.exchangeOrFail(name);
             self._reply(x.nowait, ExchangeDeclareOk());
             return;
@@ -2018,7 +2094,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self._allow(CONFIGURE, "exchange", name);
         if (not v.hasExchange(name)) {
             checkReservedName("exchange", name);
-            match self._exchangeArg(x.arguments, "alternate-exchange", rsExchange(v.name, name)) {
+            let arguments = x.arguments;
+            match self._exchangeArg(arguments, "alternate-exchange", rsExchange(v.name, name)) {
                 Some(to) => {
                     self._allow(READ, "exchange", name);
                     self._allow(WRITE, "exchange", to);
@@ -2037,7 +2114,9 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             return;
         }
         let e = v.exchangeOrFail(name);
-        e.assertEquivalence(x.kind, x.durable, x.autoDelete, x.internal, x.arguments);
+        let itsKind = x.kind;
+        let theArguments = x.arguments;
+        e.assertEquivalence(itsKind, x.durable, x.autoDelete, x.internal, theArguments);
         self._reply(x.nowait, ExchangeDeclareOk());
     }
 
@@ -2079,7 +2158,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         var what = "remove";
         if (add) {
             what = "add";
-            v.checkBinding(b, self.key);
+            let theKey = self.key;
+            v.checkBinding(b, theKey);
         }
         if (v.hasBinding(b) == add) {
             self._reply(nowait, answer);

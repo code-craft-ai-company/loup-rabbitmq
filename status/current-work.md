@@ -214,7 +214,8 @@ Each runs on one node of a cluster and moves to another if that one goes. `shove
 management API and its pages, and the metrics are there. `source/amqp_client`, `source/amqp10_client`
 and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`,
 `static_shovels.py`), and the cases of all of them were compared with ours one by one. `silent` in `shovel.py` stops the other broker without a word; `five_hundred` runs so many
-at once and watches what they cost while idle (lines with nothing to do are looked at four times a second, `OutgoingLines.tick`). `shovel_faults.py` kills the source or the destination again and again while messages go: with `on-confirm` none is lost.
+at once and watches what they cost while idle (lines with nothing to do are looked at four times a second, `OutgoingLines.tick`). `shovels_that_cannot.py` has a hundred shovels that never connect
+(no such host, port, virtual host or queue, a wrong password, no permission) and watches that their attempts leave nothing. `shovel_faults.py` kills the source or the destination again and again while messages go: with `on-confirm` none is lost.
 
 Static shovels are written in `advanced.config` (`/etc/rabbitmq/advanced.config` or `RABBITMQ_ADVANCED_CONFIG_FILE`), as upstream has them
 now and as before 3.7. One of the nodes that have a shovel of that name runs it. Of that file only `rabbitmq_shovel` (`shovels` and
@@ -313,7 +314,7 @@ Each of these leaks memory; the code works around them.
 - `let v = self.vhost!; match v.queue(name) { Some(q) => ... }`, where `vhost` is an optional field: what is found keeps a
   reference for good. Give `v` to a function of its own. (For something that lives long, the count of references, 32 bits,
   would run over in the end.)
-- `io.fs.readText` (about 150 bytes each time).
+- `io.fs.read` (about 1 KB each time); `readText` loses nothing, and `textOfFile` (`source/rabbit/readable_file.loup`) uses it.
 - A list literal, or a list that a call returns, given straight to a call whose result is an object, a list or a text
   (`map10([a, b])`, about 1 KB each time); bind it first.
 - A list variable that is given another list in a branch (`var x = f(); if (...) { x = g(); }`), in some functions; fill the
@@ -338,12 +339,27 @@ Each of these leaks memory; the code works around them.
 - An object with a list in it, in an optional field, and a list field that is given another list.
 - Each receive from a `sync.channel` (about 40 bytes); `source/rabbit/signal.loup` uses a semaphore.
 - `BufferView.of(bytes)` (73 bytes each time); `viewOf` in `rabbit_common/rabbit_binary_generator.loup` does without it.
-- `io.fs.exists` (198 bytes each time); on paths that are taken often, open the file and look why only if that fails.
+- `io.fs.exists` and `isDir` (160 to 200 bytes each time); on paths that are taken often, open the file and look why only if that fails.
+- `IpAddr.parse` of a text that is no address (72 bytes): each failed attempt to reach a host by its name. `addressBytes` is asked first.
 - An object made inside a closure and put into a list of an object that the closure captured (268 bytes each time).
 - What `runtime.entropy().bytes(n)` gives, if it is returned (170 bytes); `randomOctets` makes a list of it first.
 
-- An exception that goes through a function: what the function had in hand is not let go of, such as a method or frame just
-  decoded. So a connection notes that it waits for an answer (`comesAgain`) instead of throwing `NotYet` all the way.
+- An exception that goes through a function: some of what the function had in hand is not let go of. So a connection notes that it waits
+  for an answer (`comesAgain`) instead of throwing `NotYet` all the way. What was found to stay, each time that something is refused:
+  - A field given as it is to a call that throws: `check(x.name)`, `check(self.key)`. The text, list or object in it keeps a reference, so
+    a text of `x` stays at once, and one of `self` when `self` goes. Name it first: `let name = x.name;`. `tools/check_thrown_past.py`
+    finds these in the modules that clients' mistakes lead to (elsewhere it finds too much, since it goes by the names of functions).
+  - An enum with an object in it (a decoded method) that only a variable or an argument has, 260 bytes; one in a field of an object is let
+    go of. So a method is in a `HeldMethod` from the start; `tools/check_unheld_enums.py` finds others.
+  - The list that a `for` goes through, if it is a field of an object and what is done for one of its entries throws.
+  - The arguments that a queue or exchange was declared with, when a comparison with them throws: `argsInequivalence` returns the error.
+  - `tests/harness/refusals.py` measures what twenty kinds of refusals leave, each on a connection of its own.
+- `Regex.isMatch` and `findFirst` with a text that does not fit (73 bytes each time): every permission that was denied, and every queue
+  that a policy is not for. `Pattern` in `source/rabbit/patterns.loup` searches for something that is found always.
+
+Not looked for yet: what refusals leave in the stream protocol, the management API and most of AMQP 1.0. A page of the management API
+(`/queues?page=1&name=...`) loses about 320 bytes for each request. That a queue's method is in a `HeldMethod` costs about 5% more
+processor time for each message published over AMQP 0-9-1.
 
 One crashes:
 
@@ -356,8 +372,8 @@ imports.
 
 Also:
 
-- `Regex.compile` leaks about 1 KB each time (for each request with a `queue` filter to the endpoint for Prometheus). Those of
-  permissions, policies and upstreams are kept (`source/rabbit/patterns.loup`).
+- `Regex.compile` leaks about 1 KB each time. Compiled ones are kept (`Patterns` in `source/rabbit/patterns.loup`), except that a JMS
+  selector with a `regex` in it, which the JMS client does not write, is compiled for each message.
 - `net.tcp` cannot set `TCP_NODELAY`; `source/rabbit/socket_options.loup` does.
 - There is no name lookup and no UDP; `source/rabbit/node_names.loup` asks over TCP.
 - `dict.remove` takes time proportional to the size of the dict.
