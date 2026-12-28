@@ -1,11 +1,14 @@
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """What the broker refuses leaves nothing in its memory: refusals.py all|<test>[,<test>] LOGDIR"""
+import socket
+import struct
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pika
+from pika import frame, spec
 
 from amqp10_client import Client, Refused as Refused10
 from broker import Broker
@@ -95,6 +98,29 @@ def forbidden_topic(n):
 
 @test(1500)
 def unknown_exchange_to_bind(n): on_channels(n, 404, lambda ch: ch.queue_bind("q", "nope", "k"))
+
+
+def typed(*methods):
+    """The bytes of a client that says all this without waiting for answers."""
+    out = b"AMQP\x00\x00\x09\x01" + frame.Method(0, spec.Connection.StartOk({}, "PLAIN", b"\0guest\0guest", "en_US")).marshal()
+    for m in spec.Connection.TuneOk(256, 131072, 0), spec.Connection.Open("/"): out += frame.Method(0, m).marshal()
+    for m in (spec.Channel.Open(),) + methods: out += frame.Method(1, m).marshal()
+    return out
+
+
+# (Queues that come and go are written to the log of definitions, which grows until there is enough for a snapshot, so it takes many.)
+@test(20000)
+def unknown_exchange_to_bind_to_own(n):
+    said = typed(spec.Queue.Declare(queue="", exclusive=True), spec.Queue.Bind(queue="", exchange="nope", routing_key="k"))
+    closing = struct.pack(">HHH", spec.Channel.Close.INDEX >> 16, spec.Channel.Close.INDEX & 0xffff, 404)
+    for _ in range(n):
+        with socket.create_connection(("127.0.0.1", B.port), timeout=10) as s:
+            s.sendall(said)
+            heard = b""
+            while closing not in heard:
+                more = s.recv(65536)
+                assert more, heard
+                heard += more
 
 
 @test(1500)

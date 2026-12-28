@@ -891,6 +891,7 @@ def commands():
     out = ctl("delete_shovel", "guarded", code=69)
     assert "Cannot delete protected shovel 'guarded' in virtual host '/'." in out, out
     assert api("DELETE", "/shovels/vhost/%2F/guarded") == (405, b"Protected")
+    assert "[error] Failed to delete shovel 'guarded' on vhost '/', reason: \"Cannot delete protected shovel" in open(B.log.name).read()
     assert state("guarded") == "running"
     ctl("delete_shovel", "guarded", "--force")
     until(lambda: state("guarded") == "none")
@@ -952,7 +953,7 @@ def settings():
     was = B
     try:
         with Broker(sys.argv[2] + "/shovel-settings.log", plugins=["rabbitmq_shovel_management"],
-                    config="shovel.local.max_credit = 7\n") as B, Amqp() as q:
+                    config="shovel.local.max_credit = 7\nlog.console.level = debug\n") as B, Amqp() as q:
             q.queue("src")
             q.queue("dst")
             q.publish("src", *("m%d" % i for i in range(1000)))
@@ -965,6 +966,15 @@ def settings():
                 assert "src\t993\t7" in rows_, rows_
                 assert status()["pending"] == 7, status()
             assert q.bodies("dst", 1000) == ["m%d" % i for i in range(1000)]
+            d = shovel("ten", reconnect_delay=1)
+            d["dest-uri"] = "amqp://no.such.host.invalid"
+            set_(d, "away")
+            log = lambda: open(B.log.name).read()
+            until(lambda: "(URI: amqp://no.such.host.invalid): target hostname cannot be resolved (NXDOMAIN)" in log())
+            ctl("clear_parameter", "shovel", "away")
+            for x in ("Asked to start a dynamic Shovel named 'away' in virtual host '/'",
+                      "Shovel 'away' in virtual host '/' will use reconnection delay of 1",
+                      "Asked to stop a dynamic Shovel named 'away' in virtual host '/'"): until(lambda: "[debug] " + x in log())
         for mode in "library", "alternative":
             with Broker(sys.argv[2] + "/shovel-settings-%s.log" % mode, plugins=["rabbitmq_shovel_management"],
                         config="shovel.operating_mode = %s\n" % mode) as B:
@@ -1009,6 +1019,11 @@ def pages():
     assert api("DELETE", "/shovels/vhost/%2F/my-dynamic", user="pol") == (204, None)
     until(lambda: api("GET", "/shovels")[1] == [])
     assert api("DELETE", "/shovels/vhost/%2F/my-dynamic") == (204, None)
+    said = open(B.log.name).read()
+    for x in ("[info] Asked to restart shovel 'my-dynamic' in vhost 'v' on node 'rabbit@localhost'",
+              "[info] Asked to delete shovel 'my-dynamic' in vhost '/' on node 'rabbit@localhost'",
+              "[error] Shovel with the name 'other' was not found on virtual host 'v'. It may be failing to connect",
+              "[error] Could not find shovel data for shovel 'my-dynamic' in vhost: '/'"): assert x in said, x
     assert {"javascript": ["shovel_management-ejs.js", "shovel.js"]} in api("GET", "/extensions")[1]
     for f in ("shovel.js", "shovel_management-ejs.js"):
         assert urllib.request.urlopen("http://127.0.0.1:%d/js/%s" % (B.management_port, f)).status == 200

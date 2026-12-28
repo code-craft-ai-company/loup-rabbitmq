@@ -227,13 +227,19 @@ shovels are not, as there; what such shovels do is counted as the protocol `loca
 Limits of connections and channels count those of all nodes of a cluster. Each node tells the others what it has, within about 20 ms, so
 that clients who come to several nodes at the same moment may pass a limit, as with upstream.
 
+`rabbit_shovel_index.loup` says which dynamic shovels take from a queue or an exchange. As with upstream, nothing in RabbitMQ itself asks: it is
+for other plugins. So only its unit tests use it, and it is not in the built program.
+
+These modules of upstream have no file of their own, since what they do is done elsewhere: `rabbit_shovel_confirms` (which queues still have to
+confirm a message; the channel of a local shovel does it), `rabbit_shovel_locks` (that no two nodes start the same shovel; `chosenNode` decides),
+`rabbit_shovel_worker_sup` and the two of the Prometheus plugin (supervision).
+
 Missing, and refused:
 
 - `basic.publish` in the `declarations` of a static shovel: they cannot say what message it is to be. All other methods of a channel work.
   Those that get, take or acknowledge messages are refused for a `local` end, which has no channel, and `basic.consume` for a destination.
 - A shovel from `amqp10` to `amqp091` or `local` that is not told an exchange or a queue to send to ends with
   `no_destination_exchange`, and starts again after its delay; upstream's crashes.
-- `rabbit_shovel_index` and `rabbit_shovel_definition` are not ported: they keep an index for other plugins, in upstream's metadata store.
 - The client for AMQP 1.0 has no WebSockets (upstream's has, but no URI of a shovel asks for them), puts no checksums into footers and does not tell its user the properties of flows.
 
 ## Federation
@@ -357,8 +363,8 @@ Each of these leaks memory; the code works around them.
 - `Regex.isMatch` and `findFirst` with a text that does not fit (73 bytes each time): every permission that was denied, and every queue
   that a policy is not for. `Pattern` in `source/rabbit/patterns.loup` searches for something that is found always.
 
-Not looked for yet: what refusals leave in the stream protocol, the management API and most of AMQP 1.0. A page of the management API
-(`/queues?page=1&name=...`) loses about 320 bytes for each request. That a queue's method is in a `HeldMethod` costs about 5% more
+Not looked for yet: what refusals leave in the stream protocol, the management API and most of AMQP 1.0. Lists of queues in the
+management API lose 70 to 730 bytes for each queue shown and request, by how much is shown of it; those of shovels, parameters and exchanges nothing. That a queue's method is in a `HeldMethod` costs about 5% more
 processor time for each message published over AMQP 0-9-1.
 
 One crashes:
