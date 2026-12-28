@@ -40,6 +40,8 @@ const FRAME_WITHIN: int = 131072;
 const CHANNELS_WITHIN: int = 2047;
 ## A client that has this much to send lets nobody hear more that would add to it.
 pub const FULL: int = 1048576;
+# How often one is looked at with which nothing happens. (With a thousand of them each look counts.)
+const IDLE_MS: int = 250;
 
 ## The socket of a line.
 pub interface LineSocket {
@@ -53,14 +55,18 @@ class SocketOf {
 # Who has rung.
 class RungLines {
     pub var numbers: list[int];
+    # (the same ones: there may be thousands)
+    var isRung: dict[int, bool];
     var broker: Broker?;
     pub func constructor() {
         self.numbers = [];
+        self.isRung = {};
         self.broker = None;
     }
     pub modifier func serve(b: Broker?): void { self.broker = b; }
     pub safe modifier func ring(n: int): void {
-        if (self.numbers.contains(n)) { return; }
+        if (self.isRung.contains(n)) { return; }
+        self.isRung[n] = true;
         self.numbers.push(n);
         match self.broker {
             Some(b) => { b.wake(); }
@@ -70,6 +76,7 @@ class RungLines {
     pub modifier func takeAll(): list[int] {
         let some = self.numbers;
         self.numbers = [];
+        self.isRung.clear();
         return some;
     }
 }
@@ -343,6 +350,17 @@ pub class OutgoingLine {
     ## Bytes that did not go yet.
     pub func backlog(): int { return self.client.length() + self.unread.length(); }
     ## Whether there is more for either end to hear.
+    ## Nothing is under way, neither its beginning nor its end.
+    pub func isIdle(): bool {
+        if (self.isClosing or self.isPaused or self.client.isOver() or self.unread.length() > 0 or self.client.length() > 0) {
+            return false;
+        }
+        if (not self.params.isDirect) { return self.isDialled and not self.client.isConnecting(); }
+        match self.connection {
+            Some(x) => { return x.out.length() == 0 and not x.isHeld(); }
+            None => { return false; }
+        }
+    }
     pub func hasMore(isHeld: bool): bool {
         match self.connection {
             Some(x) => {
@@ -395,7 +413,17 @@ pub class OutgoingLines implements BrokerPart {
     var lines: dict[int, OutgoingLine];
     let rung: RungLines;
     var last: int;
+    # Those that are looked at with every tick, and those that no socket was asked for yet.
+    var restless: dict[int, bool];
+    var undialled: list[int];
+    # When all of them were looked at, and whether there was an alarm then.
+    var lookedAt: int;
+    var wasLow: bool;
     pub func constructor() {
+        self.restless = {};
+        self.undialled = [];
+        self.lookedAt = -IDLE_MS;
+        self.wasLow = false;
         self.broker = None;
         self.lines = {};
         self.rung = RungLines();
@@ -436,6 +464,7 @@ pub class OutgoingLines implements BrokerPart {
         let mine = [c];
         let none: list[Client10] = [];
         self.lines[n] = OutgoingLine(n, params, c, mine, none, bell, tradesMessages, name);
+        self._isNew(n);
         self._ring(n);
         return n;
     }
@@ -451,6 +480,7 @@ pub class OutgoingLines implements BrokerPart {
         let mine = [c];
         let to = socketParams(params.host, params.port, timeout, params.isTls, params.tls);
         self.lines[n] = OutgoingLine(n, to, c, none, mine, bell, false);
+        self._isNew(n);
         return n;
     }
     ## Asks a web server; `user` hears of the answer, by the number that this gives. It is late after `timeout` milliseconds.
@@ -464,6 +494,7 @@ pub class OutgoingLines implements BrokerPart {
         let t = asks.target;
         let to = socketParams(t.host, t.port, timeout, t.isTls, tls);
         self.lines[n] = OutgoingLine(n, to, c, none, none10, bell, false);
+        self._isNew(n);
         return n;
     }
     ## A new connection to an LDAP server, whose first question is there already.
@@ -477,6 +508,7 @@ pub class OutgoingLines implements BrokerPart {
         let to = socketParams(server, s.port, s.timeout, s.isTls or s.startsTls, s.tls);
         if (s.startsTls and not s.isTls) { to.startWithout(); }
         self.lines[n] = OutgoingLine(n, to, c, none, none10, bell, false);
+        self._isNew(n);
         return c;
     }
     pub func client(n: int): AmqpClient? {
@@ -552,13 +584,23 @@ pub class OutgoingLines implements BrokerPart {
     ## The lines that have none yet.
     pub safe modifier func toDial(): list[OutgoingLine] {
         var out: list[OutgoingLine] = [];
-        for (l in self.lines.values()) {
-            if (not l.isWithin() and not l.isDialled) {
-                l.dialled();
-                out.push(l);
+        for (n in self.undialled) {
+            match self.lines.get(n) {
+                Some(l) => {
+                    if (not l.isWithin() and not l.isDialled) {
+                        l.dialled();
+                        out.push(l);
+                    }
+                }
+                None => {}
             }
         }
+        self.undialled.clear();
         return out;
+    }
+    modifier func _isNew(n: int): void {
+        self.undialled.push(n);
+        self.restless[n] = true;
     }
     pub func isHeld(l: OutgoingLine): bool {
         if (l.isPaused) { return true; }
@@ -605,10 +647,11 @@ pub class OutgoingLines implements BrokerPart {
                         if (not l.lingers()) {
                             l.hangUp();
                             self._drop(n, false);
-                        }
+                        } else { self.restless[n] = true; }
                     } else if (l.isWithin()) {
                         l.exchange(b, self.isHeld(l));
                         if (l.client.isOver()) { self._drop(n, false); } else if (l.hasMore(self.isHeld(l))) { r.ring(n); }
+                        self._mark(l);
                     }
                 }
                 None => {}
@@ -621,15 +664,39 @@ pub class OutgoingLines implements BrokerPart {
             Some(b) => { isLow = b.alarmed() != 0; }
             None => { return; }
         }
-        for (l in self.lines.values()) {
-            l.tick(now);
-            if (l.isWithin()) {
-                l.alarms(isLow);
-                self._ring(l.number);
-            } else if (self.isHeld(l)) {
-                let c = l.client;
-                c.excused();
+        # (whatever happens rings: the clock matters to the others only for what is late)
+        let all = isLow != self.wasLow or now - self.lookedAt >= IDLE_MS;
+        if (all) {
+            self.lookedAt = now;
+            self.wasLow = isLow;
+        }
+        if (all) {
+            for (l in self.lines.values()) { self._tickLine(l, now, isLow); }
+            return;
+        }
+        for (n in self.restless.keys()) {
+            match self.lines.get(n) {
+                Some(l) => { self._tickLine(l, now, isLow); }
+                None => { let gone = self.restless.remove(n); }
             }
+        }
+    }
+    safe modifier func _tickLine(of: OutgoingLine, now: int, isLow: bool): void {
+        let l = of;
+        l.tick(now);
+        self._mark(l);
+        if (l.isWithin()) {
+            l.alarms(isLow);
+            self._ring(l.number);
+        } else if (self.isHeld(l)) {
+            let c = l.client;
+            c.excused();
+        }
+    }
+    # Whether it is to be looked at soon again.
+    modifier func _mark(l: OutgoingLine): void {
+        if (not l.isIdle()) { self.restless[l.number] = true; } else if (self.restless.contains(l.number)) {
+            let gone = self.restless.remove(l.number);
         }
     }
     ## An administrator had the connections of `user` ("": of everyone) to `vhost` closed.

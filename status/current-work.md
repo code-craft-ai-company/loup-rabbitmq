@@ -213,7 +213,8 @@ host; not for `amqp10`).
 Each runs on one node of a cluster and moves to another if that one goes. `shovel_status`, `restart_shovel` and `delete_shovel`, the
 management API and its pages, and the metrics are there. `source/amqp_client`, `source/amqp10_client`
 and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`,
-`static_shovels.py`), and the cases of all of them were compared with ours one by one. `shovel_faults.py` kills the source or the destination again and again while messages go: with `on-confirm` none is lost.
+`static_shovels.py`), and the cases of all of them were compared with ours one by one. `silent` in `shovel.py` stops the other broker without a word; `five_hundred` runs so many
+at once and watches what they cost while idle (lines with nothing to do are looked at four times a second, `OutgoingLines.tick`). `shovel_faults.py` kills the source or the destination again and again while messages go: with `on-confirm` none is lost.
 
 Static shovels are written in `advanced.config` (`/etc/rabbitmq/advanced.config` or `RABBITMQ_ADVANCED_CONFIG_FILE`), as upstream has them
 now and as before 3.7. One of the nodes that have a shovel of that name runs it. Of that file only `rabbitmq_shovel` (`shovels` and

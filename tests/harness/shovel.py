@@ -2,7 +2,7 @@
 """Shovels on one node, after upstream's shovel_dynamic_SUITE, amqp091_dynamic_SUITE, amqp091_local_dynamic_SUITE, amqp091_alarm_SUITE,
 amqp10_dynamic_SUITE, amqp10_shovel_SUITE, direct_uri_credentials_SUITE, delete_shovel_command_SUITE, shovel_status_command_SUITE and http_SUITE. Needs `pip install pika`; run
 tools/build.sh first. All that move messages do so over a socket, within the broker, and with the local protocol."""
-import base64, json, socket, struct, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
+import base64, json, os, signal, socket, struct, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 import pika
 from broker import Broker
 from amqp10_client import *
@@ -776,6 +776,70 @@ def the_app_and_maintenance():
     each_runs()
     for what in "disable", "enable": assert B.tool(what, "rabbitmq_shovel_management", "rabbitmq_shovel", script="rabbitmq-plugins")[0] == 0
     each_runs()
+
+
+def silent(k, end):
+    """The other broker says nothing more, and doesn't close its connection either."""
+    seconds = {"net": "?heartbeat=2", "ten": "?idle_time_out=2000"}[k]
+    with Broker(sys.argv[2] + "/shovel-silent.log") as far:
+        there = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", far.port, heartbeat=0))
+        here = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", B.port, heartbeat=0))
+        s, d = (there.channel(), here.channel()) if end == "src" else (here.channel(), there.channel())
+        s.queue_declare("src", durable=True)
+        d.queue_declare("dst", durable=True)
+        begin(dict(shovel(k, reconnect_delay=1), **{end + "-uri": "amqp://guest:guest@127.0.0.1:%d" % far.port + seconds}))
+        more = lambda a, b: [s.basic_publish("", "src", b"%d" % i, pika.BasicProperties(delivery_mode=2)) for i in range(a, b)]
+        more(0, 500)
+        until(lambda: status().get("forwarded") == 500)
+        far.process.send_signal(signal.SIGSTOP)
+        try:
+            if end == "dest": more(500, 1000)
+            until(lambda: state() != "running", 10)
+        finally: far.process.send_signal(signal.SIGCONT)
+        if end == "src": more(500, 1000)
+        until(lambda: state() == "running", 20)
+        got, limit = set(), time.time() + 20
+        while len(got) < 1000 and time.time() < limit:
+            m, p, b = d.basic_get("dst", True)
+            if m: got.add(int(b))
+            else: time.sleep(0.05)
+        assert len(got) == 1000, len(got)
+        clear()
+        there.close()
+        here.close()
+
+
+for k_ in "net", "ten":
+    for e_ in "src", "dest": TESTS.append(("silent_%s_%s" % (k_, e_), lambda k=k_, e=e_: silent(k, e)))
+
+
+@test
+def five_hundred():
+    """All run and move messages, and cost little while they have none."""
+    n, path = 500, sys.argv[2] + "/shovel-five-hundred.json"
+    with Broker(sys.argv[2] + "/shovel-five-hundred.log", plugins=["rabbitmq_shovel_management"]) as b:
+        c = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", b.port, heartbeat=0))
+        h = c.channel()
+        for i in range(n):
+            for q in "s", "d": h.queue_declare(q + str(i), durable=True)
+        with open(path, "w") as f:
+            json.dump({"parameters": [{"vhost": "/", "component": "shovel", "name": "x%d" % i,
+                                       "value": shovel("local", "s%d" % i, "d%d" % i)} for i in range(n)]}, f)
+        assert b.tool("import_definitions", path)[0] == 0
+        all_ = lambda: json.loads(b.tool("shovel_status", "--formatter", "json", "-q")[1])
+        until(lambda: [r["state"] for r in all_()] == ["running"] * n)
+        for i in range(n): h.basic_publish("", "s%d" % i, b"x")
+        until(lambda: sum(r["forwarded"] for r in all_()) == n)
+
+        def used():
+            with open("/proc/%d/stat" % b.process.pid) as f: return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13]))
+        time.sleep(2)
+        was = used()
+        time.sleep(5)
+        percent = (used() - was) * 100 / os.sysconf("SC_CLK_TCK") / 5
+        print("     idle: %.1f %% of a processor" % percent)
+        assert percent < 10
+        c.close()
 
 
 # ---- tools and pages
