@@ -813,6 +813,31 @@ for k_ in "net", "ten":
     for e_ in "src", "dest": TESTS.append(("silent_%s_%s" % (k_, e_), lambda k=k_, e=e_: silent(k, e)))
 
 
+def restarts(k):
+    """A shovel that is started again and again leaves nothing behind, and neither do its connections."""
+    global B
+    others = B
+    with Broker(sys.argv[2] + "/shovel-restarts-%s.log" % k, plugins=["rabbitmq_shovel_management"]) as B:
+        try:
+            begin(shovel(k))
+
+            def again(n):
+                for i in range(n):
+                    assert api("DELETE", "/shovels/vhost/%2F/test/restart")[0] == 204
+                    until(lambda: [s["state"] for s in api("GET", "/shovels")[1]] == ["running"])
+                # (statistics of what is gone are kept for some seconds)
+                time.sleep(7)
+                return B.rss_kb()
+            before = again(100)
+            more = again(300) - before
+        finally: B = others
+        print("     %d KB more after 300 restarts" % more)
+        assert more < 60
+
+
+for k_ in "net", "ten", "local": TESTS.append(("restarts_" + k_, lambda k=k_: restarts(k)))
+
+
 @test
 def five_hundred():
     """All run and move messages, and cost little while they have none."""

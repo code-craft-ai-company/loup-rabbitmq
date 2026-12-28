@@ -38,7 +38,7 @@ from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, Queue
 from rabbit.rabbit_db import (exchangeValue);
 from rabbit.rabbit_exchange import (Binding, Exchange);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoSubscription, FifoUser, Unconfirmed);
-from rabbit.rabbit_fifo_msg import (CreditReply, DONE, ConsumerSpec, FAILED, FifoDelivery, FifoEvent);
+from rabbit.rabbit_fifo_msg import (CreditReply, DONE, ConsumerSpec, FAILED, FifoDelivery, FifoEvent, GOING);
 from rabbit.rabbit_khepri import (OpWaiter, bindOp, exchangeAddOp, exchangeDeleteOp, queueAddOp, queueDeleteOp);
 from rabbit.rabbit_quorum_queue import (consumerTimeout, rejectsWhenFull);
 from rabbit.rabbit_settings import (Settings);
@@ -904,7 +904,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             let q = self.wish.askedQueue;
             self.wish.answer = None;
             self.wish.askedQueue = None;
-            self._goOnAfter(e, q);
+            self._goOnAfter(e, q, queue);
             return;
         }
         if (self.wish.error == "timeout") { throw AmqpError("internal_error", self.wish.timeoutText); }
@@ -932,7 +932,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     }
 
     # What a quorum queue answered, or that it did not.
-    safe modifier func _goOnAfter(e: FifoEvent?, of: AmqQueue?): void {
+    safe modifier func _goOnAfter(e: FifoEvent?, of: AmqQueue?, asked: QueueDeclare?): void {
         if (self.wish.then == THEN_COMMIT) {
             self._committed();
             return;
@@ -944,9 +944,16 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             if (a.kind == FAILED) { self._notConsumed(q, a.tag); }
             return;
         }
-        if (self.wish.then == THEN_COUNTS and a.kind == FAILED) {
+        if (self.wish.then == THEN_COUNTS and asked != None and (a.tag == GOING or (a.kind == FAILED and a.tag == "ended"))) {
+            let x: QueueDeclare = asked!;
+            self._declareAnew(x, q.name, q);
+        } else if (self.wish.then == THEN_COUNTS and a.kind == FAILED) {
             throw AmqpError("not_found", "no " + q.rs());
         } else if (self.wish.then == THEN_COUNTS) {
+            match asked {
+                Some(x) => { self._checkSame(x, q); }
+                None => {}
+            }
             self._queueStands(q.name, self.wish.noReply, a.first, a.second);
         } else if (self.wish.then == THEN_DELETE and a.kind == FAILED) {
             throw AmqpError("internal_error", "Cannot delete " + q.rs() + ": " + a.tag);
@@ -1813,14 +1820,30 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self._allow(CONFIGURE, "queue", name);
         self.wish.chosen = "";
         match v.queue(name) {
-            Some(r) => { if (isGoing(r)) { self._declareAnew(x, name, r); } else { self._declareAgain(x, name, r, owner, args); } }
+            Some(r) => {
+                if (isGoing(r)) { self._declareAnew(x, name, r); } else if (r.isApart() and r.autoDelete) {
+                    # (its node knows whether it is going; only if not does it matter whether they are the same)
+                    self._queueCounts(r, x.nowait, THEN_COUNTS);
+                    self._declareLater(x, name);
+                } else { self._declareAgain(x, name, r, owner, args); }
+            }
             None => { self._declareNew(x, name, owner, args); }
         }
     }
     # Whoever took the queue that is there would lose it at once.
     safe modifier func _declareAnew(x: QueueDeclare, name: string, r: AmqQueue): void {
         self._change(queueDeleteOp(r.vhost, name, r.id), QUEUE_DELETION_TIMED_OUT, THEN_DECLARE_ANEW);
+        self._declareLater(x, name);
+    }
+    safe modifier func _declareLater(x: QueueDeclare, name: string): void {
         self.wish.queueToDeclare = Some(QueueDeclare(0, name, false, x.durable, x.exclusive, x.autoDelete, x.nowait, x.arguments));
+    }
+    func _checkSame(x: QueueDeclare, r: AmqQueue): void {
+        var owner = "";
+        if (x.exclusive) { owner = self.key; }
+        let given = withoutField(x.arguments, "x-name-prefix");
+        let args = augmentDeclareArgs(given, self._defaultQueueType(), x.durable and not x.exclusive and not x.autoDelete);
+        r.assertEquivalence(x.durable and not x.exclusive, x.autoDelete, owner, args, self.settings.queues.relaxedQuorum);
     }
     # (Functions of their own: compiled by Loup 1.36.1, one that returns before it would have given `args` away never lets
     # go of it.)
@@ -1866,7 +1889,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         q.by(self.user.name);
         self._change(queueAddOp(v.name, name, q.value()), "failed to perform operation on " + rs + " due to timeout",
             THEN_DECLARE_QUEUE);
-        self.wish.queueToDeclare = Some(QueueDeclare(0, name, false, x.durable, x.exclusive, x.autoDelete, x.nowait, x.arguments));
+        self._declareLater(x, name);
     }
 
     safe func _nodesFor(kind: int, args: list[TableEntry], owner: string): NodeNames {

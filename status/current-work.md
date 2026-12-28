@@ -234,7 +234,6 @@ Missing, and refused:
   `no_destination_exchange`, and starts again after its delay; upstream's crashes.
 - `rabbit_shovel_index` and `rabbit_shovel_definition` are not ported: they keep an index for other plugins, in upstream's metadata store.
 - The client for AMQP 1.0 has no WebSockets (upstream's has, but no URI of a shovel asks for them), puts no checksums into footers and does not tell its user the properties of flows.
-- A shovel that starts again leaves about 0.4 KB behind (`local`: less than 0.1 KB).
 
 ## Federation
 
@@ -255,8 +254,6 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
 - No consumer timeouts of classic queues or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
-- Who declares an auto-delete queue that just lost its last consumer gets a new one, but not yet if that classic queue is on another node:
-  then the consumer may join the old one and be cancelled when it goes.
 - Pages of the management API that ask all nodes for statistics leave 1 to 3 KB behind for each request; the others nothing.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
@@ -296,7 +293,11 @@ Each of these leaks memory; the code works around them.
 - An enum itself as a parameter of a method of an interface: each value passed stays.
 - `x = changed(x, ...)`, where `x` is a list variable that takes another list's place: the old one stays. Change an object with a list
   in it (`FieldSet`, `NoteList`).
-- `option.unwrap_or(object.value()).items` with objects: what the option held stays. Use `match`.
+- `option.unwrap_or(object.value()).items` with objects: what the option held stays. So does the text in `word(key).unwrap_or(other)`, and
+  that of `a.unwrap_or(b)` where `b` has a name. Use `match`. (Numbers are fine, and so is `self.name.unwrap_or("")`.)
+- An element taken straight out of a list that a call returns, `hostOf(name.split(":")[0])` or `let a = made()[0];` with objects: in many
+  places the whole list stays. Every login lost 144 bytes by it. Bind the list first, or use `textBefore`. `tools/check_parts_of_calls.py`
+  finds both of these.
 - A list, dict or `bytes` that crosses an interface, as argument or result; wrap it in an object (`SomeBytes`), and bind that before use.
 - In a function that returns a list or dict: one that a `return` gives back by its name is not released where another `return` gives
   something else (72 bytes and what is in it). Put the other value into it and return that. `tools/check_returned_lists.py` finds

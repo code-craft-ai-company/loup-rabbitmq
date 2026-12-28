@@ -277,6 +277,38 @@ def classic_queue_on_another_node():
 
 
 @test
+def an_unused_queue_goes_first():
+    """Who declares an auto-delete queue of another node that just lost its last consumer gets a new one, not the one that is about to go."""
+    spec, frame = pika.spec, pika.frame.Method
+    with Cluster() as c:
+        home = c.nodes[0].connect().channel()
+        for i in range(20):
+            w, name = c.nodes[1].connect(), "unused-%d" % i
+            one, two, gone, got = w.channel(), w.channel(), [], []
+            two.add_on_cancel_callback(gone.append)
+            home.queue_declare(name, durable=True, auto_delete=True, arguments={"x-max-length": 5})
+            until(lambda: count(w.channel(), name), 0)
+            one.basic_consume(name, lambda *a: None)
+            until(lambda: home.queue_declare(name, passive=True).method.consumer_count, 1)
+            # all at once: node 1 does not know yet that the queue goes when it reads the second declaration
+            w._impl._transport.write(b"".join(frame(n, m).marshal() for n, m in [
+                (one.channel_number, spec.Channel.Close(200, "", 0, 0)),
+                (two.channel_number, spec.Queue.Declare(queue=name, durable=True, auto_delete=True, nowait=True)),
+                (two.channel_number, spec.Basic.Publish(routing_key=name))]) + pika.frame.Header(two.channel_number, 0, spec.BasicProperties()).marshal())
+            two.basic_consume(name, lambda ch, m, p, b: got.append(b), auto_ack=True)
+            until(lambda: (w.process_data_events(0.01), bool(got or gone))[1])
+            assert got == [b""] and not gone, (i, got, gone)
+            w._impl._transport.abort()
+        # one that stays is as strict as any other
+        home.queue_declare("stays", durable=True, auto_delete=True, arguments={"x-max-length": 5})
+        w = c.nodes[1].connect()
+        until(lambda: count(w.channel(), "stays"), 0)
+        assert w.channel().queue_declare("stays", durable=True, auto_delete=True, arguments={"x-max-length": 5}).method.message_count == 0
+        refused(406, "inequivalent arg 'x-max-length'", lambda: w.channel().queue_declare("stays", durable=True, auto_delete=True))
+        refused(406, "inequivalent arg 'auto_delete'", lambda: w.channel().queue_declare("stays", durable=True, arguments={"x-max-length": 5}))
+
+
+@test
 def many_messages_through_another_node():
     with Cluster() as c:
         a, b = c.nodes[0].connect(), c.nodes[2].connect()
