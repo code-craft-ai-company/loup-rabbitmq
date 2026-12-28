@@ -96,6 +96,38 @@ def the_leader_dies():
 def body(m): return bytes(m.section(DATA)).decode()
 
 
+@test
+def one_is_kept():
+    """A client settles all but the first message, and what it settled is not kept: with its queue on another node, too."""
+    with Cluster() as c:
+        a = c.nodes[0]
+        with_ = a.connect()
+        ch = with_.channel()
+        ch.queue_declare("q", durable=True)
+        for n in c.nodes[:2]:
+            x = client(n)
+            s = x.session()
+            r = s.receiver("/queues/q")
+            r.flow(200)
+            first = body = None
+            before, total = 0, 24000
+            for i in range(total // 100):
+                for _ in range(100): ch.basic_publish("", "q", b"x" * 4000)
+                got = r.many(100)
+                if not first: first, got = got[0], got[1:]
+                r.accept(got[0], got[-1])
+                r.flow(200)
+                if i == 60: before = [m.rss_kb() for m in c.nodes[:2]]
+            more = [m.rss_kb() - b for m, b in zip(c.nodes, before)]
+            print("      ", more, "KB more")
+            assert max(more) < 25000, more
+            r.accept(first)
+            x.close()
+            time.sleep(0.3)
+            assert ch.queue_declare("q", passive=True).method.message_count == 0
+        with_.close()
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args and os.path.isdir(args[0]): cluster.LOGS = args.pop(0)

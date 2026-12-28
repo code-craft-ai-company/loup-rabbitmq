@@ -162,6 +162,18 @@ pub interface Door {
     ## The program ends, or the application.
     func isOver(): bool;
 }
+## The same, and who hears that nobody can listen.
+pub interface FrontDoor {
+    func isOpen(): bool;
+    func isOver(): bool;
+    func fail(why: string): void;
+}
+# Whether the ports are free again.
+class Shutter {
+    pub var isDown: bool;
+    pub func constructor() { self.isDown = false; }
+    pub modifier func goesDown(): void { self.isDown = true; }
+}
 
 async func acceptAll(l: Listener, gate: TlsGate, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
     await group {
@@ -177,8 +189,10 @@ async func acceptAll(l: Listener, gate: TlsGate, broker: Broker, sockets: Socket
         } catch (IoError as e) {}
     }
 }
-async func closeWhenTold(listeners: list[Listener], gate: TlsGate, door: Door, of: Machinery, host: BrokerHost): Task[void] {
+async func closeWhenTold(listeners: list[Listener], gate: TlsGate, door: FrontDoor, of: Machinery, host: BrokerHost,
+        shutter: Shutter): Task[void] {
     let facts = of;
+    let s = shutter;
     let g = gate;
     while (door.isOpen() and not door.isOver()) {
         await sleep(Duration.milliseconds(LOOK_MS));
@@ -190,59 +204,69 @@ async func closeWhenTold(listeners: list[Listener], gate: TlsGate, door: Door, o
         facts.listensNoMore("amqp/ssl");
     }
     host.log("info", "closed the TCP listeners for clients");
+    safe { s.goesDown(); }
 }
-## Listens whenever clients may come (`newer`: for those that speak AMQP 1.0); what is wrong if that cannot be, "" when it is over.
-pub async func letClientsIn(door: Door, broker: Broker, sockets: Sockets, settings: Settings, host: BrokerHost,
-        of: Machinery, newer: Protocol, gate: TlsGate): Task[string] {
+## Listens whenever clients may come (`newer`: for those that speak AMQP 1.0); the door hears if that cannot be.
+pub async func letClientsIn(door: FrontDoor, broker: Broker, sockets: Sockets, settings: Settings, host: BrokerHost,
+        of: Machinery, newer: Protocol, gate: TlsGate): Task[void] {
     let facts = of;
     let box = ProtocolBox(newer);
     let open_ = plainGate("amqp", host);
-    while (not door.isOver()) {
-        if (door.isOpen()) {
-            var listeners: list[Listener] = [];
-            var ports: list[int] = [];
-            let places = settings.listeners;
-            let nTcp = places.length();
-            for (i in 0..nTcp + settings.tlsListeners.length()) {
-                let isTls = i >= nTcp;
-                var a = ListenAddress("", 0);
-                if (isTls) { a = settings.tlsListeners[i - nTcp]; } else { a = places[i]; }
-                var its = "amqp";
-                var title = "TCP listener";
-                if (isTls) {
-                    its = "amqp/ssl";
-                    title = "TLS (SSL) listener";
+    # (a connection may stay while the node is under maintenance, and the ports are opened again for others: all are of one group)
+    await group {
+        while (not door.isOver()) {
+            if (door.isOpen()) {
+                let shutter = Shutter();
+                var listeners: list[Listener] = [];
+                var ports: list[int] = [];
+                var wrong = "";
+                let places = settings.listeners;
+                let nTcp = places.length();
+                for (i in 0..nTcp + settings.tlsListeners.length()) {
+                    if (wrong != "") { continue; }
+                    let isTls = i >= nTcp;
+                    var a = ListenAddress("", 0);
+                    if (isTls) { a = settings.tlsListeners[i - nTcp]; } else { a = places[i]; }
+                    var its = "amqp";
+                    var title = "TCP listener";
+                    if (isTls) {
+                        its = "amqp/ssl";
+                        title = "TLS (SSL) listener";
+                    }
+                    try {
+                        let at = addressOf(a);
+                        listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
+                        ports.push(a.port);
+                        var where_ = at.ip.toString();
+                        if (where_.indexOf(":") >= 0) { where_ = "[" + where_ + "]"; }
+                        safe {
+                            facts.listens(where_, a.port, its);
+                            if (isTls) { facts.hasFiles(gate.place(where_, a.port)); }
+                        }
+                        host.log("info", Lent("started " + title + " on " + at.toString()).text);
+                    } catch (Exception as e) { wrong = "cannot listen on " + a.host + ":" + a.port.to_string() + ": " + e.message; }
                 }
-                try {
-                    let at = addressOf(a);
-                    listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
-                    ports.push(a.port);
-                    var where_ = at.ip.toString();
-                    if (where_.indexOf(":") >= 0) { where_ = "[" + where_ + "]"; }
-                    safe { facts.listens(where_, a.port, its);
-                        if (isTls) { facts.hasFiles(gate.place(where_, a.port)); } }
-                    host.log("info", Lent("started " + title + " on " + at.toString()).text);
-                } catch (Exception as e) {
+                if (wrong != "") {
                     for (l in listeners) { l.close(); }
+                    let d = door;
                     safe {
                         facts.listensNoMore("amqp");
                         facts.listensNoMore("amqp/ssl");
+                        d.fail(Lent(wrong).text);
                     }
-                    return "cannot listen on " + a.host + ":" + a.port.to_string() + ": " + e.message;
+                    return;
                 }
-            }
-            let b = broker;
-            safe { b.hasOpened = true; }
-            await group {
+                let b = broker;
+                safe { b.hasOpened = true; }
                 for ((i, l) in listeners.enumerate()) {
                     if (i < nTcp) { spawn acceptAll(l, open_, broker, sockets, ports[i], box); } else {
                         spawn acceptAll(l, gate, broker, sockets, ports[i], box);
                     }
                 }
-                spawn closeWhenTold(listeners, gate, door, facts, host);
+                spawn closeWhenTold(listeners, gate, door, facts, host, shutter);
+                while (not shutter.isDown) { await sleep(Duration.milliseconds(LOOK_MS)); }
             }
+            await sleep(Duration.milliseconds(LOOK_MS));
         }
-        await sleep(Duration.milliseconds(LOOK_MS));
     }
-    return "";
 }

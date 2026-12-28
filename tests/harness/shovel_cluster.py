@@ -178,6 +178,42 @@ def one_node_runs_it(c):
 
 
 @test
+def commands_on_another_node(c):
+    """After upstream's delete_shovel_command_SUITE: what runs, fails, or has failed on one node is known and deleted on every other."""
+    a, b, _ = c.nodes
+    nowhere = {"src_uri": "amqp://foo.invalid", "dest_uri": "amqp://", "src_queue": "src", "dest_queue": "dst"}
+    missing = {"src_queue": "src", "dest_protocol": "amqp10", "dest_uri": "amqp://127.0.0.1:%d" % a.port,
+               "dest_address": "/queues/nope", "dest_predeclared": True}
+    for by in c.nodes:
+        for more in nowhere, missing:
+            shovel(b, "bad", **more)
+            for n in c.nodes: until(lambda: states(n, "bad") == ["terminated"], 45)
+            if by is b: ctl(by, "clear_parameter", "shovel", "bad")
+            else: ctl(by, "delete_shovel", "bad")
+            for n in c.nodes: until(lambda: rows(n) == [])
+        for how in ("clear_parameter", "shovel"), ("delete_shovel",):
+            shovel(a, "good", src_queue="src", dest_queue="dst")
+            runs(by, "good")
+            assert "good" in ctl(by, "shovel_status")
+            ctl(by, *how, "good")
+            for n in c.nodes: until(lambda: "good" not in ctl(n, "shovel_status") and rows(n) == [])
+        shovel(a, "kept", src_queue="src", dest_queue="dst", internal=True)
+        runs(by, "kept")
+        assert "Cannot delete protected shovel 'kept' in virtual host '/'." in ctl(by, "delete_shovel", "kept", code=69)
+        runs(by, "kept")
+        ctl(by, "delete_shovel", "kept", "--force")
+        for n in c.nodes: until(lambda: rows(n) == [])
+    # a page asked of one node restarts and deletes it wherever it is
+    shovel(a, "restart", src_queue="src", dest_queue="dst")
+    for n in c.nodes:
+        runs(n, "restart")
+        api(n, "DELETE", "/shovels/vhost/%2F/restart/restart")
+        runs(n, "restart")
+    api(b, "DELETE", "/shovels/vhost/%2F/restart")
+    for n in c.nodes: until(lambda: rows(n) == [])
+
+
+@test
 def connections_within(c):
     """Every node lists the connections of all shovels, and may close them, and counts them for the limits."""
     a = c.nodes[0]

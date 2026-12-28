@@ -112,7 +112,7 @@ def shovel(kind, src="src", dst="dst", user="guest", password=None, vhost=None, 
          "dest-uri": [uri(b, user, password, vhost)]}
     if src: d.update({"src-address": "/queues/" + src} if a == "ten" else {"src-queue": src})
     if dst: d.update({"dest-address": "/queues/" + dst} if b == "ten" else {"dest-queue": dst})
-    d.update({k.replace("_", "-"): v for k, v in more.items()})
+    d.update({k if k == "internal_owner" else k.replace("_", "-"): v for k, v in more.items()})
     return d
 
 
@@ -195,6 +195,58 @@ def streams(k):
             begin(shovel(k, ack_mode=mode, src_consumer_args={"x-stream-offset": "first"}), mode)
         until(lambda: status("on-confirm").get("forwarded") == 1000 and status("on-publish").get("forwarded") == 1000)
         until(lambda: q.count("dst") == 2000)
+
+
+@every
+def many_messages(k):
+    """5000 of each, more than any window or credit: classic, quorum and stream queues."""
+    with Amqp() as q:
+        todo = [(t, m) for t in ("classic", "quorum") for m in ("no-ack", "on-publish", "on-confirm")]
+        todo += [("stream", m) for m in ("on-publish", "on-confirm")]
+        want = [b"m%d" % i for i in range(5000)]
+        for t, mode in todo:
+            n = t + "-" + mode
+            q.queue("s-" + n, queue_type=t)
+            q.queue("d-" + n, queue_type=t)
+            more = {"src_consumer_args": {"x-stream-offset": "first"}} if t == "stream" else {}
+            set_(shovel(k, "s-" + n, "d-" + n, ack_mode=mode, **more), n)
+            q.publish("s-" + n, *want, delivery_mode=2)
+        for t, mode in todo:
+            n, got = t + "-" + mode, []
+            q.ch.basic_qos(prefetch_count=500)
+            args = {"x-stream-offset": "first"} if t == "stream" else None
+            for m, p, b in q.ch.consume("d-" + n, inactivity_timeout=20, arguments=args):
+                if not m: break
+                got.append(b)
+                if len(got) % 250 == 0: q.ch.basic_ack(m.delivery_tag, True)
+                if len(got) == 5000: break
+            q.ch.cancel()
+            assert got == want, (n, len(got))
+            until(lambda: status(n)["forwarded"] == 5000 and status(n)["pending"] == 0)
+            if t != "stream": until(lambda: q.count("s-" + n) == 0)
+            clear(n)
+            q.ch.queue_delete("s-" + n)
+            q.ch.queue_delete("d-" + n)
+
+
+def backlog(k):
+    """The source always has more than the destination takes at once: what went is not kept."""
+    with Amqp() as q:
+        q.queue("src")
+        q.queue("dst", max_length=10)
+        begin(shovel(k))
+        sent, before, body = 0, None, b"x" * 4000
+        while sent < 30000:
+            q.publish("src", *[body] * 500)
+            sent += 500
+            until(lambda: q.count("src") < 4000, 20)
+            if sent == 8000: before = B.rss_kb()
+        more = B.rss_kb() - before
+        until(lambda: status()["forwarded"] == sent, 20)
+        assert more < 30000, "%d KB more" % more
+
+
+for k_ in "net", "ten", "net_ten", "ten_net", "local_ten": TESTS.append(("backlog_" + k_, lambda k=k_: backlog(k)))
 
 
 @each
@@ -652,6 +704,78 @@ def security():
     assert put("amqp://localhost:%d/a" % B.port, "amqp://guest:guest@/a") in good
 
 
+# ---- what happens around them
+
+ALL_KINDS = ["net", "direct", "local", "ten"]
+
+
+def each_runs(seconds=20): until(lambda: {r["name"]: r["state"] for r in rows()} == {k: "running" for k in ALL_KINDS}, seconds)
+
+
+@test
+def vhost_goes():
+    ctl("add_vhost", "v")
+    ctl("set_permissions", "-p", "v", "guest", ".*", ".*", ".*")
+    for k in ALL_KINDS: ctl("set_parameter", "-p", "v", "shovel", k, json.dumps(shovel(k, vhost="v")))
+    each_runs()
+    ctl("delete_vhost", "v")
+    until(lambda: rows() == [])
+
+
+@test
+def user_goes():
+    """The connections of a user end with them, and a shovel can't come back; without permissions, nothing is taken."""
+    for how in ("delete_user", "u"), ("set_permissions", "u", "^$", "^$", "^$"):
+        ctl("add_user", "u", "u")
+        ctl("set_permissions", "u", ".*", ".*", ".*")
+        for k in ALL_KINDS: set_(shovel(k, user="u", reconnect_delay=1), k)
+        each_runs()
+        ctl(*how)
+        with Amqp() as q:
+            q.publish("src", *(str(i) for i in range(20)))
+            until(lambda: {r["state"] for r in rows()} <= {"terminated", "starting"}, 15)
+            until(lambda: q.count("src") + q.count("dst") == 20)
+            q.ch.queue_purge("src")
+            q.ch.queue_purge("dst")
+        for k in ALL_KINDS: clear(k)
+        until(lambda: rows() == [])
+    ctl("delete_user", "u")
+
+
+@test
+def definitions():
+    for k in ALL_KINDS: set_(shovel(k), k)
+    each_runs()
+    path = sys.argv[2] + "/shovel-definitions.json"
+    ctl("export_definitions", path)
+    for k in ALL_KINDS: clear(k)
+    until(lambda: rows() == [])
+    for _ in range(2):
+        ctl("import_definitions", path)
+        each_runs()
+
+
+@test
+def the_app_and_maintenance():
+    """All of them come back, also with a connection that stays while the node is under maintenance, as those of AMQP 1.0 do."""
+    for k in ALL_KINDS: set_(shovel(k, reconnect_delay=1), k)
+    each_runs()
+    ctl("stop_app")
+    ctl("start_app")
+    each_runs()
+    assert B.tool("drain", script="rabbitmq-upgrade")[0] == 0
+    until(lambda: state("net") == "terminated" and state("ten") == "running")
+    assert B.tool("revive", script="rabbitmq-upgrade")[0] == 0
+    each_runs()
+    with Amqp() as q:
+        q.publish("src", "a", "b")
+        assert sorted(q.bodies("dst", 2)) == ["a", "b"]
+    ctl("close_all_connections", "why")
+    each_runs()
+    for what in "disable", "enable": assert B.tool(what, "rabbitmq_shovel_management", "rabbitmq_shovel", script="rabbitmq-plugins")[0] == 0
+    each_runs()
+
+
 # ---- tools and pages
 
 @test
@@ -678,6 +802,84 @@ def commands():
     assert state("guarded") == "running"
     ctl("delete_shovel", "guarded", "--force")
     until(lambda: state("guarded") == "none")
+
+
+@test
+def commands_on_protected():
+    """Those that something else owns; also those that never came to run."""
+    owner = {"name": "src", "kind": "queue", "virtual_host": "/"}
+    begin(shovel("net", internal=True, internal_owner=owner), "owned")
+    why = ("Cannot delete protected shovel 'owned' in virtual host '/'. It was declared as protected, delete it with --force or delete "
+           "its owner entity instead: queue 'src' in vhost '/'")
+    assert why in ctl("delete_shovel", "owned", code=69)
+    assert state("owned") == "running"
+    ctl("delete_shovel", "owned", "--force")
+    until(lambda: state("owned") == "none")
+    out = set_(shovel("net", internal=True, internal_owner=dict(owner, kind="user")), "wrong", code=69)
+    assert "kind should be one of" in out, out
+    for more in {"password": "forgot"}, {"password": "forgot", "internal_owner": owner}:
+        set_(shovel("net", internal=True, **more), "fails")
+        until(lambda: state("fails") in ("terminated", "starting"))
+        assert "Cannot delete protected shovel 'fails' in virtual host '/'." in ctl("delete_shovel", "fails", code=69)
+        assert "fails" in [p["name"] for p in parameters()]
+        ctl("delete_shovel", "fails", "--force")
+        until(lambda: state("fails") == "none" and not parameters())
+
+
+@test
+def commands_on_failing():
+    """What can't connect, or finds no queue, is deleted as any other."""
+    nowhere = shovel("net")
+    nowhere["src-uri"] = "amqp://foo.invalid"
+    set_(nowhere, "a")
+    set_(shovel("net_ten", None, None, src_queue="src", dest_address="/queues/nope", dest_predeclared=True), "b")
+    for n in "a", "b":
+        until(lambda: state(n) == "terminated", 45)
+        ctl("delete_shovel", n)
+        until(lambda: state(n) == "none")
+    assert not parameters()
+
+
+@test
+def protocols():
+    for end in "src", "dest":
+        d = shovel("net")
+        d[end + "-protocol"] = "not-a-real-protocol"
+        out = set_(d, code=69)
+        assert end + "-protocol should be one of" in out and "not-a-real-protocol" in out, out
+        del d[end + "-protocol"]
+        begin(d)
+        assert status()[{"src": "source", "dest": "destination"}[end] + "_protocol"] == "amqp091", status()
+        clear()
+
+
+@test
+def settings():
+    """What rabbitmq.conf says: how much a local shovel takes at once, and that shovels are not the plugin's business."""
+    global B
+    was = B
+    try:
+        with Broker(sys.argv[2] + "/shovel-settings.log", plugins=["rabbitmq_shovel_management"],
+                    config="shovel.local.max_credit = 7\n") as B, Amqp() as q:
+            q.queue("src")
+            q.queue("dst")
+            q.publish("src", *("m%d" % i for i in range(1000)))
+            q.count("src")
+            with alarm():
+                set_(shovel("local", ack_mode="on-confirm"))
+                until(lambda: status()["state"] == "blocked")
+                time.sleep(0.5)
+                rows_ = ctl("list_queues", "-q", "--no-table-headers", "name", "messages_ready", "messages_unacknowledged")
+                assert "src\t993\t7" in rows_, rows_
+                assert status()["pending"] == 7, status()
+            assert q.bodies("dst", 1000) == ["m%d" % i for i in range(1000)]
+        for mode in "library", "alternative":
+            with Broker(sys.argv[2] + "/shovel-settings-%s.log" % mode, plugins=["rabbitmq_shovel_management"],
+                        config="shovel.operating_mode = %s\n" % mode) as B:
+                out = set_(shovel("local"), code=69)
+                assert "component shovel not found" in out, out
+                assert api("GET", "/shovels") == (200, []) and B.alive()
+    finally: B = was
 
 
 @test
@@ -841,7 +1043,7 @@ def local_counters():
              "messages_unroutable_dropped_total", "messages_unroutable_returned_total", "messages_confirmed_total",
              "messages_delivered_total", "messages_acknowledged_total", "messages_delivered_consume_auto_ack_total"]
 
-    def of(protocol="local-shovel"):
+    def all_(protocol):
         t = urllib.request.urlopen("http://127.0.0.1:%d/metrics" % B.prometheus_port).read().decode()
         out = []
         for n in names:
@@ -849,8 +1051,9 @@ def local_counters():
             assert rows, n
             out.append(sum(int(float(l.rsplit(" ", 1)[1])) for l in rows))
         return out
-    assert of() == [0] * 11
-    old = of("amqp091")
+    start, old = all_("local-shovel"), all_("amqp091")
+    assert start[:2] == [0, 0], start
+    of = lambda: [n - m for n, m in zip(all_("local-shovel"), start)]
     with Amqp() as q:
         for s in ("a", "b", "c", "d", "e"): q.queue("s" + s)
         for s in "abc": q.queue("d" + s)
@@ -871,7 +1074,7 @@ def local_counters():
         begin(shovel("local", "se", None, dest_exchange="", dest_exchange_key="nowhere", ack_mode="on-publish"), "e")
         q.publish("se", *["m"] * 2)
         until(lambda: of() == [5, 5, 175, 153, 170, 3, 2, 165, 175, 165, 0], 10)
-        now = of("amqp091")
+        now = all_("amqp091")
         assert now[2] - old[2] == 175 and now[0] == 0 and now[8] == old[8], now
         for s in "abcde": clear(s)
         until(lambda: of()[:2] == [0, 0])

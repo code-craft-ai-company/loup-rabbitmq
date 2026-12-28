@@ -213,7 +213,7 @@ host; not for `amqp10`).
 Each runs on one node of a cluster and moves to another if that one goes. `shovel_status`, `restart_shovel` and `delete_shovel`, the
 management API and its pages, and the metrics are there. `source/amqp_client`, `source/amqp10_client`
 and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`,
-`static_shovels.py`). `shovel_faults.py` kills the source or the destination again and again while messages go: with `on-confirm` none is lost.
+`static_shovels.py`), and the cases of all of them were compared with ours one by one. `shovel_faults.py` kills the source or the destination again and again while messages go: with `on-confirm` none is lost.
 
 Static shovels are written in `advanced.config` (`/etc/rabbitmq/advanced.config` or `RABBITMQ_ADVANCED_CONFIG_FILE`), as upstream has them
 now and as before 3.7. One of the nodes that have a shovel of that name runs it. Of that file only `rabbitmq_shovel` (`shovels` and
@@ -231,7 +231,8 @@ Missing, and refused:
   Those that get, take or acknowledge messages are refused for a `local` end, which has no channel, and `basic.consume` for a destination.
 - A shovel from `amqp10` to `amqp091` or `local` that is not told an exchange or a queue to send to ends with
   `no_destination_exchange`, and starts again after its delay; upstream's crashes.
-- The client for AMQP 1.0 has no WebSockets, puts no checksums into footers and does not tell its user the properties of flows.
+- `rabbit_shovel_index` and `rabbit_shovel_definition` are not ported: they keep an index for other plugins, in upstream's metadata store.
+- The client for AMQP 1.0 has no WebSockets (upstream's has, but no URI of a shovel asks for them), puts no checksums into footers and does not tell its user the properties of flows.
 - A shovel that starts again leaves about 0.4 KB behind (`local`: less than 0.1 KB).
 
 ## Federation
@@ -317,6 +318,9 @@ Each of these leaks memory; the code works around them.
   first list instead.
 - A list from `split` returned as it is; copy it.
 - An object assigned to an outer variable inside a `safe` block of an async function; use a function of its own.
+- (Of our own making, not Loup's.) A list used as a queue, with the place of its first entry beside it, has to let go of those that are done
+  also when it is never quite empty: with a standing backlog it kept all that ever went through. `MessageTray`, `Unsettled` and
+  others do so; `backlog` in `shovel.py` and `one_is_kept` in `amqp10_cluster.py` watch it.
 - The result of a function, given straight to another call, if another module has a function of the same name, even one that
   nobody imports there. `tools/check_names.py` keeps names apart.
 - Two classes of one name in different modules, public or not: objects of one are freed as if they were of the other, so that
