@@ -229,12 +229,12 @@ def many_messages(k):
             q.ch.queue_delete("d-" + n)
 
 
-def backlog(k):
+def backlog(k, mode="on-confirm"):
     """The source always has more than the destination takes at once: what went is not kept."""
     with Amqp() as q:
         q.queue("src")
         q.queue("dst", max_length=10)
-        begin(shovel(k))
+        begin(shovel(k, ack_mode=mode))
         sent, before, body = 0, None, b"x" * 4000
         while sent < 30000:
             q.publish("src", *[body] * 500)
@@ -247,6 +247,8 @@ def backlog(k):
 
 
 for k_ in "net", "ten", "net_ten", "ten_net", "local_ten": TESTS.append(("backlog_" + k_, lambda k=k_: backlog(k)))
+# (nothing is held back at the source then, so that connections are full all the time)
+for k_ in "net", "ten", "net_ten", "ten_net", "local_ten": TESTS.append(("backlog_no_ack_" + k_, lambda k=k_: backlog(k, "no-ack")))
 
 
 @each

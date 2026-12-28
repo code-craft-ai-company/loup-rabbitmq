@@ -318,6 +318,9 @@ Each of these leaks memory; the code works around them.
   first list instead.
 - A list from `split` returned as it is; copy it.
 - An object assigned to an outer variable inside a `safe` block of an async function; use a function of its own.
+- (Of our own making.) `Buffer.discard` leaves the place of what it drops unused until the buffer is empty, so `_freeLength() == 0` does not
+  say that a buffer is too small. Doubling it then made a connection that always had more to read take gigabytes. `roomierBuffer` in
+  `rabbit_common/rabbit_binary_generator.loup` looks at what is still in it; `tests/harness/fast_publishers.py` watches this.
 - (Of our own making, not Loup's.) A list used as a queue, with the place of its first entry beside it, has to let go of those that are done
   also when it is never quite empty: with a standing backlog it kept all that ever went through. `MessageTray`, `Unsettled` and
   others do so; `backlog` in `shovel.py` and `one_is_kept` in `amqp10_cluster.py` watch it.
