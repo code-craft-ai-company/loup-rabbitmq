@@ -227,6 +227,10 @@ shovels are not, as there; what such shovels do is counted as the protocol `loca
 Limits of connections and channels count those of all nodes of a cluster. Each node tells the others what it has, within about 20 ms, so
 that clients who come to several nodes at the same moment may pass a limit, as with upstream.
 
+`tests/harness/shovel_lives.py` measures what the lives of shovels leave in memory: made and deleted, changed, done, without their queue, refused,
+and at work (one that is made, moves its messages and deletes itself still leaves about 300 bytes; the others less than 100). `tests/harness/admin_requests.py` does the same for what administrators ask for. The log of definitions grows for the first 8,192
+changes (about 200 bytes each), and what is longer than what it takes the place of makes it grow again: warm up before measuring.
+
 `rabbit_shovel_index.loup` says which dynamic shovels take from a queue or an exchange. As with upstream, nothing in RabbitMQ itself asks: it is
 for other plugins. So only its unit tests use it, and it is not in the built program.
 
@@ -322,7 +326,11 @@ Each of these leaks memory; the code works around them.
   would run over in the end.)
 - `io.fs.read` (about 1 KB each time); `readText` loses nothing, and `textOfFile` (`source/rabbit/readable_file.loup`) uses it.
 - A list literal, or a list that a call returns, given straight to a call whose result is an object, a list or a text
-  (`map10([a, b])`, about 1 KB each time); bind it first.
+  (`map10([a, b])`, about 1 KB each time; a request for one of ten policies lost 53 KB); bind it first. `tools/check_lists_in_calls.py` finds
+  these. The pairs in `for (x in [("a", 1), ("b", 2)])` stay as well, 73 bytes each: every change that an administrator made lost 512 bytes
+  for each virtual host by it.
+- `let u = users.get(n)!;` and then `u.permissions.keys()`: the list of keys (73 bytes). Use `match`, or give `u` to a function.
+  `tools/check_keys_of_options.py` finds these.
 - A list variable that is given another list in a branch (`var x = f(); if (...) { x = g(); }`), in some functions; fill the
   first list instead.
 - A list from `split` returned as it is; copy it.

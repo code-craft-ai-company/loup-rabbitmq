@@ -50,9 +50,9 @@ def run(case, logs):
         with open(path, "w") as f:
             json.dump({"parameters": [{"vhost": "/", "component": "shovel", "name": "x%d" % i, "value": d} for i in range(MANY)]}, f)
         T.ctl("import_definitions", path)
-        time.sleep(14)
+        time.sleep(30)
         left = []
-        for _ in range(4):
+        for _ in range(6):
             was = b.rss_kb()
             time.sleep(16)
             left.append(b.rss_kb() - was)

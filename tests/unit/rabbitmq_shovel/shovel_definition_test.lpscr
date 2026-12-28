@@ -3,12 +3,20 @@
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
 # Ports: deps/rabbitmq_shovel/test/rabbit_shovel_definition_SUITE.erl
+# Ports: deps/rabbitmq_shovel/test/rabbit_shovel_definition_prop_SUITE.erl
 # Ports: deps/rabbitmq_shovel/test/rabbit_shovel_index_SUITE.erl
 
 # What shovels take from, as their definitions say. The names of cases are upstream's.
 
 from debug.assert import (expect, expectEq);
+from rabbit.rabbit_realm import (Realm);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_store import (Store);
+from rabbit.rabbit_vhost import (BrokerHost, NoLinks, VHost, VHostMetadata);
+from rabbit_common.lent import (SomeBytes);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
 from rabbit_common.rabbit_json import (parseJson);
+from rabbit_common.terms import (MapOf);
 from rabbitmq_shovel.rabbit_shovel_definition import (SourceInfo, extractSourceInfo, extractSourceInfoForIndex);
 from rabbitmq_shovel.rabbit_shovel_index import (IndexedShovel, ShovelIndex);
 
@@ -101,4 +109,112 @@ safe func test_index(): void {
     expectEq(shown(index.lookup("/", "one")!), "queue amqp091 / shared", "lookup_queue_source_shovel");
     expectEq(shown(index.lookup("/", "from")!), "exchange amqp091 / shared", "lookup_exchange_source_shovel");
     expectEq(shown(index.lookup("/", "ten")!), "queue amqp10 / a%2Fb", "lookup_amqp10_queue_source_shovel");
+}
+
+# ---- the properties; what upstream has made by chance is made from a number here, so that it is the same each time
+
+const LETTERS: list[string] = ["a", "/", "%", "%2F", " ", "é", "ß", "漢", "\"", ":", "#", "q", "0", "/queues/", "@", "?"];
+const TIMES: int = 200;
+
+class Chance {
+    var now: int;
+    pub func constructor(seed: int) { self.now = seed; }
+    pub modifier func below(n: int): int {
+        self.now = (self.now * 1103515245 + 12345) % 2147483648;
+        return (self.now / 65536) % n;
+    }
+}
+safe func someName(of: Chance): string {
+    let c = of;
+    var parts: list[string] = [];
+    let n = 1 + c.below(6);
+    for (i in 0..n) { parts.push(LETTERS[c.below(LETTERS.length())]); }
+    return parts.join("");
+}
+safe func someDefinition(of: Chance): FieldValue {
+    let c = of;
+    let m = MapOf();
+    let kind = c.below(8);
+    let name = someName(c);
+    if (kind == 0) { m.text("src-queue", name); }
+    if (kind == 1) { m.text("src-exchange", name); }
+    if (kind >= 2 and kind <= 4) { m.text("src-protocol", "amqp10"); }
+    if (kind == 2) { m.text("src-address", "/queues/" + name); }
+    if (kind == 3) { m.text("src-address", name); }
+    if (kind == 5 or kind == 6) { m.text("src-protocol", "local"); }
+    if (kind == 5) { m.text("src-queue", name); }
+    if (kind == 6) { m.text("src-exchange", name); }
+    return m.value();
+}
+safe func test_properties(): void {
+    let c = Chance(20261228);
+    for (i in 0..TIMES) {
+        let vhost = someName(c);
+        let def = someDefinition(c);
+        for (s in [extractSourceInfo(def, vhost), extractSourceInfoForIndex(def, vhost)]) {
+            expectEq(s.vhost, vhost, "prop_vhost_always_binary");
+            expect(["queue", "exchange", "unknown"].contains(s.kind), "prop_type_is_valid_enum");
+            expect(["amqp091", "amqp10", "local"].contains(s.protocol), "prop_protocol_is_valid_enum");
+            expectEq(s.name == "", s.kind == "unknown", "prop_extract_always_returns_valid_map");
+        }
+        let name = someName(c);
+        let queue = MapOf();
+        queue.text("src-queue", name);
+        expectEq(shown(extractSourceInfo(queue.value(), vhost)), "queue amqp091 " + vhost + " " + name, "prop_queue_source_has_queue_name");
+        let exchange = MapOf();
+        exchange.text("src-exchange", name);
+        expectEq(shown(extractSourceInfo(exchange.value(), vhost)), "exchange amqp091 " + vhost + " " + name,
+            "prop_exchange_source_has_no_queue");
+    }
+}
+
+# ---- the index of a broker's own definitions, as they change
+
+class Nowhere implements BrokerHost {
+    pub func constructor() {}
+    pub func randomBytes(n: int): SomeBytes { return SomeBytes(bytesFromInts([1, 2, 3, 4])); }
+    pub func nowMs(): int { return 1000; }
+    pub func wallMs(): int { return 5000; }
+    pub func log(level: string, text: string): void {}
+    pub func wake(): void {}
+    pub func hasPlugin(name: string): bool { return true; }
+}
+safe func realmOf(): Realm { return Realm(Nowhere(), "n", "n", Store.off(), Settings(), NoLinks()); }
+# What administrators do is tried on a copy, and what comes of it goes to the realm of each node.
+safe func done(on: Realm, by: Realm): void {
+    let realm = on;
+    realm.become(by.definitions.pairs);
+}
+safe func test_index_of_a_realm(): void {
+    let live = realmOf();
+    let trial = realmOf();
+    let index = ShovelIndex();
+    index.refresh(live);
+    expect(index.lookup("/", "one") == None, "nothing yet");
+    let v = trial.addVhost("/", VHostMetadata());
+    let w = trial.addVhost("w", VHostMetadata());
+    v.setParameter("shovel", "one", parseJson("{\"src-queue\":\"q\"}"));
+    w.setParameter("shovel", "one", parseJson("{\"src-exchange\":\"x\"}"));
+    v.setParameter("federation-upstream", "one", parseJson("{\"uri\":\"amqp://\"}"));
+    index.refresh(live);
+    expect(index.lookup("/", "one") == None, "a trial is not looked at");
+    done(live, trial);
+    index.refresh(live);
+    expectEq(names(index.shovelsBySourceQueue("/", "q")), "/:one", "a shovel that came");
+    expectEq(names(index.shovelsBySourceExchange("w", "x")), "w:one", "one of another virtual host");
+    v.setParameter("shovel", "one", parseJson("{\"src-queue\":\"r\"}"));
+    v.setParameter("shovel", "two", parseJson("{\"src-queue\":\"r\"}"));
+    done(live, trial);
+    index.refresh(live);
+    expectEq(names(index.shovelsBySourceQueue("/", "q")), "", "it takes from another queue now");
+    expectEq(index.shovelsBySourceQueue("/", "r").length(), 2, "as the new one does");
+    v.clearParameter("shovel", "one");
+    done(live, trial);
+    index.refresh(live);
+    expectEq(names(index.shovelsBySourceQueue("/", "r")), "/:two", "delete_removes_from_index");
+    trial.deleteVhost("/");
+    done(live, trial);
+    index.refresh(live);
+    expect(index.lookup("/", "two") == None, "its virtual host is gone");
+    expect(index.lookup("w", "one") != None, "the other is not");
 }
