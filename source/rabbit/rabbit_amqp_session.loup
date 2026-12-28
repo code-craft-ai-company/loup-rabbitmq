@@ -58,7 +58,7 @@ from rabbit.rabbit_fifo_notes import (letterOf, writeNotes);
 from rabbit.rabbit_khepri import (OpWaiter, queueAddOp);
 from rabbit.rabbit_quorum_queue import (consumerTimeout, rejectsWhenFull);
 from rabbit.rabbit_settings import (Settings);
-from rabbit.rabbit_stream_client import (StreamConsumer, StreamUser, streamMatcher, streamStart);
+from rabbit.rabbit_stream_client import (MessageFilter, StreamConsumer, StreamUser, streamMatcher, streamStart);
 from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, newReplyName);
 from rabbit.rabbit_writer import (ConnOutput);
 
@@ -96,6 +96,12 @@ class HostClock implements SqlClock {
     pub func wallMs(): int { return self.host.wallMs(); }
 }
 
+func putItem(edits back: list[QueuedMessage], x: Outgoing): void {
+    match x.item {
+        Some(m) => { back.push(m); }
+        None => {}
+    }
+}
 # A frame that has to wait, apart from the buffer that it was read from.
 class HeldFrame {
     pub let body: BufferView;
@@ -661,7 +667,7 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
     # A queue that lives as long as the link; the attach goes on when it is there.
     safe modifier func _declare(link: string, body: BufferView): void {
         let v = self.vhost;
-        if (self.wish.nextName == "") { self.wish.nextName = dynamicQueueName(self.container, link, self.host.randomBytes(16)); }
+        if (self.wish.nextName == "") { self.wish.nextName = dynamicQueueName(self.container, link, self.host.randomBytes(16).all); }
         let name = self.wish.nextName;
         self._allow(CONFIGURE, "queue", name);
         if (self.settings.most.queueMax >= 0 and v.queueCount() >= self.settings.most.queueMax) {
@@ -765,48 +771,62 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         let isSingle = q.kind != STREAM and self._isSingle(q);
         let l = SourceLink(handle, name, fields[0].text, tag, from_, q.id, queue, isDynamic, isSettled, most, chosen.effective, isSingle);
         if (from_ == FROM_CLASSIC) {
-            match q.classic {
-                Some(k) => {
-                    let c = Consumer(self, tag, not isSettled, 0, priority, false, args, 0);
-                    k.addConsumer(c);
-                    l.ofClassic(k, c);
-                }
-                None => { throw LinkError10(E_INTERNAL, "Could not operate on " + q.rs() + ": no process"); }
-            }
+            self._joinClassic(l, q, args, priority);
         } else if (from_ == FROM_FIFO) {
-            let f = self._fifo(q);
-            let spec = ConsumerSpec(not isSettled, 0, priority, consumerTimeout(q, args, self.settings), false, self.user.name, args, 0);
-            l.ofFifo(f, f.subscribe(tag, spec));
+            self._joinFifo(l, q, args, priority);
             if (q.kind != QUORUM) {
-                self.wish.askedFor = f.awaitLast();
                 self.wish.waitsFor = FOR_CONSUMER;
                 self.wish.joining = Some(l);
                 self.again = apart(body);
-                return;
             }
         } else {
-            match self.home.streamMember(q.id) {
-                Some(m) => {
-                    let c = StreamConsumer(m, self, tag, 0, streamStart(args, self.host.wallMs()), streamMatcher(args), chosen.filter, 0);
-                    l.ofStream(c);
-                    c.begin();
-                    let about = MapOf();
-                    about.text("queue_name", q.name);
-                    about.atom("channel_pid", self.pid());
-                    about.text("consumer_tag", tag);
-                    about.flag("ack_required", not isSettled);
-                    about.number("prefetch_count", 0);
-                    about.flag("active", true);
-                    about.atom("activity_status", "up");
-                    about.add("arguments", FieldValue.table(args));
-                    about.flag("exclusive", false);
-                    m.describe(c.number, about.value());
-                }
-                None => { throw LinkError10(E_PRECONDITION, "stream " + q.rs() + " does not have a running replica on the local node"); }
-            }
+            self._joinStream(l, q, args, chosen.filter);
         }
-        self._stands(l);
-        self._send(ATTACH, answer);
+        if (self.wish.waitsFor != FOR_CONSUMER) {
+            self._stands(l);
+            self._send(ATTACH, answer);
+        }
+    }
+    # (functions of their own: in one with ways out between them, Loup 1.36.1 lets go of no list that some of them take, natively)
+    safe modifier func _joinClassic(of: SourceLink, q: AmqQueue, args: list[TableEntry], priority: int): void {
+        let l = of;
+        match q.classic {
+            Some(k) => {
+                let c = Consumer(self, l.tag, not l.isSettled, 0, priority, false, args, 0);
+                k.addConsumer(c);
+                l.ofClassic(k, c);
+            }
+            None => { throw LinkError10(E_INTERNAL, "Could not operate on " + q.rs() + ": no process"); }
+        }
+    }
+    safe modifier func _joinFifo(of: SourceLink, q: AmqQueue, args: list[TableEntry], priority: int): void {
+        let l = of;
+        let f = self._fifo(q);
+        let spec = ConsumerSpec(not l.isSettled, 0, priority, consumerTimeout(q, args, self.settings), false, self.user.name, args, 0);
+        l.ofFifo(f, f.subscribe(l.tag, spec));
+        if (q.kind != QUORUM) { self.wish.askedFor = f.awaitLast(); }
+    }
+    safe modifier func _joinStream(of: SourceLink, q: AmqQueue, args: list[TableEntry], filter: MessageFilter): void {
+        let l = of;
+        match self.home.streamMember(q.id) {
+            Some(m) => {
+                let c = StreamConsumer(m, self, l.tag, 0, streamStart(args, self.host.wallMs()), streamMatcher(args), filter, 0);
+                l.ofStream(c);
+                c.begin();
+                let about = MapOf();
+                about.text("queue_name", q.name);
+                about.atom("channel_pid", self.pid());
+                about.text("consumer_tag", l.tag);
+                about.flag("ack_required", not l.isSettled);
+                about.number("prefetch_count", 0);
+                about.flag("active", true);
+                about.atom("activity_status", "up");
+                about.add("arguments", FieldValue.table(args));
+                about.flag("exclusive", false);
+                m.describe(c.number, about.value());
+            }
+            None => { throw LinkError10(E_PRECONDITION, "stream " + q.rs() + " does not have a running replica on the local node"); }
+        }
     }
     func _isSingle(q: AmqQueue): bool {
         match lookupField(q.args, "x-single-active-consumer") {
@@ -826,7 +846,7 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
     # What comes for it is sent if the client gave credit, and is else lost.
     safe modifier func _attachVolatile(p: Performative, handle: int, wanted: Performative): void {
         if (self.wish.nextName == "") {
-            self.wish.nextName = newReplyName(self.connectionId, self.number, self.home.homeNode(), self.host.randomBytes(16));
+            self.wish.nextName = newReplyName(self.connectionId, self.number, self.home.homeNode(), self.host.randomBytes(16).all);
         }
         let name = self.wish.nextName;
         self._allow(READ, "queue", name);
@@ -887,8 +907,8 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         let which: SourceLink? = Some(l);
         let unsent = waiting.takeOf(which);
         let sent = has.takeOf(which);
-        for (x in unsent) { if (x.item != None and not l.isSettled) { back.push(x.item!); } }
-        for (x in sent) { if (x.item != None) { back.push(x.item!); } }
+        if (not l.isSettled) { for (x in unsent) { putItem(edits: back, x); } }
+        for (x in sent) { putItem(edits: back, x); }
         if (l.from_ == FROM_CLASSIC) {
             let q: ClassicQueue = l.classic!;
             let isLast = q.cancel(l.consumer!);

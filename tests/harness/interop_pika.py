@@ -523,6 +523,29 @@ def dead_clients_are_dropped(c):
     x._impl._transport.abort()
 
 
+@test
+def an_unused_queue_goes_first(c):
+    """Who declares an auto-delete queue that just lost its last consumer gets a new one, not the one that is about to go."""
+    spec, frame = pika.spec, pika.frame.Method
+    for i in range(20):
+        w, name = connect(), "unused-%d" % i
+        one, two, gone = w.channel(), w.channel(), []
+        two.add_on_cancel_callback(gone.append)
+        one.queue_declare(name, durable=True, auto_delete=True, arguments={"x-max-length": 5})
+        one.basic_consume(name, lambda *a: None)
+        # all at once: the broker has not deleted the queue yet when it reads the second declaration
+        w._impl._transport.write(b"".join(frame(n, m).marshal() for n, m in [
+            (one.channel_number, spec.Channel.Close(200, "", 0, 0)),
+            (two.channel_number, spec.Queue.Declare(queue=name, durable=True, auto_delete=True, nowait=True)),
+            (two.channel_number, spec.Basic.Publish(routing_key=name))]) + pika.frame.Header(two.channel_number, 0, spec.BasicProperties()).marshal())
+        got = []
+        two.basic_consume(name, lambda ch, m, p, b: got.append(b), auto_ack=True)
+        wait_for(lambda: listen(w, 0.01) or got or gone)
+        assert got == [b""] and not gone, (i, got, gone)
+        # (pika does not know that a channel is closed, and could not close the connection)
+        w._impl._transport.abort()
+
+
 def main():
     global B
     B = Broker(sys.argv[2] if len(sys.argv) > 2 else None)

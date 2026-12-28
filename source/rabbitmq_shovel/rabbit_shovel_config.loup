@@ -14,8 +14,8 @@ from rabbit_common.erlang_terms import (ATOM, BINARY, LIST, NUMBER, STRING, TUPL
 from rabbit_common.numbers import (parseInt);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_BINARY, TAG_BYTE, TAG_LONG, TAG_SHORT, TAG_SIGNEDINT,
     TAG_TIMESTAMP, TAG_UNSIGNEDBYTE, TAG_UNSIGNEDINT, TAG_UNSIGNEDSHORT, TAG_VOID);
-from rabbit_common.rabbit_framing_amqp_0_9_1 import (AccessRequest, BasicQos, BasicRecover, ChannelFlow, ConfirmSelect,
-    ExchangeBind, ExchangeDeclare, ExchangeDelete, ExchangeUnbind, QueueBind, QueueDeclare, QueueDelete, QueuePurge, QueueUnbind,
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (AccessRequest, BasicAck, BasicCancel, BasicConsume, BasicGet, BasicNack, BasicQos,
+    BasicRecover, BasicRecoverAsync, BasicReject, ChannelFlow, ConfirmSelect, ExchangeBind, ExchangeDeclare, ExchangeDelete, ExchangeUnbind, QueueBind, QueueDeclare, QueueDelete, QueuePurge, QueueUnbind,
     TxCommit, TxRollback, TxSelect);
 from rabbit_common.rabbit_misc import (AdminError);
 from rabbit_common.terms import (ListOf, MapOf, boolOf, intOf, textOf);
@@ -38,10 +38,20 @@ const DECLARED: list[string] = [
     "basic.recover requeue",
     "channel.flow active",
     "confirm.select nowait",
+    "basic.ack delivery_tag multiple",
+    "basic.cancel consumer_tag nowait",
+    "basic.consume ticket queue consumer_tag no_local no_ack exclusive nowait arguments",
+    "basic.get ticket queue no_ack",
+    "basic.nack delivery_tag multiple requeue",
+    "basic.recover_async requeue",
+    "basic.reject delivery_tag requeue",
     "tx.select", "tx.commit", "tx.rollback"];
 # Methods that upstream takes, too, though none of them can do any good there.
-const NOT_DECLARED: list[string] = ["basic.ack", "basic.cancel", "basic.consume", "basic.get", "basic.nack", "basic.publish",
-    "basic.recover_async", "basic.reject"];
+# (A message cannot be given here: upstream sends the method without one, and the broker closes the connection.)
+const NOT_DECLARED: list[string] = ["basic.publish"];
+# What needs a channel. (Upstream's `local` has none, and its shovel never starts.)
+const OF_CHANNEL: list[string] = ["basic.ack", "basic.cancel", "basic.consume", "basic.get", "basic.nack", "basic.recover_async",
+    "basic.reject"];
 const PUBLISH_FIELDS: string = "ticket exchange routing_key mandatory immediate";
 const PUBLISH_PROPERTIES: string = "content_type content_encoding headers delivery_mode priority correlation_id reply_to expiration "
     + "message_id timestamp type user_id app_id cluster_id";
@@ -153,6 +163,13 @@ class Given091 {
     func _unfit(key: string, x: Term): AdminError {
         return badShovel("{invalid_field," + self.method + "," + key + "," + x.shown() + "}");
     }
+    ## True if nothing is said.
+    pub func onUnless(key: string): bool {
+        match propIn(self.props, key) {
+            Some(x) => { return isTrueTerm(Some(x)); }
+            None => { return true; }
+        }
+    }
     pub func number(key: string): int {
         match propIn(self.props, key) {
             Some(x) => {
@@ -208,6 +225,18 @@ safe func declarationOf(method: string, g: Given091): Declaration {
     if (method == "'basic.qos'") {
         return Declaration(BasicQos(g.number("prefetch_size"), g.number("prefetch_count"), g.on("global")));
     }
+    if (method == "'basic.get'") { return Declaration(BasicGet(0, queue, g.on("no_ack"))); }
+    if (method == "'basic.consume'") {
+        return Declaration(BasicConsume(0, queue, g.text("consumer_tag", ""), g.on("no_local"), g.on("no_ack"), g.on("exclusive"), false,
+            args));
+    }
+    if (method == "'basic.cancel'") { return Declaration(BasicCancel(g.text("consumer_tag", ""), false)); }
+    let tag = g.number("delivery_tag");
+    let isPutBack = g.onUnless("requeue");
+    if (method == "'basic.ack'") { return Declaration(BasicAck(tag, g.on("multiple")), false); }
+    if (method == "'basic.nack'") { return Declaration(BasicNack(tag, g.on("multiple"), isPutBack), false); }
+    if (method == "'basic.reject'") { return Declaration(BasicReject(tag, isPutBack), false); }
+    if (method == "'basic.recover_async'") { return Declaration(BasicRecoverAsync(g.on("requeue")), false); }
     if (method == "'basic.recover'") { return Declaration(BasicRecover(g.on("requeue"))); }
     if (method == "'channel.flow'") { return Declaration(ChannelFlow(g.on("active"))); }
     if (method == "'confirm.select'") { return Declaration(ConfirmSelect(false)); }
@@ -218,7 +247,8 @@ safe func declarationOf(method: string, g: Given091): Declaration {
     let isDurable = g.on("durable") or not g.on("exclusive");
     return Declaration(QueueDeclare(0, queue, g.on("passive"), isDurable, g.on("exclusive"), g.on("auto_delete"), false, args));
 }
-safe func declarationsIn(endpoint: Term): list[Declaration] {
+# `lacks`: what this end cannot do, and `why` not.
+safe func declarationsIn(endpoint: Term, lacks: list[string], why: string): list[Declaration] {
     var out: list[Declaration] = [];
     match propIn(endpoint, "declarations") {
         Some(all) => {
@@ -236,7 +266,10 @@ safe func declarationsIn(endpoint: Term): list[Declaration] {
                     if ("'" + words[0] + "'" == method) { for (w in words) { known.push(w); } }
                 }
                 for (n in NOT_DECLARED) {
-                    if ("'" + n + "'" == method) { throw wrongValueOf("declarations", "{" + method + ",is_not_ported}"); }
+                    if ("'" + n + "'" == method) { throw wrongValueOf("declarations", "{" + method + ",needs_a_message}"); }
+                }
+                for (n in lacks) {
+                    if ("'" + n + "'" == method) { throw wrongValueOf("declarations", "{" + method + "," + why + "}"); }
                 }
                 if (known.length() == 0) { throw badShovel("{unknown_method_name," + method + "}"); }
                 if (not props.isList()) {
@@ -493,8 +526,16 @@ pub safe func staticShovel(name: string, all: Term, settings: ShovelSettings): S
         }
         None => {}
     }
-    let from091 = declarationsIn(source);
-    let to091 = declarationsIn(dest);
+    var lacks: list[string] = [];
+    if (protocolOfEnd(source) == LOCAL) { lacks = OF_CHANNEL; }
+    let from091 = declarationsIn(source, lacks, "not_with_local");
+    lacks = ["basic.consume"];
+    var why = "only_for_a_source";
+    if (protocolOfEnd(dest) == LOCAL) {
+        lacks = OF_CHANNEL;
+        why = "not_with_local";
+    }
+    let to091 = declarationsIn(dest, lacks, why);
     sourceIn(def, source);
     destIn(def, dest);
     urisIn(def, "src-uri", source);
@@ -517,7 +558,8 @@ pub safe func staticShovels(settings: ShovelSettings): list[ShovelConfig] {
                 if (t.kind != TUPLE or t.length() != 2 or t.at(0).kind != ATOM or not t.at(1).isList()) {
                     throw badShovel("require_list_of_shovel_configurations");
                 }
-                let name = t.at(0).text;
+                let whole = t.at(0);
+                let name = whole.text;
                 if (names.contains(name)) { throw badShovel("{duplicate_shovel_definition," + t.at(0).shown() + "}"); }
                 names.push(name);
                 var why = "";

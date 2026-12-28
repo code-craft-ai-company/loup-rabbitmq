@@ -227,12 +227,12 @@ that clients who come to several nodes at the same moment may pass a limit, as w
 
 Missing, and refused:
 
-- In the `declarations` of a static shovel: methods that get, take, acknowledge or publish messages. (All others of a channel work.)
+- `basic.publish` in the `declarations` of a static shovel: they cannot say what message it is to be. All other methods of a channel work.
+  Those that get, take or acknowledge messages are refused for a `local` end, which has no channel, and `basic.consume` for a destination.
 - A shovel from `amqp10` to `amqp091` or `local` that is not told an exchange or a queue to send to ends with
   `no_destination_exchange`, and starts again after its delay; upstream's crashes.
 - The client for AMQP 1.0 has no WebSockets, puts no checksums into footers and does not tell its user the properties of flows.
-- A shovel that starts again leaves up to 1 KB behind (`local`: 0.2 KB). In the broker, a client of AMQP 1.0 that detaches a receiver right
-  after giving it credit leaves about 600 bytes.
+- A shovel that starts again leaves about 0.4 KB behind (`local`: less than 0.1 KB).
 
 ## Federation
 
@@ -253,6 +253,8 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
 - No consumer timeouts of classic queues or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
+- Who declares an auto-delete queue that just lost its last consumer gets a new one, but not yet if that classic queue is on another node:
+  then the consumer may join the old one and be cancelled when it goes.
 - Pages of the management API that ask all nodes for statistics leave 1 to 3 KB behind for each request; the others nothing.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
@@ -293,8 +295,13 @@ Each of these leaks memory; the code works around them.
 - `x = changed(x, ...)`, where `x` is a list variable that takes another list's place: the old one stays. Change an object with a list
   in it (`FieldSet`, `NoteList`).
 - `option.unwrap_or(object.value()).items` with objects: what the option held stays. Use `match`.
-- A list or dict that crosses an interface, as argument or result; wrap it in an object, and bind that before use.
-- A list that an early return leaves behind.
+- A list, dict or `bytes` that crosses an interface, as argument or result; wrap it in an object (`SomeBytes`), and bind that before use.
+- In a function that returns a list or dict: one that a `return` gives back by its name is not released where another `return` gives
+  something else (72 bytes and what is in it). Put the other value into it and return that. `tools/check_returned_lists.py` finds
+  these, and methods of interfaces that return lists.
+- `all.push(x.item!)`, `d[k] = x.item!`, `[x.item!]`: an optional field that is unwrapped where it is stored. `x` is never released, and
+  in some functions the list that it came from is not, either, even when it is empty. Name the item first; `tools/check_unwrapped_fields.py`
+  finds these.
 - `self.list = other()`, where the field held a list already: the values of the new one stay. Clear the old one and push into it.
 - A text or `bytes` that the caller owns, given to a method of an interface: `host.log("info", "started " + name)`, also from a variable
   that was made, also one of a loop or a `match`. It is never freed. Parameters, fields, elements of lists, literals and texts
@@ -315,7 +322,8 @@ Each of these leaks memory; the code works around them.
 - Two classes of one name in different modules, public or not: objects of one are freed as if they were of the other, so that
   what they refer to stays. `tools/check_names.py` keeps these apart, too.
 - Two variables of one name in an async function, even in blocks that have nothing to do with each other.
-- A field of what a function returned (`for (e in c.info().items)`); bind the object first.
+- A text, list, dict or `bytes` out of what a function returned (`let a = made().text`, `return made().text`,
+  `for (e in c.info().items)`): the whole object stays. Bind the object first; `tools/check_fields_of_calls.py` finds these.
 - `env(name)` (about 130 bytes for a dozen names).
 - A list variable that takes another list's place in a loop (`all = next`): the old one stays with all its objects.
 - An object with a list in it, in an optional field, and a list field that is given another list.
@@ -323,7 +331,7 @@ Each of these leaks memory; the code works around them.
 - `BufferView.of(bytes)` (73 bytes each time); `viewOf` in `rabbit_common/rabbit_binary_generator.loup` does without it.
 - `io.fs.exists` (198 bytes each time); on paths that are taken often, open the file and look why only if that fails.
 - An object made inside a closure and put into a list of an object that the closure captured (268 bytes each time).
-- Not worked around: a `bytes` value that passes through two returns (about 170 bytes for each connection of a client, 330 for each run of a tool).
+- What `runtime.entropy().bytes(n)` gives, if it is returned (170 bytes); `randomOctets` makes a list of it first.
 
 - An exception that goes through a function: what the function had in hand is not let go of, such as a method or frame just
   decoded. So a connection notes that it waits for an answer (`comesAgain`) instead of throwing `NotYet` all the way.

@@ -103,6 +103,38 @@ def other_methods():
 
 
 @test
+def takes_beforehand():
+    """The declarations take messages themselves, and consume from another queue, too."""
+    q0, q1 = '{queue, <<"src">>}', '{queue, <<"src2">>}'
+    d = (", {declarations, [{'basic.get', [%s]}, {'basic.get', [%s]}, {'basic.get', [%s]}, {'basic.get', [{queue, <<\"empty\">>}]}, "
+         "{'basic.ack', [{delivery_tag, 1}]}, {'basic.reject', [{delivery_tag, 2}, {requeue, false}]}, {'basic.nack', [{delivery_tag, 3}]}, "
+         "{'basic.recover', [requeue]}, {'basic.get', [%s, no_ack]}, {'basic.consume', [%s, {consumer_tag, <<\"gone\">>}]}, "
+         "{'basic.cancel', [{consumer_tag, <<\"gone\">>}]}, "
+         "{'basic.consume', [%s, {consumer_tag, <<\"also\">>}]}]}" % (q0, q0, q0, q0, q1, q1))
+    for to in uri(), "amqp://":
+        shovels()
+        with Amqp() as q:
+            for x in "src", "src2", "dst", "empty": q.queue(x)
+            q.publish("src", *"abcdefg", delivery_mode=2)
+            q.publish("src2", *"xyz", delivery_mode=2)
+            until(lambda: q.count("src") == 7 and q.count("src2") == 3)
+        shovels(test=now(source=d + ", " + q0, dest=", {declarations, [{'basic.get', [{queue, <<\"empty\">>}]}]}, "
+                         '{publish_fields, [{exchange, <<>>}, {routing_key, <<"dst">>}]}', more=", {ack_mode, on_confirm}")
+                .replace('{source, [{protocol, amqp091}, {uris, ["%s"]}' % uri(), '{source, [{protocol, amqp091}, {uris, ["%s"]}' % to))
+        runs()
+        with Amqp() as q:
+            # (a was acknowledged, b rejected, and one was lost to no_ack, the one put back or the next)
+            until(lambda: q.count("dst") == 7)
+            got = q.bodies("dst", 7)
+            assert [x for x in got if x in "xyz"] == ["x", "y", "z"] and "a" not in got and "b" not in got, got
+            assert len([x for x in got if x in "cdefg"]) == 4, got
+            until(lambda: q.count("src") == 0 and q.count("src2") == 0)
+            q.publish("src2", "later")
+            assert q.bodies("dst", 1) == ["later"]
+            until(lambda: status()["forwarded"] == 8)
+
+
+@test
 def mandatory_and_immediate():
     """What nobody takes comes back, and only the log hears of it; nothing takes messages that must be delivered at once."""
     for to in uri(), "amqp://":
