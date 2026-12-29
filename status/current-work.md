@@ -343,7 +343,8 @@ most were not tried again with it.
 - A text or `bytes` that the caller owns, given to a method of an interface: `host.log("info", "started " + name)`, also from a variable
   that was made, also one of a loop or a `match`. It is never freed. Parameters, fields, elements of lists, literals and texts
   with `#{...}` are fine, so `Lent(text).text` (`rabbit_common/lent.loup`) does it. `tools/check_owned_texts.py` finds such calls.
-- Two objects that refer to each other; break the circle.
+- Two objects that refer to each other; break the circle. (What a broker is made of gets a nobody in its place when the application stops: `NoSacHome` and its like. An
+  old broker that stayed for five such references took 55 KB.)
 - `let v = self.vhost!; match v.queue(name) { Some(q) => ... }`, where `vhost` is an optional field: what is found keeps a
   reference for good. Give `v` to a function of its own. (For something that lives long, the count of references, 32 bits,
   would run over in the end.)
@@ -381,7 +382,8 @@ most were not tried again with it.
 - An object made inside a closure and put into a list of an object that the closure captured (268 bytes each time).
 - The list that `xs.enumerate()` goes through, if `xs` is a variable that the function assigns to: `let all = xs;` first. `tools/check_enumerated_vars.py` finds these. (The key
   stretching of encrypted settings lost one list in each of its iterations.)
-- Where it comes from is not known yet: each `stop_app` and `start_app` leaves about 55 KB, and about 9 KB more for each static shovel.
+- An object made in the call of an async function that takes it as an interface, `await serve(Protocol(x))`: it stays with all it refers to. Name it first.
+  `tools/check_objects_to_async.py` finds these. (Now each `stop_app` and `start_app` leaves about 10 KB, some of it the log of definitions, which is cut in time. This was one of the two reasons why each `stop_app` and `start_app` left the whole old broker behind, with 9 KB more for each static shovel.)
 - What `runtime.entropy().bytes(n)` gives, if it is returned (170 bytes); `randomOctets` makes a list of it first.
 
 - An exception that goes through a function: some of what the function had in hand is not let go of. So a connection notes that it waits

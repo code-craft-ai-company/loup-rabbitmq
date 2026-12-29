@@ -424,6 +424,18 @@ def typed_at_a_terminal():
         assert b.tool("authenticate_user", "anna", "typed")[0] == 0
 
 
+def left_by_restarts():
+    """KB, for each stop and start of the application."""
+    def again(times):
+        for _ in range(times): assert S.B.tool("stop_app")[0] == 0 and S.B.tool("start_app")[0] == 0
+        time.sleep(1)
+        return S.B.rss_kb()
+    # (After about twenty the heap is as large as it needs to be. It grows in steps, but what a leak takes, it takes each time. What the log of
+    # definitions gets stays, 10 KB with all else.)
+    rss = [again(n) for n in (20, 12, 12)]
+    return min(rss[1] - rss[0], rss[2] - rss[1]) // 12
+
+
 @test
 def encrypted_again_and_again():
     """What it takes to open them is let go of (stretching the key once lost a list in each of its iterations)."""
@@ -434,13 +446,17 @@ def encrypted_again_and_again():
                                                             DECODER % ', {passphrase, "hello"}'))
     S.B.restart()
 
-    def again(times):
-        for _ in range(times): assert S.B.tool("stop_app")[0] == 0 and S.B.tool("start_app")[0] == 0
-        time.sleep(1)
-        return S.B.rss_kb()
-    was = again(10)
-    left = (again(15) - was) // 15
-    assert left < 400, "%d KB each time" % left
+    left = left_by_restarts()
+    assert left < 20, "%d KB each time" % left
+
+
+@test
+def application_again_and_again():
+    """Neither the shovels nor anything else of the old broker stays (it once did, for an object that nobody let go of)."""
+    advanced("[].")
+    S.B.restart()
+    left = left_by_restarts()
+    assert left < 20, "%d KB each time" % left
 
 
 def cleanup():
