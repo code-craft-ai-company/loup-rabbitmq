@@ -1,0 +1,284 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Erlang terms as bytes: what `term_to_binary` makes of those that `erlang_terms` knows, and back. Floats, maps, compressed
+# terms and binaries that are no text are refused.
+
+from rabbit_common.erlang_terms import (ATOM, BINARY, LIST, NUMBER, STRING, TUPLE, Term, TermError);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_misc import (codesOf, textOfCodes);
+
+const VERSION: int = 131;
+const DEEPEST: int = 100;
+
+# ---- characters
+
+# The numbers of the characters in UTF-8; none if it is not that.
+func charactersIn(codes: list[int]): list[int]? {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < codes.length()) {
+        let c = codes[i];
+        var more = 0;
+        var n = c;
+        if (c >= 240 and c < 245) { more = 3; n = c & 7; } else if (c >= 224) { more = 2; n = c & 15; }
+        else if (c >= 194) { more = 1; n = c & 31; } else if (c > 127) { return None; }
+        if (c >= 245 or i + more >= codes.length()) { return None; }
+        for (k in 0..more) {
+            let d = codes[i + 1 + k];
+            if (d < 128 or d > 191) { return None; }
+            n = n * 64 + (d & 63);
+        }
+        out.push(n);
+        i = i + more + 1;
+    }
+    return Some(out);
+}
+func addCharacter(edits out: list[int], c: int): void {
+    if (c < 128) { out.push(c); return; }
+    if (c < 2048) { out.push(192 | (c >> 6)); } else {
+        if (c < 65536) { out.push(224 | (c >> 12)); } else {
+            out.push(240 | (c >> 18));
+            out.push(128 | ((c >> 12) & 63));
+        }
+        out.push(128 | ((c >> 6) & 63));
+    }
+    out.push(128 | (c & 63));
+}
+# What Erlang would print between quotes.
+func isShown(c: int): bool {
+    return (c >= 32 and c < 127) or (c >= 160 and c < 55296) or (c > 57343 and c < 1114112) or (c >= 8 and c <= 13) or c == 27;
+}
+# A list of numbers, which is a string if all of them are characters.
+safe func listFrom(numbers: list[int]): Term {
+    var isText = numbers.length() > 0;
+    for (n in numbers) { if (not isShown(n)) { isText = false; } }
+    if (isText) {
+        var codes: list[int] = [];
+        for (n in numbers) { addCharacter(edits: codes, n); }
+        return Term(STRING, textOfCodes(codes));
+    }
+    let out = Term(LIST, "");
+    for (n in numbers) { out.add(Term(NUMBER, n.to_string())); }
+    return out;
+}
+
+# ---- to bytes
+
+func addSize(edits out: list[int], n: int, count: int): void {
+    for (i in 0..count) { out.push((n >> ((count - 1 - i) * 8)) & 255); }
+}
+func addNumber(edits out: list[int], text: string): void {
+    match parseInt(text) {
+        Ok(n) => {
+            if (n >= 0 and n < 256) {
+                out.push(97);
+                out.push(n);
+            } else if (n >= -2147483648 and n <= 2147483647) {
+                out.push(98);
+                addSize(edits: out, n, 4);
+            } else {
+                if (n < -9223372036854775807) { throw TermError("the number is too large"); }
+                var left = n;
+                var sign = 0;
+                if (n < 0) { left = 0 - n; sign = 1; }
+                var some: list[int] = [];
+                while (left > 0) { some.push(left & 255); left = left >> 8; }
+                out.push(110);
+                out.push(some.length());
+                out.push(sign);
+                for (b in some) { out.push(b); }
+            }
+        }
+        Err(e) => { throw TermError("not a number that is known here: " + text); }
+    }
+}
+func addString(edits out: list[int], text: string): void {
+    var all: list[int] = [];
+    let codes = codesOf(text);
+    match charactersIn(codes) {
+        Some(some) => { all = some; }
+        None => { throw TermError("not UTF-8"); }
+    }
+    if (all.length() == 0) { out.push(106); return; }
+    var isSmall = all.length() < 65536;
+    for (c in all) { if (c > 255) { isSmall = false; } }
+    if (isSmall) {
+        out.push(107);
+        addSize(edits: out, all.length(), 2);
+        for (c in all) { out.push(c); }
+        return;
+    }
+    out.push(108);
+    addSize(edits: out, all.length(), 4);
+    for (c in all) { let t = c.to_string(); addNumber(edits: out, t); }
+    out.push(106);
+}
+# The numbers of a list that has nothing else than bytes.
+func onlyBytes(t: Term): list[int]? {
+    var out: list[int] = [];
+    for (x in t.items) {
+        if (x.kind != NUMBER) { return None; }
+        match parseInt(x.text) {
+            Ok(n) => { if (n < 0 or n > 255) { return None; } out.push(n); }
+            Err(e) => { return None; }
+        }
+    }
+    if (out.length() == 0 or out.length() > 65535) { return None; }
+    return Some(out);
+}
+func addTerm(edits out: list[int], t: Term): void {
+    if (t.kind == NUMBER) { addNumber(edits: out, t.text); return; }
+    if (t.kind == STRING) { addString(edits: out, t.text); return; }
+    if (t.kind == ATOM or t.kind == BINARY) {
+        let codes = codesOf(t.text);
+        if (t.kind == BINARY) {
+            out.push(109);
+            addSize(edits: out, codes.length(), 4);
+        } else if (codes.length() < 256) {
+            out.push(119);
+            out.push(codes.length());
+        } else {
+            out.push(118);
+            addSize(edits: out, codes.length(), 2);
+        }
+        for (c in codes) { out.push(c); }
+        return;
+    }
+    let n = t.length();
+    if (t.kind == TUPLE) {
+        if (n < 256) {
+            out.push(104);
+            out.push(n);
+        } else {
+            out.push(105);
+            addSize(edits: out, n, 4);
+        }
+        for (x in t.items) { addTerm(edits: out, x); }
+        return;
+    }
+    if (n == 0) { out.push(106); return; }
+    match onlyBytes(t) {
+        Some(some) => {
+            out.push(107);
+            addSize(edits: out, n, 2);
+            for (b in some) { out.push(b); }
+            return;
+        }
+        None => {}
+    }
+    out.push(108);
+    addSize(edits: out, n, 4);
+    for (x in t.items) { addTerm(edits: out, x); }
+    out.push(106);
+}
+## A TermError if it has something that is not known here.
+pub func codesOfTerm(t: Term): list[int] {
+    var out: list[int] = [VERSION];
+    addTerm(edits: out, t);
+    return out;
+}
+
+# ---- from bytes
+
+class ByteReader {
+    let codes: list[int];
+    var at: int;
+    pub func constructor(codes: list[int]) {
+        self.codes = codes;
+        self.at = 0;
+    }
+    pub func left(): int { return self.codes.length() - self.at; }
+    pub modifier func one(): int {
+        if (self.left() < 1) { throw TermError("it ends too early"); }
+        self.at = self.at + 1;
+        return self.codes[self.at - 1];
+    }
+    pub modifier func number(count: int): int {
+        var n = 0;
+        for (i in 0..count) { n = n * 256 + self.one(); }
+        return n;
+    }
+    pub modifier func some(count: int): list[int] {
+        if (count > self.left()) { throw TermError("it ends too early"); }
+        var out: list[int] = [];
+        for (i in 0..count) { out.push(self.codes[self.at + i]); }
+        self.at = self.at + count;
+        return out;
+    }
+    modifier func _text(count: int): string {
+        let codes = self.some(count);
+        if (charactersIn(codes) == None) { throw TermError("not UTF-8"); }
+        return textOfCodes(codes);
+    }
+    # Atoms in the older way are Latin-1.
+    modifier func _oldText(count: int): string {
+        var out: list[int] = [];
+        for (c in self.some(count)) { addCharacter(edits: out, c); }
+        return textOfCodes(out);
+    }
+    safe modifier func _many(kind: int, count: int, depth: int): Term {
+        # (each has a byte at least)
+        if (count > self.left()) { throw TermError("it ends too early"); }
+        let out = Term(kind, "");
+        for (i in 0..count) {
+            let t = self.term(depth + 1);
+            out.add(t);
+        }
+        return out;
+    }
+    safe modifier func _list(count: int, depth: int): Term {
+        let out = self._many(LIST, count, depth);
+        if (self.one() != 106) { throw TermError("a list that does not end as one"); }
+        var numbers: list[int] = [];
+        for (t in out.items) {
+            if (t.kind == NUMBER) { match parseInt(t.text) { Ok(n) => { numbers.push(n); } Err(e) => {} } }
+        }
+        if (numbers.length() == count) { return listFrom(numbers); }
+        return out;
+    }
+    safe modifier func _large(): Term {
+        let count = self.one();
+        let sign = self.one();
+        var n = 0;
+        let some = self.some(count);
+        for (i in 0..count) {
+            let b = some[count - 1 - i];
+            if (n > 36028797018963967) { throw TermError("the number is too large"); }
+            n = n * 256 + b;
+        }
+        if (sign != 0) { n = 0 - n; }
+        return Term(NUMBER, n.to_string());
+    }
+    pub safe modifier func term(depth: int): Term {
+        if (depth > DEEPEST) { throw TermError("it is too deep"); }
+        let kind = self.one();
+        if (kind == 97) { return Term(NUMBER, self.one().to_string()); }
+        if (kind == 98) {
+            var n = self.number(4);
+            if (n > 2147483647) { n = n - 4294967296; }
+            return Term(NUMBER, n.to_string());
+        }
+        if (kind == 110) { return self._large(); }
+        if (kind == 119 or kind == 118) { return Term(ATOM, self._text(self.number(120 - kind))); }
+        if (kind == 115) { return Term(ATOM, self._oldText(self.number(1))); }
+        if (kind == 100) { return Term(ATOM, self._oldText(self.number(2))); }
+        if (kind == 109) { return Term(BINARY, self._text(self.number(4))); }
+        if (kind == 107) {
+            let numbers = self.some(self.number(2));
+            return listFrom(numbers);
+        }
+        if (kind == 106) { return Term(LIST, ""); }
+        if (kind == 104) { return self._many(TUPLE, self.number(1), depth); }
+        if (kind == 105) { return self._many(TUPLE, self.number(4), depth); }
+        if (kind == 108) { return self._list(self.number(4), depth); }
+        throw TermError("a kind of term that is not known here: " + kind.to_string());
+    }
+}
+## What follows the term is not looked at, as Erlang does it.
+pub safe func termOfCodes(codes: list[int]): Term {
+    let r = ByteReader(codes);
+    if (r.one() != VERSION) { throw TermError("not a term"); }
+    return r.term(0);
+}

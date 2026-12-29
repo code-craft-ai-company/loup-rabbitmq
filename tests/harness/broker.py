@@ -6,7 +6,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 
 class Broker:
-    def __init__(self, log=None, options=(), plugins=(), config=""):
+    def __init__(self, log=None, options=(), plugins=(), config="", start=True):
         self.port, self.node_port = free_port(), free_port()
         self.home = tempfile.mkdtemp(prefix="loup-rabbitmq-")
         self.data = os.path.join(self.home, "data")
@@ -34,6 +34,8 @@ class Broker:
             with open(path, "w") as f:
                 f.write("management.tcp.port = %d\nmanagement.tcp.ip = 127.0.0.1\n%s" % (self.management_port, config))
             self.options += ["--config", path]
+        if not start:
+            return
         try:
             self.start()
         except Exception:
@@ -61,8 +63,12 @@ class Broker:
         self.launch()
         self.wait()
 
-    def launch(self):
-        self.process = subprocess.Popen(self.command(), stdout=self.log, stderr=subprocess.STDOUT, env=self.environment())
+    def launch(self, typed=None):
+        self.process = subprocess.Popen(self.command(), stdout=self.log, stderr=subprocess.STDOUT, env=self.environment(),
+                                        stdin=subprocess.PIPE if typed else None)
+        if typed:
+            self.process.stdin.write(typed.encode())
+            self.process.stdin.close()
 
     def wait(self):
         for _ in range(400):

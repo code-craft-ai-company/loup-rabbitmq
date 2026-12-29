@@ -1,0 +1,143 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/decode_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/decrypt_conf_value_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/encode_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/encrypt_conf_value_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/list_ciphers_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/list_hashes_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/formatters/encrypted_conf_value.ex
+
+# The commands that encrypt values for the configuration files, and open them again. They need no node.
+
+from rabbit_common.erlang_terms import (ATOM, BINARY, NUMBER, STRING, TUPLE, Term, TermError, parseTerm);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (codesOf);
+from rabbit_common.rabbit_pbe import (DEFAULT_CIPHER, DEFAULT_HASH, DEFAULT_ITERATIONS, Secrecy, decryptTerm, encryptTerm,
+    supportedCiphers, supportedHashes);
+from rabbit_common.terms import (ListOf, atomOf, intOf, textOf);
+from rabbitmq_cli.command_spec import (Given);
+from rabbitmq_cli.outcome import (Got, Outcome, Step, isQuiet);
+
+const CLOSING: list[string] = ["encode", "encrypt_conf_value"];
+const OPENING: list[string] = ["decode", "decrypt_conf_value"];
+const TAG: string = "encrypted:";
+const VALUE: string = "Value to encode: ";
+const NOT_OPENED: string = "Failed to decrypt the value. Things to check: is the passphrase correct? Are the cipher and hash "
+    + "algorithms the same as those used for encryption?";
+
+func wantedCipher(o: Given): string { if (o.has("cipher")) { return o.text("cipher"); } return DEFAULT_CIPHER; }
+func wantedHash(o: Given): string { if (o.has("hash")) { return o.text("hash"); } return DEFAULT_HASH; }
+
+## What is wrong with the arguments, "" if nothing is.
+pub func configProblem(command: string, args: list[string], o: Given): string {
+    let opens = OPENING.contains(command);
+    if (not opens and not CLOSING.contains(command)) { return ""; }
+    if (opens and args.length() < 1) { return "not enough arguments: Please provide a value to decode and a passphrase"; }
+    if (args.length() > 2) { return "too many arguments."; }
+    if (not supportedCiphers().contains(wantedCipher(o))) {
+        if (opens) { return "Bad argument: The requested cipher is not supported"; }
+        return "Bad argument: The requested cipher is not supported.";
+    }
+    if (not supportedHashes().contains(wantedHash(o))) { return "Bad argument: The requested hash is not supported"; }
+    if (o.number("iterations", DEFAULT_ITERATIONS) < 1) {
+        if (opens) { return "Bad argument: The requested number of iterations is incorrect (must be a positive integer)"; }
+        return "Bad argument: The requested number of iterations is incorrect";
+    }
+    return "";
+}
+
+# For the formatters that are not Erlang's.
+safe func termForPrograms(t: Term): FieldValue {
+    if (t.kind == ATOM) { return atomOf(t.text); }
+    if (t.kind == NUMBER) { match parseInt(t.text) { Ok(n) => { return intOf(n); } Err(e) => { return textOf(t.text); } } }
+    if (t.kind == STRING or t.kind == BINARY) { return textOf(t.text); }
+    let out = ListOf();
+    for (x in t.items) { let v = termForPrograms(x); out.add(v); }
+    return out.value();
+}
+safe func termShown(t: Term, o: Given): Outcome {
+    if (o.text("formatter") == "erlang") { return Outcome.shown(t.shown()); }
+    return Outcome.value_(termForPrograms(t));
+}
+safe func closed(command: string, value: string, passphrase: string, o: Given, random: list[int]): Outcome {
+    var out: list[Term] = [];
+    try {
+        let codes = codesOf(value);
+        let t = parseTerm(codes);
+        let how = Secrecy(wantedCipher(o), wantedHash(o), o.number("iterations", DEFAULT_ITERATIONS), passphrase);
+        let text = encryptTerm(how, t, random);
+        out.push(Term(BINARY, text));
+    } catch (TermError as e) { return Outcome.failed("Error during cipher operation"); }
+    let made = out[0];
+    if (command == "encrypt_conf_value") {
+        if (o.text("formatter") == "encrypted_conf_value") { return Outcome.shown(TAG + made.text); }
+        return termShown(made, o);
+    }
+    let both = Term(TUPLE, "");
+    both.add(Term(ATOM, "encrypted"));
+    both.add(made);
+    return termShown(both, o);
+}
+safe func opened(command: string, value: string, passphrase: string, o: Given): Outcome {
+    var out: list[Term] = [];
+    try {
+        let codes = codesOf(value);
+        let t = parseTerm(codes);
+        var secret = "";
+        var given = t;
+        if (t.tag() == "encrypted" and t.length() == 2) { given = t.at(1); }
+        if (given.kind != STRING and given.kind != BINARY) { throw TermError("neither a string nor a binary"); }
+        secret = given.text;
+        if (command == "decrypt_conf_value" and t.kind != TUPLE and secret.startsWith(TAG)) {
+            secret = secret.substring(TAG.length(), secret.length());
+        }
+        let how = Secrecy(wantedCipher(o), wantedHash(o), o.number("iterations", DEFAULT_ITERATIONS), passphrase);
+        let found = decryptTerm(how, secret);
+        out.push(found);
+    } catch (TermError as e) { return Outcome.failed(NOT_OPENED); }
+    return termShown(out[0], o);
+}
+safe func done(command: string, value: string, passphrase: string, o: Given, random: list[int]): Step {
+    if (OPENING.contains(command)) { return Step.end(opened(command, value, passphrase, o)); }
+    return Step.end(closed(command, value, passphrase, o, random));
+}
+func wants(prompt: string, o: Given): Step {
+    if (isQuiet(o)) { return Step.line(""); }
+    return Step.line(prompt);
+}
+safe func passphraseFor(value: string, o: Given): Step {
+    let s = wants("Passphrase: ", o);
+    s.remember(value);
+    return s;
+}
+
+pub safe func configBegin(command: string, args: list[string], o: Given, random: list[int]): Step? {
+    if (command == "list_ciphers" or command == "list_hashes") {
+        var all = supportedCiphers();
+        if (command == "list_hashes") { all = supportedHashes(); }
+        let l = ListOf();
+        for (x in all) { l.add(atomOf(x)); }
+        let shown = l.value();
+        let o_ = Outcome.list_(shown);
+        return Some(Step.end(o_));
+    }
+    if (not OPENING.contains(command) and not CLOSING.contains(command)) { return None; }
+    if (args.length() == 0) { return Some(wants(VALUE, o)); }
+    if (args.length() == 1) { return Some(passphraseFor(args[0], o)); }
+    return Some(done(command, args[0], args[1], o, random));
+}
+## After a line was typed; `was.note` is the value if that was the passphrase.
+pub safe func configCarryOn(command: string, args: list[string], o: Given, was: Step, got: Got, random: list[int]): Step? {
+    if (not OPENING.contains(command) and not CLOSING.contains(command)) { return None; }
+    if (got.kind == "eof") { return Some(Step.end(Outcome.failed("not_enough_args"))); }
+    let typed = got.text.trim();
+    if (args.length() == 0 and was.note == "") {
+        if (typed == "") { return Some(Step.end(Outcome.failed("Error during cipher operation"))); }
+        return Some(passphraseFor(typed, o));
+    }
+    return Some(done(command, was.note, typed, o, random));
+}

@@ -173,7 +173,7 @@ than in the rest. `tests/harness/broker_tls.py` checks the broker with it.
   processors with instructions for it, as anything else would tell of the key by its time.
 - Not there, and refused if it is configured: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman, lists of revoked certificates, pre-shared keys. Also not
   there: resumed sessions (every connection makes a whole handshake), name constraints, keys that 3DES protects.
-- Not yet: TLS between nodes, `definitions.tls.*`, `log.syslog.ssl_options.*`, encrypted passwords of keys.
+- Not yet: TLS between nodes, `definitions.tls.*`, `log.syslog.ssl_options.*`.
 
 ### Logins by certificate, and the trust store
 
@@ -220,7 +220,15 @@ at once and watches what they cost while idle (lines with nothing to do are look
 
 Static shovels are written in `advanced.config` (`/etc/rabbitmq/advanced.config` or `RABBITMQ_ADVANCED_CONFIG_FILE`), as upstream has them
 now and as before 3.7. One of the nodes that have a shovel of that name runs it. Of that file only `rabbitmq_shovel` (`shovels` and
-`topology.predeclared`) and the queries of `rabbitmq_auth_backend_ldap` are ported; a node does not start with anything else in it.
+`topology.predeclared`) and the queries of `rabbitmq_auth_backend_ldap` are ported, and `config_entry_decoder` of `rabbit`; a node does not start with anything else in it.
+
+Values in `advanced.config` can be encrypted, `{encrypted, <<"...">>}`, such as the URIs of shovels, and so can the passwords in
+`rabbitmq.conf`, `encrypted:...`. As upstream has it, `config_entry_decoder` says how to open them and where the passphrase is: there, in a
+file, or typed at the terminal (`prompt`; asked once, not again when the application is started again). `rabbitmqctl encode`,
+`decode`, `encrypt_conf_value`, `decrypt_conf_value`, `list_ciphers` and `list_hashes` belong to it. There are fewer ciphers and hashes than
+in Erlang: AES with 128, 192 and 256 bits in the modes `cbc`, `cfb8`, `cfb128` and `ctr`, and MD5, SHA-1, SHA-256, SHA-384 and SHA-512;
+others are refused. Terms with floats, maps or binaries that are no text cannot be encrypted. A password such as `a:b` is taken as it
+is, where upstream takes any word before a colon for `encrypted`.
 
 The connections of shovels and federation links within the broker are listed as upstream's direct ones are: in the management API, its
 overview, the metrics, `list_channels`, the events and the limits of users and virtual hosts, but not in `list_connections`. Those of `local`
@@ -270,7 +278,7 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
 - The login `RABBIT-CR-DEMO`, a demonstration of upstream's, is refused in `auth_mechanisms`
   (shovels and links can use it with `auth_mechanism=crdemo`).
-- No consumer timeouts of classic queues or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
+- No consumer timeouts of classic queues. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
 - Pages of the management API that ask all nodes for statistics leave 1 to 3 KB behind for each request; the others nothing.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.

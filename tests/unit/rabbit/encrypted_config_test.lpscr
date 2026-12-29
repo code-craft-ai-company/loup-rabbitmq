@@ -1,0 +1,109 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/test/unit_config_value_encryption_SUITE.erl (partial)
+
+# Values of the configuration that are encrypted.
+
+from debug.assert import (expect, expectEq);
+from rabbit.advanced_config import (advancedTerm, applyAdvanced, applyTerm);
+from rabbit.encrypted_config import (ConfigDecoder, decoderIn, needsDecoder, openedSettings);
+from rabbit.rabbit_cuttlefish import (Environment, Setting, parseSettings);
+from rabbit.rabbit_settings import (Settings);
+from rabbit_common.erlang_terms import (Term, parseTerm);
+from rabbit_common.rabbit_misc import (AdminError, codesOf);
+from rabbit_common.rabbit_pbe import (Secrecy, encryptTerm);
+from rabbitmq_shovel.rabbit_shovel_config import (staticShovels);
+
+class Nowhere implements Environment {
+    pub func constructor() {}
+    pub func lookup(name: string): string? { return None; }
+}
+safe func termIn(text: string): Term { let codes = codesOf(text); return parseTerm(codes); }
+func random(): list[int] {
+    var out: list[int] = [];
+    for (i in 0..16) { out.push(i); }
+    for (i in 240..254) { out.push(i); }
+    out.push(255);
+    out.push(255);
+    return out;
+}
+
+# (upstream's own values take 1,000 iterations, which is too much here: static_shovels.py has them)
+safe func closed(text: string): string {
+    return encryptTerm(Secrecy("aes_128_cfb128", "md5", 2, "hello"), termIn(text), random());
+}
+safe func shovelsWith(decoder: string): string {
+    let one = closed("\"amqp://fred:secret@host1.domain/my_vhost\"");
+    let two = closed("\"amqp://john:secret@host2.domain/my_vhost\"");
+    return "[{rabbitmq_shovel, [{shovels, [{my_first_shovel, [{sources, [{brokers, [{encrypted, <<\"" + one
+        + "\">>}, {encrypted, \"" + two + "\"}]}]}, {destinations, [{broker, \"amqp://\"}]}, {queue, <<\"q\">>}]}]}]}, "
+        + "{rabbit, [{config_entry_decoder, [" + decoder + "]}]}].";
+}
+const LIKE_THAT: string = "{cipher, aes_128_cfb128}, {hash, md5}, {iterations, 2}, ";
+func failed(key: string): string {
+    return "Error while decrypting key '" + key + "'. Please check encrypted value, passphrase, and encryption configuration";
+}
+safe func test_shovels(): void {
+    let s = Settings();
+    applyAdvanced(shovelsWith(LIKE_THAT + "{passphrase, <<\"hello\">>}"), s);
+    let all = staticShovels(s.shovel);
+    expectEq(all[0].source.uris.join(" "),
+        "amqp://fred:secret@host1.domain/my_vhost amqp://john:secret@host2.domain/my_vhost", "opened");
+}
+safe func wrong(decoder: string): string {
+    let s = Settings();
+    try { applyAdvanced(shovelsWith(decoder), s); } catch (AdminError as e) { return e.message; }
+    return "";
+}
+safe func test_wrong_decoders(): void {
+    let missing = "Missing passphrase or missing passphrase read method in `config_entry_decoder`";
+    expectEq(wrong(LIKE_THAT + "{x, y}"), missing, "no passphrase");
+    expectEq(wrong("{passphrase, \"hello\"}"), failed("shovels"), "another cipher");
+    expectEq(wrong("{passphrase, 12}"), failed("shovels"), "an odd passphrase");
+    expectEq(wrong("{passphrase, prompt}"), failed("shovels"), "nobody typed it");
+    expect(wrong("{cipher, blowfish_cbc}, {passphrase, \"x\"}").contains("the cipher blowfish_cbc is not ported"), "a cipher");
+    expect(wrong("{hash, sha3_512}, {passphrase, \"x\"}").contains("the hash sha3_512 is not ported"), "a hash");
+    expect(wrong("{iterations, 0}, {passphrase, \"x\"}").contains("must be greater than 0"), "iterations");
+}
+safe func test_who_has_to_know_the_passphrase(): void {
+    let none: list[Setting] = [];
+    let t = advancedTerm(shovelsWith("{passphrase, {file, \"/a/b\"}}"));
+    let d = decoderIn(t);
+    expectEq(d.from_ + " " + d.path, "file /a/b", "a file");
+    expect(needsDecoder(t, none), "something is encrypted");
+    let u = advancedTerm("[{rabbit, [{config_entry_decoder, [{passphrase, prompt}]}]}].");
+    expectEq(decoderIn(u).from_, "prompt", "somebody types it");
+    expect(not needsDecoder(u, none), "nothing is");
+    let s = Settings();
+    applyTerm(u, decoderIn(u), s);
+}
+safe func applied(conf: string): Settings {
+    let s = Settings();
+    let d = ConfigDecoder("aes_128_cfb128", "md5", 2, "file", "/x");
+    d.learn("hello");
+    let all = parseSettings(conf, Nowhere());
+    s.applyOpened(openedSettings(all, d));
+    return s;
+}
+safe func test_settings(): void {
+    let one = closed("<<\"bunnies\">>");
+    let two = closed("\"encrypted:x\"");
+    let s = applied("default_pass = encrypted:" + one + "\nssl_options.password = encrypted:" + two
+        + "\nstomp.default_pass = encrypted:" + one
+        + "\nauth_ldap.other_bind.password = encrypted:" + one + "\ndefault_user = encrypted:abc");
+    expectEq(s.defaults.password + " " + s.tls.password + " " + s.stomp.password, "bunnies encrypted:x bunnies", "opened");
+    expectEq(s.defaults.user, "encrypted:abc", "this cannot be encrypted");
+    expectEq(applied("default_pass = a:b").defaults.password, "a:b", "a password with a colon");
+    for (x in ["default_pass=default_pass", "ssl_options.password=ssl_options", "default_users.a.password=default_users"]) {
+        let w = x.split("=");
+        var why = "";
+        try { let t = applied(w[0] + " = encrypted:abcd"); } catch (AdminError as e) { why = e.message; }
+        expectEq(why, failed(w[1]), w[0]);
+    }
+    var why = "";
+    let odd = closed("guest");
+    try { let t = applied("default_pass = encrypted:" + odd); } catch (AdminError as e) { why = e.message; }
+    expectEq(why, "default_pass: what was encrypted is neither a string nor a binary", "an atom");
+}

@@ -307,6 +307,93 @@ def wrong():
     S.B.start()
 
 
+def start_with(text, conf=""):
+    """What a node says that does not start with that."""
+    advanced(text)
+    more = []
+    if conf:
+        path = os.path.join(S.B.home, "more.conf")
+        with open(path, "w") as f: f.write(conf)
+        more = ["--config", path]
+    r = subprocess.run(S.B.command() + more, env=S.B.environment(), capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+    assert r.returncode != 0, r
+    return r.stdout + r.stderr
+
+
+def closed(term, *how, passphrase="hello"):
+    code, out, err = S.B.tool("-q", "encode", term, passphrase, *how)
+    assert code == 0, (out, err)
+    assert out.startswith('{encrypted,<<"') and out.endswith('">>}\n'), out
+    return out.strip()
+
+
+# Upstream's own: rabbit_shovel_test.app of unit_config_value_encryption_SUITE, for the passphrase in rabbit_shovel_test.passphrase.
+THEIRS = ("CfJXuka/uJYsqAtiJnwKpSY4moMPcOBh4sO8XDcdmhXbVYGKCDLKEilWPMfvOAQ2lN1BQneGn6bvDZi2+gDu6iHVKfafQAZSv8zcsVB3uYdBXFzqTCWO8TAsgG6LUMPT",
+          "dBO6n+G1OiBwZeLXhvmNYeTE57nhBOmicUBF34zo4nQjerzQaNoEk8GA2Ts5PzMhYeO6U6Y9eEmheqIr9Gzh2duLZic65ZMQtIKNpWcZJllEhGpk7aV1COr23Yur9fWG")
+LIKE_THEM = ("--cipher", "aes_256_cbc", "--hash", "sha512", "--iterations", "1000")
+DECODER = "{rabbit, [{config_entry_decoder, [{cipher, aes_256_cbc}, {hash, sha512}, {iterations, 1000}%s]}]}"
+
+
+@test
+def encrypted_uris():
+    """The passphrase stands in a file or in the configuration itself; upstream's own values are opened too."""
+    S.B.restart()
+    for text, uri_ in zip(THEIRS, ("amqp://fred:secret@host1.domain/my_vhost", "amqp://john:secret@host2.domain/my_vhost")):
+        code, out, err = S.B.tool("-q", "decode", '<<"%s">>' % text, "hello", *LIKE_THEM)
+        assert (code, out) == (0, '"%s"\n' % uri_), (code, out, err)
+    source, dest = closed('"%s"' % uri(), *LIKE_THEM), closed('<<"%s">>' % uri(), *LIKE_THEM)
+    shovel = ('{source, [{protocol, amqp091}, {uris, [%s]}, {declarations, [{\'queue.declare\', [{queue, <<"src">>}, durable]}]}, '
+              '{queue, <<"src">>}]}, {destination, [{protocol, amqp091}, {uris, [%s]}, {declarations, [{\'queue.declare\', '
+              '[{queue, <<"dst">>}, durable]}]}, {publish_properties, [{delivery_mode, 2}]}, {publish_fields, [{routing_key, <<"dst">>}]}]}'
+              % (source, dest))
+    word = os.path.join(S.B.home, "word")
+    with open(word, "w") as f: f.write("hello\r\nnot this\n")
+    whole = "[{rabbitmq_shovel, [{shovels, [{test, [%s]}]}]}, %s]."
+    for passphrase in ('{file, "%s"}' % word, '<<"hello">>', '"hello"'):
+        advanced(whole % (shovel, DECODER % (", {passphrase, %s}" % passphrase)))
+        S.B.restart()
+        runs()
+        with Amqp() as q:
+            q.ch.basic_publish("", "src", b"secret")
+            assert q.take("dst")[2] == b"secret"
+    # (nobody ever sees them)
+    assert uri() not in log() and "encrypted" not in log()
+    S.B.kill()
+    key = "Error while decrypting key 'shovels'. Please check encrypted value, passphrase, and encryption configuration"
+    missing = "Missing passphrase or missing passphrase read method in `config_entry_decoder`"
+    for passphrase, why in ((', {passphrase, "wrong"}', key), (', {passphrase, {file, "/no/such/file"}}', key),
+                            (", {passphrase, prompt}", key), ("", missing)):
+        said = start_with(whole % (shovel, DECODER % passphrase))
+        assert why in said, (passphrase, said)
+    assert missing in start_with("[{rabbitmq_shovel, [{shovels, [{test, [%s]}]}]}]." % shovel)
+    # (nothing is encrypted: nobody asks)
+    advanced("[%s]." % (DECODER % ", {passphrase, prompt}"))
+    S.B.start()
+
+
+@test
+def encrypted_settings():
+    """`encrypted:` in rabbitmq.conf, with the passphrase from advanced.config, also typed."""
+    code, out, err = S.B.tool("-q", "encrypt_conf_value", '<<"typed">>', "hello", *LIKE_THEM)
+    assert code == 0 and out.startswith("encrypted:"), (out, err)
+    code, back, err = S.B.tool("-q", "decrypt_conf_value", '"%s"' % out.strip(), "hello", *LIKE_THEM)
+    assert (code, back) == (0, '<<"typed">>\n'), (back, err)
+    conf = "default_user = anna\ndefault_pass = %s" % out
+    with_ = "[%s]." % DECODER
+    said = start_with(with_ % ', {passphrase, "wrong"}', conf)
+    assert "Error while decrypting key 'default_pass'" in said, said
+    with Broker(S.B.log.name + ".typed", config=conf, start=False) as b:
+        with open(os.path.join(b.home, "advanced.config"), "w") as f: f.write(with_ % ", {passphrase, prompt}")
+        b.launch(typed="hello\n")
+        b.wait()
+        assert "Please enter the passphrase to unlock encrypted configuration entries." in open(b.log.name).read()
+        assert b.tool("authenticate_user", "anna", "typed")[0] == 0
+        assert b.tool("authenticate_user", "anna", "hello")[0] != 0
+        # (asked once: the application can start again without anybody there)
+        assert b.tool("stop_app")[0] == 0 and b.tool("start_app")[0] == 0
+        assert b.tool("authenticate_user", "anna", "typed")[0] == 0
+
+
 def cleanup():
     advanced("[].")
     S.B.restart()

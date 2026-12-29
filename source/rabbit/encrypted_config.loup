@@ -1,0 +1,205 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_prelaunch/src/rabbit_prelaunch_conf.erl (partial)
+# Ports: deps/rabbitmq_prelaunch/src/rabbit_prelaunch_errors.erl (partial)
+
+# Values of the configuration that are encrypted: `{encrypted, <<"...">>}` in `advanced.config`, `encrypted:...` in `rabbitmq.conf`.
+# How to open them stands in `advanced.config`: `{rabbit, [{config_entry_decoder, [{passphrase, ...}, ...]}]}`.
+
+from rabbit.rabbit_cuttlefish import (Setting);
+from rabbit_common.erlang_terms import (ATOM, BINARY, LIST, NUMBER, STRING, TUPLE, Term, TermError, propIn);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit_common.rabbit_pbe import (DEFAULT_CIPHER, DEFAULT_HASH, DEFAULT_ITERATIONS, Secrecy, decryptTerm, supportedCiphers,
+    supportedHashes);
+
+pub const DECODER: string = "config_entry_decoder";
+const PREFIX: string = "encrypted:";
+const MISSING: string = "Missing passphrase or missing passphrase read method in `config_entry_decoder`";
+
+# The settings that may be encrypted, with the name that Erlang has for them where it is another; `*` is any word. (Upstream takes
+# every word before a colon for "encrypted" here, so that a password `a:b` keeps a node from starting; this does not.)
+const SECRETS: list[string] = ["definitions.https.url definitions", "definitions.tls.password definitions", "default_pass",
+    "default_users.*.password default_users", "anonymous_login_pass", "log.syslog.ssl_options.password protocol",
+    "amqp10_client.ssl_options.password ssl_options", "amqp_client.ssl_options.password ssl_options",
+    "ssl_options.password ssl_options", "auth_ldap.dn_lookup_bind.password dn_lookup_bind",
+    "auth_ldap.other_bind.password other_bind", "management.ssl.password ssl_config",
+    "management.listener.ssl_opts.password listener", "management.credential_encryption_secret credential_encryption_secret",
+    "management.oauth_client_secret oauth_client_secret", "management.oauth_resource_servers.*.label oauth_resource_servers",
+    "cluster_formation.aws.secret_key cluster_formation", "cluster_formation.consul.acl_token cluster_formation",
+    "cluster_formation.etcd.password cluster_formation", "prometheus.ssl.password ssl_config",
+    "stomp.default_pass default_user", "tracing.password password"];
+
+func fits(pattern: list[string], words: list[string]): bool {
+    if (pattern.length() != words.length()) { return false; }
+    for ((i, p) in pattern.enumerate()) { if (p != "*" and p != words[i]) { return false; } }
+    return true;
+}
+# Its name for Erlang; "" if it is not one that may be encrypted.
+func nameOfSecret(s: Setting): string {
+    let words = s.words();
+    for (x in SECRETS) {
+        let both = x.split(" ");
+        if (fits(both[0].split("."), words)) { return both[both.length() - 1]; }
+    }
+    return "";
+}
+func isEncrypted(s: Setting): bool { return s.value.startsWith(PREFIX) and s.value != PREFIX and nameOfSecret(s) != ""; }
+
+func hasEncrypted(t: Term): bool {
+    if (t.kind == TUPLE and t.length() == 2) { return t.tag() == "encrypted" or hasEncrypted(t.at(1)); }
+    if (t.kind == LIST) { for (x in t.items) { if (hasEncrypted(x)) { return true; } } }
+    return false;
+}
+
+pub class ConfigDecoder {
+    let _cipher: string;
+    let _hash: string;
+    let _iterations: int;
+    ## "value", "file", "prompt", "none", or "odd" for what no passphrase can be.
+    pub let from_: string;
+    pub let path: string;
+    var _passphrase: string?;
+    pub func constructor(cipher: string, hash: string, iterations: int, from_: string, path: string) {
+        self._cipher = cipher;
+        self._hash = hash;
+        self._iterations = iterations;
+        self.from_ = from_;
+        self.path = path;
+        self._passphrase = None;
+        if (from_ == "value") { self._passphrase = Some(path); }
+    }
+    ## If it is in a file or somebody has to be asked. One who does not learn it can open nothing.
+    pub modifier func learn(passphrase: string): void { self._passphrase = Some(passphrase); }
+    safe func open_(text: string, key: string): Term {
+        if (self.from_ == "none") { throw AdminError(MISSING); }
+        var made: list[Term] = [];
+        match self._passphrase {
+            Some(p) => {
+                try {
+                    let how = Secrecy(self._cipher, self._hash, self._iterations, p);
+                    let t = decryptTerm(how, text);
+                    made.push(t);
+                } catch (TermError as e) {}
+            }
+            None => {}
+        }
+        if (made.length() == 0) {
+            throw AdminError("Error while decrypting key '" + key + "'. Please check encrypted value, passphrase, and encryption "
+                + "configuration");
+        }
+        return made[0];
+    }
+}
+pub func noDecoder(): ConfigDecoder { return ConfigDecoder(DEFAULT_CIPHER, DEFAULT_HASH, DEFAULT_ITERATIONS, "none", ""); }
+
+func notHere(what: string): AdminError { return AdminError("rabbit." + DECODER + ": " + what); }
+
+## What the terms of `advanced.config` say about it.
+pub safe func decoderIn(all: Term): ConfigDecoder {
+    var found: list[Term] = [];
+    match propIn(all, "rabbit") {
+        Some(rabbit) => { match propIn(rabbit, DECODER) { Some(d) => { found.push(d); } None => {} } }
+        None => {}
+    }
+    if (found.length() == 0) { return noDecoder(); }
+    let d = found[0];
+    if (not d.isList()) { throw notHere("a list is expected instead of " + d.shown()); }
+    var cipher = DEFAULT_CIPHER;
+    var hash = DEFAULT_HASH;
+    var iterations = DEFAULT_ITERATIONS;
+    match propIn(d, "cipher") { Some(t) => { cipher = t.text; } None => {} }
+    match propIn(d, "hash") { Some(t) => { hash = t.text; } None => {} }
+    match propIn(d, "iterations") {
+        Some(t) => {
+            iterations = 0;
+            if (t.kind == NUMBER) { match parseInt(t.text) { Ok(n) => { iterations = n; } Err(e) => {} } }
+            if (iterations < 1) { throw notHere("iterations must be greater than 0"); }
+        }
+        None => {}
+    }
+    if (not supportedCiphers().contains(cipher)) { throw notHere("the cipher " + cipher + " is not ported to loup-rabbitmq"); }
+    if (not supportedHashes().contains(hash)) { throw notHere("the hash " + hash + " is not ported to loup-rabbitmq"); }
+    var from_ = "none";
+    var path = "";
+    match propIn(d, "passphrase") {
+        Some(t) => {
+            from_ = "odd";
+            if (t.kind == STRING or t.kind == BINARY) {
+                from_ = "value";
+                path = t.text;
+            } else if (t.kind == ATOM and t.text == "prompt") { from_ = "prompt"; }
+            else if (t.tag() == "file" and t.length() == 2 and (t.at(1).kind == STRING or t.at(1).kind == BINARY)) {
+                from_ = "file";
+                let name = t.at(1);
+                path = name.text;
+            }
+        }
+        None => {}
+    }
+    return ConfigDecoder(cipher, hash, iterations, from_, path);
+}
+## Whether something is to be decrypted at all; without that, nobody has to know the passphrase.
+pub safe func needsDecoder(advanced: Term, all: list[Setting]): bool {
+    for (s in all) { if (isEncrypted(s)) { return true; } }
+    for (app in advanced.items) {
+        if (app.kind == TUPLE and app.length() == 2) { if (hasEncrypted(app.at(1))) { return true; } }
+    }
+    return false;
+}
+
+safe func decrypted(t: Term, key: string, by: ConfigDecoder): Term {
+    if (not hasEncrypted(t)) { return t; }
+    if (t.tag() == "encrypted") {
+        let secret = t.at(1);
+        # (what is no text cannot be base64)
+        if (secret.kind != STRING and secret.kind != BINARY) { return by.open_("", key); }
+        return by.open_(secret.text, key);
+    }
+    let out = Term(t.kind, "");
+    for ((i, x) in t.items.enumerate()) {
+        if (t.kind == TUPLE and i == 0) { out.add(x); } else {
+            let y = decrypted(x, key, by);
+            out.add(y);
+        }
+    }
+    return out;
+}
+## The terms of `advanced.config` with everything opened.
+pub safe func openedTerms(all: Term, by: ConfigDecoder): Term {
+    let out = Term(all.kind, all.text);
+    for (app in all.items) {
+        if (app.kind == TUPLE and app.length() == 2 and hasEncrypted(app.at(1))) {
+            let name = app.at(0);
+            let settings = app.at(1);
+            let opened = Term(settings.kind, settings.text);
+            for (x in settings.items) {
+                var key = "";
+                if (x.kind == TUPLE and x.length() == 2) { let first = x.at(0); key = first.text; }
+                let y = decrypted(x, key, by);
+                opened.add(y);
+            }
+            let whole = Term(TUPLE, "");
+            whole.add(name);
+            whole.add(opened);
+            out.add(whole);
+        } else { out.add(app); }
+    }
+    return out;
+}
+## The settings of `rabbitmq.conf` likewise.
+pub safe func openedSettings(all: list[Setting], by: ConfigDecoder): list[Setting] {
+    var out: list[Setting] = [];
+    for (s in all) {
+        if (isEncrypted(s)) {
+            let t = by.open_(s.value.substring(PREFIX.length(), s.value.length()), nameOfSecret(s));
+            if (t.kind != STRING and t.kind != BINARY) {
+                throw AdminError(s.key + ": what was encrypted is neither a string nor a binary");
+            }
+            out.push(Setting(s.key, t.text, s.line));
+        } else { out.push(s); }
+    }
+    return out;
+}

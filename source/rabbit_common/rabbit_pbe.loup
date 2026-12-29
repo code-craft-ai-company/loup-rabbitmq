@@ -1,0 +1,153 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_pbe.erl
+
+# Terms that are encrypted with a passphrase, as `credentials_obfuscation_pbe` has it: a key by PBKDF2, AES, and base64 of the
+# salt, the first block and the rest. Of the ciphers and hashes of Erlang's crypto there are AES in three modes, and the
+# hashes that the broker has anyway.
+
+from loup_tls.tls_hash import (HASH_256, HASH_384, HASH_512);
+from loup_tls.tls_pbe import (HASH_MD5, HASH_SHA1, SlowAes, stretched);
+from rabbit_common.erlang_terms import (Term, TermError);
+from rabbit_common.external_terms import (codesOfTerm, termOfCodes);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_generator import (bytesFromInts);
+from rabbit_common.rabbit_misc import (base64, base64Decode, codesOf);
+
+pub const DEFAULT_CIPHER: string = "aes_128_cbc";
+pub const DEFAULT_HASH: string = "sha256";
+pub const DEFAULT_ITERATIONS: int = 1;
+## As many random bytes are needed to encrypt.
+pub const SALT_AND_FIRST: int = 32;
+
+const HASHES: list[string] = ["md5", "sha", "sha256", "sha384", "sha512"];
+const SIZES: list[int] = [HASH_MD5, HASH_SHA1, HASH_256, HASH_384, HASH_512];
+const MODES: list[string] = ["cbc", "cfb8", "cfb128", "ctr"];
+
+pub func supportedCiphers(): list[string] {
+    var out: list[string] = [];
+    for (m in MODES) { for (bits in ["128", "192", "256"]) { out.push("aes_" + bits + "_" + m); } }
+    return out;
+}
+pub func supportedHashes(): list[string] { return HASHES; }
+func sizeOfHash(name: string): int {
+    for ((i, h) in HASHES.enumerate()) { if (h == name) { return SIZES[i]; } }
+    throw TermError("there is no hash " + name);
+}
+
+## How something is encrypted, and with which passphrase.
+pub class Secrecy {
+    pub let cipher: string;
+    pub let hash: string;
+    pub let iterations: int;
+    pub let passphrase: string;
+    pub func constructor(cipher: string, hash: string, iterations: int, passphrase: string) {
+        self.cipher = cipher;
+        self.hash = hash;
+        self.iterations = iterations;
+        self.passphrase = passphrase;
+    }
+}
+
+func aesFor(s: Secrecy, salt: list[int]): SlowAes {
+    if (not supportedCiphers().contains(s.cipher)) { throw TermError("there is no cipher " + s.cipher); }
+    if (s.iterations < 1) { throw TermError("no iterations"); }
+    var size = 16;
+    if (s.cipher.startsWith("aes_192")) { size = 24; }
+    if (s.cipher.startsWith("aes_256")) { size = 32; }
+    let word = codesOf(s.passphrase);
+    let key = stretched(sizeOfHash(s.hash), word, salt, s.iterations, size);
+    return SlowAes(key);
+}
+# The modes in which the cipher makes a stream that the data is combined with.
+func streamed(aes: SlowAes, mode: string, first: list[int], data: list[int], isOpening: bool): list[int] {
+    var state: list[int] = [];
+    for (b in first) { state.push(b); }
+    var out: list[int] = [];
+    var some: list[int] = [];
+    for ((i, b) in data.enumerate()) {
+        if (mode == "cfb8" or i % 16 == 0) { some = aes.close_(state, 0); }
+        var with_ = 0;
+        if (mode != "cfb8") { with_ = i % 16; }
+        let made = b ^ some[with_];
+        out.push(made);
+        var sent = made;
+        if (isOpening) { sent = b; }
+        if (mode == "cfb8") {
+            for (k in 0..15) { state[k] = state[k + 1]; }
+            state[15] = sent;
+        } else if (mode == "cfb128") { state[with_] = sent; } else if (with_ == 15) {
+            var k = 15;
+            while (k >= 0) {
+                state[k] = (state[k] + 1) & 255;
+                if (state[k] != 0) { k = 0; }
+                k = k - 1;
+            }
+        }
+    }
+    return out;
+}
+
+## `random` is SALT_AND_FIRST random bytes, for this one time. The result is what stands in `{encrypted, <<"...">>}`.
+pub safe func encryptTerm(s: Secrecy, t: Term, random: list[int]): string {
+    if (random.length() != SALT_AND_FIRST) { throw TermError("random bytes are missing"); }
+    var salt: list[int] = [];
+    var first: list[int] = [];
+    for ((i, b) in random.enumerate()) { if (i < 16) { salt.push(b); } else { first.push(b); } }
+    let aes = aesFor(s, salt);
+    var data = codesOfTerm(t);
+    var more = 1;
+    let isCbc = s.cipher.endsWith("cbc");
+    if (isCbc) { more = 16 - data.length() % 16; }
+    for (i in 0..more) { data.push(more); }
+    var out: list[int] = [];
+    for (b in random) { out.push(b); }
+    if (isCbc) {
+        var last = first;
+        for (n in 0..data.length() / 16) {
+            var block: list[int] = [];
+            for (i in 0..16) { block.push(data[n * 16 + i] ^ last[i]); }
+            last = aes.close_(block, 0);
+            for (b in last) { out.push(b); }
+        }
+    } else {
+        let mode = s.cipher.substring(8, s.cipher.length());
+        let made = streamed(aes, mode, first, data, false);
+        for (b in made) { out.push(b); }
+    }
+    return base64(bytesFromInts(out));
+}
+
+## Whatever is wrong is a TermError. A wrong passphrase is found by what comes out, which is no term.
+pub safe func decryptTerm(s: Secrecy, text: string): Term {
+    var all: list[int] = [];
+    match base64Decode(text) {
+        Some(some) => { all = some; }
+        None => { throw TermError("not base64"); }
+    }
+    if (all.length() <= SALT_AND_FIRST) { throw TermError("it is too short"); }
+    var salt: list[int] = [];
+    var first: list[int] = [];
+    var data: list[int] = [];
+    for ((i, b) in all.enumerate()) { if (i < 16) { salt.push(b); } else if (i < 32) { first.push(b); } else { data.push(b); } }
+    let isCbc = s.cipher.endsWith("cbc");
+    if (isCbc and data.length() % 16 != 0) { throw TermError("not whole blocks"); }
+    let aes = aesFor(s, salt);
+    var out: list[int] = [];
+    if (isCbc) {
+        for (n in 0..data.length() / 16) {
+            let block = aes.open_(data, n * 16);
+            for (i in 0..16) { out.push(block[i] ^ all[16 + n * 16 + i]); }
+        }
+    } else {
+        let mode = s.cipher.substring(8, s.cipher.length());
+        out = streamed(aes, mode, first, data, true);
+    }
+    # (upstream does not look at the others that it takes away)
+    let more = out[out.length() - 1];
+    if (more > out.length()) { throw TermError("the passphrase is wrong"); }
+    for (i in 0..more) { let b = out.pop(); }
+    return termOfCodes(out);
+}
