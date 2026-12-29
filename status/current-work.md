@@ -217,6 +217,10 @@ and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of ups
 `static_shovels.py`), and the cases of all of them were compared with ours one by one, as were the sources, function by function. `silent` in `shovel.py` stops the other broker without a word; `five_hundred` runs so many
 at once and watches what they cost while idle (lines with nothing to do are looked at four times a second, `OutgoingLines.tick`). `shovels_that_cannot.py` has a hundred shovels that never connect
 (no such host, port, virtual host or queue, a wrong password, no permission) and watches that their attempts leave nothing. `shovel_faults.py` kills the source or the destination again and again while messages go: with `on-confirm` none is lost.
+`shovel_storms.py SEED,SEED LOGDIR` does to twelve shovels between quorum queues in a cluster of three nodes whatever comes up: nodes are killed, stand still, are cut off or
+stop their application, and shovels are restarted, changed, deleted and made again. In the end every confirmed message must have arrived, and each queue has one consumer. It found that a
+consumer could stay behind with its messages, or lose its credit, when a leader went while a client sent its commands again (a quorum queue now numbers the commands of each client), and that
+a node that lagged behind took a parameter it was given for one that it had already (in a cluster such a change now goes to all nodes, too).
 
 Static shovels are written in `advanced.config` (`/etc/rabbitmq/advanced.config` or `RABBITMQ_ADVANCED_CONFIG_FILE`), as upstream has them
 now and as before 3.7. One of the nodes that have a shovel of that name runs it. Of that file only `rabbitmq_shovel` (`shovels` and

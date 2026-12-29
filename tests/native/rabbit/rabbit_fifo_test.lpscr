@@ -16,7 +16,7 @@ from amqp10_common.amqp10_binary_parser import (noValues, symbol10, utf810);
 from rabbit.rabbit_fifo_notes import (readNotes, writeNotes);
 from rabbit.rabbit_fifo_msg import (claimCommand, creditCommand, CREDITED, CreditReply, modifyCommand, Modification, CLOCK, ConsumerSpec, DELIVERY, DISCARD, DLX_AT_LEAST_ONCE, DLX_AT_MOST_ONCE, DLX_SETTLE,
     DONE, DOWN, FAILED, FifoConfig, FifoDelivery, FifoEvent, FifoParcel, GOT, NEW_LEADER, NODE_DOWN, NODE_UP, NOT_TAKEN, PURGE, REGISTER,
-    RELEASED, RETRY_FAILED, RETRY_RETURNED, RETURN, SETTLE, STATUS, cancelCommand, checkoutCommand, configCommand,
+    ENQUEUE, RELEASED, RETRY_FAILED, RETRY_RETURNED, RETURN, SETTLE, STATUS, cancelCommand, checkoutCommand, configCommand,
     dequeueCommand, dlxCheckoutCommand, enqueueCommand, idsCommand, nodeCommand, plainCommand);
 
 const A: string = "a@x/1.1.1";
@@ -82,11 +82,21 @@ safe func words(e: FifoEvent): string {
 class Ear implements FifoHost {
     pub var said: list[string];
     pub var released: int;
+    # The tests' own numbers of the commands, by client and number.
+    pub var labels: dict[string, int];
     pub func constructor() {
         self.said = [];
+        self.labels = {};
         self.released = 0;
     }
-    pub safe modifier func tell(e: FifoEvent): void { self.said.push(e.client.substring(0, 1) + " " + words(e)); }
+    pub safe modifier func tell(e: FifoEvent): void {
+        if (e.kind == DONE) {
+            let n = self.labels.get(e.client + " " + e.number.to_string()).unwrap_or(e.number);
+            self.said.push(e.client.substring(0, 1) + " done " + n.to_string());
+            return;
+        }
+        self.said.push(e.client.substring(0, 1) + " " + words(e));
+    }
     pub safe modifier func taken(client: string, number: int): void {
         self.said.push(client.substring(0, 1) + " taken " + number.to_string());
     }
@@ -95,6 +105,7 @@ class Ear implements FifoHost {
         let x = e;
         x.need(false);
     }
+    pub safe modifier func call(who: string, n: int, label: int): void { self.labels[who + " " + n.to_string()] = label; }
     pub func died(dlx: int, reason: string, n: int): void {}
     pub safe modifier func bury(parcel: FifoParcel): void {
         for (m in parcel.all) { self.said.push("dead " + text(m) + " " + m.reason); }
@@ -121,6 +132,17 @@ safe func message(body: string, priority: int, ttl: int): Message {
     return newMessage("", "q", w.view(), b.filled(), p);
 }
 
+safe func numbered(data: BufferView, n: int): BufferView {
+    let r = WireReader(data);
+    let w = WireWriter(data.length() + 8);
+    w.u8(r.u8());
+    w.shortstr(r.shortstr());
+    let old = r.u64();
+    w.u64(n);
+    w.bytesOf(r.slice(r.left()));
+    return w.view();
+}
+
 class Queue {
     pub var fifo: QuorumFifo;
     pub let ear: Ear;
@@ -128,6 +150,8 @@ class Queue {
     pub var now: int;
     pub var log: list[LogEntry];
     var seqs: dict[string, int];
+    # The numbers of the clients' last commands.
+    var last: dict[string, int];
     pub safe func constructor(c: FifoConfig) {
         let e = Ear();
         self.ear = e;
@@ -137,11 +161,30 @@ class Queue {
         self.now = 1000;
         self.log = [];
         self.seqs = {};
+        self.last = {};
         f.leads();
         self.run(configCommand(c));
     }
-    ## Applies a command and says what was said.
+    ## Applies a client's command as the next one of that client, whatever number it has, and says what was said.
     pub safe modifier func run(data: BufferView): string {
+        let r = WireReader(data);
+        let kind = r.u8();
+        let who = r.shortstr();
+        let label = r.u64();
+        if (kind == NODE_UP) {
+            let prefix = r.longstr();
+            for (c in self.last.keys()) { if (c.startsWith(who) and not c.startsWith(prefix)) { self.last[c] = 0; } }
+        }
+        if (label == 0 or kind == ENQUEUE) { return self.exactly(data); }
+        let n = self.last.get(who).unwrap_or(0) + 1;
+        self.last[who] = n;
+        if (kind == DOWN) { self.last[who] = 0; }
+        let e = self.ear;
+        e.call(who, n, label);
+        return self.exactly(numbered(data, n));
+    }
+    ## And with the number that it has.
+    pub safe modifier func exactly(data: BufferView): string {
         self.index = self.index + 1;
         let e = LogEntry(1, self.index, 1, 1, self.now, data);
         self.log.push(e);
@@ -481,6 +524,52 @@ safe func test_deferred_messages(): void {
     expectEq(q.run(claimCommand(A, 3, "s", ["other"])), "a done 3", "another has asked for it");
     q.run(plainCommand(DOWN, B, 5));
     expectEq(q.fifo.ready(), 3, "what it had is back, and the other got one");
+}
+
+safe func credited(tag: string): BufferView {
+    let none: list[TableEntry] = [];
+    return checkoutCommand(B, 1, tag, ConsumerSpec(true, 0, 0, 60000, false, "u", none, 0));
+}
+
+# What a client sends again after a change of the leader has no effect again, also when the rest of it never comes.
+safe func test_commands_that_come_again(): void {
+    let q = plain();
+    expectEq(q.exactly(credited("r")), "b done 1", "a receiver");
+    expectEq(q.exactly(creditCommand(B, 2, "r", 0, 3, false)), "b r count 0 credit 3 ready 0", "has credit");
+    q.put("1");
+    expectEq(q.exactly(credited("r")), "b done 1", "it hears the same again");
+    q.replace();
+    expectEq(q.put("2"), "a taken 2; b r: 1=2", "and still has credit");
+    expectEq(q.exactly(creditCommand(B, 2, "r", 0, 3, false)), "b r count 2 credit 1 ready 0", "it does not get more");
+    expectEq(q.exactly(idsCommand(SETTLE, B, 4, "r", [0])), "", "one before this got lost");
+    expectEq(q.fifo.checkedOut(), 2, "so it waits for that one");
+    expectEq(q.exactly(idsCommand(SETTLE, B, 3, "r", [0])), "b done 3", "here it is");
+    expectEq(q.exactly(idsCommand(SETTLE, B, 4, "r", [1])), "b done 4", "and the other again");
+    expectEq(q.exactly(idsCommand(RETURN, B, 4, "r", [1])), "b done 4", "but once");
+    expectEq(q.fifo.checkedOut() + q.fifo.ready(), 0, "both are gone");
+    expectEq(q.exactly(plainCommand(DOWN, B, 6)), "", "not before the fifth");
+    expectEq(q.exactly(cancelCommand(B, 5, "r", true)), "b done 5", "the fifth");
+    expectEq(q.exactly(plainCommand(DOWN, B, 6)), "b done 6", "now it goes");
+    expectEq(q.exactly(creditCommand(B, 2, "r", 0, 3, false)), "", "nobody has begun");
+    expectEq(q.exactly(plainCommand(DOWN, B, 6)), "b done 6", "whoever goes again hears that it is gone");
+    expectEq(q.fifo.consumerCount(), 0, "no consumer");
+}
+
+safe func test_a_get_that_comes_again(): void {
+    let q = plain();
+    q.put("1");
+    q.put("2");
+    expectEq(q.exactly(dequeueCommand(B, 1, "g", false, 60000)), "b got 1 left 1", "a message");
+    expectEq(q.exactly(dequeueCommand(B, 1, "g", false, 60000)), "b got left 1", "not another one");
+    expectEq(q.exactly(dequeueCommand(B, 2, "h", true, 60000)), "b got 2 left 0", "one to acknowledge");
+    expectEq(q.exactly(dequeueCommand(B, 2, "h", true, 60000)), "b got 2 left 0", "is the same again");
+    q.put("3");
+    q.exactly(idsCommand(SETTLE, B, 3, "h", [0]));
+    expectEq(q.exactly(dequeueCommand(B, 2, "h", true, 60000)), "b got left 1", "and none once it is settled");
+    q.exactly(plainCommand(PURGE, B, 4));
+    q.put("4");
+    expectEq(q.exactly(plainCommand(PURGE, B, 4)), "b done 4", "a purge");
+    expectEq(q.fifo.ready(), 1, "takes no message that came after it");
 }
 
 class Dice {

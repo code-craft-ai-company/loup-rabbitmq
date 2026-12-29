@@ -182,6 +182,11 @@ func oneGet(timeout: int): ConsumerSpec {
     return ConsumerSpec(true, 1, 0, timeout, false, "", none);
 }
 
+# What `_turn` makes of a command.
+const NEXT: int = 0;
+const REPEATED: int = 1;
+const EARLY: int = 2;
+
 func keyOf(client: string, tag: string): string { return client + "\n" + tag; }
 
 class Enqueuer {
@@ -234,6 +239,8 @@ pub class QuorumFifo implements RaMachine {
     let returns: MessageList;
     let delayed: DelayedList;
     var enqueuers: dict[string, Enqueuer];
+    # The number of the last command (other than ENQUEUE) of each client, -1 if any may come next.
+    var commands: dict[string, int];
     # Those that messages go to; with a single active consumer, that one and those that still have some.
     var consumers: dict[string, FifoConsumer];
     var waiting: list[FifoConsumer];
@@ -271,6 +278,7 @@ pub class QuorumFifo implements RaMachine {
         self.returns = MessageList();
         self.delayed = DelayedList();
         self.enqueuers = {};
+        self.commands = {};
         self.consumers = {};
         self.waiting = [];
         self.service = [];
@@ -419,6 +427,14 @@ pub class QuorumFifo implements RaMachine {
         let client = r.shortstr();
         let number = r.u64();
         var reply: FifoEvent? = None;
+        if (number > 0 and kind != ENQUEUE) {
+            let turn = self._turn(kind, client, number);
+            if (turn == EARLY) { return; }
+            if (turn == REPEATED) {
+                self._sayAgain(kind, client, number, r);
+                return;
+            }
+        }
         if (kind == ENQUEUE) {
             if (not self._enqueue(e, client, number, r)) { return; }
         } else if (kind == REGISTER) {
@@ -492,6 +508,59 @@ pub class QuorumFifo implements RaMachine {
             None => {}
         }
         self._send();
+    }
+
+    # A client sends what it got no answer to once more, to the next leader for one, so that commands come twice, and after some
+    # that were lost. Each has its effect once, and after all before it: a CHECKOUT that came again after the CREDIT that
+    # followed it took the credit away, and one that came after DOWN brought back a consumer that is nobody's.
+    modifier func _turn(kind: int, client: string, number: int): int {
+        let last = self.commands.get(client).unwrap_or(0);
+        if (number == last + 1 or last < 0) {
+            self.commands[client] = number;
+            return NEXT;
+        }
+        if (number <= last) { return REPEATED; }
+        # (whoever goes and is not known here was heard before)
+        if (kind == DOWN and last == 0) { return NEXT; }
+        return EARLY;
+    }
+    # The answer to a command that had its effect before.
+    safe func _sayAgain(kind: int, client: string, number: int, r: WireReader): void {
+        var a = FifoEvent(DONE, client, number);
+        if (kind == REGISTER) {
+            a = FifoEvent(STATUS, client, number);
+            a.say("", not (self.config.rejects and self._isOver()), 0, 0);
+        } else if (kind == DEQUEUE) {
+            a = FifoEvent(GOT, client, number);
+            var got: list[FifoDelivery] = [];
+            let tag = r.longstr();
+            match self._consumer(keyOf(client, tag)) {
+                Some(c) => {
+                    match c.checked.head {
+                        Some(m) => { got.push(deliveryOf(m)); }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            a.say(tag, got.length() > 0, self.ready(), 0);
+            a.carry(got);
+        } else if (kind == CHECKOUT or kind == CREDIT) {
+            let key = keyOf(client, r.longstr());
+            var who = self._consumer(key);
+            for (w in self.waiting) { if (w.key() == key) { who = Some(w); } }
+            match who {
+                Some(c) => {
+                    if (kind == CREDIT) {
+                        self._tellCredit(FifoEvent(CREDITED, client, number), c, self._isActive(c));
+                        return;
+                    }
+                    a.say(c.tag, self._isActive(c), c.nextId, c.checked.length);
+                }
+                None => {}
+            }
+        }
+        self._tell(a);
     }
 
     safe func _tell(e: FifoEvent): void {
@@ -1171,6 +1240,7 @@ pub class QuorumFifo implements RaMachine {
 
     safe modifier func _down(client: string): void {
         let e = self.enqueuers.remove(client);
+        let n = self.commands.remove(client);
         var left: list[FifoConsumer] = [];
         for (w in self.waiting) { if (w.client != client) { left.push(w); } else { self._unclaim(w); } }
         self.waiting = left;
@@ -1181,6 +1251,7 @@ pub class QuorumFifo implements RaMachine {
     safe func _clientsOf(node: string): list[string] {
         var seen: dict[string, bool] = {};
         for (c in self.enqueuers.keys()) { if (nodeOf(c) == node) { seen[c] = true; } }
+        for (c in self.commands.keys()) { if (nodeOf(c) == node) { seen[c] = true; } }
         for (c in self.consumers.values()) { if (nodeOf(c.client) == node) { seen[c.client] = true; } }
         for (c in self.waiting) { if (nodeOf(c.client) == node) { seen[c.client] = true; } }
         if (self.deadWorker != "" and nodeOf(self.deadWorker) == node) { seen[self.deadWorker] = true; }
@@ -1494,6 +1565,7 @@ pub class QuorumFifo implements RaMachine {
     safe func _clients(): list[string] {
         var seen: dict[string, bool] = {};
         for (c in self.enqueuers.keys()) { seen[c] = true; }
+        for (c in self.commands.keys()) { seen[c] = true; }
         for (c in self.consumers.values()) { seen[c.client] = true; }
         for (c in self.waiting) { seen[c.client] = true; }
         return seen.keys();
@@ -1544,6 +1616,7 @@ pub class QuorumFifo implements RaMachine {
         self.parked = 0;
         self.service = [];
         self.enqueuers = {};
+        self.commands = {};
         self.parcels = [];
         self.bytes = 0;
         self.bytesOut = 0;
@@ -1593,6 +1666,11 @@ pub class QuorumFifo implements RaMachine {
         w.u32(self.service.length());
         for (c in self.service) { w.longstr(c.key()); }
         w.u64(self.parked);
+        w.u32(self.commands.length());
+        for (c in self.commands.keys()) {
+            w.shortstr(c);
+            w.u64(self.commands[c]);
+        }
         return w.view();
     }
 
@@ -1650,6 +1728,16 @@ pub class QuorumFifo implements RaMachine {
             }
         }
         self.parked = r.u64();
+        if (r.left() > 0) {
+            let known = r.u32();
+            for (var i = 0; i < known; i = i + 1) {
+                let client = r.shortstr();
+                self.commands[client] = r.u64();
+            }
+        } else {
+            # (a snapshot of before the numbers were kept)
+            for (c in self._clients()) { self.commands[c] = -1; }
+        }
         for (c in self.consumers.values()) { self._claimAgain(c); }
         for (c in self.waiting) { self._claimAgain(c); }
     }

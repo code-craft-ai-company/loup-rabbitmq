@@ -3,6 +3,7 @@
 
     shovel_cluster.py [LOGDIR] [test...]"""
 import base64, json, sys, time, traceback, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import cluster
 from broker import Broker
@@ -289,6 +290,36 @@ def static_ones(c):
     until(lambda: set(at().values()) == {a.name} and len(at()) == 4, 40)
 
 
+def deleted_here_and_made_there(c):
+    """What is made again on another node is there, also when that node has yet to hear that it was deleted."""
+    want = json.dumps({"value": {"src-uri": "amqp://", "src-queue": "a", "dest-uri": "amqp://", "dest-queue": "b"}}).encode()
+
+    def ask(n, method, body=None):
+        r = urllib.request.Request("http://127.0.0.1:%d/api/parameters/shovel/%%2F/again" % n.management_port, method=method, data=body)
+        r.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
+        with urllib.request.urlopen(r, timeout=25) as a: return a.status
+
+    def there(): return [len(api(n, "GET", "/parameters/shovel")) for n in c.nodes]
+    ask(c.nodes[0], "PUT", want)
+    until(lambda: there() == [1, 1, 1])
+    for late in 0, 1, 2:
+        c.cut(late)
+        ask(c.nodes[(late + 1) % 3], "DELETE")
+        assert there()[late] == 1, "it has heard of it"
+        with ThreadPoolExecutor(1) as pool:
+            made = pool.submit(ask, c.nodes[late], "PUT", want)
+            time.sleep(0.5)
+            c.heal()
+            assert made.result() in (201, 204), made.result()
+        until(lambda: there() == [1, 1, 1])
+        time.sleep(1)
+        assert there() == [1, 1, 1], there()
+
+
+deleted_here_and_made_there.proxied = True
+TESTS.append(deleted_here_and_made_there)
+
+
 def main():
     want = sys.argv[2:]
     if len(sys.argv) > 1: cluster.LOGS = sys.argv[1]
@@ -296,7 +327,7 @@ def main():
     for f in TESTS:
         if want and f.__name__ not in want: continue
         t = time.time()
-        c = Cluster(3, plugins=["rabbitmq_shovel_management"], management=True)
+        c = Cluster(3, plugins=["rabbitmq_shovel_management"], management=True, proxied=getattr(f, "proxied", False))
         try:
             f(c)
             print("%-30s ok %.1f s" % (f.__name__, time.time() - t), flush=True)

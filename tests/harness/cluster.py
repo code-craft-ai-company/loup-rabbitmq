@@ -17,7 +17,8 @@ def test(f):
 
 
 class Proxy:
-    """What goes from one node to another; `cut` drops it, as a broken network would, without closing anything.
+    """What goes from one node to another; `cut` holds it back without closing anything, as a broken network does: what was under way
+    comes later or, when a node has given the connection up by then, never. (No connection goes on with something missing.)
     `hang_up` closes too, so that the nodes notice at once."""
 
     def __init__(self, to):
@@ -52,8 +53,9 @@ class Proxy:
                 data = x.recv(65536)
                 if not data:
                     break
-                if not self.cut:
-                    y.sendall(data)
+                while self.cut:
+                    time.sleep(0.005)
+                y.sendall(data)
         except OSError:
             pass
         for s in (x, y):
