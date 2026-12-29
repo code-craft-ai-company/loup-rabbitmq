@@ -4,6 +4,7 @@ amqp10_dynamic_SUITE, amqp10_shovel_SUITE, direct_uri_credentials_SUITE, delete_
 tools/build.sh first. All that move messages do so over a socket, within the broker, and with the local protocol."""
 import base64, json, os, re, signal, socket, struct, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 import pika
+from auth_server import AuthServer
 from broker import Broker
 from amqp10_client import *
 from ports import free_port
@@ -479,6 +480,45 @@ def local_refusals_lose_nothing():
 
 
 @test
+def local_refusals_come_late():
+    """The same where a web server says who may write, and takes its time: nothing overtakes its answer."""
+    global B
+    others, lets = B, []
+    def rules(what, f):
+        no = what == "resource" and f["username"] == "restricted" and f["permission"] == "write" and f["resource"] == "exchange"
+        return "deny" if no and not lets else "allow"
+    with AuthServer(rules, delay=0.3) as a:
+        with Broker(sys.argv[2] + "/shovel-late.log", plugins=["rabbitmq_shovel_management", "rabbitmq_auth_backend_http"],
+                    config="auth_backends.1.authn = internal\nauth_backends.1.authz = http\n" + a.paths()) as B:
+            try:
+                ctl("add_user", "restricted", "restricted")
+                with Amqp() as q:
+                    q.queue("src")
+                    q.queue("dst")
+                    for i in range(20): q.publish("src", str(i))
+                    until(lambda: q.count("src") == 20)
+                    for mode in ("on-publish", "on-confirm"):
+                        lets.clear()
+                        set_(shovel("local", user="restricted", ack_mode=mode, reconnect_delay=1))
+                        until(lambda: reason() == '{access_refused,<<"restricted">>}', 20)
+                        time.sleep(3)
+                        clear()
+                        until(lambda: rows() == [])
+                        until(lambda: q.count("src") == 20)
+                        assert q.count("dst") == 0
+                        lets.append(1)
+                        set_(shovel("local", user="restricted", ack_mode=mode, reconnect_delay=1))
+                        until(lambda: q.count("dst") == 20 and q.count("src") == 0, 20)
+                        clear()
+                        until(lambda: rows() == [])
+                        assert [q.ch.basic_get("dst", True)[2] for _ in range(20)] == [b"%d" % i for i in range(20)]
+                        for i in range(20): q.publish("src", str(i))
+                        until(lambda: q.count("src") == 20)
+                    assert a.of("resource", username="restricted", permission="write", resource="exchange")
+            finally: B = others
+
+
+@test
 def local_reasons():
     """What a local shovel says of why it does not run."""
     with Amqp() as q:
@@ -521,6 +561,64 @@ def local_consumer_tag():
         begin(shovel("local"))
         tag = json.loads(ctl("list_consumers", "consumer_tag", "--formatter", "json", "-q"))[0]["consumer_tag"]
         assert re.fullmatch("test_[0-9a-f]{16}_receiver", tag), tag
+
+
+@test
+def events():
+    """Those of the event exchange: all that becomes of a shovel, however soon it goes again."""
+    assert B.tool("enable", "rabbitmq_event_exchange", script="rabbitmq-plugins")[0] == 0
+    with Amqp() as q:
+        q.queue("ev")
+        q.ch.queue_bind("ev", "amq.rabbitmq.event", "shovel.#")
+        path, value = "/parameters/shovel/%2F/test", {"value": shovel("local")}
+        q.queue("src")
+        q.queue("dst")
+        for i in range(25):
+            assert api("PUT", path, value)[0] == 201
+            until(lambda: [r["state"] for r in api("GET", "/shovels")[1]] == ["running"])
+            assert api("DELETE", path)[0] == 204
+            until(lambda: api("GET", "/shovels")[1] == [])
+            got = [q.take("ev") for _ in range(3)]
+            assert [m.routing_key for m, p, b in got] == ["shovel.worker.status"] * 2 + ["shovel.worker.removed"], (i, got)
+            assert [p.headers.get("status") for m, p, b in got] == ["starting", "running", None], (i, got)
+            assert got[1][1].headers["src_queue"] == "src" and got[2][1].headers["name"] == "test", got
+        # one that is done deletes itself
+        value["value"]["src-delete-after"] = "queue-length"
+        for i in range(10):
+            q.publish("src", "m")
+            until(lambda: q.count("src") == 1)
+            assert api("PUT", path, value)[0] == 201
+            seen = []
+            while not seen or seen[-1] is not None: seen.append(q.take("ev")[1].headers.get("status"))
+            assert seen == ["starting", "running", None], (i, seen)
+    assert B.tool("disable", "rabbitmq_event_exchange", script="rabbitmq-plugins")[0] == 0
+
+
+@test
+def servers_of_something_else():
+    """What is said of a source that is a web server, or an SSH server."""
+    with Amqp() as q:
+        q.queue("dst")
+        for says, shown in ((b"HTTP/1.1 400 Bad Request\r\n\r\n", '<<"HTTP/1.">>'), (b"SSH-2.0-x\r\n", '<<"SSH-2.0">>'),
+                            (b"AMQP\0\1\0\0", "<<65,77,81,80,0,1,0>>")):
+            s = socket.create_server(("127.0.0.1", 0))
+            def serve():
+                while True:
+                    try: c = s.accept()[0]
+                    except OSError: return
+                    c.recv(8)
+                    c.sendall(says)
+                    c.recv(8)
+                    c.close()
+            threading.Thread(target=serve, daemon=True).start()
+            d = shovel("net")
+            d["src-uri"] = "amqp://127.0.0.1:%d" % s.getsockname()[1]
+            set_(d)
+            until(lambda: "failed to connect (URI: %s): {server_sent_malformed_header,%s}" % (d["src-uri"], shown)
+                  in open(B.log.name).read())
+            clear()
+            until(lambda: rows() == [])
+            s.close()
 
 
 @test

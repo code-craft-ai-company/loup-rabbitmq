@@ -268,6 +268,8 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 ## Does not work yet
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
+- The login `RABBIT-CR-DEMO`, a demonstration of upstream's, is refused in `auth_mechanisms`
+  (shovels and links can use it with `auth_mechanism=crdemo`).
 - No consumer timeouts of classic queues or encrypted values. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
 - Pages of the management API that ask all nodes for statistics leave 1 to 3 KB behind for each request; the others nothing.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.

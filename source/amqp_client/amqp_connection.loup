@@ -19,7 +19,8 @@ from rabbit_common.rabbit_binary_generator import (FRAME_BODY, FRAME_END, FRAME_
     emptyView, viewOf, writeContentFrames, writeHeartbeatFrame);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireError, WireReader, bytesOfView);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, BasicDeliver, BasicPublish, ChannelClose, ChannelCloseOk,
-    ChannelFlowOk, ChannelOpen, ConnectionClose, ConnectionCloseOk, ConnectionOpen, ConnectionStart, ConnectionStartOk,
+    ChannelFlowOk, ChannelOpen, ConnectionClose, ConnectionCloseOk, ConnectionOpen, ConnectionSecureOk, ConnectionStart,
+    ConnectionStartOk,
     ConnectionTune, ConnectionTuneOk, MethodRecord, amqpErrorCode, amqpMethodHasContent, amqpMethodName, decodeAmqpMethod);
 from rabbit_common.rabbit_misc import (SERVER_VERSION, codesOf, formatFieldTerm);
 from rabbit_common.terms import (MapOf, fieldNamed, isOn, textAt, textOf);
@@ -187,6 +188,18 @@ pub safe func clientProperties(name: string): list[TableEntry] {
 }
 # (as `~p` prints a list of characters)
 func quotedText(s: string): string { return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""; }
+# (as `~p` prints a binary)
+func shownBytes(v: BufferView): string {
+    var parts: list[string] = [];
+    var isText = true;
+    for (i in 0..v.length()) {
+        let b = v.byteAt(i);
+        if (b < 32 or b > 126) { isText = false; }
+        parts.push(b.to_string());
+    }
+    if (isText) { return formatFieldTerm(textOf(v.toText())); }
+    return "<<" + parts.join(",") + ">>";
+}
 func bothFlags(client: int, server: int): int {
     if (client == 0 or server == 0) { if (client > server) { return client; } else { return server; } }
     if (client < server) { return client; }
@@ -211,6 +224,7 @@ pub class AmqpClient implements LineClient {
     var startedAt: int;
     # What the broker closed the connection with; then the socket is to go.
     var closeReason: string;
+    var isAskedMore: bool;
     ## The socket is to be closed once everything is sent.
     ## What the broker says of itself: its cluster's name, "" if it says nothing, and whether consumers can have priorities.
     pub var clusterName: string;
@@ -230,6 +244,7 @@ pub class AmqpClient implements LineClient {
         self.sentAt = -1;
         self.startedAt = -1;
         self.closeReason = "";
+        self.isAskedMore = false;
         self.clusterName = "";
         self.hasPriorities = false;
     }
@@ -317,27 +332,30 @@ pub class AmqpClient implements LineClient {
         self.heardAt = -1;
         var at = 0;
         let n = data.length();
-        if (self.state == OF_START and n >= 8 and data.byteAt(0) == 65) {
-            self._end("{server_refused_connection,{" + data.byteAt(5).to_string() + "," + data.byteAt(6).to_string() + ","
-                + data.byteAt(7).to_string() + "}}");
-            return n;
-        }
         while (n - at >= 7 and self.state != OVER) {
             let r = WireReader(data.slice(at, at + 7));
             let kind = r.u8();
             let channel = r.u16();
             let size = r.u32();
-            if (self.frameMax > 0 and size + 8 > self.frameMax) {
-                self._end("{socket_error,{frame_too_large," + size.to_string() + "," + (self.frameMax - 8).to_string() + "}}");
+            if (kind != FRAME_METHOD and kind != FRAME_HEADER and kind != FRAME_BODY and kind != FRAME_HEARTBEAT) {
+                # (a server of something else, or one that wants another version: that says `AMQP` and which)
+                var what = "malformed_header";
+                if (self.state != OPEN and self.state != CLOSING) { what = "server_sent_malformed_header"; }
+                self._end("{" + what + "," + shownBytes(data.slice(at, at + 7)) + "}");
+                return n;
+            }
+            if (size > self.frameMax) {
+                self._brokenOff("{frame_too_large," + size.to_string() + "," + self.frameMax.to_string() + "}");
                 return n;
             }
             if (n - at < size + 8) { return at; }
-            if (data.byteAt(at + 7 + size) != FRAME_END) {
-                self._end("{socket_error,invalid_frame_end_marker}");
+            let end = data.byteAt(at + 7 + size);
+            if (end != FRAME_END) {
+                self._brokenOff("{invalid_frame_end_marker," + end.to_string() + "}");
                 return n;
             }
             try { self._frame(kind, channel, data.slice(at + 7, at + 7 + size)); } catch (WireError as e) {
-                self._end("{socket_error," + quotedText(e.message) + "}");
+                self._brokenOff(quotedText(e.message));
                 return n;
             }
             at = at + size + 8;
@@ -345,8 +363,23 @@ pub class AmqpClient implements LineClient {
         if (self.state == OVER) { return n; }
         return at;
     }
+    safe modifier func _brokenOff(why: string): void {
+        var told = "{socket_error," + why + "}";
+        if (self.state > OF_SOCKET and self.state < OPEN) { told = "{" + told + ",{expecting,'" + EXPECTED[self.state] + "'}}"; }
+        self._end(told);
+    }
+    # The broker does what it may not: it hears so, and that is the end.
+    safe modifier func _misbehaved(what: string, id: int): void {
+        let code = amqpErrorCode("command_invalid");
+        let text = "COMMAND_INVALID - " + what;
+        self.cast(0, ConnectionClose(code, text, id / 65536, id % 65536));
+        self._end("{server_misbehaved," + code.to_string() + "," + formatFieldTerm(textOf(text)) + "}");
+    }
     safe modifier func _frame(kind: int, number: int, v: BufferView): void {
-        if (kind == FRAME_HEARTBEAT) { return; }
+        if (kind == FRAME_HEARTBEAT) {
+            if (number != 0) { self._misbehaved("heartbeat on non-zero channel", 0); }
+            return;
+        }
         if (number == 0) {
             if (kind != FRAME_METHOD) { throw WireError("content on channel 0"); }
             let r = WireReader(v);
@@ -456,23 +489,31 @@ pub class AmqpClient implements LineClient {
             _ => {}
         }
         if (self.state == OPEN) {
+            var isKnown = false;
             match self.user {
                 Some(u) => {
                     match m {
-                        AmqpMethod.ConnectionBlocked(x) => { u.of.connectionBlocked(true); }
-                        AmqpMethod.ConnectionUnblocked(x) => { u.of.connectionBlocked(false); }
+                        AmqpMethod.ConnectionBlocked(x) => {
+                            isKnown = true;
+                            u.of.connectionBlocked(true);
+                        }
+                        AmqpMethod.ConnectionUnblocked(x) => {
+                            isKnown = true;
+                            u.of.connectionBlocked(false);
+                        }
                         _ => {}
                     }
                 }
-                None => {}
+                None => { isKnown = true; }
             }
+            if (not isKnown) { self._misbehaved("unexpected method on channel 0", id); }
             return;
         }
         if (self.state == CLOSING) { return; }
         match m {
             AmqpMethod.ConnectionStart(x) => { if (self.state == OF_START) { self._start(x); return; } }
             AmqpMethod.ConnectionSecure(x) => {
-                if (self.state == OF_TUNE) { self._end("no_suitable_auth_mechanism"); return; }
+                if (self.state == OF_TUNE) { self._secure(x.challenge); return; }
             }
             AmqpMethod.ConnectionTune(x) => { if (self.state == OF_TUNE) { self._tune(x); return; } }
             AmqpMethod.ConnectionOpenOk(x) => {
@@ -504,6 +545,8 @@ pub class AmqpClient implements LineClient {
     }
     safe modifier func _start(x: ConnectionStart): void {
         if (x.versionMajor != 0 or x.versionMinor != 9) {
+            # (as those of 0-8 say it)
+            if (x.versionMajor == 8 and x.versionMinor == 0) { self._end("{protocol_version_mismatch,0,8}"); return; }
             self._end("{protocol_version_mismatch," + x.versionMajor.to_string() + "," + x.versionMinor.to_string() + "}");
             return;
         }
@@ -523,11 +566,30 @@ pub class AmqpClient implements LineClient {
                 let word = firstWord(p, m);
                 let answer = ConnectionStartOk(known, m, word, "en_US");
                 self.cast(0, answer);
+                self.isAskedMore = m == "RABBIT-CR-DEMO";
                 self.state = OF_TUNE;
                 return;
             }
         }
-        self._end("{no_suitable_auth_mechanism," + quotedText(x.mechanisms) + "}");
+        var names: list[string] = [];
+        for (m in x.mechanisms.split(" ")) { if (m != "") { names.push(quotedText(m)); } }
+        self._end("{no_suitable_auth_mechanism,[" + names.join(",") + "]}");
+    }
+    # Only one mechanism has a second step.
+    safe modifier func _secure(challenge: bytes): void {
+        if (not self.isAskedMore or viewOf(challenge).toText() != "Please tell me your password") {
+            self._end("function_clause");
+            return;
+        }
+        self.isAskedMore = false;
+        let p = self.params;
+        let w = WireWriter(64);
+        w.text("My password is ");
+        w.text(p.password);
+        let v = w.view();
+        let word = bytesOfView(v);
+        let answer = ConnectionSecureOk(word);
+        self.cast(0, answer);
     }
     safe modifier func _tune(x: ConnectionTune): void {
         let p = self.params;

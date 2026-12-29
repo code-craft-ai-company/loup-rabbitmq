@@ -13,10 +13,11 @@ from amqp_client.amqp_connection import (AmqpClient, ClientReply, ClientUser);
 from amqp_client.amqp_uri import (parseAmqpUri);
 from rabbit_common.line_client import (ClientWaker);
 from rabbit_common.rabbit_binary_generator import (WireWriter, viewOf, writeContentFrames);
-from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit_common.rabbit_binary_parser import (WireReader, bytesOfView);
+from rabbit_common.rabbit_misc import (codesOf);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, BasicAck, BasicConsume, BasicConsumeOk, BasicDeliver, BasicPublish,
     ChannelClose, ChannelOpenOk, ConfirmSelect, ConfirmSelectOk, ConnectionBlocked, ConnectionClose, ConnectionOpenOk,
-    ConnectionStart, ConnectionTune, MethodRecord, amqpMethodName, decodeAmqpMethod);
+    ConnectionSecure, ConnectionStart, ConnectionTune, MethodRecord, amqpMethodName, decodeAmqpMethod);
 
 class Log implements ClientUser, ClientWaker {
     pub var all: list[string];
@@ -171,7 +172,7 @@ safe func test_why_connections_end(): void {
     let c = AmqpClient(parseAmqpUri("amqp://u:p@h?auth_mechanism=external"), "", l, l);
     c.connected();
     say(c, 0, start("PLAIN"));
-    expectEq(l.taken(), "ended {no_suitable_auth_mechanism,\"PLAIN\"}", "no mechanism");
+    expectEq(l.taken(), "ended {no_suitable_auth_mechanism,[\"PLAIN\"]}", "no mechanism");
     let d = AmqpClient(parseAmqpUri("amqp://u:p@h"), "", l, l);
     d.connected();
     say(d, 0, start("PLAIN"));
@@ -193,12 +194,53 @@ safe func test_why_connections_end(): void {
 safe func test_frames_that_are_too_large_or_wrong(): void {
     let l = Log();
     let c = opened(l, "amqp://u:p@h?frame_max=8192");
-    let big = viewOf(bytesFromInts([3, 0, 1, 0, 0, 32, 0]));
+    let big = viewOf(bytesFromInts([3, 0, 1, 0, 0, 32, 1]));
     let n = c.feed(big);
-    expectEq(l.taken(), "ended {socket_error,{frame_too_large,8192,8184}}", "too large");
+    expectEq(l.taken(), "ended {socket_error,{frame_too_large,8193,8192}}", "too large");
     let d = opened(l, "amqp://u:p@h");
     let m = d.feed(viewOf(bytesFromInts([8, 0, 0, 0, 0, 0, 0, 1])));
-    expectEq(l.taken(), "ended {socket_error,invalid_frame_end_marker}", "a wrong end");
+    expectEq(l.taken(), "ended {socket_error,{invalid_frame_end_marker,1}}", "a wrong end");
+}
+# What a server of something else says first.
+safe func answered(first: list[int]): string {
+    let l = Log();
+    let c = AmqpClient(parseAmqpUri("amqp://u:p@h"), "", l, l);
+    c.connected();
+    let n = c.feed(viewOf(bytesFromInts(first)));
+    return l.taken();
+}
+safe func test_servers_of_something_else(): void {
+    expectEq(answered([72, 84, 84, 80, 47, 49, 46, 49, 32]), "ended {server_sent_malformed_header,<<\"HTTP/1.\">>}", "a web server");
+    expectEq(answered([65, 77, 81, 80, 0, 1, 0, 0]), "ended {server_sent_malformed_header,<<65,77,81,80,0,1,0>>}", "another version");
+    expectEq(answered([1, 0, 0, 0, 0, 0, 0, 7]),
+        "ended {{socket_error,{invalid_frame_end_marker,7}},{expecting,'connection.start'}}", "a wrong end at once");
+}
+safe func test_a_broker_that_misbehaves(): void {
+    let l = Log();
+    let c = opened(l, "amqp://u:p@h");
+    say(c, 0, ConnectionTune(10, 8192, 0));
+    expectEq(l.taken(), "ended {server_misbehaved,503,<<\"COMMAND_INVALID - unexpected method on channel 0\">>}", "a wrong method");
+    expectEq(heard(c), "0:connection.close", "it hears so");
+    let d = opened(l, "amqp://u:p@h");
+    let n = d.feed(viewOf(bytesFromInts([8, 0, 1, 0, 0, 0, 0, 206])));
+    expectEq(l.taken(), "ended {server_misbehaved,503,<<\"COMMAND_INVALID - heartbeat on non-zero channel\">>}", "a wrong heartbeat");
+}
+safe func test_a_mechanism_with_a_challenge(): void {
+    let l = Log();
+    let c = AmqpClient(parseAmqpUri("amqp://u:p@h?auth_mechanism=crdemo"), "", l, l);
+    c.connected();
+    say(c, 0, start("PLAIN RABBIT-CR-DEMO"));
+    let question = viewOf(bytesFromInts(codesOf("Please tell me your password")));
+    say(c, 0, ConnectionSecure(bytesOfView(question)));
+    expectEq(heard(c), "header 0:connection.start_ok 0:connection.secure_ok", "it answers");
+    say(c, 0, ConnectionTune(10, 8192, 0));
+    say(c, 0, ConnectionOpenOk(""));
+    expectEq(l.taken(), "opened", "and is in");
+    let d = AmqpClient(parseAmqpUri("amqp://u:p@h"), "", l, l);
+    d.connected();
+    say(d, 0, start("PLAIN"));
+    say(d, 0, ConnectionSecure(bytesOfView(question)));
+    expectEq(l.taken(), "ended function_clause", "PLAIN has no second step");
 }
 safe func test_heartbeats(): void {
     let l = Log();
