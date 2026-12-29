@@ -13,4 +13,5 @@ python3 -I tools/check_keys_of_options.py
 python3 -I tools/check_enums_to_async.py
 python3 -I tools/check_unheld_enums.py
 python3 -I tools/check_thrown_past.py
-exec loup test --strict --jobs "${JOBS:-4}" "${@:-tests/unit}"
+python3 -I tools/check_enumerated_vars.py
+exec loup test --strict --timeout 120 --jobs "${JOBS:-4}" "${@:-tests/unit}"

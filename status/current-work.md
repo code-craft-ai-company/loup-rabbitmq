@@ -379,6 +379,9 @@ most were not tried again with it.
 - `io.fs.exists` and `isDir` (160 to 200 bytes each time); on paths that are taken often, open the file and look why only if that fails.
 - `IpAddr.parse` of a text that is no address (72 bytes): each failed attempt to reach a host by its name. `addressBytes` is asked first.
 - An object made inside a closure and put into a list of an object that the closure captured (268 bytes each time).
+- The list that `xs.enumerate()` goes through, if `xs` is a variable that the function assigns to: `let all = xs;` first. `tools/check_enumerated_vars.py` finds these. (The key
+  stretching of encrypted settings lost one list in each of its iterations.)
+- Where it comes from is not known yet: each `stop_app` and `start_app` leaves about 55 KB, and about 9 KB more for each static shovel.
 - What `runtime.entropy().bytes(n)` gives, if it is returned (170 bytes); `randomOctets` makes a list of it first.
 
 - An exception that goes through a function: some of what the function had in hand is not let go of. So a connection notes that it waits

@@ -4,7 +4,7 @@
 """Shovels that a node has from its advanced.config, after upstream's amqp091_static_SUITE, amqp10_static_SUITE and local_static_SUITE.
 
     static_shovels.py all|<test,...> <directory for logs>"""
-import json, os, subprocess, sys, time, traceback
+import json, os, pty, select, subprocess, sys, termios, time, traceback
 
 import shovel as S
 from broker import Broker
@@ -115,6 +115,8 @@ def takes_beforehand():
         shovels()
         with Amqp() as q:
             for x in "src", "src2", "dst", "empty": q.queue(x)
+            # (the node is killed next: only what was confirmed is sure to be there)
+            q.ch.confirm_delivery()
             q.publish("src", *"abcdefg", delivery_mode=2)
             q.publish("src2", *"xyz", delivery_mode=2)
             until(lambda: q.count("src") == 7 and q.count("src2") == 3)
@@ -392,6 +394,53 @@ def encrypted_settings():
         # (asked once: the application can start again without anybody there)
         assert b.tool("stop_app")[0] == 0 and b.tool("start_app")[0] == 0
         assert b.tool("authenticate_user", "anna", "typed")[0] == 0
+
+
+@test
+def typed_at_a_terminal():
+    """Nobody sees the passphrase while it is typed, and afterwards the terminal is as it was."""
+    code, out, err = S.B.tool("-q", "encrypt_conf_value", '<<"typed">>', "hello")
+    assert code == 0, err
+    with Broker(S.B.log.name + ".terminal", config="default_user = anna\ndefault_pass = " + out, start=False) as b:
+        with open(os.path.join(b.home, "advanced.config"), "w") as f: f.write("[{rabbit, [{config_entry_decoder, [{passphrase, prompt}]}]}].")
+        ours, its = pty.openpty()
+
+        def shows(): return bool(termios.tcgetattr(its)[3] & termios.ECHO)
+
+        def said(what):
+            seen, end = b"", time.time() + 10
+            while what not in seen and time.time() < end:
+                if select.select([ours], [], [], 0.1)[0]: seen += os.read(ours, 65536)
+            assert what in seen, seen
+            return seen
+        assert shows()
+        b.process = subprocess.Popen(b.command(), stdin=its, stdout=its, stderr=its, env=b.environment(), start_new_session=True)
+        said(b"Please enter the passphrase")
+        until(lambda: not shows())
+        os.write(ours, b"hello\n")
+        assert b"hello" not in said(b"started TCP listener")
+        assert shows()
+        b.wait()
+        assert b.tool("authenticate_user", "anna", "typed")[0] == 0
+
+
+@test
+def encrypted_again_and_again():
+    """What it takes to open them is let go of (stretching the key once lost a list in each of its iterations)."""
+    there = closed('<<"%s">>' % uri(), *LIKE_THEM)
+    one = ('{t%d, [{source, [{protocol, amqp091}, {uris, [%s]}, {declarations, [{\'queue.declare\', [{queue, <<"src">>}, durable]}]}, '
+           '{queue, <<"src">>}]}, {destination, [{protocol, amqp091}, {uris, [%s]}]}]}')
+    advanced("[{rabbitmq_shovel, [{shovels, [%s]}]}, %s]." % (", ".join(one % (i, there, there) for i in range(8)),
+                                                            DECODER % ', {passphrase, "hello"}'))
+    S.B.restart()
+
+    def again(times):
+        for _ in range(times): assert S.B.tool("stop_app")[0] == 0 and S.B.tool("start_app")[0] == 0
+        time.sleep(1)
+        return S.B.rss_kb()
+    was = again(10)
+    left = (again(15) - was) // 15
+    assert left < 400, "%d KB each time" % left
 
 
 def cleanup():
