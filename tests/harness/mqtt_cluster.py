@@ -101,6 +101,19 @@ def taken_over_by_another_node():
 
 
 @test
+def moves_quickly():
+    """That it was at another node a moment ago, which this one hears late, is no reason to send it away."""
+    with Brokers() as c:
+        for i in range(300):
+            client(c.nodes[i % 3], "one").disconnect()
+        for i in range(60):
+            client(c.nodes[i % 3], "one").disconnect()
+            x = client(c.nodes[(i + 1) % 3], "one")
+            x.nothing(0.05)
+            x.disconnect()
+
+
+@test
 def its_queue_is_down():
     with Brokers() as c:
         a, b, d = c.nodes

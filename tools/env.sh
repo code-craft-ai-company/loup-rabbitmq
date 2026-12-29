@@ -1,6 +1,7 @@
 # Source this file: `. tools/env.sh`
 # Puts the pinned Loup toolchain first on PATH and lets modules import each other by their path under source/.
-LOUP_RABBITMQ_LOUP_VERSION="1.36.1"
+# (main of 2026-12-29, commit 082df382c, or later: the release 1.36.2 has no block loops)
+LOUP_RABBITMQ_LOUP_VERSION="1.36.2"
 LOUP_HOME="${LOUP_HOME:-$HOME/.loup}"
 export PATH="$LOUP_HOME/bin:$PATH"
 if ! loup --version 2>/dev/null | grep -q "^loup ${LOUP_RABBITMQ_LOUP_VERSION}"; then

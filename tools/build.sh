@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build the broker into build/loup-rabbitmq (a static executable; no clang or libc needed).
+# Build the broker into build/loup-rabbitmq (a static executable; no clang or libc needed). Options go to `loup build`. `--separate`
+# compiles only the modules that changed since the last time; such a broker takes two to three times the processor time for a message, as
+# nothing is inlined from one module into another, so it is for development only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . tools/env.sh

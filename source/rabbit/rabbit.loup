@@ -276,6 +276,11 @@ const SAYS_CLIENT: int = 30;
 const SAYS_PLUGINS: int = 31;
 # (32 and 33 are those of desk.loup)
 const SAYS_TALLY: int = 34;
+# Whether the client of a SAYS_CLIENT is still there, and the answer.
+const SAYS_STILL: int = 35;
+const IS_IT: int = 0;
+const IS_THERE: int = 1;
+const IS_GONE: int = 2;
 # How often it looks what it has of whatever is limited, if nothing says that it changed.
 const TALLY_MS: int = 500;
 # Plugins that do something on one node only, out of those that have them.
@@ -495,6 +500,7 @@ class BrokerDoing {
     pub var later: list[BufferView];
     pub var lastId: int;
     pub var isQuiet: bool;
+    pub var awaitsPorts: bool;
     ## An operation is being carried out: others have to wait.
     pub var isApplying: bool;
     ## What the others know, and when to look again.
@@ -506,6 +512,7 @@ class BrokerDoing {
         self.later = [];
         self.lastId = 0;
         self.isQuiet = false;
+        self.awaitsPorts = false;
         self.isApplying = false;
         self.tally = Tally();
         self.tallyAt = 0;
@@ -521,12 +528,15 @@ class BrokerDoors {
     pub var directs: dict[int, Connection];
     ## Which connection has a client id of MQTT, and what plugins keep at this node by virtual host.
     pub var clientIds: dict[string, int];
+    ## Those of these clients that another node says it has, as long as it was not heard whether it still does.
+    pub var claimed: dict[string, bool];
     pub var keeps: dict[string, KeptRecords];
     pub func constructor() {
         self.connections = {};
         self.others = {};
         self.directs = {};
         self.clientIds = {};
+        self.claimed = {};
         self.keeps = {};
     }
 }
@@ -658,6 +668,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.doors.others = {};
         self.doing.called = [];
         self.doors.clientIds = {};
+        self.doors.claimed = {};
         self.doors.keeps = {};
         self.flows.streamClients = {};
         let gw = self.groupWatch;
@@ -1963,6 +1974,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub func isDrained(): bool { return self.realm.isDrained(self.nodeName); }
     ## Clients may connect.
     pub func takesClients(): bool { return self.isReady and not self.isDrained(); }
+    ## A node that comes back from maintenance waits for its ports; whoever opens them says so when they are open.
+    pub func isAwaitingPorts(): bool { return self.doing.awaitsPorts; }
+    pub safe modifier func awaitPorts(on: bool): void { self.doing.awaitsPorts = on; }
     ## Members here do not try to lead, as far as there are others.
     pub safe modifier func setQuiet(on: bool): void {
         self.doing.isQuiet = on;
@@ -2190,7 +2204,25 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             self.flows.endpoints[node] = StreamEndpoint(host, port, tlsHost, r.u32());
         } else if (kind == SAYS_CLIENT) {
             let client = r.longstr();
-            self._displaceClient(client, r.u8() == 1);
+            let isQuiet = r.u8() == 1;
+            # This may be old: the client was there, left, and is here now. So ask before the one here has to go.
+            if (self.doors.clientIds.get(client) != None) {
+                self.doors.claimed[client] = true;
+                self._sayStill(node, client, isQuiet, IS_IT);
+            }
+        } else if (kind == SAYS_STILL) {
+            let client = r.longstr();
+            let isQuiet = r.u8() == 1;
+            let what = r.u8();
+            if (what == IS_IT) {
+                var answer = IS_GONE;
+                if (self.doors.clientIds.get(client) != None) { answer = IS_THERE; }
+                self._sayStill(node, client, isQuiet, answer);
+            } else if (what == IS_THERE) {
+                self._displaceClient(client, isQuiet);
+            } else {
+                let no = self.doors.claimed.remove(client);
+            }
         } else if (kind == SAYS_ALARMS) {
             self._alarmsAre(node, r.u8());
         } else if (kind == SAYS_TALLY) {
@@ -2855,10 +2887,24 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             l.post(n);
         }
     }
+    ## Another node says that the client of a connection here is there now. It will be told to go, if that is still so.
+    pub func isClaimed(client: string): bool { return self.doors.claimed.get(client) != None; }
+    safe modifier func _sayStill(node: string, client: string, isQuiet: bool, what: int): void {
+        let l = self.links;
+        let w = l.frame(SAYS_STILL);
+        w.longstr(client);
+        if (isQuiet) { w.u8(1); } else { w.u8(0); }
+        w.u8(what);
+        l.post(node);
+    }
     pub modifier func leaveClientId(connection: int, client: string): void {
-        if (self.doors.clientIds.get(client).unwrap_or(0) == connection) { let gone = self.doors.clientIds.remove(client); }
+        if (self.doors.clientIds.get(client).unwrap_or(0) == connection) {
+            let gone = self.doors.clientIds.remove(client);
+            let no = self.doors.claimed.remove(client);
+        }
     }
     safe modifier func _displaceClient(client: string, isQuiet: bool): void {
+        let no = self.doors.claimed.remove(client);
         match self.doors.clientIds.remove(client) {
             Some(id) => {
                 match self.doors.others.get(id) {

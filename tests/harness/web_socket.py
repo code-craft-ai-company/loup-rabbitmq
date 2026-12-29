@@ -116,7 +116,12 @@ class WebSocket:
             pass
         assert self.closed is not None, "no close frame"
         self.socket.settimeout(5)
-        assert self.data == b"" and self.socket.recv(1) == b"", "something came after the close frame"
+        try:
+            after = self.socket.recv(1)
+        except ConnectionResetError:
+            # (closed while more of a frame that is too long was on its way)
+            after = b""
+        assert self.data == b"" and after == b"", "something came after the close frame"
         return self.closed
 
     def close(self, code=1000, reason=""):

@@ -157,7 +157,8 @@ as upstream converts them. Of 5.0 there are session and message expiry, topic al
 properties, flow control, delayed wills and reason codes; as with upstream, no shared subscriptions, and QoS 2 is taken as QoS 1. Retained
 messages are, as upstream has it, only known to the node they were published at and only found by a filter without wildcards.
 `rabbitmq_web_mqtt` has the same by WebSockets, on port 15675 at `/ws`. The cases of upstream's suites were written again
-(`tests/harness/mqtt_suite.py`, also by WebSockets, and `mqtt_cluster.py`). There is no proxy protocol, no
+(`tests/harness/mqtt_suite.py`, also by WebSockets, and `mqtt_cluster.py`). A node that hears that one of its clients is at another node now
+asks that node whether it still is before it sends the client away: what it heard may be older than its own connection. There is no proxy protocol, no
 message interceptor, and no tracing yet.
 
 ## TLS
@@ -288,9 +289,14 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 - There is no PROXY protocol for them yet.
 - Compressed batches go to clients of the stream protocol as they are; consumers over AMQP do not get them, as upstream.
 
-## Loup 1.36.1 pitfalls met here (natively compiled code)
+## Loup pitfalls met here (natively compiled code)
 
-Each of these leaks memory; the code works around them.
+Each of these leaks memory; the code works around them. They were found with Loup 1.36.1. The toolchain is now Loup's `main` of 2026-12-29;
+most were not tried again with it.
+
+- (New with 1.36.2.) An enum that holds an object or a list and is given to an `async` function: `await connectTo(Endpoint.Tcp(address))` left
+  256 bytes for each connection, so for each start of a shovel. Out of a list it is released (`reach` in `source/rabbit/socket_options.loup`;
+  `tools/check_enums_to_async.py`).
 
 - (This one wastes memory without losing it.) Every object is as large as one of the class with the most fields in the whole program, 8 bytes
   a field. So wide classes have their fields in parts (`self.quorum.members`), `tools/check_wide_classes.py` finds those that grew, and what

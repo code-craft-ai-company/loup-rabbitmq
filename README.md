@@ -16,13 +16,15 @@ their own node protocol and disk format. See [`specs/compatibility-target.md`](s
 
 ## Building and testing
 
-Needs Loup 1.36.1 (`LOUP_HOME`, by default `~/.loup`).
+Needs Loup's `main` of 2026-12-29 or later (`LOUP_HOME`, by default `~/.loup`), which still calls itself 1.36.2: that release has no
+block loops (`for (block in data by 64)`) yet.
 
 ```bash
 tools/fetch-upstream.sh   # RabbitMQ 4.4.2's sources into third_party/ (for the generators and for reading)
 tools/test.sh             # unit tests
 tools/test-native.sh      # the same natively compiled, and those too slow to interpret
 tools/build.sh            # build/loup-rabbitmq
+tools/build.sh --separate # the same while working on it: only what changed is compiled again, but the broker is slower
 build/loup-rabbitmq       # run it: [--config FILE] [--port N] [--data DIRECTORY]
 
 # checks with real clients: pip install pika amqp

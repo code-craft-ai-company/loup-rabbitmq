@@ -16,7 +16,9 @@ A complete port of RabbitMQ 4.4.2 to Loup. Read `status/current-work.md`, then `
   shell around it (`main`, sockets, files) is `@mode(host.native)`.
 - Tests: `tools/test.sh` (unit), `tests/harness/` (real client libraries against the built server).
 
-## Loup 1.36.1 facts found here
+## Loup facts found here
+
+Found with 1.36.1, where nothing else is said; most were not tried again with the toolchain used now (`tools/env.sh`).
 
 - A method that writes `var` fields is `pub safe modifier func`; a free function that changes a parameter takes
   `edits x: T` and is called `f(edits: x)`. An interface declares such methods plainly.

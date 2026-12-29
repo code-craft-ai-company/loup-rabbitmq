@@ -51,12 +51,15 @@ def parts():
     return [(name, code[a:b]) for (a, name), (b, _) in zip(at, at[1:])]
 
 
+WHY = "the kernels in tools/kernels/tls_kernels.S; they touch only what their parameters name and the stack"
+
+
 def text():
     out = [HEAD]
     for name, code in parts():
         called, takes = TAKES[name]
-        out.append("pub func %s(%s): %s {\n    var done = 0;\n    asm {\n        \"sub rsp, 512\"\n" % (
-            called, ", ".join(p + ": int" for p, _ in takes), "int" if name in ANSWERS else "void"))
+        out.append("pub func %s(%s): %s {\n    var done = 0;\n    unsafe(\"asm: %s\") asm {\n        \"sub rsp, 512\"\n" % (
+            called, ", ".join(p + ": int" for p, _ in takes), "int" if name in ANSWERS else "void", WHY))
         for i in range(0, len(code), 24):
             out.append('        ".byte %s"\n' % ",".join(str(b) for b in code[i:i + 24]))
         out.append("        \"add rsp, 512\"\n        out: done = \"=rax\"\n")
