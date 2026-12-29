@@ -214,7 +214,7 @@ host; not for `amqp10`).
 Each runs on one node of a cluster and moves to another if that one goes. `shovel_status`, `restart_shovel` and `delete_shovel`, the
 management API and its pages, and the metrics are there. `source/amqp_client`, `source/amqp10_client`
 and `source/rabbitmq_amqp_client` are the client libraries beneath. Cases of upstream's suites were written again (`tests/harness/shovel.py`, `shovel_cluster.py`,
-`static_shovels.py`), and the cases of all of them were compared with ours one by one. `silent` in `shovel.py` stops the other broker without a word; `five_hundred` runs so many
+`static_shovels.py`), and the cases of all of them were compared with ours one by one, as were the sources, function by function. `silent` in `shovel.py` stops the other broker without a word; `five_hundred` runs so many
 at once and watches what they cost while idle (lines with nothing to do are looked at four times a second, `OutgoingLines.tick`). `shovels_that_cannot.py` has a hundred shovels that never connect
 (no such host, port, virtual host or queue, a wrong password, no permission) and watches that their attempts leave nothing. `shovel_faults.py` kills the source or the destination again and again while messages go: with `on-confirm` none is lost.
 
@@ -237,7 +237,10 @@ for other plugins. So only its unit tests use it, and it is not in the built pro
 
 These modules of upstream have no file of their own, since what they do is done elsewhere: `rabbit_shovel_confirms` (which queues still have to
 confirm a message; the channel of a local shovel does it), `rabbit_shovel_locks` (that no two nodes start the same shovel; `chosenNode` decides),
-`rabbit_shovel_worker_sup` and the two of the Prometheus plugin (supervision).
+and the two of the Prometheus plugin (supervision).
+
+A `local` shovel with `on-publish` tells its source that a message is done once the broker has taken it, so that one that may not write loses
+nothing (`local_refusals_lose_nothing`). With the other protocols that is not known, and as with upstream the source hears of it at once.
 
 Missing, and refused:
 

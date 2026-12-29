@@ -2,7 +2,7 @@
 """Shovels on one node, after upstream's shovel_dynamic_SUITE, amqp091_dynamic_SUITE, amqp091_local_dynamic_SUITE, amqp091_alarm_SUITE,
 amqp10_dynamic_SUITE, amqp10_shovel_SUITE, direct_uri_credentials_SUITE, delete_shovel_command_SUITE, shovel_status_command_SUITE and http_SUITE. Needs `pip install pika`; run
 tools/build.sh first. All that move messages do so over a socket, within the broker, and with the local protocol."""
-import base64, json, os, signal, socket, struct, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
+import base64, json, os, re, signal, socket, struct, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 import pika
 from broker import Broker
 from amqp10_client import *
@@ -452,6 +452,85 @@ def write_access(k):
         ctl("set_permissions", "restricted", ".*", "^amq\\.default$", ".*")
         begin(shovel(k, user="restricted"))
         assert q.bodies("dst", 1) == ["leak-attempt"]
+
+
+def reason(n="test"): return status(n).get("termination_reason", "")
+
+
+@test
+def local_refusals_lose_nothing():
+    """Whoever may not write stops the shovel before the source hears that the message is gone."""
+    with Amqp() as q:
+        ctl("add_user", "restricted", "restricted")
+        ctl("set_permissions", "restricted", ".*", "^$", ".*")
+        q.queue("src")
+        for i in range(20): q.publish("src", str(i))
+        for mode in ("on-publish", "on-confirm"):
+            set_(shovel("local", user="restricted", ack_mode=mode, reconnect_delay=1))
+            until(lambda: reason() == '{access_refused,<<"restricted">>}')
+            time.sleep(2.5)
+            clear()
+            until(lambda: rows() == [])
+            q.queue("src")
+            until(lambda: q.count("src") == 20)
+        log = open(B.log.name).read()
+        assert "Local shovel user restricted was refused write access to exchange '' in vhost '/'" in log
+        assert "is stopping: {access_refused,<<\"restricted\">>}" in log
+
+
+@test
+def local_reasons():
+    """What a local shovel says of why it does not run."""
+    with Amqp() as q:
+        ctl("add_user", "restricted", "restricted")
+        ctl("set_permissions", "restricted", ".*", ".*", "^$")
+        ctl("add_user", "unable", "unable")
+        ctl("set_permissions", "unable", "^$", ".*", ".*")
+        q.queue("src")
+        q.queue("dst")
+        # an empty queue that it may not read is no reason to be done
+        set_(shovel("local", user="restricted", **{"src-delete-after": "queue-length"}), "read")
+        set_(shovel("local", src="none", src_predeclared=True), "source")
+        set_(shovel("local", dst="none", dest_predeclared=True), "dest")
+        set_(shovel("local", src="new", user="unable"), "make")
+        set_(shovel("local", dst=None, **{"dest-exchange": "nowhere"}), "exchange")
+        until(lambda: reason("read") == '{access_refused,<<"restricted">>}')
+        until(lambda: reason("source") == '"failed to connect to source"')
+        until(lambda: reason("dest") == '"failed to connect to destination"')
+        until(lambda: reason("make") == '"failed to connect to source"')
+        q.publish("src", "m")
+        gone = "{amqp_error,not_found,\"no exchange 'nowhere' in vhost '/'\",none}"
+        until(lambda: reason("exchange") == gone)
+        shown = {r["name"]: r for r in api("GET", "/shovels")[1]}
+        assert shown["read"]["reason"] == '{access_refused,<<"restricted">>}', shown
+        assert shown["dest"]["reason"] == "failed to connect to destination", shown
+        # (the message may be part of what is not shown there)
+        until(lambda: {r["name"]: r for r in api("GET", "/shovels")[1]}["exchange"].get("reason")
+              == "internal error, see the node log")
+        log = open(B.log.name).read()
+        for part in ("Local shovel user restricted was refused read access to queue 'src' in vhost '/'",
+                     "Shovel 'source' in virtual host '/' could not connect to source: exit {amqp_error,not_found,"
+                     "\"no queue 'none' in vhost '/'\",none}",
+                     "Shovel 'exchange' in virtual host '/' is stopping, reason: " + gone):
+            assert part in log, part
+
+
+@test
+def local_consumer_tag():
+    with Amqp():
+        begin(shovel("local"))
+        tag = json.loads(ctl("list_consumers", "consumer_tag", "--formatter", "json", "-q"))[0]["consumer_tag"]
+        assert re.fullmatch("test_[0-9a-f]{16}_receiver", tag), tag
+
+
+@test
+def cancelled_by_the_server():
+    with Amqp() as q:
+        begin(shovel("net"))
+        q.ch.queue_delete("src")
+        until(lambda: "Shovel 'test' in virtual host '/' decided to stop due a message from source: {shutdown,restart}"
+              in open(B.log.name).read())
+        until(lambda: state() == "running")
 
 
 # ---- what else happens
@@ -1362,7 +1441,7 @@ def ten_flow():
         until(lambda: status()["pending"] == 10 and status()["forwarded"] == 0)
         end.credit(4)
         until(lambda: status()["pending"] == 6 and status()["forwarded"] == 4)
-        assert state() == "running"
+        until(lambda: state() == "running")  # (it says that it was in flow for a second more)
         end.credit(6)
         until(lambda: len(end.got) == 10)
         assert end.got == [b"m%d" % i for i in range(10)]

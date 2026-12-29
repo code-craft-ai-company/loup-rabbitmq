@@ -3,7 +3,7 @@
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
 # Ports: deps/rabbitmq_shovel/src/rabbit_shovel_worker.erl
-# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_behaviour.erl (partial)
+# Ports: deps/rabbitmq_shovel/src/rabbit_shovel_behaviour.erl
 
 # A shovel: messages from its source go to its destination, and when that has them, the source hears of it.
 
@@ -11,8 +11,8 @@ from rabbit_common.lent import (Lent);
 from rabbitmq_shovel.rabbit_amqp091_shovel import (Amqp091End);
 from rabbitmq_shovel.rabbit_amqp10_shovel import (Amqp10End);
 from rabbitmq_shovel.rabbit_shovel_behaviour import (EndReason, NOT_YET, NOWHERE, OVERSIZED, PASSED, ShovelEnd, ShovelEvents,
-    ShovelHome, ShovelMessage, TagList, saidReason, termReason);
-from rabbitmq_shovel.rabbit_shovel_parameters import (AMQP10, ShovelConfig, UNLIMITED);
+    RESTART, ShovelHome, ShovelMessage, TagList, saidReason, termReason);
+from rabbitmq_shovel.rabbit_shovel_parameters import (AMQP10, LOCAL, ShovelConfig, UNLIMITED);
 from rabbitmq_shovel.rabbit_shovel_status import (ShovelReport);
 
 ## So many messages may wait for a destination that is blocked before the source is asked for no more.
@@ -40,6 +40,11 @@ pub class ShovelWorker {
     pub var isOver: bool;
     pub var isFinished: bool;
     var isAtWork: bool;
+    # Whether the destination says of each message what became of it.
+    let isToldLater: bool;
+    # Whether both ends are local: such a shovel shows what is not settled yet as pending, until it is blocked once.
+    var showsOpen: bool;
+    var open: int;
     # -1: no limit. `unsent` are those that may still go, `remaining` those that did not arrive.
     var remaining: int;
     var unsent: int;
@@ -61,6 +66,9 @@ pub class ShovelWorker {
         self.isOver = false;
         self.isFinished = false;
         self.isAtWork = false;
+        self.showsOpen = config.source.protocol == LOCAL and config.dest.protocol == LOCAL;
+        self.open = 0;
+        self.isToldLater = config.ackMode == "on-confirm" or self.dest.tellsOfTaken();
         self.remaining = UNLIMITED;
         self.unsent = UNLIMITED;
         self.isBlocked = false;
@@ -74,6 +82,8 @@ pub class ShovelWorker {
     func _say(level: string, text: string): void { self.home.log(level, Lent("Shovel " + self._name() + " " + text).text); }
 
     pub safe modifier func start(): void {
+        self.home.log("debug", Lent("Initialising a Shovel " + self._name() + " of type '" + self.config.kind() + "'").text);
+        self._say("debug", "is reporting its status");
         self._say("info", "will now try to connect...");
         let s = self.source;
         s.open();
@@ -165,6 +175,15 @@ pub class ShovelWorker {
         self._say("warning", "could not set up its topology: " + why);
         self._fail(saidReason("failed to set up topology"));
     }
+    pub safe modifier func endShut(why: EndReason, isCrash: bool): void {
+        if (self.isOver) { return; }
+        let r = self.report;
+        r.terminated(why, self.home.wallMs());
+        if (isCrash) { self._say("error", "is stopping, reason: " + why.term); } else {
+            self._say("warning", "is stopping: " + why.term);
+        }
+        self.stop();
+    }
     pub safe modifier func endLost(isSource: bool, why: string): void {
         if (self.isOver) { return; }
         var which = "destination";
@@ -189,6 +208,7 @@ pub class ShovelWorker {
         if (isSource) { self._say("warning", "decided to stop due a message from source: " + why.term); } else {
             self._say("debug", "decided to stop due a message from destination: " + why.term);
         }
+        if (why.term == RESTART) { self._fail(saidReason("needed a restart")); return; }
         self._fail(why);
     }
 
@@ -225,10 +245,10 @@ pub class ShovelWorker {
         let r = self.report;
         r.forward();
         if (self.unsent > 0) { self.unsent = self.unsent - 1; }
-        let mode = self.config.ackMode;
-        if (mode == "on-publish") { s.ack(m.tag, false); }
+        if (self.isToldLater) { self.open = self.open + 1; }
+        if (not self.isToldLater and self.config.ackMode == "on-publish") { s.ack(m.tag, false); }
         self._count();
-        if (mode != "on-confirm") { self._arrivedThere(1); }
+        if (not self.isToldLater) { self._arrivedThere(1); }
         return true;
     }
     safe modifier func _refuse(tag: int): void {
@@ -255,18 +275,20 @@ pub class ShovelWorker {
         if (self.isOver) { return; }
         let s = self.source;
         let all = tags.all;
+        self.open = self.open - all.length();
+        self._count();
         if (isTaken) { s.ack(all[all.length() - 1], multiple); } else { s.nack(tags); }
         self._arrivedThere(all.length());
     }
     pub safe modifier func destShows(shown: string): void {
         let r = self.report;
-        r.shows(shown);
+        r.shows(shown, self.home.wallMs());
     }
     pub safe modifier func destBlocked(on: bool, shown: string): void {
         self.isBlocked = on;
         self.shortSince = -1;
         let r = self.report;
-        r.shows(shown);
+        r.shows(shown, self.home.wallMs());
         while (not self.isBlocked and not self.isOver and self.head < self.waiting.length()) {
             let m = self.waiting[self.head];
             if (self._forward(m)) { self.head = self.head + 1; }
@@ -291,7 +313,10 @@ pub class ShovelWorker {
     }
     safe modifier func _count(): void {
         let r = self.report;
-        r.counts(self.remaining, self.unsent, self.waiting.length() - self.head);
+        var pending = self.waiting.length() - self.head;
+        if (pending > 0) { self.showsOpen = false; }
+        if (self.showsOpen) { pending = self.open; }
+        r.counts(self.remaining, self.unsent, pending);
     }
     pub safe modifier func tick(now: int): void {
         if (self.expiresAt >= 0 and now >= self.expiresAt and not self.isOver) { self._finish(); }

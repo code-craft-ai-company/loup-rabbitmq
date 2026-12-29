@@ -2,8 +2,8 @@
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
-# Ports: deps/rabbitmq_shovel/src/rabbit_amqp091_shovel.erl (partial)
-# Ports: deps/rabbitmq_shovel/src/rabbit_local_shovel.erl (partial)
+# Ports: deps/rabbitmq_shovel/src/rabbit_amqp091_shovel.erl
+# Ports: deps/rabbitmq_shovel/src/rabbit_local_shovel.erl
 
 # An end of a shovel that speaks AMQP 0-9-1, over a socket or within the broker. A local shovel is one, too: it is
 # within the broker, and gets and gives messages as they are, instead of what clients of AMQP 0-9-1 see of them.
@@ -17,14 +17,14 @@ from rabbit.mc_convert import (NoteList, annotated);
 from rabbit.outgoing import (FULL, OutgoingLine);
 from rabbit.rabbit_basic import (FieldSet, encodeProperties);
 from rabbit.uri_check import (localCredentials);
-from rabbit_common.erlang_terms import (atomShown);
+from rabbit_common.erlang_terms import (BINARY, STRING, Term, atomShown);
 from rabbit_common.lent import (Lent);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG);
 from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicAck, BasicConsume, BasicPublish, BasicQos,
     BasicReject, ConfirmSelect, MethodRecord, QueueBind, QueueDeclare);
-from rabbit_common.rabbit_misc import (lookupField);
+from rabbit_common.rabbit_misc import (lookupField, textBefore);
 from rabbit_common.terms import (MapOf);
-from rabbitmq_shovel.rabbit_shovel_behaviour import (NOWHERE, NO_QUEUE, PASSED, ShovelMessage, ShovelEnd, ShovelEvents,
+from rabbitmq_shovel.rabbit_shovel_behaviour import (NOWHERE, NO_QUEUE, PASSED, RESTART, ShovelMessage, ShovelEnd, ShovelEvents,
     ShovelHome, TagList, binaryReason,
     carriedOf,
     termReason);
@@ -33,6 +33,7 @@ from rabbitmq_shovel.rabbit_shovel_parameters import (LOCAL, QUEUE_LENGTH, Shove
 const MAIN: int = 1;
 const LOOK: int = 2;
 const MAKE: int = 3;
+const REFUSED: int = 403;
 const NOT_FOUND: int = 404;
 
 # What it waits for.
@@ -66,6 +67,23 @@ pub func connectionError(why: string): string {
             + "a reserved IP address used as destination";
     }
     return why;
+}
+
+func stringTerm(text: string): string { return Term(STRING, text).shown(); }
+func binTerm(text: string): string { return Term(BINARY, text).shown(); }
+# `NOT_FOUND - no queue 'q' in vhost '/'` as the exception that it was.
+func errorTerm(text: string): string {
+    let name = textBefore(text, " - ");
+    if (name == text) { return stringTerm(text); }
+    let why = text.substring(name.length() + 3, text.length());
+    return "{amqp_error," + name.to_lowercase() + "," + stringTerm(why) + ",none}";
+}
+# What `... access to exchange 'x' in vhost '/' refused for user 'u'` is about.
+func resourceIn(text: string): string {
+    let before = textBefore(text, " access to ");
+    if (before == text) { return text; }
+    let its = textBefore(text.substring(before.length() + 11, text.length()), " refused for user ");
+    return its.replace("exchange 'amq.default' in", "exchange '' in");
 }
 
 func shownBlocked(isAlarmed: bool, isBehind: bool): string {
@@ -102,6 +120,12 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     var isCounted: bool;
     # What a consumer among the declarations got before the shovel was at work.
     var early: list[ShovelMessage];
+    # A local shovel has its queues before it says that it is connected.
+    var isOpened: bool;
+    # A local destination that nobody waits for confirms of: the source's tags of what went there, and how many of these the
+    # broker is asked about.
+    var given: list[int];
+    var asked: int;
     pub func constructor(number: int, isSource: bool, config: ShovelConfig, home: ShovelHome, events: ShovelEvents) {
         self.number = number;
         self.isSource = isSource;
@@ -128,6 +152,9 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         self.isBehind = false;
         self.isCounted = false;
         self.early = [];
+        self.isOpened = false;
+        self.given = [];
+        self.asked = 0;
         let nothing = MapOf();
         self.shovelled = nothing.value();
     }
@@ -143,13 +170,9 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     pub safe modifier func open(): void {
         let c = self.config;
         if (self.uris.length() == 0) {
-            if (not self.isLocal) {
-                self.home.log("warning", Lent("Shovel " + c.called("vhost")
-                    + " has no more URIs to try for connection").text);
-            }
+            self.home.log("warning", Lent("Shovel " + c.called("vhost") + " has no more URIs to try for connection").text);
             self.phase = AT_AN_END;
-            let e = self.events;
-            e.endUnreachable(self.number, self.isSource, "error failed_to_connect_using_provided_uris");
+            self._unopened("error failed_to_connect_using_provided_uris");
             return;
         }
         var i = 0;
@@ -177,8 +200,12 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     safe modifier func _unreachable(why: string): void {
         let c = self.config;
         if (self.isLocal) {
-            self.home.log("error", Lent("Local shovel user " + self._user() + " was refused access").text);
-            self.uris.clear();
+            if (why != "not_allowed") {
+                self.home.log("error", Lent("Local shovel user " + self._user() + " was refused access").text);
+            }
+            self.phase = AT_AN_END;
+            self._unopened(Lent("exit {shutdown,{access_refused," + binTerm(self._user()) + "}}").text);
+            return;
         } else {
             self.home.log("warning", Lent("Shovel " + c.called("vhost") + " failed to connect (URI: "
                 + withoutCredentials(self.current) + "): " + connectionError(why)).text);
@@ -187,6 +214,10 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             self.uris = others;
         }
         self.open();
+    }
+    safe modifier func _unopened(why: string): void {
+        let e = self.events;
+        e.endUnreachable(self.number, self.isSource, why);
     }
     pub safe modifier func connectionOpened(): void {
         match self._client() {
@@ -219,7 +250,8 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
 
     # ---- queues, and the rest that comes first
 
-    pub safe modifier func setUp(): void {
+    pub safe modifier func setUp(): void { if (self.isLocal) { self._thereIsQueue(); } else { self._prepare(); } }
+    safe modifier func _prepare(): void {
         let s = self.config.source;
         let d = self.config.dest;
         if (self.config.fixed.isStatic) { self._declareNext(); return; }
@@ -277,7 +309,14 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         if (self.isSource) { args = self.config.source.queueArgs; }
         self._cast(MAKE, QueueDeclare(0, self._queueName(), false, true, false, false, false, args));
     }
+    safe modifier func _opened(): void {
+        self.isOpened = true;
+        self.phase = TO_GO_ON;
+        let e = self.events;
+        e.endOpened(self.number, self.isSource);
+    }
     safe modifier func _thereIsQueue(): void {
+        if (not self.isOpened) { self._opened(); return; }
         let acks = self.config.ackMode != "no-ack";
         if (self.isSource) {
             if (acks or self.isLocal) {
@@ -308,26 +347,25 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     }
     safe modifier func _consume(): void {
         let s = self.config.source;
-        if (self.remaining == 0) {
-            self.phase = AT_WORK;
-            let e = self.events;
-            e.endReady(self.number, true, 0);
-            return;
-        }
+        # (a local one is done only if it may read the queue)
+        if (self.remaining == 0 and not self.isLocal) { self._isEmpty(); return; }
         self.phase = TO_CONSUME;
-        self._cast(MAIN, BasicConsume(0, self.queue, s.consumerName, false, self.config.ackMode == "no-ack", false, false,
-            s.consumerArgs));
+        let noAck = self.config.ackMode == "no-ack" and self.remaining != 0;
+        var tag = s.consumerName;
+        if (tag == "" and self.isLocal) { tag = self.config.name + "_" + self.home.sixteen() + "_receiver"; }
+        self._cast(MAIN, BasicConsume(0, self.queue, tag, false, noAck, false, false, s.consumerArgs));
+    }
+    safe modifier func _isEmpty(): void {
+        self.phase = AT_WORK;
+        let e = self.events;
+        e.endReady(self.number, true, 0);
     }
     pub safe modifier func replied(channel: int, what: ClientReply): void {
         if (what.name == "basic.return") {
             self.home.log("warning", Lent("Channel of shovel " + self.config.called("vhost") + ": received {" + what.told
                 + ",...} but there is no return handler registered").text);
         } else if (what.name == "channel.open_ok") {
-            if (channel == MAIN and self.phase == TO_CONNECT) {
-                self.phase = TO_GO_ON;
-                let e = self.events;
-                e.endOpened(self.number, self.isSource);
-            }
+            if (channel == MAIN and self.phase == TO_CONNECT) { if (self.isLocal) { self._prepare(); } else { self._opened(); } }
         } else if (self.phase == TO_DECLARE) {
             # (what follows may mean the last queue, and what is inside the broker has to know its name)
             if (self.isLocal and self.config.source.queue == "" and what.queue != "") { self.queue = what.queue; }
@@ -339,7 +377,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         } else if (what.name == "queue.bind_ok") {
             self._thereIsQueue();
         } else if (what.name == "basic.qos_ok") {
-            self._count();
+            if (self.isSource) { self._count(); } else { self._areTaken(); }
         } else if (what.name == "confirm.select_ok") {
             match self._client() {
                 Some(c) => { c.confirms(MAIN); }
@@ -347,6 +385,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
             }
             self._destReady();
         } else if (what.name == "basic.consume_ok") {
+            if (self.remaining == 0) { self._isEmpty(); return; }
             self.phase = AT_WORK;
             self._counts(true);
             let e = self.events;
@@ -388,7 +427,26 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         let was = self.phase;
         self.phase = AT_AN_END;
         let e = self.events;
+        if (self.isLocal) { self._refused(was, code, text); return; }
         if (was == AT_WORK) { e.endClosed(self.number, self.isSource, binaryReason(text)); } else { e.endUnfit(self.number, text); }
+    }
+    # A local shovel has no channel: upstream's does these things itself, and stops with what it finds.
+    safe modifier func _refused(was: int, code: int, text: string): void {
+        let e = self.events;
+        let term = errorTerm(text);
+        if (not self.isOpened) { self._unopened("exit " + term); return; }
+        if (code == REFUSED) {
+            var what = "write access to ";
+            if (self.isSource) { what = "read access to "; }
+            self.home.log("error", Lent("Local shovel user " + self._user() + " was refused " + what + resourceIn(text)).text);
+            e.endShut(self.number, termReason("{access_refused," + binTerm(self._user()) + "}"), false);
+            return;
+        }
+        if (was == AT_WORK or not self.isSource) { e.endShut(self.number, termReason(term), true); return; }
+        if (code == NOT_FOUND) { e.endShut(self.number, termReason("missing_source_queue"), false); return; }
+        if (self.remaining == 0) { self._isEmpty(); return; }
+        self.home.log("error", Lent("Shovel " + self.config.called("vhost") + " failed to consume: " + text).text);
+        e.endShut(self.number, termReason("failed_to_consume_from_source"), false);
     }
     pub safe modifier func consumerCancelled(channel: int, tag: string): void {
         if (self.phase != AT_WORK) { return; }
@@ -398,7 +456,7 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
         var shown = "{<<\"" + self.config.vhost + "\">>,<<\"" + self.config.name + "\">>}";
         if (self.config.fixed.isStatic) { shown = atomShown(self.config.name); }
         self.home.log("warning", Lent("Shovel " + shown + " received a 'basic.cancel' from the server").text);
-        e.endClosed(self.number, true, termReason("needed a restart"));
+        e.endStopped(self.number, true, termReason(RESTART));
     }
     pub safe modifier func connectionEnded(why: string): void {
         let was = self.phase;
@@ -438,6 +496,24 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
     pub safe modifier func nack(tags: TagList): void { for (t in tags.all) { self._cast(MAIN, BasicReject(t, true)); } }
     pub safe modifier func refuse(tag: int): void { self._cast(MAIN, BasicReject(tag, false)); }
     pub func oversize(): int { return 0; }
+    pub func tellsOfTaken(): bool { return self.isLocal and not self.isSource and self.config.ackMode == "on-publish"; }
+    # The broker looks at one thing after the other: once it answers this, it took what was given to it before.
+    safe modifier func _asks(): void {
+        self.asked = self.given.length();
+        if (self.asked > 0) { self._cast(MAIN, BasicQos(0, 0, false)); }
+    }
+    safe modifier func _areTaken(): void {
+        if (self.phase != AT_WORK or self.asked == 0) { return; }
+        let h = self.home;
+        h.countLocal(0, 0, self.asked);
+        let tags = TagList();
+        var left: list[int] = [];
+        for ((i, t) in self.given.enumerate()) { if (i < self.asked) { tags.add(t); } else { left.push(t); } }
+        self.given = left;
+        self._asks();
+        let e = self.events;
+        e.settled(self.number, tags, true, true);
+    }
     pub func isFull(): bool { return false; }
     pub func lacksCredit(): bool { return false; }
     ## (Only messages that nothing is waited for are sent faster than they go. Its line
@@ -535,8 +611,8 @@ pub class Amqp091End implements ShovelEnd, ClientUser {
                 None => {}
             }
             if (self.config.ackMode == "on-publish") {
-                let h = self.home;
-                h.countLocal(0, 0, 1);
+                self.given.push(m.tag);
+                if (self.asked == 0) { self._asks(); }
             }
         } else {
             match self._client() {
