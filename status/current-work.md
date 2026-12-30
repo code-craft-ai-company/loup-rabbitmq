@@ -417,7 +417,6 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
 - SIGTERM and SIGINT stop a node in good order, as `rabbitmqctl stop` does; while
   it is still starting they end it at once.
-- Pages of the management API that ask all nodes for statistics leave 1 to 3 KB behind for each request; the others nothing.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
@@ -510,6 +509,8 @@ most were not tried again with it.
 - An object with a list in it, in an optional field, and a list field that is given another list.
 - Each receive from a `sync.channel` (about 40 bytes); `source/rabbit/signal.loup` uses a semaphore.
 - `BufferView.of(bytes)` (73 bytes each time); `viewOf` in `rabbit_common/rabbit_binary_generator.loup` does without it.
+- `for (e in found(x)!.items)` and `let a = found(x)!.items;`: what `found` returned is never released. Name it first
+  (`tools/check_unwrapped_fields.py`). This was why queue pages lost 3 KB for each quorum queue.
 - `io.fs.exists` and `isDir` (175 bytes each time): `isThere` and `isFolder` of `rabbit/paths.loup` in their place. `env(name)`
   (24 bytes if there is no such variable, else 7): what is asked again at each start goes through `ProcessEnvironment`.
 - `IpAddr.parse` of a text that is no address (72 bytes): each failed attempt to reach a host by its name. `addressBytes` is asked first.
