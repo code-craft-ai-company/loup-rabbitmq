@@ -1,0 +1,1020 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# The server's side of one HTTP/2 connection (RFC 9113), with the limits that Cowboy has: many requests at a time, each a stream,
+# and streams that become WebSockets (RFC 8441). It does no I/O itself, and `HttpConnection` is how others see it.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit.rabbit_writer import (Waker);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.tables import (NumberTable);
+from rabbitmq_web_dispatch.http import (HttpField, HttpReply, HttpRequest, formFields, httpDate);
+from rabbitmq_web_dispatch.http2_headers import (HeaderOpener, PackError, PackedHeaders, packHeader);
+from rabbitmq_web_dispatch.http_site import (HttpAnswer, HttpLimits, HttpSite, isToken, logServed, packReply, spoiled);
+
+## What a client begins with, and the part of it that looks like the first line of a request.
+pub const TWO_PREFACE: string = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub const TWO_PREFACE_REST: string = "\r\nSM\r\n\r\n";
+
+const F_DATA: int = 0;
+const F_HEADERS: int = 1;
+const F_PRIORITY: int = 2;
+const F_RESET: int = 3;
+const F_SETTINGS: int = 4;
+const F_PUSH: int = 5;
+const F_PING: int = 6;
+const F_GOAWAY: int = 7;
+const F_WINDOW: int = 8;
+const F_CONTINUATION: int = 9;
+
+const FLAG_END: int = 1;
+const FLAG_ACK: int = 1;
+const FLAG_HEAD_END: int = 4;
+const FLAG_PADDED: int = 8;
+const FLAG_PRIORITY: int = 32;
+
+const NO_ERROR: int = 0;
+const WRONG_PROTOCOL: int = 1;
+const WRONG_FLOW: int = 3;
+const NO_SETTINGS: int = 4;
+const WRONG_CLOSED: int = 5;
+const WRONG_SIZE: int = 6;
+const REFUSED: int = 7;
+const WRONG_PACKING: int = 9;
+const TOO_MUCH: int = 11;
+
+const FIRST_WINDOW: int = 65535;
+const LARGEST_WINDOW: int = 2147483647;
+const LARGEST_FRAME: int = 16384;
+const MOST_STREAMS: int = 100;
+const LONGEST_HEAD: int = 32768;
+const LONGEST_AUTHORITY: int = 255;
+# So many bytes may wait for the socket; the rest stays with its stream.
+const MOST_UNSENT: int = 262144;
+# So many bytes are taken before the client hears that it may send as many again.
+const CREDIT: int = 16384;
+const GREETING_MS: int = 5000;
+const DRAIN2_MS: int = 2000;
+# So many frames, streams that this side had to reset, and streams that the client gave up are too many in ten seconds.
+const PERIOD_MS: int = 10000;
+const MOST_FRAMES: int = 10000;
+const MOST_RESETS: int = 10;
+const MOST_CANCELS: int = 500;
+# Of so many streams that this side has reset it is known that the client may not know that yet.
+const MOST_LINGERING: int = 100;
+
+# What is wrong with the whole connection (stream 0), or with one stream.
+class TwoTrouble : Exception {
+    pub let code: int;
+    pub let stream: int;
+    pub func constructor(code: int, stream: int, why: string) {
+        super(why);
+        self.code = code;
+        self.stream = stream;
+    }
+}
+
+# So many of something in a time.
+class Pace {
+    let most: int;
+    var left: int;
+    var until: int;
+    pub func constructor(most: int, now: int) {
+        self.most = most;
+        self.left = most;
+        self.until = now + PERIOD_MS;
+    }
+    # One more; false if that is too fast.
+    pub modifier func isGood(now: int): bool {
+        self.left = self.left - 1;
+        if (self.left > 0) { return true; }
+        if (now < self.until) { return false; }
+        self.left = self.most;
+        self.until = now + PERIOD_MS;
+        return true;
+    }
+}
+
+# What the names that begin with a colon say.
+class TwoHead {
+    pub var method: string;
+    pub var scheme: string;
+    pub var authority: string;
+    pub var path: string;
+    pub var protocol: string;
+    pub var seen: list[string];
+    ## Not one of those.
+    pub var fields: list[HttpField];
+    ## -1 without one.
+    pub var length: int;
+    pub func constructor() {
+        self.method = "";
+        self.scheme = "";
+        self.authority = "";
+        self.path = "";
+        self.protocol = "";
+        self.seen = [];
+        self.fields = [];
+        self.length = -1;
+    }
+    pub func has(name: string): bool { return self.seen.contains(name); }
+    # Whether it is good.
+    pub modifier func says(name: string, value: string): bool {
+        if (self.seen.contains(name)) { return false; }
+        self.seen.push(name);
+        if (name == ":method") {
+            self.method = value;
+            return isToken(value);
+        }
+        if (name == ":scheme") {
+            self.scheme = value;
+            return value != "";
+        }
+        if (name == ":authority") {
+            self.authority = value;
+            return isFieldValue(value);
+        }
+        if (name == ":path") {
+            self.path = value;
+            return isFieldValue(value) and value.indexOf(" ") < 0;
+        }
+        self.protocol = value;
+        return name == ":protocol" and isToken(value);
+    }
+    # As the header `Cookie` may come in pieces, which are one.
+    pub modifier func add(name: string, value: string): void {
+        if (name == "cookie") {
+            for (i in 0..self.fields.length()) {
+                if (self.fields[i].name == name) {
+                    let whole = self.fields[i].value + "; " + value;
+                    self.fields[i] = HttpField(name, whole);
+                    return;
+                }
+            }
+        }
+        self.fields.push(HttpField(name, value));
+    }
+    pub func value(name: string): string {
+        for (f in self.fields) { if (f.name == name) { return f.value; } }
+        return "";
+    }
+    pub func count(name: string): int {
+        var n = 0;
+        for (f in self.fields) { if (f.name == name) { n = n + 1; } }
+        return n;
+    }
+    pub modifier func hasLength(n: int): void { self.length = n; }
+}
+
+func isSmallToken(s: string): bool {
+    for (var i = 0; i < s.byteLength(); i = i + 1) { if (s.byteAt(i) >= 65 and s.byteAt(i) <= 90) { return false; } }
+    return isToken(s);
+}
+func isFieldValue(s: string): bool {
+    for (var i = 0; i < s.byteLength(); i = i + 1) { if (spoiled(s.byteAt(i)) and s.byteAt(i) != 9) { return false; } }
+    return true;
+}
+const NOT_IN_TWO: list[string] = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "transfer-encoding",
+    "upgrade"];
+
+# What a request's headers say; none if they are not as they have to be.
+func readHead(all: PackedHeaders, takesSockets: bool): TwoHead? {
+    let h = TwoHead();
+    var isPlain = false;
+    safe {
+        for (p in all.all) {
+            if (p.name.startsWith(":")) {
+                if (isPlain or not h.says(p.name, p.value)) { return None; }
+            } else {
+                isPlain = true;
+                if (not isSmallToken(p.name) or not isFieldValue(p.value) or NOT_IN_TWO.contains(p.name)) { return None; }
+                if (p.name == "te" and p.value != "trailers") { return None; }
+                h.add(p.name, p.value);
+            }
+        }
+        if (not h.has(":method")) { return None; }
+        if (h.method == "CONNECT") {
+            if (not h.has(":authority")) { return None; }
+            let isPlainOne = h.seen.length() == 2;
+            if (not isPlainOne and not (takesSockets and h.seen.length() == 5)) { return None; }
+        } else {
+            if (h.has(":protocol") or not h.has(":scheme") or not h.has(":path")) { return None; }
+        }
+        if (h.has(":path")) {
+            if (h.path == "*") {
+                if (h.method != "OPTIONS") { return None; }
+            } else if (not h.path.startsWith("/")) { return None; }
+        }
+        let hosts = h.count("host");
+        if (hosts > 1) { return None; }
+        if (h.has(":authority")) {
+            if (hosts == 1 and h.value("host") != h.authority) { return None; }
+            if (hosts == 0) { h.add("host", h.authority); }
+        } else {
+            if (hosts == 0) { return None; }
+        }
+        if (h.value("host").byteLength() > LONGEST_AUTHORITY) { return None; }
+        let lengths = h.count("content-length");
+        if (lengths > 1) { return None; }
+        if (lengths == 1) {
+            let text = h.value("content-length");
+            match parseInt(text) {
+                Ok(n) => {
+                    if (n < 0 or text.byteLength() > 18 or text.byteAt(0) < 48) { return None; }
+                    h.hasLength(n);
+                }
+                Err(e) => { return None; }
+            }
+        }
+    }
+    return Some(h);
+}
+
+## One request and the reply to it, or a WebSocket.
+pub class Http2Stream implements HttpAnswer {
+    let owner: Http2Connection;
+    pub let number: int;
+    let head: TwoHead;
+    ## What came, as far as it is not used yet.
+    pub var body: Buffer;
+    pub var got: int;
+    pub var isTooLarge: bool;
+    ## The reply is waited for.
+    pub var isBusy: bool;
+    pub var isServed: bool;
+    ## The client sends nothing more.
+    pub var isHeard: bool;
+    pub var isTunnel: bool;
+    ## How much may be sent, and how much the client may send; and what it does not know yet of that.
+    pub var window: int;
+    pub var theirs: int;
+    pub var owed: int;
+    pub var request: HttpRequest?;
+    # What is still to be sent, and whether that is all then.
+    var rest: Buffer?;
+    var at: int;
+    pub var ends: bool;
+    pub func constructor(owner: Http2Connection, number: int, head: TwoHead, window: int) {
+        self.owner = owner;
+        self.number = number;
+        self.head = head;
+        self.body = Buffer.allocate(1);
+        self.got = 0;
+        self.isTooLarge = false;
+        self.isBusy = false;
+        self.isServed = false;
+        self.isHeard = false;
+        self.isTunnel = false;
+        self.window = window;
+        self.theirs = FIRST_WINDOW;
+        self.owed = 0;
+        self.request = None;
+        self.rest = None;
+        self.at = 0;
+        self.ends = false;
+    }
+    pub safe modifier func reply(r: HttpReply): void {
+        # (it may be gone)
+        if (not self.isBusy) { return; }
+        self.isBusy = false;
+        let o = self.owner;
+        o.answers(self, r);
+    }
+    func said(): TwoHead { return self.head; }
+    safe modifier func keeps(v: BufferView): void {
+        if (self.body._freeLength() < v.length()) {
+            let larger = Buffer.allocate((self.body.length() + v.length()) * 2);
+            larger.append(self.body.filled());
+            self.body = larger;
+        }
+        self.body.append(v);
+    }
+    modifier func hears(n: int): void {
+        self.theirs = self.theirs - n;
+        self.owed = self.owed + n;
+        self.got = self.got + n;
+    }
+    modifier func credited(): void {
+        self.theirs = self.theirs + self.owed;
+        self.owed = 0;
+    }
+    modifier func isAllHeard(): void { self.isHeard = true; }
+    modifier func isTooMuch(): void { self.isTooLarge = true; }
+    modifier func isAsked(r: HttpRequest): void {
+        self.request = Some(r);
+        self.isServed = true;
+        self.isBusy = true;
+    }
+    modifier func becomesTunnel(): void {
+        self.isBusy = false;
+        self.isTunnel = true;
+        self.request = None;
+    }
+    modifier func moreWindow(n: int): void { self.window = self.window + n; }
+    modifier func sends(b: Buffer): void {
+        self.rest = Some(b);
+        self.at = 0;
+    }
+    modifier func isAllSaid(): void { self.ends = true; }
+    ## Whether there is nothing left to be sent.
+    pub func isEmpty(): bool { return self.rest == None; }
+    func unsent(): int {
+        match self.rest {
+            Some(b) => { return b.length() - self.at; }
+            None => { return 0; }
+        }
+    }
+    safe modifier func moves(to: WireWriter, n: int): void {
+        let w = to;
+        self.window = self.window - n;
+        match self.rest {
+            Some(b) => {
+                w.bytesOf(b.filled().slice(self.at, self.at + n));
+                self.at = self.at + n;
+                if (self.at == b.length()) { self.rest = None; }
+            }
+            None => {}
+        }
+    }
+    modifier func gives(): void {
+        self.isBusy = false;
+        self.rest = None;
+        self.request = None;
+    }
+}
+
+pub class Http2Connection {
+    let site: HttpSite;
+    let limits: HttpLimits;
+    let waker: Waker;
+    let peer: string;
+    let isLoopback: bool;
+    let isTls: bool;
+    ## Whether streams may become WebSockets.
+    let takesSockets: bool;
+    let w: WireWriter;
+    # What the client has to begin with still.
+    var preface: string;
+    var isGreeted: bool;
+    let opener: HeaderOpener;
+    let streams: NumberTable[Http2Stream];
+    var last: int;
+    # A head in pieces: whose, "" for none; whether nothing comes after it.
+    var pieceOf: int;
+    var pieceEnds: bool;
+    var pieces: WireWriter;
+    # How much may be sent, and how much the client may send; what it does not know yet of that; and how much a new stream may send.
+    var window: int;
+    var theirs: int;
+    var owed: int;
+    var firstWindow: int;
+    let lingering: list[int];
+    let frames: Pace;
+    let resets: Pace;
+    let cancels: Pace;
+    var idleAt: int;
+    # 0: not waited for any more
+    var greetedBy: int;
+    var settledBy: int;
+    ## Nothing more is said: what still comes is thrown away until `done`.
+    pub var isEnding: bool;
+    pub var done: bool;
+    ## `preface` is what the client has to say yet before its first frame.
+    pub safe func constructor(site: HttpSite, limits: HttpLimits, waker: Waker, peer: string, isLoopback: bool, isTls: bool,
+            takesSockets: bool, w: WireWriter, preface: string) {
+        self.site = site;
+        self.limits = limits;
+        self.waker = waker;
+        self.peer = peer;
+        self.isLoopback = isLoopback;
+        self.isTls = isTls;
+        self.takesSockets = takesSockets;
+        self.w = w;
+        self.preface = preface;
+        self.isGreeted = false;
+        self.opener = HeaderOpener();
+        self.streams = NumberTable[Http2Stream]();
+        self.last = 0;
+        self.pieceOf = 0;
+        self.pieceEnds = false;
+        self.pieces = WireWriter(8);
+        self.window = FIRST_WINDOW;
+        self.theirs = FIRST_WINDOW;
+        self.owed = 0;
+        self.firstWindow = FIRST_WINDOW;
+        self.lingering = [];
+        let now = site.nowMs();
+        self.frames = Pace(MOST_FRAMES, now);
+        self.resets = Pace(MOST_RESETS, now);
+        self.cancels = Pace(MOST_CANCELS, now);
+        self.idleAt = now + limits.idle;
+        self.greetedBy = now + GREETING_MS;
+        self.settledBy = now + GREETING_MS;
+        self.isEnding = false;
+        self.done = false;
+        var n = 12;
+        if (takesSockets) { n = 18; }
+        let to = w;
+        self._frame(n, F_SETTINGS, 0, 0);
+        to.u16(3);
+        to.u32(MOST_STREAMS);
+        to.u16(6);
+        to.u32(LONGEST_HEAD);
+        if (takesSockets) {
+            to.u16(8);
+            to.u32(1);
+        }
+    }
+
+    # ---- what is sent
+
+    safe modifier func _frame(n: int, kind: int, flags: int, stream: int): void {
+        let w = self.w;
+        w.u8(n >> 16);
+        w.u16(n & 65535);
+        w.u8(kind);
+        w.u8(flags);
+        w.u32(stream);
+    }
+    safe modifier func _number(kind: int, stream: int, n: int): void {
+        self._frame(4, kind, 0, stream);
+        let w = self.w;
+        w.u32(n);
+    }
+    safe modifier func _wake(): void {
+        let k = self.waker;
+        k.wake();
+    }
+    ## What the shell sends next: more of what streams wait with goes in when that is gone.
+    pub safe modifier func pump(): void {
+        if (self.isEnding) { return; }
+        var on = true;
+        while (on) {
+            on = false;
+            let all = self.streams.values();
+            for (s in all) { if (self._pumpOne(s)) { on = true; } }
+        }
+    }
+    # A piece of one stream; whether there was one.
+    safe modifier func _pumpOne(x: Http2Stream): bool {
+        let s = x;
+        if (self.w.length() >= MOST_UNSENT) { return false; }
+        var n = s.unsent();
+        if (n == 0) {
+            # (only the end is left)
+            if (not s.ends or not self.streams.contains(s.number)) { return false; }
+            self._frame(0, F_DATA, FLAG_END, s.number);
+            self._closes(s);
+            return true;
+        }
+        if (n > LARGEST_FRAME) { n = LARGEST_FRAME; }
+        if (n > s.window) { n = s.window; }
+        if (n > self.window) { n = self.window; }
+        if (n <= 0) { return false; }
+        let isLast = s.ends and n == s.unsent();
+        var flags = 0;
+        if (isLast) { flags = FLAG_END; }
+        self._frame(n, F_DATA, flags, s.number);
+        self.window = self.window - n;
+        s.moves(self.w, n);
+        if (isLast) { self._closes(s); }
+        return true;
+    }
+    # This side has said all: a client that is not done with its own is told that nobody listens.
+    safe modifier func _closes(x: Http2Stream): void {
+        let s = x;
+        if (not s.isHeard) {
+            self._number(F_RESET, s.number, NO_ERROR);
+            self._lingers(s.number);
+        }
+        self._drops(s);
+    }
+    safe modifier func _drops(x: Http2Stream): void {
+        let s = x;
+        s.gives();
+        let all = self.streams;
+        all.remove(s.number);
+    }
+    modifier func _lingers(stream: int): void {
+        self.lingering.push(stream);
+        if (self.lingering.length() > MOST_LINGERING) { let gone = self.lingering.remove(0); }
+    }
+    safe modifier func _resets(stream: int, code: int): void {
+        self._number(F_RESET, stream, code);
+        self._lingers(stream);
+        match self.streams.get(stream) {
+            Some(s) => { self._drops(s); }
+            None => {}
+        }
+        if (not self.resets.isGood(self.site.nowMs())) { self._goAway(TOO_MUCH); }
+    }
+    # The end of everything.
+    safe modifier func _goAway(code: int): void {
+        if (self.isEnding) { return; }
+        self._frame(8, F_GOAWAY, 0, 0);
+        let w = self.w;
+        w.u32(self.last);
+        w.u32(code);
+        self.isEnding = true;
+        self.idleAt = self.site.nowMs() + DRAIN2_MS;
+        self._leave();
+        self._wake();
+    }
+    safe modifier func _leave(): void {
+        let all = self.streams.values();
+        for (s in all) { self._drops(s); }
+    }
+    safe modifier func _sendHead(stream: int, status: int, fields: list[HttpField], isEnd: bool, isAllowHidden: bool): void {
+        let head = WireWriter(512);
+        packHeader(head, ":status", status.to_string());
+        if (status >= 200) {
+            packHeader(head, "date", httpDate(self.site.wallMs()));
+            packHeader(head, "server", "Cowboy");
+        }
+        for (f in fields) {
+            if (NOT_IN_TWO.contains(f.name) or (f.name == "allow" and isAllowHidden)) { continue; }
+            packHeader(head, f.name, f.value);
+        }
+        var flags = 0;
+        if (isEnd) { flags = FLAG_END; }
+        let whole = head.view();
+        let n = whole.length();
+        let w = self.w;
+        var at = 0;
+        var kind = F_HEADERS;
+        while (kind == F_HEADERS or at < n) {
+            var end = n;
+            if (end - at > LARGEST_FRAME) { end = at + LARGEST_FRAME; } else { flags = flags | FLAG_HEAD_END; }
+            self._frame(end - at, kind, flags, stream);
+            w.bytesOf(whole.slice(at, end));
+            at = end;
+            kind = F_CONTINUATION;
+            flags = 0;
+        }
+    }
+    ## The reply to the request of a stream.
+    pub safe modifier func answers(x: Http2Stream, r: HttpReply): void {
+        let s = x;
+        if (self.isEnding or not self.streams.contains(s.number)) { return; }
+        let q = s.request!;
+        packReply(q, r, self.limits);
+        let isBare = r.status == 304 or r.status == 204;
+        var fields: list[HttpField] = [];
+        if (not isBare) { fields.push(HttpField("content-length", r.size().to_string())); }
+        for (f in r.headers) { fields.push(f); }
+        let isAll = isBare or q.method == "HEAD" or r.size() == 0;
+        self._sendHead(s.number, r.status, fields, isAll, r.status != 405 and self.limits.hidesAllow);
+        logServed(self.site, q, r);
+        if (isAll) {
+            self._closes(s);
+        } else {
+            match r.file {
+                Some(b) => { s.sends(b); }
+                None => {
+                    let text = WireWriter(r.size());
+                    text.text(r.text);
+                    let whole = text.exchange(Buffer.allocate(8));
+                    s.sends(whole);
+                }
+            }
+            s.isAllSaid();
+            self.pump();
+        }
+        self._wake();
+    }
+
+    # ---- WebSockets
+
+    pub func streamOf(stream: int): Http2Stream? { return self.streams.get(stream); }
+    ## The request of a stream is taken: from now on it is a WebSocket.
+    pub safe modifier func opens(stream: int, fields: list[HttpField]): void {
+        match self.streams.get(stream) {
+            Some(s) => {
+                s.becomesTunnel();
+                self._sendHead(stream, 200, fields, false, false);
+                self._wake();
+            }
+            None => {}
+        }
+    }
+    ## So many bytes of what came by it are done with.
+    pub safe modifier func used(stream: int, n: int): void {
+        match self.streams.get(stream) {
+            Some(s) => { s.body.discard(n); }
+            None => {}
+        }
+    }
+    ## Whoever listens to it takes more: the client may send as much again as has come.
+    pub safe modifier func hearsMore(stream: int): void {
+        match self.streams.get(stream) {
+            Some(s) => {
+                if (s.isHeard or s.owed < CREDIT) { return; }
+                self._number(F_WINDOW, stream, s.owed);
+                s.credited();
+                self._wake();
+            }
+            None => {}
+        }
+    }
+    ## Sends all of `b`, when the client lets it. Only if the stream `isEmpty`.
+    pub safe modifier func says(stream: int, b: Buffer): void {
+        match self.streams.get(stream) {
+            Some(s) => { s.sends(b); }
+            None => {}
+        }
+    }
+    ## Nothing more comes after what is there.
+    pub safe modifier func ends(stream: int): void {
+        match self.streams.get(stream) {
+            Some(s) => { s.isAllSaid(); }
+            None => {}
+        }
+    }
+    ## The client takes nothing.
+    pub safe modifier func givesUp(stream: int): void { if (self.streams.contains(stream)) { self._resets(stream, NO_ERROR); } }
+
+    # ---- what comes
+
+    ## Handles what is whole of `data`; how many of its bytes are done with.
+    pub safe modifier func feed(data: BufferView): int {
+        let n = data.length();
+        if (self.isEnding or self.done) { return n; }
+        self.idleAt = self.site.nowMs() + self.limits.idle;
+        var at = 0;
+        if (self.preface != "") {
+            let want = self.preface.byteLength();
+            for (var i = 0; i < want and i < n; i = i + 1) {
+                if (data.byteAt(i) != self.preface.byteAt(i)) {
+                    self._goAway(WRONG_PROTOCOL);
+                    return n;
+                }
+            }
+            if (n < want) { return 0; }
+            self.preface = "";
+            at = want;
+        }
+        while (n - at >= 9 and not self.isEnding) {
+            let size = (data.byteAt(at) << 16) | (data.byteAt(at + 1) << 8) | data.byteAt(at + 2);
+            if (size > LARGEST_FRAME) {
+                self._goAway(WRONG_SIZE);
+                return n;
+            }
+            if (n - at < 9 + size) { return at; }
+            let kind = data.byteAt(at + 3) as int;
+            let flags = data.byteAt(at + 4) as int;
+            let stream = numberAt(data, at + 5) & LARGEST_WINDOW;
+            let from_ = at + 9;
+            at = from_ + size;
+            if (not self.frames.isGood(self.site.nowMs())) {
+                self._goAway(TOO_MUCH);
+                return n;
+            }
+            try { self._took(kind, flags, stream, data.slice(from_, at)); } catch (TwoTrouble as e) {
+                if (e.stream == 0) { self._goAway(e.code); } else {
+                    self._resets(e.stream, e.code);
+                    self._wake();
+                }
+            }
+        }
+        if (self.isEnding) { return n; }
+        self.pump();
+        return at;
+    }
+
+    safe modifier func _took(kind: int, flags: int, stream: int, d: BufferView): void {
+        if (not self.isGreeted) {
+            if (kind != F_SETTINGS or (flags & FLAG_ACK) != 0) { throw TwoTrouble(WRONG_PROTOCOL, 0, "SETTINGS come first"); }
+            self.isGreeted = true;
+            self.greetedBy = 0;
+        }
+        if (self.pieceOf != 0 and (kind != F_CONTINUATION or stream != self.pieceOf)) {
+            throw TwoTrouble(WRONG_PROTOCOL, 0, "a frame amid a head");
+        }
+        if (stream == 0 and (kind == F_DATA or kind == F_HEADERS or kind == F_PRIORITY or kind == F_RESET or kind == F_PUSH
+                or kind == F_CONTINUATION)) {
+            throw TwoTrouble(WRONG_PROTOCOL, 0, "a frame that has to have a stream");
+        }
+        if (stream != 0 and (kind == F_SETTINGS or kind == F_PING or kind == F_GOAWAY)) {
+            throw TwoTrouble(WRONG_PROTOCOL, 0, "a frame that must not have a stream");
+        }
+        let n = d.length();
+        if (kind == F_DATA) {
+            self._data(stream, unpadded(d, flags), n, (flags & FLAG_END) != 0);
+        } else if (kind == F_HEADERS) {
+            self._headers(stream, flags, d);
+        } else if (kind == F_PRIORITY) {
+            if (n != 5) { throw TwoTrouble(WRONG_SIZE, stream, "PRIORITY has 5 bytes"); }
+            if ((numberAt(d, 0) & LARGEST_WINDOW) == stream) { throw TwoTrouble(WRONG_PROTOCOL, stream, "a stream that depends on itself"); }
+        } else if (kind == F_RESET) {
+            if (n != 4) { throw TwoTrouble(WRONG_SIZE, 0, "RST_STREAM has 4 bytes"); }
+            self._isReset(stream);
+        } else if (kind == F_SETTINGS) {
+            self._settings(flags, d);
+        } else if (kind == F_PUSH) {
+            throw TwoTrouble(WRONG_PROTOCOL, 0, "clients push nothing");
+        } else if (kind == F_PING) {
+            if (n != 8) { throw TwoTrouble(WRONG_SIZE, 0, "PING has 8 bytes"); }
+            if ((flags & FLAG_ACK) == 0) {
+                self._frame(8, F_PING, FLAG_ACK, 0);
+                let w = self.w;
+                w.bytesOf(d);
+                self._wake();
+            }
+        } else if (kind == F_GOAWAY) {
+            if (n < 8) { throw TwoTrouble(WRONG_SIZE, 0, "GOAWAY has 8 bytes at least"); }
+            # (what is there still gets its answer; the client closes the connection)
+        } else if (kind == F_WINDOW) {
+            self._window(stream, d);
+        } else if (kind == F_CONTINUATION) {
+            if (self.pieceOf == 0) { throw TwoTrouble(WRONG_PROTOCOL, 0, "CONTINUATION of nothing"); }
+            if (n == 0 and (flags & FLAG_HEAD_END) == 0) { throw TwoTrouble(TOO_MUCH, 0, "CONTINUATION with nothing"); }
+            self._piece(d);
+            if ((flags & FLAG_HEAD_END) != 0) { self._pieced(); }
+        }
+    }
+
+    safe modifier func _settings(flags: int, d: BufferView): void {
+        let n = d.length();
+        if ((flags & FLAG_ACK) != 0) {
+            if (n != 0) { throw TwoTrouble(WRONG_SIZE, 0, "SETTINGS that agree have nothing"); }
+            self.settledBy = 0;
+            return;
+        }
+        self.settles(d);
+        self._frame(0, F_SETTINGS, FLAG_ACK, 0);
+        self._wake();
+    }
+    ## Goes by the client's settings; a TwoTrouble if they are wrong.
+    safe modifier func settles(d: BufferView): void {
+        let n = d.length();
+        if (n % 6 != 0) { throw TwoTrouble(WRONG_SIZE, 0, "SETTINGS have 6 bytes each"); }
+        for (var i = 0; i < n; i = i + 6) {
+            let what = (d.byteAt(i) << 8) | d.byteAt(i + 1);
+            let value = numberAt(d, i + 2);
+            if (what == 2 and value > 1) { throw TwoTrouble(WRONG_PROTOCOL, 0, "ENABLE_PUSH is 0 or 1"); }
+            if (what == 4) {
+                if (value > LARGEST_WINDOW) { throw TwoTrouble(WRONG_FLOW, 0, "too large a window"); }
+                let more = value - self.firstWindow;
+                self.firstWindow = value;
+                let all = self.streams.values();
+                for (s in all) { s.moreWindow(more); }
+            }
+            if (what == 5 and (value < 16384 or value > 16777215)) { throw TwoTrouble(WRONG_PROTOCOL, 0, "a MAX_FRAME_SIZE that cannot be"); }
+            # (this side squeezes nothing, sends no frame above the least size there is, and pushes nothing)
+        }
+    }
+
+    func _isIdle(stream: int): bool { return stream % 2 == 0 or stream > self.last; }
+
+    safe modifier func _window(stream: int, d: BufferView): void {
+        if (d.length() != 4) { throw TwoTrouble(WRONG_SIZE, 0, "WINDOW_UPDATE has 4 bytes"); }
+        let more = numberAt(d, 0) & LARGEST_WINDOW;
+        if (more == 0) { throw TwoTrouble(WRONG_PROTOCOL, stream, "a window that grows by nothing"); }
+        if (stream == 0) {
+            if (self.window + more > LARGEST_WINDOW) { throw TwoTrouble(WRONG_FLOW, 0, "too large a window"); }
+            self.window = self.window + more;
+            self._wake();
+            return;
+        }
+        if (self._isIdle(stream)) { throw TwoTrouble(WRONG_PROTOCOL, 0, "WINDOW_UPDATE of an idle stream"); }
+        match self.streams.get(stream) {
+            Some(s) => {
+                if (s.window + more > LARGEST_WINDOW) { throw TwoTrouble(WRONG_FLOW, stream, "too large a window"); }
+                s.moreWindow(more);
+                self._wake();
+            }
+            None => {}
+        }
+    }
+
+    safe modifier func _isReset(stream: int): void {
+        if (self._isIdle(stream)) { throw TwoTrouble(WRONG_PROTOCOL, 0, "RST_STREAM of an idle stream"); }
+        match self.streams.get(stream) {
+            Some(s) => {
+                self._drops(s);
+                if (not self.cancels.isGood(self.site.nowMs())) { self._goAway(TOO_MUCH); }
+            }
+            None => {}
+        }
+    }
+
+    # `n` is what the frame counts for, with what fills it up.
+    safe modifier func _data(stream: int, d: BufferView, n: int, isEnd: bool): void {
+        if (self._isIdle(stream)) { throw TwoTrouble(WRONG_PROTOCOL, 0, "DATA of an idle stream"); }
+        if (n > self.theirs) { throw TwoTrouble(WRONG_FLOW, 0, "more than the connection's window"); }
+        self.theirs = self.theirs - n;
+        self.owed = self.owed + n;
+        if (self.owed >= CREDIT) {
+            self._number(F_WINDOW, 0, self.owed);
+            self.theirs = self.theirs + self.owed;
+            self.owed = 0;
+            self._wake();
+        }
+        match self.streams.get(stream) {
+            Some(s) => { self._dataOf(s, d, n, isEnd); }
+            None => {
+                if (not self.lingering.contains(stream)) { throw TwoTrouble(WRONG_CLOSED, 0, "DATA of a closed stream"); }
+            }
+        }
+    }
+    safe modifier func _dataOf(x: Http2Stream, d: BufferView, n: int, isEnd: bool): void {
+        let s = x;
+        if (s.isHeard) { throw TwoTrouble(WRONG_CLOSED, s.number, "DATA after the end"); }
+        if (n > s.theirs) { throw TwoTrouble(WRONG_FLOW, s.number, "more than the stream's window"); }
+        s.hears(n);
+        if (s.isTunnel) {
+            s.keeps(d);
+            if (isEnd) { s.isAllHeard(); }
+            return;
+        }
+        let length = s.said().length;
+        let had = s.body.length() + d.length();
+        if (length >= 0 and (had > length or (isEnd and had < length)) and not s.isTooLarge) {
+            throw TwoTrouble(WRONG_PROTOCOL, s.number, "not as long as it said");
+        }
+        if (isEnd) { s.isAllHeard(); }
+        if (s.isServed) { return; }
+        if (had > self.limits.body) {
+            s.isTooMuch();
+            self._serves(s);
+            return;
+        }
+        s.keeps(d);
+        if (isEnd) { self._serves(s); } else { self.hearsMore(s.number); }
+    }
+
+    safe modifier func _headers(stream: int, flags: int, d: BufferView): void {
+        if (stream % 2 == 0) { throw TwoTrouble(WRONG_PROTOCOL, 0, "a stream of the server's"); }
+        var part = unpadded(d, flags);
+        if ((flags & FLAG_PRIORITY) != 0) {
+            if (part.length() < 5) { throw TwoTrouble(WRONG_SIZE, 0, "HEADERS without their priority"); }
+            if ((numberAt(part, 0) & LARGEST_WINDOW) == stream) { throw TwoTrouble(WRONG_PROTOCOL, 0, "a stream that depends on itself"); }
+            part = part.slice(5, part.length());
+        }
+        self.pieceOf = stream;
+        self.pieceEnds = (flags & FLAG_END) != 0;
+        self.pieces = WireWriter(part.length() + 8);
+        self._piece(part);
+        if ((flags & FLAG_HEAD_END) != 0) { self._pieced(); }
+    }
+    safe modifier func _piece(d: BufferView): void {
+        let p = self.pieces;
+        if (p.length() + d.length() > LONGEST_HEAD) { throw TwoTrouble(TOO_MUCH, 0, "too long a head"); }
+        p.bytesOf(d);
+    }
+    # A head is whole.
+    safe modifier func _pieced(): void {
+        let stream = self.pieceOf;
+        let isEnd = self.pieceEnds;
+        let block = self.pieces;
+        self.pieceOf = 0;
+        self.pieces = WireWriter(8);
+        let o = self.opener;
+        var all = PackedHeaders();
+        try { all = o.open_(block.view()); } catch (PackError as e) {
+            if (e.message == "too many headers") { throw TwoTrouble(TOO_MUCH, 0, e.message); }
+            throw TwoTrouble(WRONG_PACKING, 0, e.message);
+        } catch (ValueError as e) { throw TwoTrouble(WRONG_PACKING, 0, "a header that is no text"); }
+        if (stream <= self.last) {
+            self._trailers(stream, all, isEnd);
+            return;
+        }
+        self.last = stream;
+        var size = 0;
+        for (h in all.all) { size = size + h.size(); }
+        if (size > LONGEST_HEAD) { throw TwoTrouble(TOO_MUCH, stream, "too long a head"); }
+        if (self.streams.length() >= MOST_STREAMS) { throw TwoTrouble(REFUSED, stream, "too many streams"); }
+        match readHead(all, self.takesSockets) {
+            Some(h) => { self._begins(stream, h, isEnd); }
+            None => { throw TwoTrouble(WRONG_PROTOCOL, stream, "not a request"); }
+        }
+    }
+    safe modifier func _trailers(stream: int, all: PackedHeaders, isEnd: bool): void {
+        match self.streams.get(stream) {
+            Some(s) => {
+                if (s.isHeard) { throw TwoTrouble(WRONG_CLOSED, 0, "HEADERS after the end"); }
+                if (not isEnd) { throw TwoTrouble(WRONG_PROTOCOL, 0, "trailers that are not the end"); }
+                for (h in all.all) { if (h.name.startsWith(":")) { throw TwoTrouble(WRONG_PROTOCOL, stream, "not a trailer"); } }
+                self._dataOf(s, emptyPart(), 0, true);
+            }
+            None => {
+                if (not self.lingering.contains(stream)) { throw TwoTrouble(WRONG_CLOSED, 0, "HEADERS of a closed stream"); }
+            }
+        }
+    }
+    safe modifier func _begins(stream: int, h: TwoHead, isEnd: bool): void {
+        if (isEnd and h.length > 0) { throw TwoTrouble(WRONG_PROTOCOL, stream, "not as long as it said"); }
+        let s = Http2Stream(self, stream, h, self.firstWindow);
+        let all = self.streams;
+        all.put(stream, s);
+        if (isEnd) { s.isAllHeard(); }
+        if ((h.method == "CONNECT" and h.protocol == "") or h.method == "TRACE") {
+            let nothing: list[HttpField] = [HttpField("content-length", "0")];
+            self._sendHead(stream, 501, nothing, true, false);
+            self._closes(s);
+            self._wake();
+            return;
+        }
+        if (isEnd or h.protocol != "") {
+            self._serves(s);
+            return;
+        }
+        if (h.length > self.limits.body) {
+            # (it is told at once, and what comes is thrown away)
+            s.isTooMuch();
+            self._serves(s);
+            return;
+        }
+        if (h.value("expect").to_lowercase() == "100-continue") {
+            let nothing: list[HttpField] = [];
+            self._sendHead(stream, 100, nothing, false, false);
+            self._wake();
+        }
+    }
+    ## The request that asked for HTTP/2 in the words of HTTP/1.1, whose reply comes by stream 1. `settings` came with it.
+    pub safe modifier func goesOnFrom(method: string, target: string, fields: list[HttpField], settings: BufferView): bool {
+        try { self.settles(settings); } catch (TwoTrouble as e) { return false; }
+        let h = TwoHead();
+        let good = h.says(":method", method) and h.says(":path", target);
+        for (f in fields) { h.add(f.name, f.value); }
+        let s = Http2Stream(self, 1, h, self.firstWindow);
+        self.last = 1;
+        let all = self.streams;
+        all.put(1, s);
+        s.isAllHeard();
+        self._serves(s);
+        return true;
+    }
+
+    # The request is whole.
+    safe modifier func _serves(x: Http2Stream): void {
+        let s = x;
+        let h = s.said();
+        var path = h.path;
+        let hash = path.indexOf("#");
+        if (hash >= 0) { path = path.substring(0, hash); }
+        var query = "";
+        let mark = path.indexOf("?");
+        if (mark >= 0) {
+            query = path.substring(mark + 1, path.length());
+            path = path.substring(0, mark);
+        }
+        match formFields(query) {
+            Some(form) => {
+                var body = emptyPart();
+                if (not s.isTooLarge) { body = s.body.filled(); }
+                let r = HttpRequest(h.method, path, query, form, 20, h.fields, body, s.isTooLarge, self.peer, self.isLoopback);
+                if (self.isTls) { r.overTls(); }
+                r.byStream(s.number, h.protocol);
+                s.isAsked(r);
+                let site = self.site;
+                site.serve(r, s);
+            }
+            None => {
+                let nothing: list[HttpField] = [HttpField("content-length", "0")];
+                self._sendHead(s.number, 400, nothing, true, false);
+                self._closes(s);
+                self._wake();
+            }
+        }
+    }
+
+    # ---- time and the end
+
+    pub safe modifier func tick(): void {
+        let now = self.site.nowMs();
+        if (self.isEnding) {
+            if (now >= self.idleAt) { self.done = true; self._wake(); }
+            return;
+        }
+        if (self.greetedBy != 0 and now >= self.greetedBy) { self._goAway(WRONG_PROTOCOL); return; }
+        if (self.settledBy != 0 and now >= self.settledBy) { self._goAway(NO_SETTINGS); return; }
+        if (now >= self.idleAt) { self._goAway(NO_ERROR); }
+    }
+    ## Nothing more comes from the client.
+    pub safe modifier func ended(): void {
+        self.done = true;
+        self._leave();
+    }
+}
+
+func emptyPart(): BufferView {
+    let b = Buffer.allocate(1);
+    return b.filled();
+}
+func numberAt(d: BufferView, at: int): int {
+    return ((d.byteAt(at) as int) << 24) | ((d.byteAt(at + 1) as int) << 16) | ((d.byteAt(at + 2) as int) << 8)
+        | (d.byteAt(at + 3) as int);
+}
+# What is in a frame without what fills it up.
+func unpadded(d: BufferView, flags: int): BufferView {
+    if ((flags & FLAG_PADDED) == 0) { return d; }
+    let n = d.length();
+    if (n == 0) { throw TwoTrouble(WRONG_SIZE, 0, "a frame that has not what it says"); }
+    let more = d.byteAt(0) as int;
+    if (more >= n) { throw TwoTrouble(WRONG_PROTOCOL, 0, "more to fill it up than there is"); }
+    for (i in (n - more)..n) { if (d.byteAt(i) != 0) { throw TwoTrouble(WRONG_PROTOCOL, 0, "what fills it up is not zero"); } }
+    return d.slice(1, n - more);
+}

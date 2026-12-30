@@ -1,0 +1,461 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# The server's side of HTTP/2: how it begins, requests and replies, windows both ways, what is refused, and with which error.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit.rabbit_writer import (Waker);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbitmq_web_dispatch.http import (HttpField, HttpReply, HttpRequest);
+from rabbitmq_web_dispatch.http2_headers import (HeaderOpener, packHeader);
+from rabbitmq_web_dispatch.http_connection import (HttpConnection);
+from rabbitmq_web_dispatch.http_site import (HttpAnswer, HttpLimits, HttpSite);
+
+const PREFACE: string = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+class NoWaker implements Waker {
+    pub func constructor() {}
+    pub func wake(): void {}
+}
+class TellingSite implements HttpSite {
+    pub var asked: list[string];
+    pub var logged: list[string];
+    pub var now: int;
+    pub var size: int;
+    pub var keeps: bool;
+    pub func constructor() {
+        self.asked = [];
+        self.logged = [];
+        self.now = 1000;
+        self.size = 0;
+        self.keeps = false;
+    }
+    pub safe modifier func serve(request: HttpRequest, by: HttpAnswer): void {
+        var more = "";
+        if (request.isTooLarge) { more = " too large"; }
+        if (request.protocol != "") { more = " for " + request.protocol; }
+        self.asked.push(request.stream.to_string() + " " + request.method + " " + request.path + " " + request.header("host") + " "
+            + request.body.toText() + more);
+        if (self.keeps) { return; }
+        let to = by;
+        var text = "hello";
+        if (self.size > 0) { text = "x".repeat(self.size); }
+        to.reply(HttpReply(200, "text/plain", text));
+    }
+    pub modifier func served(line: string): void { self.logged.push(line); }
+    pub func nowMs(): int { return self.now; }
+    pub func wallMs(): int { return 1782286204123; }
+}
+
+# A client, which keeps what it hears as `<kind>/<flags>/<stream>` and what that has.
+class Client {
+    pub let c: HttpConnection;
+    pub let site: TellingSite;
+    let opener: HeaderOpener;
+    pub let out: WireWriter;
+    pub func constructor(limits: HttpLimits, isTls: bool, takesSockets: bool) {
+        self.site = TellingSite();
+        self.c = HttpConnection(self.site, limits, NoWaker(), "10.0.0.1:5000", false);
+        let c = self.c;
+        safe {
+            if (isTls) { c.overTls(); }
+            if (takesSockets) { c.speaksTwo(true); }
+        }
+        self.opener = HeaderOpener();
+        self.out = WireWriter(64);
+    }
+    pub safe func says(kind: int, flags: int, stream: int, data: BufferView): void {
+        let w = self.out;
+        w.u8(data.length() >> 16);
+        w.u16(data.length() & 65535);
+        w.u8(kind);
+        w.u8(flags);
+        w.u32(stream);
+        w.bytesOf(data);
+    }
+    pub safe func saysText(kind: int, flags: int, stream: int, text: string): void {
+        let w = WireWriter(64);
+        w.text(text);
+        self.says(kind, flags, stream, w.view());
+    }
+    pub safe func saysNumber(kind: int, stream: int, n: int): void {
+        let w = WireWriter(64);
+        w.u32(n);
+        self.says(kind, 0, stream, w.view());
+    }
+    pub safe func plain(text: string): void { self.out.text(text); }
+    pub safe func head(stream: int, flags: int, fields: list[string]): void {
+        let w = WireWriter(64);
+        for (var i = 0; i < fields.length(); i = i + 2) { packHeader(w, fields[i], fields[i + 1]); }
+        self.says(1, flags, stream, w.view());
+    }
+    pub safe func get(stream: int, path: string): void {
+        self.head(stream, 5, [":method", "GET", ":scheme", "http", ":authority", "h", ":path", path]);
+    }
+    pub safe func post(stream: int, more: list[string]): void {
+        let all = [":method", "POST", ":scheme", "http", ":authority", "h", ":path", "/p"];
+        for (m in more) { all.push(m); }
+        self.head(stream, 4, all);
+    }
+    # Sends what it said in pieces of `size` bytes, and what comes back.
+    pub safe func hears(size: int = 100000): string {
+        let all = self.out.exchange(Buffer.allocate(64));
+        let c = self.c;
+        var at = 0;
+        var end = 0;
+        while (end < all.length()) {
+            end = end + size;
+            if (end > all.length()) { end = all.length(); }
+            at = at + c.feed(all.filled().slice(at, end));
+        }
+        return self.heard();
+    }
+    pub safe func heard(): string {
+        let c = self.c;
+        let whole = WireWriter(64);
+        while (c.unsent() > 0) { whole.bytesOf(c.take(Buffer.allocate(64)).filled()); }
+        let v = whole.view();
+        var out: list[string] = [];
+        var at = 0;
+        if (v.length() > 4 and v.byteAt(0) == 72) {
+            var i = 0;
+            while (not (v.byteAt(i) == 13 and v.byteAt(i + 1) == 10 and v.byteAt(i + 2) == 13)) { i = i + 1; }
+            out.push(v.sliceText(0, i));
+            at = i + 4;
+        }
+        while (at < v.length()) {
+            let n = v.byteAt(at) * 65536 + v.byteAt(at + 1) * 256 + v.byteAt(at + 2);
+            let kind = v.byteAt(at + 3);
+            let d = v.slice(at + 9, at + 9 + n);
+            var text = "";
+            if (kind == 0 and n > 20) { text = n.to_string(); } else if (kind == 0) { text = d.toText(); } else if (kind == 1) {
+                let o = self.opener;
+                for (h in o.open_(d).all) { if (h.name != "date" and h.name != "server") { text = text + h.name + "=" + h.value + ";"; } }
+            } else { for (i in 0..n) { text = text + d.byteAt(i).to_string() + "."; } }
+            out.push(kind.to_string() + "/" + v.byteAt(at + 4).to_string() + "/" + v.byteAt(at + 8).to_string() + ":" + text);
+            at = at + 9 + n;
+        }
+        return out.join(" ").replace("\r\n", "|");
+    }
+    pub func isDone(): bool { return self.c.done; }
+    pub func isEnding(): bool { return self.c.isEnding(); }
+    pub safe func tick(ms: int): void {
+        let s = self.site;
+        s.now = s.now + ms;
+        let c = self.c;
+        c.tick();
+    }
+}
+const HELLO: string = "4/0/0:0.3.0.0.0.100.0.6.0.0.128.0.";
+const AGREED: string = "4/1/0:";
+const REPLY: string = ":status=200;content-length=5;content-type=text/plain;";
+func limits(): HttpLimits { return HttpLimits(); }
+# One that has begun.
+safe func begun(): Client {
+    let c = Client(limits(), false, false);
+    c.plain(PREFACE);
+    c.saysText(4, 0, 0, "");
+    c.saysText(4, 1, 0, "");
+    expectEq(c.hears(), HELLO + " " + AGREED, "how it begins");
+    return c;
+}
+func goAway(last: int, code: int): string {
+    return "7/0/0:0.0.0." + last.to_string() + ".0.0.0." + code.to_string() + ".";
+}
+func reset(stream: int, code: int): string { return "3/0/" + stream.to_string() + ":0.0.0." + code.to_string() + "."; }
+
+safe func test_requests_and_replies(): void {
+    for (size in [1, 7, 100000]) {
+        let c = Client(limits(), false, false);
+        c.plain(PREFACE);
+        c.saysText(4, 0, 0, "");
+        c.get(1, "/a?q=1");
+        c.get(3, "/b");
+        expectEq(c.hears(size), HELLO + " " + AGREED + " 1/4/1:" + REPLY + " 0/1/1:hello 1/4/3:" + REPLY + " 0/1/3:hello", "two replies");
+        expectEq(c.site.asked.join(","), "1 GET /a h ,3 GET /b h ", "two requests");
+        expect(c.site.logged[0].contains("\"GET /a HTTP/2\" 200 5"), "logged: " + c.site.logged[0]);
+    }
+}
+safe func test_a_body_in_pieces(): void {
+    let c = begun();
+    c.post(1, ["content-length", "6"]);
+    c.saysText(0, 0, 1, "abc");
+    expectEq(c.hears(), "", "waits for the rest");
+    c.saysText(0, 9, 1, "\u{2}def\u{0}\u{0}");
+    expectEq(c.hears(), "1/4/1:" + REPLY + " 0/1/1:hello", "with what fills it up");
+    expectEq(c.site.asked[0], "1 POST /p h abcdef", "the whole body");
+    c.post(3, []);
+    c.saysText(0, 0, 3, "xy");
+    c.head(3, 5, ["trailer", "t"]);
+    expectEq(c.hears(), "1/4/3:" + REPLY + " 0/1/3:hello", "ended by trailers");
+    expectEq(c.site.asked[1], "3 POST /p h xy", "no trailers in it");
+}
+safe func test_a_head_in_pieces(): void {
+    let c = begun();
+    let w = WireWriter(64);
+    packHeader(w, ":method", "GET");
+    packHeader(w, ":scheme", "http");
+    packHeader(w, ":path", "/x");
+    packHeader(w, "host", "me");
+    let v = w.view();
+    c.says(1, 1, 1, v.slice(0, 5));
+    c.says(9, 0, 1, v.slice(5, 9));
+    c.says(9, 4, 1, v.slice(9, v.length()));
+    expectEq(c.hears(), "1/4/1:" + REPLY + " 0/1/1:hello", "a reply");
+    c.says(1, 1, 3, v.slice(0, 5));
+    c.saysText(6, 0, 0, "12345678");
+    expectEq(c.hears(), goAway(1, 1), "nothing else in between");
+}
+safe func test_lengths_that_are_not_true(): void {
+    let c = begun();
+    c.post(1, ["content-length", "2"]);
+    c.saysText(0, 1, 1, "abc");
+    expectEq(c.hears(), reset(1, 1), "too much");
+    c.post(3, ["content-length", "4"]);
+    c.saysText(0, 1, 3, "abc");
+    expectEq(c.hears(), reset(3, 1), "too little");
+    expectEq(c.site.asked.length(), 0, "not asked");
+}
+safe func test_windows(): void {
+    let c = begun();
+    let s = c.site;
+    s.size = 100000;
+    c.get(1, "/");
+    expectEq(c.hears(), "1/4/1::status=200;content-length=100000;content-type=text/plain; 0/0/1:16384 0/0/1:16384 0/0/1:16384 0/0/1:16383",
+        "as much as the windows have");
+    c.saysNumber(8, 1, 100000);
+    expectEq(c.hears(), "", "that of the connection is used up, too");
+    c.saysNumber(8, 0, 10);
+    expectEq(c.hears(), "0/0/1:xxxxxxxxxx", "ten more");
+    c.saysNumber(8, 0, 1000000);
+    expectEq(c.hears(), "0/0/1:16384 0/0/1:16384 0/1/1:1687", "the rest");
+    s.size = 30;
+    c.says(4, 0, 0, settingOf(4, 5).view());
+    c.get(3, "/");
+    expectEq(c.hears(), "4/1/0: 1/4/3::status=200;content-length=30;content-type=text/plain; 0/0/3:xxxxx", "a smaller window for new streams");
+    c.says(4, 0, 0, settingOf(4, 12).view());
+    expectEq(c.hears(), "4/1/0: 0/0/3:xxxxxxx", "and a larger one for all");
+    s.keeps = true;
+    c.get(5, "/");
+    c.saysNumber(8, 5, 2147483647);
+    expectEq(c.hears(), reset(5, 3), "too large");
+    c.saysNumber(8, 0, 2147483647);
+    expectEq(c.hears(), goAway(5, 3), "too large for the connection");
+}
+safe func settingOf(what: int, value: int): WireWriter {
+    let w = WireWriter(8);
+    w.u16(what);
+    w.u32(value);
+    return w;
+}
+safe func test_the_client_may_send_more(): void {
+    let c = begun();
+    c.post(1, []);
+    c.saysText(0, 0, 1, "y".repeat(16384));
+    expectEq(c.hears(), "8/0/0:0.0.64.0. 8/0/1:0.0.64.0.", "as much again");
+    c.saysText(0, 1, 1, "y".repeat(10));
+    let l = c.hears();
+    expectEq(c.site.asked[0].length(), 16394 + 12, "all of it");
+}
+safe func test_too_large_a_body(): void {
+    let its = limits();
+    its.body = 10;
+    let c = Client(its, false, false);
+    c.plain(PREFACE);
+    c.saysText(4, 0, 0, "");
+    c.post(1, []);
+    c.saysText(0, 0, 1, "12345678901");
+    c.saysText(0, 1, 1, "more");
+    expectEq(c.hears(), HELLO + " " + AGREED + " 1/4/1:" + REPLY + " 0/1/1:hello 3/0/1:0.0.0.0.", "answered, and no more is wanted");
+    expectEq(c.site.asked[0], "1 POST /p h  too large", "without it");
+}
+# What a head has beside what it needs, and that it is refused.
+safe func refuses(why: string, fields: list[string]): void {
+    let c = begun();
+    c.head(1, 5, fields);
+    expectEq(c.hears(), reset(1, 1), why);
+    expectEq(c.site.asked.length(), 0, why);
+}
+safe func test_heads_that_are_wrong(): void {
+    refuses("no path", [":method", "GET", ":scheme", "http", ":authority", "h"]);
+    refuses("twice", [":method", "GET", ":method", "GET", ":scheme", "http", ":authority", "h", ":path", "/"]);
+    refuses("a strange one", [":method", "GET", ":scheme", "http", ":authority", "h", ":path", "/", ":x", "1"]);
+    refuses("late", [":method", "GET", ":scheme", "http", ":authority", "h", "a", "b", ":path", "/"]);
+    refuses("no host", [":method", "GET", ":scheme", "http", ":path", "/"]);
+    refuses("another host", [":method", "GET", ":scheme", "http", ":authority", "h", ":path", "/", "host", "i"]);
+    refuses("capitals", [":method", "GET", ":scheme", "http", ":authority", "h", ":path", "/", "Abc", "i"]);
+    refuses("connection", [":method", "GET", ":scheme", "http", ":authority", "h", ":path", "/", "connection", "close"]);
+    refuses("te", [":method", "GET", ":scheme", "http", ":authority", "h", ":path", "/", "te", "gzip"]);
+    refuses("a line's end", [":method", "GET", ":scheme", "http", ":authority", "h", ":path", "/", "a", "b\r\nc: d"]);
+    refuses("a relative path", [":method", "GET", ":scheme", "http", ":authority", "h", ":path", "x"]);
+    refuses("a length without a body", [":method", "GET", ":scheme", "http", ":authority", "h", ":path", "/", "content-length", "3"]);
+    refuses("a length that is none", [":method", "GET", ":scheme", "http", ":authority", "h", ":path", "/", "content-length", "+0"]);
+    refuses("a protocol that was not offered", [":method", "CONNECT", ":scheme", "http", ":authority", "h", ":path", "/", ":protocol",
+        "websocket"]);
+}
+safe func test_methods_that_are_not_there(): void {
+    let c = begun();
+    c.head(1, 4, [":method", "CONNECT", ":authority", "h:1"]);
+    expectEq(c.hears(), "1/5/1::status=501;content-length=0; 3/0/1:0.0.0.0.", "CONNECT");
+    c.head(3, 5, [":method", "TRACE", ":scheme", "http", ":authority", "h", ":path", "/"]);
+    expectEq(c.hears(), "1/5/3::status=501;content-length=0;", "TRACE");
+}
+# What ends the connection, and with which code.
+safe func test_the_ends_of_connections(): void {
+    let one = Client(limits(), false, false);
+    one.plain("PRI * HTTP/2.0\r\n\r\nSM\r\n\rx");
+    expectEq(one.hears(), HELLO + " " + goAway(0, 1), "not how it begins");
+    let two = Client(limits(), false, false);
+    two.plain(PREFACE);
+    two.saysText(6, 0, 0, "12345678");
+    expectEq(two.hears(), HELLO + " " + goAway(0, 1), "SETTINGS come first");
+    for ((i, k) in [0, 1, 2, 3, 5, 9].enumerate()) {
+        let c = begun();
+        c.saysText(k, 0, 0, "1234");
+        expectEq(c.hears(), goAway(0, 1), "a frame without its stream: " + k.to_string());
+    }
+    for (k in [4, 6, 7]) {
+        let c = begun();
+        c.saysText(k, 0, 1, "12345678");
+        expectEq(c.hears(), goAway(0, 1), "a frame with a stream: " + k.to_string());
+    }
+    let c1 = begun();
+    c1.saysText(0, 0, 1, "x");
+    expectEq(c1.hears(), goAway(0, 1), "DATA of a stream that is not open");
+    let c2 = begun();
+    c2.get(2, "/");
+    expectEq(c2.hears(), goAway(0, 1), "an even stream");
+    let c3 = begun();
+    c3.saysText(6, 0, 0, "1");
+    expectEq(c3.hears(), goAway(0, 6), "a short PING");
+    let c4 = begun();
+    c4.says(4, 0, 0, settingOf(5, 100).view());
+    expectEq(c4.hears(), goAway(0, 1), "too small a frame size");
+    let c5 = begun();
+    c5.saysText(1, 5, 1, "\u{7f}\u{7f}\u{7f}\u{7f}");
+    expectEq(c5.hears(), goAway(0, 9), "a head that cannot be read");
+    let c6 = begun();
+    c6.get(1, "/");
+    let l = c6.hears();
+    c6.saysText(0, 1, 1, "x");
+    expectEq(c6.hears(), goAway(1, 5), "DATA of a closed stream");
+    expect(c6.isEnding() and not c6.isDone(), "it still takes what comes");
+    c6.tick(2000);
+    expect(c6.isDone(), "for a while");
+}
+safe func test_ping_and_unknown_frames(): void {
+    let c = begun();
+    c.saysText(6, 0, 0, "ABCDEFGH");
+    c.saysText(200, 0, 7, "what");
+    c.saysText(6, 1, 0, "ABCDEFGH");
+    c.saysText(2, 0, 9, "\u{0}\u{0}\u{0}\u{0}\u{1}");
+    expectEq(c.hears(), "6/1/0:65.66.67.68.69.70.71.72.", "one answer");
+}
+safe func test_too_many_at_a_time(): void {
+    let c = begun();
+    let s = c.site;
+    s.keeps = true;
+    for (i in 0..100) { c.get(1 + 2 * i, "/"); }
+    expectEq(c.hears(), "", "a hundred are waited for");
+    c.get(201, "/");
+    expectEq(c.hears(), reset(201, 7), "one too many");
+    for (i in 0..100) { c.saysNumber(3, 1 + 2 * i, 8); }
+    expectEq(c.hears(), "", "given up");
+    s.keeps = false;
+    c.get(203, "/");
+    expectEq(c.hears(), "1/4/203:" + REPLY + " 0/1/203:hello", "there is room again");
+}
+safe func test_those_that_misbehave_often(): void {
+    let c = begun();
+    for (i in 0..10) { c.head(1 + 2 * i, 5, [":method", "GET"]); }
+    expect(c.hears().endsWith(reset(19, 1) + " " + goAway(19, 11)), "ten wrong streams");
+    let d = begun();
+    let s = d.site;
+    s.keeps = true;
+    for (i in 0..100) { d.get(1 + 2 * i, "/"); d.saysNumber(3, 1 + 2 * i, 8); }
+    expectEq(d.hears(), "", "that is still fine");
+    var last = "";
+    for (k in 0..4) {
+        for (i in 0..100) {
+            let n = 201 + 200 * k + 2 * i;
+            d.get(n, "/");
+            d.saysNumber(3, n, 8);
+        }
+        last = d.hears();
+    }
+    expect(last.startsWith("7/0/0:0.0.") and last.endsWith(".0.0.0.11."), "five hundred that are given up: " + last);
+}
+safe func test_time(): void {
+    let c = Client(limits(), false, false);
+    c.plain(PREFACE);
+    c.saysText(4, 0, 0, "");
+    let l = c.hears();
+    c.tick(5000);
+    expectEq(c.heard(), goAway(0, 4), "our settings were not agreed on");
+    let d = begun();
+    d.tick(59999);
+    expectEq(d.heard(), "", "a while");
+    d.tick(1);
+    expectEq(d.heard(), goAway(0, 0), "idle");
+    let e = Client(limits(), false, true);
+    e.tick(5000);
+    expect(e.heard().endsWith(goAway(0, 1)), "it says nothing");
+}
+safe func test_from_the_older_version(): void {
+    let c = Client(limits(), false, false);
+    c.plain("GET /old?x=1 HTTP/1.1\r\nHost: h\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAQAAAAC\r\n\r\n");
+    c.plain(PREFACE);
+    c.saysText(4, 0, 0, "");
+    c.saysNumber(8, 1, 10);
+    expectEq(c.hears(3), "HTTP/1.1 101 Switching Protocols|connection: Upgrade|upgrade: h2c " + HELLO + " 1/4/1:" + REPLY
+        + " 0/0/1:he 4/1/0: 0/1/1:llo", "stream 1 has the reply, and its window");
+    expectEq(c.site.asked[0], "1 GET /old h ", "the request");
+    let bad = Client(limits(), false, false);
+    bad.plain("GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAQ\r\n\r\n");
+    let said = Client(limits(), true, false);
+    said.plain("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    expect(firstLine(bad).startsWith("HTTP/1.1 400"), "settings that are none");
+    expect(firstLine(said).startsWith("HTTP/1.1 400"), "over TLS that is agreed on before");
+    for (m in ["CONNECT", "TRACE"]) {
+        let t = Client(limits(), false, false);
+        t.plain(m + " / HTTP/1.1\r\nHost: h\r\n\r\n");
+        expect(firstLine(t).startsWith("HTTP/1.1 501"), m);
+    }
+}
+safe func firstLine(c: Client): string {
+    let all = c.out.exchange(Buffer.allocate(64));
+    let x = c.c;
+    let n = x.feed(all.filled());
+    return x.take(Buffer.allocate(64)).filled().toText();
+}
+safe func test_websockets(): void {
+    let c = Client(limits(), true, true);
+    c.plain(PREFACE);
+    c.saysText(4, 0, 0, "");
+    let s = c.site;
+    s.keeps = true;
+    c.head(1, 4, [":method", "CONNECT", ":scheme", "https", ":authority", "h", ":path", "/ws", ":protocol", "websocket",
+        "sec-websocket-version", "13"]);
+    expectEq(c.hears(), "4/0/0:0.3.0.0.0.100.0.6.0.0.128.0.0.8.0.0.0.1. " + AGREED, "it says that it can");
+    expectEq(s.asked[0], "1 CONNECT /ws h  for websocket", "asked");
+    let two = c.c.two!;
+    two.opens(1, [HttpField("sec-websocket-protocol", "mqtt")]);
+    c.saysText(0, 0, 1, "abc");
+    expectEq(c.hears(), "1/4/1::status=200;sec-websocket-protocol=mqtt;", "opened");
+    let stream = two.streamOf(1)!;
+    expectEq(stream.body.filled().toText(), "abc", "what came");
+    two.used(1, 2);
+    expectEq(stream.body.filled().toText(), "c", "what is left");
+    let b = Buffer.allocate(8);
+    b.appendText("def");
+    two.says(1, b);
+    two.pump();
+    expect(stream.isEmpty(), "all is on its way");
+    expectEq(c.heard(), "0/0/1:def", "what it says");
+    two.ends(1);
+    two.pump();
+    expectEq(c.heard(), "0/1/1: 3/0/1:0.0.0.0.", "the end");
+    expect(two.streamOf(1) == None, "gone");
+}

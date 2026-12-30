@@ -225,8 +225,15 @@ settings and `list_stomp_connections`. Upstream's own Python suite passes (`test
 
 `rabbitmq_web_stomp` has the same by WebSockets, on port 15674 at `/ws`, with `web_stomp.*`: origins, HTTP authentication, compression,
 limits and close codes as upstream has them (`tests/harness/web_stomp.py`). A compressed message stands by itself
-(`no_context_takeover`), there is no HTTP/2, and settings for the number of acceptors and the lengths of headers are
+(`no_context_takeover`), and settings for the number of acceptors and the lengths of headers are
 taken with a warning and do nothing. `rabbitmq_web_stomp_examples` serves upstream's pages on port 15670.
+
+## HTTP/2
+
+All web listeners speak it as Cowboy does there, with its limits (`rabbitmq_web_dispatch/http2_connection.loup`). Without TLS a client begins
+with it or asks for it by an upgrade (`h2c`). With TLS, Web STOMP and Web MQTT agree on it (ALPN), and WebSockets are streams of one connection
+then (RFC 8441), each a connection of its own for the broker (`web_streams.loup`); the management interface and the metrics agree on nothing, as
+upstream's do, and stay with HTTP/1.1 there. Headers are sent unsqueezed. `tests/harness/http2.py` checks it with Node.js and curl.
 
 ## MQTT
 

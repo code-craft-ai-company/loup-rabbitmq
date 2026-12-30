@@ -1,0 +1,160 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# What HTTP connections of either version have in common: the site they ask, its limits, and what becomes of its replies.
+
+from rabbit.auth_questions import (AnswerWaiter, QuestionDesk);
+from io.buffer import (Buffer);
+from rabbit_common.lent import (Lent);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbitmq_web_dispatch.gzip import (gzipTo);
+from rabbitmq_web_dispatch.permessage_deflate import (Deflater);
+from rabbitmq_web_dispatch.http import (HttpReply, HttpRequest, logDate);
+
+const LEAST_COMPRESSED: int = 300;
+
+## Who gets the replies.
+pub interface HttpAnswer {
+    ## Once, now or later.
+    func reply(r: HttpReply): void;
+}
+pub interface HttpSite {
+    func serve(request: HttpRequest, by: HttpAnswer): void;
+    ## For the access log.
+    func served(line: string): void;
+    func nowMs(): int;
+    func wallMs(): int;
+}
+
+# A request that is handled once more.
+class HttpAgain implements AnswerWaiter {
+    let site: HttpSite;
+    let request: HttpRequest;
+    let by: HttpAnswer;
+    pub func constructor(site: HttpSite, request: HttpRequest, by: HttpAnswer) {
+        self.site = site;
+        self.request = request;
+        self.by = by;
+    }
+    pub safe func answersCame(): void {
+        let s = self.site;
+        s.serve(self.request, self.by);
+    }
+}
+## The site has to know more of the user, which it asked of the auth backends: then it serves the request once more.
+pub safe func serveLater(desk: QuestionDesk, site: HttpSite, request: HttpRequest, by: HttpAnswer): void {
+    let d = desk;
+    d.waitFor(request.book, HttpAgain(site, request, by));
+}
+
+pub class HttpLimits {
+    pub var body: int;
+    ## In milliseconds: for the head of a request, and between two pieces of its body.
+    pub var head: int;
+    pub var idle: int;
+    pub var requests: int;
+    ## Without them only an error names the methods there are.
+    pub var hidesAllow: bool;
+    ## Answers to those who take gzip, as Cowboy's `cowboy_compress_h` does it.
+    pub var compresses: bool;
+    ## One for all connections.
+    pub let deflater: Deflater;
+    pub func constructor() {
+        self.body = 10000000;
+        self.head = 5000;
+        self.idle = 60000;
+        self.requests = 1000;
+        self.hidesAllow = false;
+        self.compresses = false;
+        self.deflater = Deflater();
+    }
+}
+
+pub func spoiled(c: int): bool { return c < 32 or c == 127; }
+# What a client says, in a line of the log.
+func quotedForLog(s: string): string {
+    var out = "";
+    for (var i = 0; i < s.length(); i = i + 1) {
+        let c = s.substring(i, i + 1);
+        let b = c.byteAt(0);
+        if (b == 34 or b == 92) { out = out
+            + "\\" + c; } else if (b == 10 or b == 13) {} else if (spoiled(b)) { out = out + "?"; } else { out = out + c; }
+    }
+    return out;
+}
+# The address in `address:port`, without the brackets of IPv6.
+func withoutPort(peer: string): string {
+    let at = peer.lastIndexOf(":");
+    if (at < 0) { return peer; }
+    return peer.substring(0, at).replace("[", "").replace("]", "");
+}
+pub func isToken(s: string): bool {
+    for (var i = 0; i < s.byteLength(); i = i + 1) {
+        let b = s.byteAt(i);
+        if (b <= 32 or b >= 127 or "()<>@,;:\\\"/[]?={}".indexOf(s.substring(i, i + 1)) >= 0) { return false; }
+    }
+    return s != "";
+}
+# Whether `accept-encoding` has gzip, and not as what is refused.
+pub func takesGzip(accepted: string): bool {
+    let all = accepted.to_lowercase().split(",");
+    for (one in all) {
+        let parts = one.split(";");
+        if (parts[0].trim() != "gzip") { continue; }
+        var isRefused = false;
+        for ((i, p) in parts.enumerate()) {
+            let q = p.trim();
+            if (i > 0 and q.startsWith("q=")) {
+                let n = q.substring(2, q.length()).replace(".", "").replace("0", "");
+                if (n == "") { isRefused = true; }
+            }
+        }
+        if (not isRefused) { return true; }
+    }
+    return false;
+}
+safe func variesByEncoding(r: HttpReply): void {
+    let to = r;
+    let was = r.header("vary");
+    if (was == "") { to.setHeader("vary", "accept-encoding"); return; }
+    let names = was.to_lowercase().split(",");
+    for (n in names) {
+        let name = n.trim();
+        if (name == "*" or name == "accept-encoding") { return; }
+    }
+    to.setHeader("vary", was + ", accept-encoding");
+}
+## Compresses the reply if it is worth it and the client takes it. (Pages have a tag, and go out as they are.)
+pub safe func packReply(q: HttpRequest, what: HttpReply, limits: HttpLimits): void {
+    if (not limits.compresses) { return; }
+    let r = what;
+    variesByEncoding(r);
+    let n = r.size();
+    if (n <= LEAST_COMPRESSED or r.header("etag") != "" or r.header("content-encoding") != "") { return; }
+    if (not takesGzip(q.header("accept-encoding"))) { return; }
+    let plain = WireWriter(n);
+    match r.file {
+        Some(b) => { plain.bytesOf(b.filled()); }
+        None => { plain.text(r.text); }
+    }
+    let w = WireWriter(n / 4 + 64);
+    gzipTo(plain.view(), edits: w, limits.deflater);
+    let packed = w.exchange(Buffer.allocate(8));
+    r.setHeader("content-encoding", "gzip");
+    r.sends(packed);
+}
+## A line of the access log.
+pub safe func logServed(site: HttpSite, q: HttpRequest, r: HttpReply): void {
+    let s = site;
+    var version = "HTTP/1.1";
+    if (q.version == 10) { version = "HTTP/1.0"; }
+    if (q.version == 20) { version = "HTTP/2"; }
+    var who = r.user;
+    if (who == "-") { who = q.tried; }
+    s.served(Lent(withoutPort(q.peer) + " - " + quotedForLog(who) + " " + logDate(s.wallMs()) + " \"" + quotedForLog(q.method) + " "
+        + quotedForLog(q.path)
+        + " " + version + "\" " + r.status.to_string() + " " + r.size().to_string() + " \"" + quotedForLog(q.header("referer"))
+        + "\" \"" + quotedForLog(q.header("user-agent")) + "\"").text);
+}

@@ -1,0 +1,149 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# The WebSockets that share one HTTP/2 connection (RFC 8441): each is a stream of it, and for the broker a connection by itself.
+
+from io.buffer import (Buffer);
+from rabbit.protocol_connection import (ProtocolEntry);
+from rabbit.rabbit import (Broker);
+from rabbit.rabbit_writer import (ConnOutput);
+from rabbit_common.tables import (NumberTable);
+from rabbitmq_web_dispatch.http2_connection import (Http2Connection, Http2Stream);
+
+# How long one that is done may take to send the rest.
+const PATIENCE_MS: int = 3000;
+
+pub class WebStream {
+    pub let entry: ProtocolEntry;
+    let out: ConnOutput;
+    let stream: int;
+    var isSending: bool;
+    var isOver: bool;
+    var doneAt: int;
+    pub func constructor(entry: ProtocolEntry, out: ConnOutput, stream: int) {
+        self.entry = entry;
+        self.out = out;
+        self.stream = stream;
+        self.isSending = false;
+        self.isOver = false;
+        self.doneAt = 0;
+    }
+    func number(): int { return self.stream; }
+    func isGone(): bool { return self.isOver; }
+    # Passes on what came and what is to go; whether it did anything.
+    safe modifier func moves(two: Http2Connection, from_: Http2Stream): bool {
+        let h = two;
+        let s = from_;
+        let c = self.entry.connection;
+        let o = self.out;
+        var did = false;
+        if (not c.isDone() and not c.isBlocked() and not c.isHeld()) {
+            if (s.body.length() > 0) {
+                let used = c.feed(s.body.filled());
+                h.used(self.stream, used);
+                did = used > 0;
+            }
+            if (not c.isDone() and not c.isBlocked() and not c.isHeld()) {
+                h.hearsMore(self.stream);
+                if (s.isHeard and not did) {
+                    # the client has said all
+                    self.isOver = true;
+                    h.ends(self.stream);
+                    return false;
+                }
+            }
+        }
+        if (s.isEmpty()) {
+            if (self.isSending) {
+                self.isSending = false;
+                c.drained();
+            }
+            if (o.ready() > 0) {
+                let full = o.take(Buffer.allocate(512));
+                h.says(self.stream, full);
+                self.isSending = true;
+                did = true;
+            } else if (c.isDone() and o.length() == 0) {
+                self.isOver = true;
+                h.ends(self.stream);
+            }
+        }
+        return did;
+    }
+    # Whether it is done, but its client takes nothing.
+    modifier func isStuck(now: int): bool {
+        if (not self.entry.connection.isDone()) { return false; }
+        if (self.doneAt == 0) { self.doneAt = now; }
+        return now - self.doneAt >= PATIENCE_MS;
+    }
+    func waits(from_: Http2Stream): bool {
+        let c = self.entry.connection;
+        return (from_.body.length() > 0 or from_.isHeard) and not c.isDone() and (c.isBlocked() or c.isHeld());
+    }
+}
+
+pub class WebStreams {
+    let broker: Broker;
+    let two: Http2Connection;
+    let all: NumberTable[WebStream];
+    pub func constructor(broker: Broker, two: Http2Connection) {
+        self.broker = broker;
+        self.two = two;
+        self.all = NumberTable[WebStream]();
+    }
+    pub safe modifier func add(x: WebStream): void {
+        let all = self.all;
+        all.put(x.number(), x);
+        let b = self.broker;
+        b.admit(x.entry.id, x.entry.connection);
+    }
+    safe modifier func _drop(x: WebStream): void {
+        let all = self.all;
+        all.remove(x.number());
+        let b = self.broker;
+        b.dismiss(x.entry.id);
+    }
+    ## Passes on whatever can be.
+    pub safe modifier func pass(): void {
+        let h = self.two;
+        let each = self.all.values();
+        for (x in each) {
+            var on = true;
+            while (on) {
+                on = false;
+                match h.streamOf(x.number()) {
+                    Some(s) => { on = x.moves(h, s); }
+                    None => { self._drop(x); }
+                }
+                if (x.isGone()) {
+                    self._drop(x);
+                    on = false;
+                }
+                h.pump();
+            }
+        }
+    }
+    ## Whether something came that somebody is not ready for: nothing tells when that is over.
+    pub safe func waits(): bool {
+        let h = self.two;
+        let each = self.all.values();
+        for (x in each) {
+            match h.streamOf(x.number()) {
+                Some(s) => { if (x.waits(s)) { return true; } }
+                None => {}
+            }
+        }
+        return false;
+    }
+    pub safe modifier func tick(now: int): void {
+        let h = self.two;
+        let each = self.all.values();
+        for (x in each) { if (x.isStuck(now)) { h.givesUp(x.number()); } }
+    }
+    ## The client is gone.
+    pub safe modifier func lost(): void {
+        let each = self.all.values();
+        for (x in each) { self._drop(x); }
+    }
+}

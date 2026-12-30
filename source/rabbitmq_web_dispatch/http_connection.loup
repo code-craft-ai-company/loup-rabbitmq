@@ -5,23 +5,21 @@
 # Ports: deps/rabbitmq_web_dispatch/src/rabbit_cowboy_stream_h.erl (partial)
 
 # One HTTP/1.1 connection, in place of the web server that upstream uses (Cowboy), with its limits: from the bytes that arrive to
-# requests, one after the other, and from their replies to bytes. It does no I/O itself.
+# requests, one after the other, and from their replies to bytes. It does no I/O itself. A client may go over to HTTP/2.
 
-from rabbit.auth_questions import (AnswerWaiter, QuestionDesk);
 from io.buffer import (Buffer, BufferView);
-from rabbit_common.lent import (Lent);
 from rabbit_common.numbers import (parseInt);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_misc import (base64Decode);
 from rabbit.rabbit_writer import (Waker);
-from rabbitmq_web_dispatch.gzip import (gzipTo);
-from rabbitmq_web_dispatch.permessage_deflate import (Deflater);
-from rabbitmq_web_dispatch.http import (HttpField, HttpReply, HttpRequest, formFields, httpDate, logDate, reasonOf);
+from rabbitmq_web_dispatch.http import (HttpField, HttpReply, HttpRequest, formFields, httpDate, reasonOf);
+from rabbitmq_web_dispatch.http2_connection import (Http2Connection, TWO_PREFACE, TWO_PREFACE_REST);
+from rabbitmq_web_dispatch.http_site import (HttpAnswer, HttpLimits, HttpSite, isToken, logServed, packReply, spoiled);
 
 const LONGEST_LINE: int = 8000;
 const LONGEST_HEADER: int = 4170;
 const LONGEST_NAME: int = 64;
 const MOST_HEADERS: int = 100;
-const LEAST_COMPRESSED: int = 300;
 # A connection that is done takes what still comes for so long, for a client that reads its reply only when all is sent.
 const DRAIN_MS: int = 2000;
 
@@ -36,118 +34,9 @@ const TRAILERS: int = 6;
 const ANSWERING: int = 7;
 # The last reply is given.
 const ENDING: int = 8;
+# `two` does it all.
+const IS_TWO: int = 9;
 
-## Who gets the replies.
-pub interface HttpAnswer {
-    ## Once, now or later.
-    func reply(r: HttpReply): void;
-}
-pub interface HttpSite {
-    func serve(request: HttpRequest, by: HttpAnswer): void;
-    ## For the access log.
-    func served(line: string): void;
-    func nowMs(): int;
-    func wallMs(): int;
-}
-
-# A request that is handled once more.
-class HttpAgain implements AnswerWaiter {
-    let site: HttpSite;
-    let request: HttpRequest;
-    let by: HttpAnswer;
-    pub func constructor(site: HttpSite, request: HttpRequest, by: HttpAnswer) {
-        self.site = site;
-        self.request = request;
-        self.by = by;
-    }
-    pub safe func answersCame(): void {
-        let s = self.site;
-        s.serve(self.request, self.by);
-    }
-}
-## The site has to know more of the user, which it asked of the auth backends: then it serves the request once more.
-pub safe func serveLater(desk: QuestionDesk, site: HttpSite, request: HttpRequest, by: HttpAnswer): void {
-    let d = desk;
-    d.waitFor(request.book, HttpAgain(site, request, by));
-}
-
-pub class HttpLimits {
-    pub var body: int;
-    ## In milliseconds: for the head of a request, and between two pieces of its body.
-    pub var head: int;
-    pub var idle: int;
-    pub var requests: int;
-    ## Without them only an error names the methods there are.
-    pub var hidesAllow: bool;
-    ## Answers to those who take gzip, as Cowboy's `cowboy_compress_h` does it.
-    pub var compresses: bool;
-    ## One for all connections.
-    pub let deflater: Deflater;
-    pub func constructor() {
-        self.body = 10000000;
-        self.head = 5000;
-        self.idle = 60000;
-        self.requests = 1000;
-        self.hidesAllow = false;
-        self.compresses = false;
-        self.deflater = Deflater();
-    }
-}
-
-func spoiled(c: int): bool { return c < 32 or c == 127; }
-# What a client says, in a line of the log.
-func quotedForLog(s: string): string {
-    var out = "";
-    for (var i = 0; i < s.length(); i = i + 1) {
-        let c = s.substring(i, i + 1);
-        let b = c.byteAt(0);
-        if (b == 34 or b == 92) { out = out
-            + "\\" + c; } else if (b == 10 or b == 13) {} else if (spoiled(b)) { out = out + "?"; } else { out = out + c; }
-    }
-    return out;
-}
-# The address in `address:port`, without the brackets of IPv6.
-func withoutPort(peer: string): string {
-    let at = peer.lastIndexOf(":");
-    if (at < 0) { return peer; }
-    return peer.substring(0, at).replace("[", "").replace("]", "");
-}
-func isToken(s: string): bool {
-    for (var i = 0; i < s.byteLength(); i = i + 1) {
-        let b = s.byteAt(i);
-        if (b <= 32 or b >= 127 or "()<>@,;:\\\"/[]?={}".indexOf(s.substring(i, i + 1)) >= 0) { return false; }
-    }
-    return s != "";
-}
-# Whether `accept-encoding` has gzip, and not as what is refused.
-pub func takesGzip(accepted: string): bool {
-    let all = accepted.to_lowercase().split(",");
-    for (one in all) {
-        let parts = one.split(";");
-        if (parts[0].trim() != "gzip") { continue; }
-        var isRefused = false;
-        for ((i, p) in parts.enumerate()) {
-            let q = p.trim();
-            if (i > 0 and q.startsWith("q=")) {
-                let n = q.substring(2, q.length()).replace(".", "").replace("0", "");
-                if (n == "") { isRefused = true; }
-            }
-        }
-        if (not isRefused) { return true; }
-    }
-    return false;
-}
-safe func variesByEncoding(r: HttpReply): void {
-    let to = r;
-    let was = r.header("vary");
-    if (was == "") { to.setHeader("vary", "accept-encoding"); return; }
-    let names = was.to_lowercase().split(",");
-    for (n in names) {
-        let name = n.trim();
-        if (name == "*" or name == "accept-encoding") { return; }
-    }
-    to.setHeader("vary", was + ", accept-encoding");
-}
 func hexNumber(s: string): int {
     var n = 0;
     if (s == "" or s.length() > 15) { return -1; }
@@ -161,6 +50,13 @@ func hexNumber(s: string): int {
         n = n * 16 + d;
     }
     return n;
+}
+
+# As it is sent in headers and addresses: without `=` at its end, and with other letters for `+` and `/`.
+func padded64(s: string): string {
+    var out = s.replace("-", "+").replace("_", "/");
+    while (out.length() % 4 != 0) { out = out + "="; }
+    return out;
 }
 
 pub class HttpConnection implements HttpAnswer {
@@ -186,7 +82,18 @@ pub class HttpConnection implements HttpAnswer {
     var deadline: int;
     ## The socket can be closed once `out` is sent.
     pub var done: bool;
+    ## Since the client goes by HTTP/2.
+    pub var two: Http2Connection?;
     pub modifier func overTls(): void { self.isTls = true; }
+    ## Both sides agreed on HTTP/2 already. `takesSockets`: its streams may become WebSockets.
+    pub safe modifier func speaksTwo(takesSockets: bool): void { self._startTwo(TWO_PREFACE, takesSockets); }
+    safe modifier func _startTwo(preface: string, takesSockets: bool): void {
+        self.state = IS_TWO;
+        self.two = Some(Http2Connection(self.site, self.limits, self.waker, self.peer, self.isLoopback, self.isTls, takesSockets, self.w,
+            preface));
+        self._wake();
+    }
+    modifier func _follow(two: Http2Connection): void { if (two.done) { self.done = true; } }
     pub func constructor(site: HttpSite, limits: HttpLimits, waker: Waker, peer: string, isLoopback: bool) {
         self.site = site;
         self.limits = limits;
@@ -195,6 +102,7 @@ pub class HttpConnection implements HttpAnswer {
         self.isLoopback = isLoopback;
         self.w = WireWriter(4096);
         self.isTls = false;
+        self.two = None;
         self.state = REQUEST_LINE;
         self.method = "";
         self.target = "";
@@ -214,7 +122,12 @@ pub class HttpConnection implements HttpAnswer {
     pub func unsent(): int { return self.w.length(); }
     pub safe modifier func take(spare: Buffer): Buffer {
         let w = self.w;
-        return w.exchange(spare);
+        let out = w.exchange(spare);
+        match self.two {
+            Some(t) => { t.pump(); }
+            None => {}
+        }
+        return out;
     }
     ## Nothing is read while a request is answered.
     pub func isAnswering(): bool { return self.state == ANSWERING; }
@@ -226,6 +139,14 @@ pub class HttpConnection implements HttpAnswer {
         var on = true;
         while (on and at < n and self.state != ANSWERING and not self.done) {
             if (self.state == ENDING) { return n; }
+            match self.two {
+                Some(t) => {
+                    at = at + t.feed(data.slice(at, n));
+                    self._follow(t);
+                    return at;
+                }
+                None => {}
+            }
             var used = 0;
             if (self.state == BODY or self.state == CHUNK) {
                 used = self._content(data, at, n);
@@ -297,6 +218,12 @@ pub class HttpConnection implements HttpAnswer {
         if (line == "") { return; }
         let parts = line.split(" ");
         if (parts.length() != 3 or not isToken(parts[0]) or parts[1] == "") { self._refuse(400); return; }
+        if (line == "PRI * HTTP/2.0" and self.served == 0) {
+            # (over TLS, that is agreed on before)
+            if (self.isTls) { self._refuse(400); } else { self._startTwo(TWO_PREFACE_REST, false); }
+            return;
+        }
+        if (parts[0] == "CONNECT" or parts[0] == "TRACE") { self._refuse(501); return; }
         if (parts[2] == "HTTP/1.1") { self.version = 11; } else if (parts[2] == "HTTP/1.0") { self.version = 10; } else {
             if (parts[2].startsWith("HTTP/")) { self._refuse(505); } else { self._refuse(400); }
             return;
@@ -368,6 +295,11 @@ pub class HttpConnection implements HttpAnswer {
         self.deadline = self.site.nowMs() + self.limits.idle;
         let length = self._length();
         if (length == -2) { self._refuse(400); return; }
+        let hasBody = length > 0 or self._count("transfer-encoding") > 0;
+        if (self._asksForTwo() and (self.isTls or not hasBody)) {
+            self._changeToTwo();
+            return;
+        }
         match self._one("transfer-encoding") {
             Some(v) => {
                 if (length >= 0 or self.version == 10) { self._refuse(400); return; }
@@ -393,6 +325,35 @@ pub class HttpConnection implements HttpAnswer {
         self.left = length;
         self.state = BODY;
         self._goOn();
+    }
+    func _hasWord(name: string, word: string): bool {
+        for (h in self.headers) {
+            if (h.name == name) { for (one in h.value.to_lowercase().split(",")) { if (one.trim() == word) { return true; } } }
+        }
+        return false;
+    }
+    func _asksForTwo(): bool {
+        return self.version == 11 and self._count("http2-settings") > 0 and self._hasWord("connection", "upgrade")
+            and self._hasWord("connection", "http2-settings") and self._hasWord("upgrade", "h2c");
+    }
+    # The client would rather go on by HTTP/2, with the reply to this request already.
+    safe modifier func _changeToTwo(): void {
+        if (self.isTls) { self._refuse(400); return; }
+        let said = self._one("http2-settings")!;
+        match base64Decode(padded64(said)) {
+            Some(codes) => {
+                let settings = WireWriter(64);
+                let all = codes;
+                for (c in all) { settings.u8(c); }
+                if (codes.length() % 6 != 0) { self._refuse(400); return; }
+                let w = self.w;
+                w.text("HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: h2c\r\n\r\n");
+                self._startTwo(TWO_PREFACE, false);
+                let t = self.two!;
+                if (not t.goesOnFrom(self.method, self.target, self.headers, settings.view())) { self.done = true; }
+            }
+            None => { self._refuse(400); }
+        }
     }
     # A client may ask whether to send the body.
     safe modifier func _goOn(): void {
@@ -490,32 +451,11 @@ pub class HttpConnection implements HttpAnswer {
         self._write(r, self.method == "HEAD");
     }
 
-    # Compresses the reply if it is worth it and the client takes it. (Pages have a tag, and go out as they are.)
-    safe func _pack(what: HttpReply): void {
+    safe modifier func _write(r: HttpReply, isHead: bool): void {
         match self.request {
-            Some(q) => {
-                let r = what;
-                variesByEncoding(r);
-                let n = r.size();
-                if (n <= LEAST_COMPRESSED or r.header("etag") != "" or r.header("content-encoding") != "") { return; }
-                if (not takesGzip(q.header("accept-encoding"))) { return; }
-                let plain = WireWriter(n);
-                match r.file {
-                    Some(b) => { plain.bytesOf(b.filled()); }
-                    None => { plain.text(r.text); }
-                }
-                let w = WireWriter(n / 4 + 64);
-                gzipTo(plain.view(), edits: w, self.limits.deflater);
-                let packed = w.exchange(Buffer.allocate(8));
-                r.setHeader("content-encoding", "gzip");
-                r.sends(packed);
-            }
+            Some(q) => { packReply(q, r, self.limits); }
             None => {}
         }
-    }
-
-    safe modifier func _write(r: HttpReply, isHead: bool): void {
-        if (self.limits.compresses) { self._pack(r); }
         let bare = r.status == 304 or r.status == 204;
         let w = self.w;
         w.text("HTTP/1.1 ");
@@ -544,7 +484,7 @@ pub class HttpConnection implements HttpAnswer {
             }
         }
         match self.request {
-            Some(q) => { self._log(q, r); }
+            Some(q) => { logServed(self.site, q, r); }
             None => {}
         }
         self.request = None;
@@ -560,22 +500,23 @@ pub class HttpConnection implements HttpAnswer {
         self._wake();
     }
 
-    safe func _log(q: HttpRequest, r: HttpReply): void {
-        let s = self.site;
-        var version = "HTTP/1.1";
-        if (q.version == 10) { version = "HTTP/1.0"; }
-        var who = r.user;
-        if (who == "-") { who = q.tried; }
-        s.served(Lent(withoutPort(q.peer) + " - " + quotedForLog(who) + " " + logDate(s.wallMs()) + " \"" + quotedForLog(q.method) + " "
-            + quotedForLog(q.path)
-            + " " + version + "\" " + r.status.to_string() + " " + r.size().to_string() + " \"" + quotedForLog(q.header("referer"))
-            + "\" \"" + quotedForLog(q.header("user-agent")) + "\"").text);
-    }
-
     ## Whether the last answer is given, and only what the client still sends is waited for.
-    pub func isEnding(): bool { return self.state == ENDING; }
+    pub func isEnding(): bool {
+        match self.two {
+            Some(t) => { return t.isEnding; }
+            None => { return self.state == ENDING; }
+        }
+    }
     ## Time passed.
     pub safe modifier func tick(): void {
+        match self.two {
+            Some(t) => {
+                t.tick();
+                self._follow(t);
+                return;
+            }
+            None => {}
+        }
         if (self.state == ANSWERING or self.done or self.site.nowMs() < self.deadline) { return; }
         if (self.state == HEADERS) { self._refuse(408); return; }
         self.done = true;
@@ -583,11 +524,19 @@ pub class HttpConnection implements HttpAnswer {
     }
     ## Nothing more comes from the client: once it has its reply, that is all.
     pub safe modifier func ended(): void {
+        match self.two {
+            Some(t) => { t.ended(); }
+            None => {}
+        }
         self.stays = false;
         if (self.state != ANSWERING) { self.done = true; }
     }
     ## The socket is gone.
-    pub modifier func lost(): void {
+    pub safe modifier func lost(): void {
+        match self.two {
+            Some(t) => { t.ended(); }
+            None => {}
+        }
         self.isBusy = false;
         self.done = true;
         self.request = None;
