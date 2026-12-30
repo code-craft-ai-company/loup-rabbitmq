@@ -281,7 +281,7 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
   link that moves then begins a new queue, and what is left in the old one stays there.
 - As upstream, exported definitions of a broker that others federate from have bindings whose exchanges are not in the file; importing them
   where these exchanges are not fails.
-- A link that starts again leaves about 12 KB behind, and one that begins anew because its policy was set about 36 KB.
+- A link that starts again, or begins anew because its policy was set, leaves 200 to 300 bytes behind.
 
 ## Does not work yet
 
