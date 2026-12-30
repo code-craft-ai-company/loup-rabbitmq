@@ -1,0 +1,226 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Checking signatures of Ed448 and Ed448ph (RFC 8032), and the hash they need: SHAKE256 (FIPS 202). Nobody signs that way here, so
+# nothing is secret and nothing has to take the same time whatever the numbers are.
+
+from loup_tls.tls_numbers import (FIRST_SLOT, Residues, hexBytes, rsaReduce, upsideDown);
+
+# ---- SHAKE256
+
+const RATE: int = 136;
+const ROTATIONS: list[int] = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
+const LANES: list[int] = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
+
+func turned(x: int, by: int): int {
+    let low = (x >> (64 - by)) & ((1 << by) - 1);
+    let high = ((x as wrapping int) << by) as int;
+    return high | low;
+}
+# The constants of the 24 rounds, from the register that FIPS 202 defines them by.
+func roundConstants(): list[int] {
+    var out: list[int] = [];
+    var r = 1;
+    for (i in 0..24) {
+        var c: wrapping int = 0;
+        for (j in 0..7) {
+            if (r & 1 == 1) { c = c | ((1 as wrapping int) << ((1 << j) - 1)); }
+            r = r << 1;
+            if (r & 256 != 0) { r = r ^ 0x171; }
+        }
+        out.push(c as int);
+    }
+    return out;
+}
+func permuted(state: list[int], constants: list[int]): list[int] {
+    var a: list[int] = [];
+    for (x in state) { a.push(x); }
+    for (c in constants) {
+        var sums: list[int] = [];
+        for (x in 0..5) { sums.push(a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]); }
+        for (x in 0..5) {
+            let d = sums[(x + 4) % 5] ^ turned(sums[(x + 1) % 5], 1);
+            for (y in 0..5) { a[y * 5 + x] = a[y * 5 + x] ^ d; }
+        }
+        var carried = a[1];
+        for (i in 0..24) {
+            let to = LANES[i];
+            let was = a[to];
+            a[to] = turned(carried, ROTATIONS[i]);
+            carried = was;
+        }
+        for (y in 0..5) {
+            var row: list[int] = [];
+            for (x in 0..5) { row.push(a[y * 5 + x]); }
+            for (x in 0..5) { a[y * 5 + x] = row[x] ^ (bnot row[(x + 1) % 5] & row[(x + 2) % 5]); }
+        }
+        a[0] = a[0] ^ c;
+    }
+    return a;
+}
+## The first `count` bytes of SHAKE256.
+pub func shake256(data: list[int], count: int): list[int] {
+    let constants = roundConstants();
+    var state: list[int] = [];
+    for (i in 0..25) { state.push(0); }
+    let blocks = data.length() / RATE + 1;
+    for (b in 0..blocks) {
+        for (i in 0..RATE) {
+            let at = b * RATE + i;
+            var octet = 0;
+            if (at < data.length()) { octet = data[at]; } else if (at == data.length()) { octet = 0x1f; }
+            if (b == blocks - 1 and i == RATE - 1) { octet = octet ^ 0x80; }
+            state[i / 8] = state[i / 8] ^ (((octet as wrapping int) << (i % 8 * 8)) as int);
+        }
+        state = permuted(state, constants);
+    }
+    var out: list[int] = [];
+    while (out.length() < count) {
+        let i = out.length() % RATE;
+        if (i == 0 and out.length() > 0) { state = permuted(state, constants); }
+        out.push((state[i / 8] >> (i % 8 * 8)) & 255);
+    }
+    return out;
+}
+
+# ---- Ed448: x^2 + y^2 = 1 - 39081 x^2 y^2, modulo 2^448 - 2^224 - 1
+
+const SIZE: int = 57;
+
+# A point is three slots: X, Y and Z, of which X/Z and Y/Z are the coordinates.
+class GoldilocksPoints {
+    pub let m: Residues;
+    let d: int;
+    let t: int;
+    pub let base: int;
+    pub let first: int;
+    pub let second: int;
+    pub let sum: int;
+    pub func constructor() {
+        self.m = Residues(hexBytes("fffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+            + "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), 28);
+        self.d = FIRST_SLOT;
+        self.t = FIRST_SLOT + 1;
+        self.base = FIRST_SLOT + 10;
+        self.first = FIRST_SLOT + 13;
+        self.second = FIRST_SLOT + 16;
+        self.sum = FIRST_SLOT + 19;
+        let m = self.m;
+        m.put(self.t, [152, 169]);
+        m.enter(self.t, self.t);
+        m.sub(self.d, m.zero(), self.t);
+        m.put(self.base, hexBytes("4f1970c66bed0ded221d15a622bf36da9e146570470f1767ea6de324"
+            + "a3d3a46412ae1af72ab66511433b80e18b00938e2626a82bc70cc05e"));
+        m.put(self.base + 1, hexBytes("693f46716eb6bc248876203756c9c7624bea73736ca3984087789c1e"
+            + "05a0c2d73ad3ff1ce67c39c4fdbd132c4ed7c8ad9808795bf230fa14"));
+        m.enter(self.base, self.base);
+        m.enter(self.base + 1, self.base + 1);
+        m.copy(self.base + 2, m.one());
+    }
+    ## The point whose 57 bytes these are; false if there is none.
+    pub func unpack(r: int, packed: list[int]): bool {
+        let m = self.m;
+        let t = self.t;
+        if (packed.length() != SIZE or packed[SIZE - 1] & 127 != 0) { return false; }
+        let sign = packed[SIZE - 1] >> 7;
+        let y = upsideDown(packed);
+        var low: list[int] = [];
+        for (i in 1..SIZE) { low.push(y[i]); }
+        m.put(r + 1, low);
+        if (not m.isBelow(r + 1)) { return false; }
+        m.enter(r + 1, r + 1);
+        # u = y^2 - 1, v = d y^2 - 1, x = u^3 v (u^5 v^3)^((p - 3) / 4)
+        m.mul(t, r + 1, r + 1);
+        m.mul(t + 1, t, self.d);
+        m.sub(t, t, m.one());
+        m.sub(t + 1, t + 1, m.one());
+        m.mul(t + 2, t, t);
+        m.mul(t + 3, t + 2, t);
+        m.mul(t + 3, t + 3, t + 1);
+        m.mul(t + 4, t + 3, t + 2);
+        m.mul(t + 4, t + 4, t + 1);
+        m.mul(t + 4, t + 4, t + 1);
+        m.openPower(t + 5, t + 4, hexBytes("3fffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            + "bfffffffffffffffffffffffffffffffffffffffffffffffffffffff"));
+        m.mul(r, t + 3, t + 5);
+        m.mul(t + 5, r, r);
+        m.mul(t + 5, t + 5, t + 1);
+        if (not m.isSame(t + 5, t)) { return false; }
+        m.leave(t, r);
+        let x = m.bytesOf(t, 56);
+        if (m.isZero(r) and sign == 1) { return false; }
+        if (x[55] % 2 != sign) { m.sub(r, m.zero(), r); }
+        m.copy(r + 2, m.one());
+        return true;
+    }
+    pub func plus(r: int, p: int, q: int): void {
+        let m = self.m;
+        let a = self.t; let b = a + 1; let c = a + 2; let d = a + 3; let e = a + 4; let f = a + 5; let g = a + 6; let h = a + 7;
+        m.mul(a, p + 2, q + 2); m.mul(b, a, a); m.mul(c, p, q); m.mul(d, p + 1, q + 1);
+        m.mul(e, c, d); m.mul(e, e, self.d); m.sub(f, b, e); m.add(g, b, e);
+        m.add(h, p, p + 1); m.add(b, q, q + 1); m.mul(h, h, b);
+        m.sub(h, h, c); m.sub(h, h, d);
+        m.sub(d, d, c);
+        m.mul(r + 2, f, g);
+        m.mul(f, f, a); m.mul(r, f, h);
+        m.mul(g, g, a); m.mul(r + 1, g, d);
+    }
+    ## r = scalar * p, the scalar's highest byte first; not for scalars that are secret.
+    pub func times(r: int, p: int, scalar: list[int]): void {
+        let m = self.m;
+        m.copy(r, m.zero());
+        m.copy(r + 1, m.one());
+        m.copy(r + 2, m.one());
+        for (b in scalar) {
+            for (var k = 7; k >= 0; k = k - 1) {
+                self.plus(r, r, r);
+                if ((b >> k) & 1 == 1) { self.plus(r, r, p); }
+            }
+        }
+    }
+    pub func isSamePoint(p: int, q: int): bool {
+        let m = self.m;
+        let t = self.t;
+        m.mul(t, p, q + 2);
+        m.mul(t + 1, q, p + 2);
+        m.mul(t + 2, p + 1, q + 2);
+        m.mul(t + 3, q + 1, p + 2);
+        return m.isSame(t, t + 1) and m.isSame(t + 2, t + 3);
+    }
+}
+
+## Whether the signature is that of the owner of the point; `isHashed`: of the data's hash (Ed448ph).
+pub func ed448Verify(point: list[int], data: list[int], signature: list[int], isHashed: bool): bool {
+    if (signature.length() != SIZE * 2) { return false; }
+    let c = GoldilocksPoints();
+    if (not c.unpack(c.first, point)) { return false; }
+    var near: list[int] = [];
+    var s: list[int] = [];
+    for (i in 0..SIZE) { near.push(signature[i]); s.push(signature[SIZE * 2 - 1 - i]); }
+    if (not c.unpack(c.second, near)) { return false; }
+    let n = Residues(hexBytes("3fffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        + "7cca23e9c44edb49aed63690216cc2728dc58f552378c292ab5844f3"), 5);
+    if (s[0] != 0) { return false; }
+    n.put(FIRST_SLOT, s);
+    if (not n.isBelow(FIRST_SLOT)) { return false; }
+    # "SigEd448", whether it is hashed, and the length of a context that nobody gives
+    var text: list[int] = [83, 105, 103, 69, 100, 52, 52, 56];
+    if (isHashed) { text.push(1); } else { text.push(0); }
+    text.push(0);
+    for (b in near) { text.push(b); }
+    for (b in point) { text.push(b); }
+    if (isHashed) {
+        let h = shake256(data, 64);
+        for (b in h) { text.push(b); }
+    } else { for (b in data) { text.push(b); } }
+    let long = shake256(text, SIZE * 2);
+    let high = upsideDown(long);
+    rsaReduce(n, FIRST_SLOT, high);
+    let k = n.bytesOf(FIRST_SLOT, 56);
+    # s * B = R + k * A
+    c.times(c.sum, c.first, k);
+    c.plus(c.second, c.second, c.sum);
+    c.times(c.sum, c.base, s);
+    return c.isSamePoint(c.sum, c.second);
+}
