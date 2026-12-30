@@ -128,13 +128,15 @@ def leaders_move():
         put(ch, "q0", "one")
         assert bodies(ch, "q0") == ["one"]
         # whatever a publisher sends meanwhile arrives
-        sent, stop = [], threading.Event()
+        sent, took, stop = [], [], threading.Event()
 
         def publish():
             mine = confirmed(b)
             n = 0
             while not stop.is_set():
+                at = time.time()
                 put(mine, "q1", str(n))
+                took.append(time.time() - at)
                 sent.append(str(n))
                 n += 1
         t = threading.Thread(target=publish)
@@ -144,7 +146,9 @@ def leaders_move():
             time.sleep(0.2)
         stop.set()
         t.join()
-        assert len(sent) > 50 and bodies(ch, "q1") == sent, len(sent)
+        # (none waits for a timer, also not the first one, of which a new leader may not know)
+        assert len(sent) > 20 and max(took) < 2, (len(sent), max(took))
+        assert bodies(ch, "q1") == sent
         got = {r["Node name"]: r["Number of quorum queues"] for r in rows(b, "rebalance", "all")["value"]}
         assert got == {n.name: 3 for n in c.nodes}, got
         assert sorted(leader(a, "q%d" % i)[0] for i in range(9)) == sorted([n.name for n in c.nodes] * 3)

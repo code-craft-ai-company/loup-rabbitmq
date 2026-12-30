@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What the configuration turns on and off: deprecated features, types of queues, limits, the product's name, the reset guard.
 python tests/harness/features.py [test[,test]|all] [log dir]. Needs `pip install pika`."""
-import base64, json, os, re, shutil, socket, sys, tempfile, time, traceback, urllib.error, urllib.request
+import base64, hashlib, json, os, re, shutil, socket, struct, sys, tempfile, threading, time, traceback, zlib, urllib.error, urllib.request
 import pika
 from pika.exceptions import AMQPError, ChannelClosedByBroker, ConnectionClosedByBroker
 from amqp10_client import ACCEPTED, SOURCE, TARGET, Client, D, Refused, Sym, UInt, enc, message, ANNOTATIONS, PROPERTIES, DATA
@@ -44,7 +44,8 @@ def ctl(b, *args, script="rabbitmqctl", code=0):
 def api(b, path, method="GET", body=None):
     r = urllib.request.Request("http://127.0.0.1:%d/api%s" % (b.management_port, path), method=method,
                                data=None if body is None else json.dumps(body).encode(),
-                               headers={"authorization": "Basic " + base64.b64encode(b"guest:guest").decode()})
+                               headers={"content-type": "application/json",
+                                        "authorization": "Basic " + base64.b64encode(b"guest:guest").decode()})
     try:
         with urllib.request.urlopen(r) as a: return a.status, json.loads(a.read() or b"null")
     except urllib.error.HTTPError as e:
@@ -683,6 +684,185 @@ def test_small_batches():
         assert len({r["Last Log Index"] for r in rows}) == 1, rows
         other = d.connect().channel()
         assert [int(other.basic_get("q", auto_ack=True)[2]) for _ in range(500)] == list(range(500))
+
+
+def test_slow_hashes():
+    module = "rabbit_password_hashing_pbkdf2_sha256"
+    port = free_port()
+    with broker("slow-hashes", "password_hashing_module = %s\nmqtt.listeners.tcp.1 = %d\n" % (module, port),
+                ["rabbitmq_management", "rabbitmq_mqtt"]) as b:
+        salt = bytes(range(16))
+        mine = base64.b64encode(salt + hashlib.pbkdf2_hmac("sha256", "pässword".encode(), salt, 600000)).decode()
+        assert api(b, "/users/ours", "PUT", {"password_hash": mine, "hashing_algorithm": module, "tags": ""})[0] == 201
+        ctl(b, "add_user", "theirs", "secret")
+        got = api(b, "/users/theirs")[1]
+        assert got["hashing_algorithm"] == module, got
+        users = json.loads(ctl(b, "export_definitions", "-"))["users"]
+        raw = base64.b64decode([u for u in users if u["name"] == "theirs"][0]["password_hash"])
+        assert len(raw) == 48 and raw[16:] == hashlib.pbkdf2_hmac("sha256", b"secret", raw[:16], 600000)
+        for u in ("ours", "theirs"): ctl(b, "set_permissions", u, ".*", ".*", ".*")
+
+        def login(user, password):
+            try: pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", b.port, credentials=pika.PlainCredentials(user, password))).close()
+            except AMQPError: return False
+            return True
+        assert login("ours", "pässword") and login("theirs", "secret")
+        assert not login("ours", "password") and not login("theirs", "secret ") and not login("nobody", "x")
+        # whoever is there already is served meanwhile, and equal logins wait for one hash
+        c = connect(b)
+        ch = c.channel()
+        ch.queue_declare("q", durable=True)
+        done, longest, began = [], 0, time.time()
+        ts = [threading.Thread(target=lambda: done.append(login("theirs", "secret"))) for _ in range(20)]
+        for t in ts: t.start()
+        while any(t.is_alive() for t in ts):
+            at = time.time()
+            ch.basic_publish("", "q", b"x")
+            while ch.basic_get("q", auto_ack=True)[0] is None: pass
+            longest = max(longest, time.time() - at)
+        took = time.time() - began
+        assert done == [True] * 20 and longest < 0.3 and took < 15, (done, longest, took)
+        print("   20 logins in %.1f s, others waited %.0f ms at most" % (took, longest * 1000))
+        c.close()
+        # other protocols and the management interface ask in the same way
+        Mqtt(port, "one", user="theirs", password="secret").drop()
+        r = urllib.request.Request("http://127.0.0.1:%d/api/whoami" % b.management_port,
+                                   headers={"authorization": "Basic " + base64.b64encode(b"theirs:secret").decode()})
+        try: urllib.request.urlopen(r).read()
+        except urllib.error.HTTPError as e: assert b"Not management user" in e.read()
+        ctl(b, "authenticate_user", "theirs", "secret")
+        ctl(b, "authenticate_user", "theirs", "wrong", code=65)
+        ctl(b, "change_password", "theirs", "other")
+        assert login("theirs", "other") and not login("theirs", "secret")
+        out = ctl(b, "hash_password", "abc", "--hashing-algorithm", "pbkdf2_sha256", "-q").strip()
+        raw = base64.b64decode(out)
+        assert raw[16:] == hashlib.pbkdf2_hmac("sha256", b"abc", raw[:16], 600000)
+        web = base64.b64decode(api(b, "/auth/hash_password", "POST", {"password": "abc"})[1]["ok"])
+        assert web[16:] == hashlib.pbkdf2_hmac("sha256", b"abc", web[:16], 600000)
+
+
+def test_channel_interceptors():
+    name = "rabbit_sharding_interceptor"
+    with broker("channel-interceptors", "channel_interceptor.priorities.%s = 7\nchannel_interceptor.priorities.other = 1\n" % name,
+                ["rabbitmq_sharding"]) as b:
+        assert "modules that are not registered as channel interceptors: [other]. These entries have no effect" in logged(b)
+        out = ctl(b, "list_channel_interceptors")
+        methods = "basic.consume, basic.get, queue.delete, queue.declare, queue.bind, queue.unbind, queue.purge"
+        assert out.splitlines() == ["Listing channel interceptors ...", "name\tapplies_to\tpriority", "\t".join([name, methods, "7"])], out
+        assert ctl(b, "list_channel_interceptors", "--formatter", "json", script="rabbitmq-diagnostics").count(name) == 1
+        out = ctl(b, "set_channel_interceptor_priorities", name, "3")
+        assert out == "Setting channel interceptor priorities to [%s=3] ...\n" % name, out
+        assert ctl(b, "list_channel_interceptors", "-q").splitlines()[1].endswith("\t3")
+        err = ctl(b, "set_channel_interceptor_priorities", "a", "1", name, "5", code=69)
+        assert 'the following are not registered as channel interceptors: [<<"a">>]' in err, err
+        assert ctl(b, "list_channel_interceptors", "-q").splitlines()[1].endswith("\t3")
+        assert "must be provided as <interceptor> <priority> pairs" in ctl(b, "set_channel_interceptor_priorities", name, code=65)
+        assert 'Priority "high" is not a valid integer' in ctl(b, "set_channel_interceptor_priorities", name, "high", code=65)
+
+
+def term(data):
+    """Python's value of Erlang's external term format."""
+    assert data[0] == 131
+    data = data[1:]
+    if data[0] == 80:
+        plain = zlib.decompress(data[5:])
+        assert len(plain) == int.from_bytes(data[1:5], "big")
+        data = plain
+    at = 0
+
+    def take(n):
+        nonlocal at
+        at += n
+        return data[at - n:at]
+
+    def num(n): return int.from_bytes(take(n), "big")
+
+    def one():
+        k = num(1)
+        if k == 97: return num(1)
+        if k == 98: return int.from_bytes(take(4), "big", signed=True)
+        if k == 110:
+            n, sign = num(1), num(1)
+            return (-1 if sign else 1) * int.from_bytes(take(n), "little")
+        if k == 70: return struct.unpack(">d", take(8))[0]
+        if k == 119:
+            word = take(num(1)).decode()
+            return {"true": True, "false": False, "null": None}.get(word, Atom(word))
+        if k == 109: return take(num(4)).decode()
+        if k == 106: return []
+        if k == 108:
+            out = [one() for _ in range(num(4))]
+            assert num(1) == 106
+            return out
+        if k == 116: return {one(): one() for _ in range(num(4))}
+        raise AssertionError(k)
+    out = one()
+    assert at == len(data)
+    return out
+
+
+class Atom(str): pass
+
+
+def ext(v):
+    """The other way, with atoms for the keys on top, as the Erlang tools write it."""
+    def one(v, top=False):
+        if v is None or isinstance(v, (bool, Atom)):
+            w = {None: "null", True: "true", False: "false"}[v] if v is None or isinstance(v, bool) else v
+            return b"\x77" + bytes([len(w)]) + w.encode()
+        if isinstance(v, float): return b"\x46" + struct.pack(">d", v)
+        if isinstance(v, int) and v >= 2 ** 31: return b"\x6e\x08\x00" + v.to_bytes(8, "little")
+        if isinstance(v, int): return b"\x62" + v.to_bytes(4, "big", signed=True)
+        if isinstance(v, str): return b"\x6d" + len(v.encode()).to_bytes(4, "big") + v.encode()
+        if isinstance(v, list): return (b"\x6c" + len(v).to_bytes(4, "big") + b"".join(map(one, v)) if v else b"") + b"\x6a"
+        return b"\x74" + len(v).to_bytes(4, "big") + b"".join(one(Atom(k) if top else k) + one(x) for k, x in v.items())
+    plain = one(v, True)
+    return b"\x83\x50" + len(plain).to_bytes(4, "big") + zlib.compress(plain, 9)
+
+
+def test_erlang_definitions():
+    with broker("erlang-definitions", "") as b:
+        c = connect(b)
+        ch = c.channel()
+        for i in range(200): ch.queue_declare("queue %d" % i, durable=True, arguments={"x-max-length": 70000 + i, "x-expires": 2 ** 31})
+        ch.exchange_declare("é", "topic", durable=True)
+        ch.queue_bind("queue 1", "é", "a.#", {"x": 1.5, "l": ["a", True, -3]})
+        ctl(b, "set_policy", "p", ".*", '{"max-length":5}')
+        d = tempfile.mkdtemp(dir=b.home)
+        said = ctl(b, "export_definitions", d + "/d.etf", "--format", "erlang")
+        assert said == 'Exporting definitions in Erlang term format to a file at "%s/d.etf" ...\n' % d, said
+        ctl(b, "export_definitions", d + "/d.json")
+        with open(d + "/d.etf", "rb") as f: raw = f.read()
+        with open(d + "/d.json") as f: plain = json.load(f)
+        assert os.stat(d + "/d.etf").st_mode & 0o777 == 0o600
+        got = term(raw)
+        assert got == plain and len(raw) < os.path.getsize(d + "/d.json") / 3, len(raw)
+        assert all(isinstance(k, Atom) for k in got) and not isinstance(next(iter(got["queues"][0])), Atom)
+        assert isinstance(got["users"][0]["hashing_algorithm"], Atom) and isinstance(got["exchanges"][0]["type"], Atom)
+        # the same on the way out, and back in from what others wrote
+        p = b.raw_tool("export_definitions", "-", "--format", "erlang")
+        assert p.returncode == 0 and term(p.stdout) == plain, p
+        for i in range(200): ch.queue_delete("queue %d" % i)
+        ch.exchange_delete("é")
+        with open(d + "/other.etf", "wb") as f: f.write(ext(plain))
+        assert "Successfully started definition import" in ctl(b, "import_definitions", d + "/other.etf", "--format", "erlang")
+        until = time.time() + 10
+        while len(ctl(b, "list_queues", "name", "-q").splitlines()) != 201 and time.time() < until: time.sleep(0.2)
+        ctl(b, "export_definitions", d + "/again.json")
+        with open(d + "/again.json") as f: again = json.load(f)
+        key = lambda x: json.dumps(x, sort_keys=True)
+        for k in plain:
+            if isinstance(plain[k], list): assert sorted(again[k], key=key) == sorted(plain[k], key=key), k
+        ch.queue_delete("queue 7")
+        p = b.raw_tool("import_definitions", "--format", "erlang", input=raw)
+        assert p.returncode == 0, p
+        ch.queue_declare("queue 7", passive=True)
+        for bad in (b"{}", raw[:-20], raw + b"x", b"\x83\x6a"):
+            with open(d + "/bad", "wb") as f: f.write(bad)
+            err = ctl(b, "import_definitions", d + "/bad", "--format", "erlang", code=65)
+            assert "Failed to deserialise input (format: Erlang term format) (error: " in err, err
+        assert "Format should be either json or erlang" in ctl(b, "export_definitions", "-", "--format", "xml", code=65)
+        c.close()
 
 
 if __name__ == "__main__":

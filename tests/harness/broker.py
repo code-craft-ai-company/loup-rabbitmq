@@ -60,6 +60,11 @@ class Broker:
                            capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout, r.stderr
 
+    def raw_tool(self, *args, script="rabbitmqctl", input=None, timeout=20):
+        """The same, with bytes."""
+        return subprocess.run([os.path.join(ROOT, "build", script)] + list(args), env=self.environment(), input=input,
+                              capture_output=True, timeout=timeout)
+
     def start(self):
         self.launch()
         self.wait()

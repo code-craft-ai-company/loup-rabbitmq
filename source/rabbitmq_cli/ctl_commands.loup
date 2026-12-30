@@ -9,10 +9,12 @@
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/clear_permissions_command.ex
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/delete_user_command.ex
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/delete_vhost_command.ex
-# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/export_definitions_command.ex (partial)
-# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/hash_password_command.ex (partial)
-# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/import_definitions_command.ex (partial)
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/export_definitions_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/hash_password_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/import_definitions_command.ex
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/list_vhosts_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/list_channel_interceptors_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/set_channel_interceptor_priorities_command.ex
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/set_permissions_command.ex
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/set_topic_permissions_command.ex
 # Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/set_user_tags_command.ex
@@ -26,15 +28,17 @@
 # question to the node, whose answer is shown; here is what they do besides.
 
 from rabbit_common.numbers import (parseFloat, parseInt);
-from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, bytesOfView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, bytesFromInts, viewOf);
 from rabbit_common.rabbit_json import (parseJson);
 from rabbit_common.rabbit_misc import (AdminError, base64, base64Decode);
 from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isList, isMap, numberAt, textAt, textOf);
-from rabbit.rabbit_password import (MD5, SHA256, SHA512, saltedHash);
+from rabbit.rabbit_password import (MD5, PBKDF2, SHA256, SHA512, saltIn, saltedHash);
 from rabbitmq_cli.command_spec import (Given);
 from rabbitmq_cli.oauth2_commands import (ADD_SIGNING_KEY, addsSigningKey);
 from rabbitmq_cli.config_commands import (configBegin, configCarryOn);
 from rabbitmq_cli.diagnostics import (connectivity, diagnosticsOutcome, diagnosticsProblem, questionOf);
+from rabbitmq_cli.external_term_format import (readDefinitionsTerm, writeDefinitionsTerm);
 from rabbitmq_cli.formatters import (sortedJson, stringOrInspect);
 from rabbitmq_cli.machine_commands import (machineBegin, machineOutcome, machineProblem);
 from rabbitmq_cli.queues_commands import (awaitQuorum, queuesError, queuesOutcome, queuesProblem);
@@ -94,6 +98,7 @@ func hashingModule(name: string): string {
     if (n == "sha256" or n == "sha-256") { return SHA256; }
     if (n == "sha512" or n == "sha-512") { return SHA512; }
     if (n == "md5") { return MD5; }
+    if (n == "pbkdf2_sha256" or n == "pbkdf2-sha256") { return PBKDF2; }
     return "";
 }
 func queueTypeProblem(o: Given): string {
@@ -103,7 +108,8 @@ func queueTypeProblem(o: Given): string {
     if (t == "quorum" or t == "stream" or t == "classic") { return ""; }
     return "Bad argument: Default queue type must be one of: quorum, stream, classic. Provided: " + t;
 }
-func isKnownFormat(o: Given): bool { return o.text("format") == "json"; }
+func isKnownFormat(o: Given): bool { return o.text("format") == "json" or isErlang(o); }
+func isErlang(o: Given): bool { return o.text("format") == "erlang"; }
 func directoryOf(path: string): string {
     var at = -1;
     for (var i = 0; i < path.length(); i = i + 1) { if (path.substring(i, i + 1) == "/") { at = i; } }
@@ -138,10 +144,18 @@ pub func ctlProblem(command: string, args: list[string], o: Given): string {
         }
     }
     if ((command == "export_definitions" or command == "import_definitions") and not isKnownFormat(o)) {
-        if (o.text("format") == "erlang") {
-            return "Bad argument: The Erlang term format is not supported, use json";
-        }
         return "Bad argument: Format should be either json or erlang";
+    }
+    if (command == "set_channel_interceptor_priorities") {
+        if (args.length() % 2 != 0) {
+            return "Bad argument: Interceptors and priorities must be provided as <interceptor> <priority> pairs";
+        }
+        for (var i = 1; i < args.length(); i = i + 2) {
+            match parseInt(args[i]) {
+                Ok(n) => {}
+                Err(e) => { return "Bad argument: Priority \"" + args[i] + "\" is not a valid integer"; }
+            }
+        }
     }
     if (command == "set_vm_memory_high_watermark") { return watermarkProblem(args); }
     if (command == "set_disk_free_limit") { return diskLimitProblem(args); }
@@ -270,7 +284,8 @@ pub safe func ctlBegin(command: string, args: list[string], o: Given, salt: list
     }
     if (command == "hash_password") { return Step.end(hashed(args[0], o, salt)); }
     if (command == "import_definitions") {
-        if (args.length() == 0) { return Step.stdin(); }
+        if (args.length() == 0) { return Step.stdin(isErlang(o)); }
+        if (isErlang(o)) { return Step.readBytes(args[0]); }
         return Step.read(args[0]);
     }
     if (command == "enable_auth_attempt_source_tracking" or command == "disable_auth_attempt_source_tracking") {
@@ -294,10 +309,11 @@ pub safe func ctlBegin(command: string, args: list[string], o: Given, salt: list
     let wanted = streamArguments(command, args, o);
     return askNode(questionOf(command), wanted, o);
 }
-func hashed(password: string, o: Given, salt: list[int]): Outcome {
+safe func hashed(password: string, o: Given, random: list[int]): Outcome {
     var algorithm = SHA256;
     if (o.has("hashing_algorithm")) { algorithm = hashingModule(o.text("hashing_algorithm")); }
-    return Outcome.text(base64(bytesFromInts(saltedHash(algorithm, [salt[0], salt[1], salt[2], salt[3]], password))));
+    let salt = saltIn(algorithm, random);
+    return Outcome.text(base64(bytesFromInts(saltedHash(algorithm, salt, password))));
 }
 
 pub safe func ctlCarryOn(command: string, args: list[string], o: Given, was: Step, got: Got, salt: list[int]): Step {
@@ -318,10 +334,19 @@ pub safe func ctlCarryOn(command: string, args: list[string], o: Given, was: Ste
         return askNode(command, all, o);
     }
     if (command == "import_definitions" and got.kind != "answer") { return importNext(args, o, was, got); }
-    if (command == "export_definitions" and args[0] != "-") {
-        if (was.kind == "write") { return Step.end(written(args[0], got)); }
+    if (command == "export_definitions" and (args[0] != "-" or isErlang(o))) {
+        if (was.kind == "write" or was.kind == "write bytes") { return Step.end(written(args[0], got)); }
         match fieldNamed(got.value, "value") {
-            Some(v) => { return Step.write(args[0], sortedJson(v)); }
+            Some(v) => {
+                if (isErlang(o)) {
+                    let w = WireWriter(65536);
+                    # (as JSON has it, so that both formats say the same)
+                    writeDefinitionsTerm(edits: w, parseJson(sortedJson(v)));
+                    let all = bytesOfView(w.view());
+                    return Step.writeBytes(args[0], base64(all));
+                }
+                return Step.write(args[0], sortedJson(v));
+            }
             None => {}
         }
     }
@@ -362,11 +387,21 @@ safe func tryPorts(o: Given, was: Step, got: Got): Step {
 }
 
 safe func importNext(args: list[string], o: Given, was: Step, got: Got): Step {
-    if (got.kind == "eof" or (was.kind == "stdin" and got.text == "")) {
+    if (got.kind == "eof" or (was.kind.startsWith("stdin") and got.text == "")) {
         return Step.end(Outcome.failed(":not_enough_args"));
     }
     if (got.kind == "failed") { return Step.end(notRead(args[0], got.text)); }
     if (got.text == "") { return Step.end(Outcome.error(EXIT_DATAERR, "File " + args[0] + " is zero-sized")); }
+    if (isErlang(o)) {
+        try {
+            let octets = bytesFromInts(base64Decode(got.text)!);
+            let l = [sortedJson(readDefinitionsTerm(viewOf(octets)))];
+            return askNode("import_definitions", l, o);
+        } catch (AdminError as e) {
+            return Step.end(Outcome.error(EXIT_DATAERR, "Failed to deserialise input (format: Erlang term format) (error: "
+                + quotedOnce(e.message) + ")"));
+        }
+    }
     try {
         let checked = parseJson(got.text);
         if (not isMap(checked)) { throw AdminError("not an object"); }
@@ -376,6 +411,7 @@ safe func importNext(args: list[string], o: Given, was: Step, got: Got): Step {
     let l = [got.text];
     return askNode("import_definitions", l, o);
 }
+func quotedOnce(text: string): string { return "\"" + text.replace("\n", "\\n") + "\""; }
 func notRead(path: string, why: string): Outcome {
     var text = "Could not read from file " + path + ": " + why;
     if (why == "enoent") { text = "Parent directory or file " + path + " does not exist"; }

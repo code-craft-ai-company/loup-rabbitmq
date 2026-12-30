@@ -141,10 +141,15 @@ missing, always with an error where something is asked for that is not there:
 
 - Commands about the Erlang machine (`eval`, `remote_shell`, `erlang_version`, `observer`, ...).
 - `environment` shows the settings of the broker itself, and `report` leaves out the arguments of the Erlang machine.
-- Definitions in Erlang's term format; passwords hashed with pbkdf2.
+- `--format erlang` of definitions has the kinds of terms that definitions are made of; no tuples, functions or numbers beyond 63 bits.
 - Titles are not bold, and the `erlang` formatter prints on one line.
 - The memory of queues is an estimate from the sizes of their messages.
 - The tools do not look for a cookie that lies only in the node's data directory.
+
+Passwords can be hashed with PBKDF2 (`password_hashing_module = rabbit_password_hashing_pbkdf2_sha256`). A login then takes about a
+second of a processor, of which other clients do not notice more than some milliseconds at a time (`source/rabbit/password_keeper.loup`); an
+`auth_backends.cache` spares most of it. Creating such a user, changing the password and `/api/auth/hash_password` do hold up the node for
+that second. `list_channel_interceptors` and `set_channel_interceptor_priorities` know the one interceptor there is, of `rabbitmq_sharding`.
 
 ## The log
 
@@ -505,7 +510,8 @@ most were not tried again with it.
 - An object with a list in it, in an optional field, and a list field that is given another list.
 - Each receive from a `sync.channel` (about 40 bytes); `source/rabbit/signal.loup` uses a semaphore.
 - `BufferView.of(bytes)` (73 bytes each time); `viewOf` in `rabbit_common/rabbit_binary_generator.loup` does without it.
-- `io.fs.exists` and `isDir` (160 to 200 bytes each time); on paths that are taken often, open the file and look why only if that fails.
+- `io.fs.exists` and `isDir` (175 bytes each time): `isThere` and `isFolder` of `rabbit/paths.loup` in their place. `env(name)`
+  (24 bytes if there is no such variable, else 7): what is asked again at each start goes through `ProcessEnvironment`.
 - `IpAddr.parse` of a text that is no address (72 bytes): each failed attempt to reach a host by its name. `addressBytes` is asked first.
 - An object made inside a closure and put into a list of an object that the closure captured (268 bytes each time).
 - The list that a loop goes through right as a `match` gave it: `Some(all) => { for (x in all) … }`. `let each = all;` first.
@@ -513,7 +519,7 @@ most were not tried again with it.
 - The list that `xs.enumerate()` goes through, if `xs` is a variable that the function assigns to: `let all = xs;` first. `tools/check_enumerated_vars.py` finds these. (The key
   stretching of encrypted settings lost one list in each of its iterations.)
 - An object made in the call of an async function that takes it as an interface, `await serve(Protocol(x))`: it stays with all it refers to. Name it first.
-  `tools/check_objects_to_async.py` finds these. (Now each `stop_app` and `start_app` leaves about 10 KB, some of it the log of definitions, which is cut in time. This was one of the two reasons why each `stop_app` and `start_app` left the whole old broker behind, with 9 KB more for each static shovel.)
+  `tools/check_objects_to_async.py` finds these. (Each `stop_app` and `start_app` still takes 2 to 9 KB, which is no loss: a new segment and two log entries, until the next snapshot. After 600 of them memory stays where it is. This was one of the two reasons why each `stop_app` and `start_app` left the whole old broker behind, with 9 KB more for each static shovel.)
 - What `runtime.entropy().bytes(n)` gives, if it is returned (170 bytes); `randomOctets` makes a list of it first.
 
 - An exception that goes through a function: some of what the function had in hand is not let go of. So a connection notes that it waits

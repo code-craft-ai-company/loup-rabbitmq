@@ -1,0 +1,249 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Erlang's external term format, as `term_to_binary` with compression writes it and `binary_to_term` reads it: as far as
+# definitions need it, that is numbers, atoms, binaries, lists and maps.
+
+from io.buffer import (BufferView);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_ARRAY, TAG_BOOL, TAG_DOUBLE, TAG_TABLE, TAG_VOID);
+from rabbit_common.rabbit_json import (doubleBits, floatFromBits, floatOf);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, boolOf, intOf, isText, textOf);
+from rabbitmq_web_dispatch.permessage_deflate import (Deflater, INFLATED, Inflater);
+
+const VERSION: int = 131;
+const COMPRESSED: int = 80;
+const NEW_FLOAT: int = 70;
+const SMALL_INTEGER: int = 97;
+const INTEGER: int = 98;
+const OLD_ATOM: int = 100;
+const NIL: int = 106;
+const CODES: int = 107;
+const LIST: int = 108;
+const BINARY: int = 109;
+const SMALL_BIG: int = 110;
+const OLD_SMALL_ATOM: int = 115;
+const MAP: int = 116;
+const ATOM: int = 118;
+const SMALL_ATOM: int = 119;
+const WINDOW: int = 32768;
+# As much as a list of definitions may be, and as deep.
+const MOST_BYTES: int = 1073741824;
+const MOST_DEEP: int = 200;
+const WRONG: string = "errors were found at the given arguments:\n\n  * 1st argument: invalid external representation of a term\n";
+
+# ---- writing
+
+func putAtom(edits w: WireWriter, s: string): void {
+    w.u8(SMALL_ATOM);
+    w.u8(s.byteLength());
+    w.text(s);
+}
+func putInteger(edits w: WireWriter, n: int): void {
+    if (n >= 0 and n < 256) {
+        w.u8(SMALL_INTEGER);
+        w.u8(n);
+    } else if (n >= -2147483648 and n <= 2147483647) {
+        w.u8(INTEGER);
+        w.u32(n & 4294967295);
+    } else {
+        # (without its sign, the lowest byte first; the least number of all has no positive one)
+        var left = n;
+        var sign = 0;
+        var more = 0;
+        if (n < 0) {
+            sign = 1;
+            left = 0 - (n + 1);
+            more = 1;
+        }
+        var octets: list[int] = [];
+        while (left > 0 or more > 0) {
+            let sum = (left & 255) + more;
+            octets.push(sum & 255);
+            more = sum >> 8;
+            left = left >> 8;
+        }
+        w.u8(SMALL_BIG);
+        w.u8(octets.length());
+        w.u8(sign);
+        for (o in octets) { w.u8(o); }
+    }
+}
+# Whether RabbitMQ has an atom for the text under `key`, in a list named `of`.
+func isAtomAt(of: string, key: string): bool {
+    return key == "hashing_algorithm" or key == "destination_type" or (key == "type" and of == "exchanges");
+}
+# `depth` is 0 for all of it, whose keys are atoms; `of` is the list that `v` is part of.
+safe func putTerm(edits w: WireWriter, v: FieldValue, depth: int, of: string, asAtom: bool): void {
+    if (v.tag == TAG_TABLE) {
+        w.u8(MAP);
+        w.u32(v.items.length());
+        for (e in v.items) {
+            if (depth == 0) {
+                putAtom(edits: w, e.key);
+                putTerm(edits: w, e.value, depth + 1, e.key, false);
+            } else {
+                w.u8(BINARY);
+                w.longstr(e.key);
+                putTerm(edits: w, e.value, depth + 1, of, depth == 2 and isAtomAt(of, e.key));
+            }
+        }
+    } else if (v.tag == TAG_ARRAY) {
+        if (v.items.length() > 0) {
+            w.u8(LIST);
+            w.u32(v.items.length());
+            for (e in v.items) { putTerm(edits: w, e.value, depth + 1, of, false); }
+        }
+        w.u8(NIL);
+    } else if (v.tag == TAG_BOOL) {
+        var word = "false";
+        if (v.num != 0) { word = "true"; }
+        putAtom(edits: w, word);
+    } else if (v.tag == TAG_VOID) {
+        putAtom(edits: w, "null");
+    } else if (v.tag == TAG_DOUBLE) {
+        w.u8(NEW_FLOAT);
+        w.u64(v.num);
+    } else if (isText(v)) {
+        if (asAtom) { putAtom(edits: w, v.text); } else {
+            w.u8(BINARY);
+            w.longstr(v.text);
+        }
+    } else { putInteger(edits: w, v.num); }
+}
+func adler32(v: BufferView): int {
+    var a = 1;
+    var b = 0;
+    for (i in 0..v.length()) {
+        a = (a + v.byteAt(i)) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+## Writes definitions, as a value of JSON has them, to `to`.
+pub safe func writeDefinitionsTerm(edits to: WireWriter, all: FieldValue): void {
+    let plain = WireWriter(65536);
+    putTerm(edits: plain, all, 0, "", false);
+    let v = plain.view();
+    to.u8(VERSION);
+    to.u8(COMPRESSED);
+    to.u32(v.length());
+    to.u8(120);
+    to.u8(218);
+    let d = Deflater();
+    d.deflate(v, edits: to, WINDOW);
+    # (what is left out of messages, and an empty last block)
+    for (b in [0, 0, 255, 255, 3, 0]) { to.u8(b); }
+    to.u32(adler32(v));
+}
+
+# ---- reading
+
+class ExternalReader {
+    let view: BufferView;
+    var at: int;
+    pub func constructor(view: BufferView) {
+        self.view = view;
+        self.at = 0;
+    }
+    pub func isAtEnd(): bool { return self.at == self.view.length(); }
+    modifier func _number(n: int): int {
+        if (self.at + n > self.view.length()) { throw AdminError(WRONG); }
+        var out = 0;
+        for (i in 0..n) { out = (out << 8) | self.view.byteAt(self.at + i); }
+        self.at = self.at + n;
+        return out;
+    }
+    modifier func _text(n: int): string {
+        if (self.at + n > self.view.length()) { throw AdminError(WRONG); }
+        let from_ = self.at;
+        self.at = from_ + n;
+        return self.view.sliceText(from_, from_ + n);
+    }
+    modifier func _big(): int {
+        let n = self._number(1);
+        let sign = self._number(1);
+        var out = 0;
+        for (i in 0..n) {
+            let o = self._number(1);
+            if (i > 7 and o != 0 or i == 7 and o > 127) { throw AdminError("a number is too large"); }
+            if (i < 8) { out = out | (o << (8 * i)); }
+        }
+        if (sign == 1) { return 0 - out; }
+        return out;
+    }
+    safe modifier func _atom(n: int): FieldValue {
+        let word = self._text(n);
+        if (word == "true" or word == "false") { return boolOf(word == "true"); }
+        if (word == "null" or word == "nil" or word == "undefined") { return FieldValue.number(TAG_VOID, 0); }
+        return atomOf(word);
+    }
+    pub safe modifier func term(depth: int): FieldValue {
+        if (depth > MOST_DEEP) { throw AdminError("the term is too deep"); }
+        let kind = self._number(1);
+        if (kind == SMALL_INTEGER) { return intOf(self._number(1)); }
+        if (kind == INTEGER) {
+            var n = self._number(4);
+            if (n > 2147483647) { n = n - 4294967296; }
+            return intOf(n);
+        }
+        if (kind == SMALL_BIG) { return intOf(self._big()); }
+        if (kind == NEW_FLOAT) { return floatOf(floatFromBits(self._number(8), 11, 52)); }
+        if (kind == SMALL_ATOM or kind == OLD_SMALL_ATOM) { return self._atom(self._number(1)); }
+        if (kind == ATOM or kind == OLD_ATOM) { return self._atom(self._number(2)); }
+        if (kind == BINARY) { return textOf(self._text(self._number(4))); }
+        if (kind == NIL) { return ListOf().value(); }
+        if (kind == CODES) {
+            let l = ListOf();
+            let n = self._number(2);
+            for (i in 0..n) { l.add(intOf(self._number(1))); }
+            return l.value();
+        }
+        if (kind == LIST) {
+            let l = ListOf();
+            let n = self._number(4);
+            for (i in 0..n) { l.add(self.term(depth + 1)); }
+            if (self._number(1) != NIL) { throw AdminError("a list does not end as lists do"); }
+            return l.value();
+        }
+        if (kind == MAP) {
+            let m = MapOf();
+            let n = self._number(4);
+            for (i in 0..n) {
+                let k = self.term(depth + 1);
+                if (k.tag == TAG_BOOL or not isText(k)) { throw AdminError("the key of a map is neither an atom nor a binary"); }
+                m.add(k.text, self.term(depth + 1));
+            }
+            return m.value();
+        }
+        throw AdminError(WRONG);
+    }
+}
+## Definitions from what `term_to_binary` wrote; throws `AdminError` if they are none.
+pub safe func readDefinitionsTerm(data: BufferView): FieldValue {
+    if (data.length() < 2 or data.byteAt(0) != VERSION) { throw AdminError(WRONG); }
+    if (data.byteAt(1) != COMPRESSED) { return onlyTerm(data.slice(1, data.length())); }
+    if (data.length() < 13) { throw AdminError(WRONG); }
+    let plain = WireWriter(65536);
+    let i = Inflater();
+    if (i.inflate(data.slice(8, data.length() - 4), edits: plain, MOST_BYTES) != INFLATED) { throw AdminError(WRONG); }
+    let v = plain.view();
+    var size = 0;
+    var sum = 0;
+    for (k in 0..4) {
+        size = size * 256 + data.byteAt(2 + k);
+        sum = sum * 256 + data.byteAt(data.length() - 4 + k);
+    }
+    if (size != v.length() or sum != adler32(v)) { throw AdminError(WRONG); }
+    return onlyTerm(v);
+}
+safe func onlyTerm(v: BufferView): FieldValue {
+    let r = ExternalReader(v);
+    let t = r.term(0);
+    if (not r.isAtEnd()) { throw AdminError(WRONG); }
+    if (t.tag != TAG_TABLE) { throw AdminError("the term is not a map"); }
+    return t;
+}

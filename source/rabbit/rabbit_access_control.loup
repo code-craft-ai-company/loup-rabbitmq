@@ -13,13 +13,13 @@ from rabbit.auth_questions import (AskBook, OutsideAnswer, QuestionDesk);
 from rabbit.auth_settings import (AuthSettings, BackendChain, ChainLink, DUMMY_BACKEND, INTERNAL_BACKEND, LOOPBACK_BACKEND,
     OAUTH2_BACKEND, pluginOfBackend);
 from rabbit.patterns import (BadPattern, Pattern, Patterns, escapedPattern);
-from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64);
+from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64, base64Decode);
+from rabbit_common.rabbit_binary_generator import (WireWriter, bytesFromInts);
 from rabbit_common.terms import (MapOf, textList);
 from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_parser import (WireReader);
-from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit.rabbit_db import (Definitions, PERMISSION_KEY, TOPIC_PERMISSION_KEY, USER_KEY, definitionKey);
-from rabbit.rabbit_password import (SHA256, passwordMatches, saltedHash);
+from rabbit.rabbit_password import (PBKDF2, SHA256, isSameHash, passwordMatches, saltIn, saltedHash);
 from rabbit.rabbit_store import (readTexts, writeTexts);
 from rabbit.rabbit_vhost import (BrokerHost);
 from rabbitmq_auth_backend_cache.rabbit_auth_cache import (AuthCache, AuthVerdict, CACHE_BACKEND);
@@ -179,7 +179,7 @@ pub class User {
         for (t in self.tags) { if (t == tag) { return true; } }
         return false;
     }
-    pub func matches(password: string): bool { return passwordMatches(self.algorithm, self.hash, password); }
+    pub safe func matches(password: string): bool { return passwordMatches(self.algorithm, self.hash, password); }
     modifier func become(tags: list[string], algorithm: string, hash: list[int]): void {
         self.tags = tags;
         self.algorithm = algorithm;
@@ -307,6 +307,8 @@ pub class AccessControl {
     pub let desk: QuestionDesk;
     pub let cache: AuthCache;
     let host: BrokerHost;
+    # Whether new passwords are hashed with PBKDF2.
+    var hashesSlowly: bool;
     pub func constructor(store: Definitions, loopbackUsers: list[string], auth: AuthSettings, host: BrokerHost) {
         self.auth = auth;
         self.desk = QuestionDesk();
@@ -315,7 +317,9 @@ pub class AccessControl {
         self.store = store;
         self.users = {};
         self.loopbackUsers = loopbackUsers;
+        self.hashesSlowly = false;
     }
+    pub modifier func hashesWith(algorithm: string): void { self.hashesSlowly = algorithm == PBKDF2; }
 
     pub func now(): int { return self.host.nowMs(); }
     ## The limits of a user are the broker's, whoever knows the user; -1 for none.
@@ -449,11 +453,12 @@ pub class AccessControl {
         e.done("user_tags_set", m);
     }
 
-    ## `salt` is four random bytes.
+    ## `salt` is some random bytes, no fewer than any algorithm needs.
     pub safe modifier func addUser(name: string, password: string, algorithm: string, tags: list[string], salt: bytes): User {
         var s: list[int] = [];
-        for (var i = 0; i < 4; i = i + 1) { s.push(salt[i] as int); }
-        let hash = saltedHash(algorithm, s, password);
+        for (var i = 0; i < salt.length(); i = i + 1) { s.push(salt[i] as int); }
+        let own = saltIn(algorithm, s);
+        let hash = saltedHash(algorithm, own, password);
         return self.putUser(name, algorithm, hash, tags);
     }
 
@@ -608,7 +613,7 @@ pub class AccessControl {
         }
         # (settings that nobody settled)
         if (chain.length() == 0) {
-            let v = self._internally(t);
+            let v = self._internally(t, book);
             if (v.isYes) { return LoginOutcome(self.users.get(t.name), ""); }
             refusal = v.why;
         }
@@ -641,8 +646,8 @@ pub class AccessControl {
     }
     safe func _authenticate(module: string, t: LoginTry, book: AskBook): AuthVerdict {
         if (not self._isThere(module)) { return failedWithin(t.name); }
-        if (module == INTERNAL_BACKEND) { return self._internally(t); }
-        if (module == LOOPBACK_BACKEND) { return self._fromLoopback(t); }
+        if (module == INTERNAL_BACKEND) { return self._internally(t, book); }
+        if (module == LOOPBACK_BACKEND) { return self._fromLoopback(t, book); }
         if (module == DUMMY_BACKEND) { return refusedLogin("cannot log in conventionally as dummy user"); }
         if (module == CACHE_BACKEND) { return self._throughCache("user_login_authentication", self.auth.cache.authn, t, book); }
         if (module == HTTP_BACKEND) { return self._byWeb(t, book); }
@@ -682,7 +687,7 @@ pub class AccessControl {
         }
         return failedWithin(name);
     }
-    func _internally(t: LoginTry): AuthVerdict {
+    safe func _internally(t: LoginTry, book: AskBook): AuthVerdict {
         if (t.isVouched()) { return self._known(t.name); }
         if (t.password == "") {
             return refusedLogin("user '" + t.name + "' attempted to log in with a blank password, which is prohibited by"
@@ -691,11 +696,37 @@ pub class AccessControl {
                 + "Alternatively change the password for the user to be non-blank.");
         }
         match self.users.get(t.name) {
-            Some(u) => { if (u.matches(t.password)) { return AuthVerdict(true, u.name, u.tags, "", false); } }
+            Some(u) => { if (self._fits(u, t.password, book)) { return AuthVerdict(true, u.name, u.tags, "", false); } }
             # (it takes as long, so that nobody hears from the time who there is)
-            None => { let nobody = passwordMatches(SHA256, NOBODYS_HASH, t.password); }
+            None => {
+                if (self.hashesSlowly) {
+                    let nobody = self._stretched(NOBODYS_HASH, t.password, book);
+                } else { let nobody = passwordMatches(SHA256, NOBODYS_HASH, t.password); }
+            }
         }
         return refusedLogin("user '" + t.name + "' - invalid credentials");
+    }
+    safe func _fits(u: User, password: string, book: AskBook): bool {
+        if (u.algorithm != PBKDF2) { return u.matches(password); }
+        let hash = u.hash;
+        if (hash.length() <= saltIn(PBKDF2, hash).length()) { return false; }
+        return isSameHash(hash, self._stretched(hash, password, book));
+    }
+    # The hash of the password with the salt of `hash`, which it begins with. It takes long, so that others get their turn meanwhile.
+    safe func _stretched(hash: list[int], password: string, book: AskBook): list[int] {
+        let salt = saltIn(PBKDF2, hash);
+        let b = book;
+        self.host.wake();
+        let a = b.ask(self.desk, PBKDF2, base64(bytesFromInts(salt)) + "\n" + password);
+        match base64Decode(a.text) {
+            Some(h) => {
+                let each = h;
+                var out = salt;
+                for (x in each) { out.push(x); }
+                return out;
+            }
+            None => { return []; }
+        }
     }
     func _known(name: string): AuthVerdict {
         match self.users.get(name) {
@@ -703,7 +734,7 @@ pub class AccessControl {
             None => { return refusedLogin("user '" + name + "' - invalid credentials"); }
         }
     }
-    func _fromLoopback(t: LoginTry): AuthVerdict {
+    safe func _fromLoopback(t: LoginTry, book: AskBook): AuthVerdict {
         if (t.loopback == UNKNOWN_PLACE) {
             return refusedLogin("user '" + t.name + "' attempted to log in, but no socket or address was provided to the "
                 + "internal_loopback auth backend, so cannot verify if connection is from localhost or not.");
@@ -712,7 +743,7 @@ pub class AccessControl {
             return refusedLogin("user '" + t.name + "' attempted to log in, but the socket or address was not from "
                 + "loopback/localhost, which is prohibited by the internal loopback authN backend.");
         }
-        return self._internally(t);
+        return self._internally(t, book);
     }
     safe func _saltCache(): void {
         let c = self.cache;
@@ -957,7 +988,7 @@ pub safe func passwordTry(name: string, password: string, address: string): Logi
     return t;
 }
 
-const NOBODYS_HASH: list[int] = [0, 0, 0, 0];
+const NOBODYS_HASH: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 func refusedLogin(why: string): AuthVerdict { return AuthVerdict(false, "", [], why, false); }
 func noVerdict(): AuthVerdict { return AuthVerdict(false, "", [], "", true); }
