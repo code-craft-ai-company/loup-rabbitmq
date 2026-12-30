@@ -75,6 +75,40 @@ def test_broker():
         with open(log) as f: assert "[info]" not in f.read()
 
 
+def test_what_no_other_file_says():
+    advanced = """[{rabbit, [{default_consumer_prefetch, {false, 3}}, {trace_vhosts, [<<"/">>]},
+      {server_properties, [{product, "Mine"}, {<<"number">>, signedint, 5}]}]}]."""
+    with running("only", advanced) as b:
+        c = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", b.port))
+        told = c._impl.server_properties
+        assert told["product"] == "Mine" and told["number"] == 5 and told["version"] and told["capabilities"]["basic.nack"], told
+        ch = c.channel()
+        ch.queue_declare("traces", exclusive=True)
+        ch.queue_bind("traces", "amq.rabbitmq.trace", "publish.#")
+        ch.queue_declare("q", exclusive=True)
+        for i in range(5): ch.basic_publish("", "q", b"%d" % i)
+        came = []
+        ch.basic_consume("q", lambda _ch, m, _p, body: came.append((m.delivery_tag, body)))
+        c.process_data_events(0.5)
+        assert len(came) == 3, came
+        ch.basic_ack(3, True)
+        c.process_data_events(0.5)
+        assert [x[1] for x in came] == [b"0", b"1", b"2", b"3", b"4"], came
+        assert ch.queue_declare("traces", passive=True).method.message_count == 5
+        ch.basic_qos(prefetch_count=0)
+        c.close()
+    with running("only-shared", "[{rabbit, [{default_consumer_prefetch, {true, 2}}]}].", "deprecated_features.permit.global_qos = true\n") as b:
+        c = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", b.port))
+        ch = c.channel()
+        ch.queue_declare("q", exclusive=True)
+        for i in range(5): ch.basic_publish("", "q", b"%d" % i)
+        came = []
+        for _ in range(2): ch.basic_consume("q", lambda _ch, m, _p, body: came.append(body))
+        c.process_data_events(0.5)
+        assert len(came) == 2, came
+        c.close()
+
+
 def test_plugins():
     http, other = free_port(), free_port()
     advanced = """[{rabbitmq_management, [{tcp_config, [{port, %d}, {ip, "127.0.0.1"}]}, {path_prefix, "/rabbit"}, {cors_allow_origins, ["http://a"]}]},

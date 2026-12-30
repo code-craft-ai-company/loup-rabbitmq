@@ -293,8 +293,8 @@ def settle_modes():
     assert s.c.nothing(0.2, DISPOSITION) == []
     until(lambda: ready("a"), 3)
     l.put("x", settled=False)
-    f = s.expect(END)
-    assert f[0][0] == "amqp:invalid-field" and f[0][1] == \
+    f = s.expect(DETACH)
+    assert f[2][0] == "amqp:invalid-field" and f[2][1] == \
         "sender settle mode is 'settled' but transfer settled flag is interpreted as being 'false'", f
     s = c.session(1)
     l = s.sender("/queues/a", settle=2)
@@ -596,8 +596,8 @@ def continuation_differs():
         second[0] = UInt(l.handle)
         s.send(TRANSFER, [UInt(l.handle), UInt(0), b"1", UInt(0), None, True], message("x"))
         s.send(TRANSFER, second, b"")
-        f = s.expect(END)
-        assert f[0][0] == "amqp:invalid-field" and f[0][1] == text, f
+        f = s.expect(DETACH)
+        assert f[2][0] == "amqp:invalid-field" and f[2][1] == text, f
     c.close()
     delete("a")
 
@@ -655,8 +655,8 @@ def bad_messages():
         assert f[2][0] == "amqp:decode-error" and f[2][1].startswith("failed to parse message: "), f
     l = s.sender("/queues/a")
     l.put("", message=message("x", properties=[None, b"someone"]))
-    f = s.expect(END)
-    assert f[0][0] == "amqp:unauthorized-access", f
+    f = s.expect(DETACH)
+    assert f[2][0] == "amqp:unauthorized-access", f
     c.close()
     delete("a")
 

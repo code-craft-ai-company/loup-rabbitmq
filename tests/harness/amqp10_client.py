@@ -18,6 +18,7 @@ class ULong(int): pass
 class Int(int): pass
 class Long(int): pass
 class Timestamp(int): pass
+class Uuid(bytes): pass
 
 
 class D:
@@ -37,6 +38,7 @@ class Arr(list):
 
 
 def enc(v):
+    if isinstance(v, Uuid): return b"\x98" + v
     if v is None: return b"\x40"
     if v is True: return b"\x41"
     if v is False: return b"\x42"

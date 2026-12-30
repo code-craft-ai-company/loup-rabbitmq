@@ -66,6 +66,8 @@ one node against a follower of three.
   place of the whole setting as in upstream. The names come from upstream's schemas (`tools/gen_schema_keys.py`). Still refused there:
   log formatters, `default_users`, `default_limits`, `default_policies`, message interceptors, keys and certificates
   written into the file, and what only Erlang applications know (`kernel`, `ra`, ...).
+  Of what no other file can say these work: `default_consumer_prefetch`, `server_properties`, `trace_vhosts`,
+  `dead_letter_worker_consumer_prefetch` and `dead_letter_worker_publisher_confirm_timeout`; the others are refused.
   `tests/harness/advanced_config.py` checks it.
 - `policies.max_*`, `runtime_parameters.*` and the limits for each kind of parameter; `classic_queues.enabled` and its like;
   `product.name`, `product.version` and `motd_file`; `initial_frame_max`; `prevent_startup_if_node_was_reset`.

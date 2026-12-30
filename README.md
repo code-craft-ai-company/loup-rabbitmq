@@ -45,7 +45,8 @@ python3 tests/harness/management.py   # the management API
 python3 tests/harness/streams.py all /tmp/logs          # streams over AMQP; stream_cluster.py: in a cluster
 python3 tests/harness/stream_protocol.py all /tmp/logs  # the stream protocol; stream_cli.py, stream_management.py, stream_protocol_cluster.py
 python3 tests/harness/interop_rstream.py /tmp/logs      # with a real client: pip install rstream
-python3 tests/harness/amqp10.py all /tmp/logs           # AMQP 1.0; amqp10_cluster.py: in a cluster
+python3 tests/harness/core_queues.py all /tmp/logs      # what upstream's own suites ask of queues; core_channels.py, core_limits.py
+python3 tests/harness/amqp10.py all /tmp/logs           # AMQP 1.0; amqp10_more.py, amqp10_access.py; amqp10_cluster.py: in a cluster
 python3 tests/harness/exchange_types.py all /tmp/logs   # also event_exchange.py, sharding.py, fast_publishers.py
 python3 tests/harness/prometheus.py all /tmp/logs       # the endpoint for Prometheus
 python3 tests/harness/stomp_suite.py all /tmp/logs      # STOMP; stomp_python.py: upstream's own suite, with stomp.py

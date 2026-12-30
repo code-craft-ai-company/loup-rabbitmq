@@ -62,7 +62,7 @@ from rabbit.rabbit_khepri import (OpWaiter, bindOp, queueAddOp);
 from rabbit.rabbit_quorum_queue import (consumerTimeout, rejectsWhenFull);
 from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_stream_client import (MessageFilter, StreamConsumer, StreamUser, streamMatcher, streamStart);
-from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, newReplyName);
+from rabbit.rabbit_vhost import (BrokerHost, ReplyClient, Route, VHost, isReplyName, newReplyName);
 from rabbit.rabbit_writer import (ConnOutput);
 
 const LARGEST_UINT: int = 4294967295;
@@ -577,10 +577,10 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         if (self.sources.contains(handle) or self.targets.contains(handle) or self._pairOf(handle) != None) {
             throw Error10(E_HANDLE_IN_USE, "handle " + handle.to_string() + " is already associated with a link");
         }
-        self._check(p);
         var condition = "";
         var why = "";
         try {
+            self._check(p);
             if (self._isManagement(p)) { self._attachHalf(p, handle); } else if (p.flag(ATTACH_ROLE) == SENDER) { self._attachTarget(p, handle, body); } else { self._attachSource(p, handle, body); }
         } catch (LinkError10 as e) {
             condition = e.condition;
@@ -667,7 +667,7 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         if (queue != "") {
             match self.vhost.queue(queue) {
                 Some(q) => { queueId = q.id; }
-                None => { throw LinkError10(E_NOT_FOUND, "no " + rsQueue(self.vhost.name, queue)); }
+                None => { if (not self._isReader(queue)) { throw LinkError10(E_NOT_FOUND, "no " + rsQueue(self.vhost.name, queue)); } }
             }
         }
         if (not isAnonymous and not isDynamic) {
@@ -691,6 +691,8 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
             p.at(ATTACH_SOURCE), composite10(TARGET, fields), null10(), null10(), null10(), number10(V_ULONG, most)]);
         self._flow(handle, count, LINK_CREDIT, -1, false, null10());
     }
+    # Somebody takes direct replies by that name.
+    func _isReader(queue: string): bool { return isReplyName(queue) and self.vhost.hasReplyClient(queue); }
     func _checkExchange(name: string): void {
         match self.vhost.exchange(name) {
             Some(x) => { if (x.internal) { throw LinkError10(E_UNAUTHORIZED, "forbidden to publish to internal " + x.rs()); } }
@@ -772,7 +774,13 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         let body = self.again;
         self.again = emptyView();
         if (name != "") {
-            self._fail(E_INTERNAL, "failed to declare queue '" + self.wish.declared + "': " + name + " " + explanation);
+            self.wish.nextName = "";
+            let p = readPerformative(body);
+            if (explanation.contains("queue limit")) {
+                self._refuse(p, E_LIMIT, explanation);
+            } else {
+                self._refuse(p, E_INTERNAL, "Failed to declare " + rsQueue(self.vhost.name, self.wish.declared) + ": {" + name + "," + explanation + "}");
+            }
         } else {
             self._try(readPerformative(body), body);
         }
@@ -819,7 +827,13 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
             }
         }
         var found: AmqQueue? = self.vhost.queue(queue);
-        if (found == None) { throw LinkError10(E_NOT_FOUND, "no " + rsQueue(self.vhost.name, queue)); }
+        if (found == None) {
+            if (self._isReader(queue)) {
+                self._allow(READ, "queue", queue);
+                throw LinkError10(E_PRECONDITION, self._whoReads(queue) + rsQueue(self.vhost.name, queue));
+            }
+            throw LinkError10(E_NOT_FOUND, "no " + rsQueue(self.vhost.name, queue));
+        }
         let q: AmqQueue = found!;
         self._allow(READ, "queue", queue);
         self.wish.declared = "";
@@ -927,6 +941,13 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         }
     }
     # What comes for it is sent if the client gave credit, and is else lost.
+    # Why no other link reads replies: only the one that asked for the name does.
+    func _whoReads(queue: string): string {
+        for (l in self.sources.values()) {
+            if (l.from_ == FROM_NOWHERE and l.queueName == queue) { return "multiple consumers are unsupported for "; }
+        }
+        return "only creator channel may consume from ";
+    }
     safe modifier func _attachVolatile(p: Performative, handle: int, wanted: Performative): void {
         if (self.wish.nextName == "") {
             self.wish.nextName = newReplyName(self.connectionId, self.number, self.home.homeNode(), self.host.randomBytes(16).all);
@@ -1744,11 +1765,11 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         match l.parts {
             Some(parts) => {
                 if (id >= 0 and id != l.partsId) {
-                    throw Error10(E_INVALID_FIELD, "delivery-id of continuation transfer (" + id.to_string()
+                    throw LinkError10(E_INVALID_FIELD, "delivery-id of continuation transfer (" + id.to_string()
                         + ") differs from delivery-id on first transfer (" + l.partsId.to_string() + ")");
                 }
                 if (p.has(TRANSFER_SETTLED) and isSettled != l.partsSettled) {
-                    throw Error10(E_INVALID_FIELD, "field 'settled' of continuation transfer (" + flagText(isSettled)
+                    throw LinkError10(E_INVALID_FIELD, "field 'settled' of continuation transfer (" + flagText(isSettled)
                         + ") differs from (interpreted) field 'settled' on first transfer (" + flagText(l.partsSettled) + ")");
                 }
                 # (a last frame that comes again was taken already)
@@ -1777,7 +1798,7 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         let l = who;
         if (l.credit <= 0) { return error10(E_TRANSFER_LIMIT, ""); }
         if (l.settleMode != MIXED and (l.settleMode == SETTLED) != isSettled) {
-            throw Error10(E_INVALID_FIELD, "sender settle mode is '" + MODES[l.settleMode] + "' but transfer settled flag is interpreted as being '"
+            throw LinkError10(E_INVALID_FIELD, "sender settle mode is '" + MODES[l.settleMode] + "' but transfer settled flag is interpreted as being '"
                 + flagText(isSettled) + "'");
         }
         if (p.number(TRANSFER_RCV_SETTLE_MODE) == 1 and not isSettled) { throw unsupported10("rcv-settle-mode second not supported"); }
@@ -1895,7 +1916,7 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
             try {
                 checkUserId(self.user, m.parsed.userId);
             } catch (AmqpError as e) {
-                throw Error10(E_UNAUTHORIZED, e.explanation);
+                throw LinkError10(E_UNAUTHORIZED, e.explanation);
             }
         }
         self._allowTopics(m.exchange, m.routingKeys);
@@ -2015,6 +2036,7 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         self._send(ATTACH, [p.at(ATTACH_NAME), p.at(ATTACH_HANDLE), bool10(SENDER), number10(V_UBYTE, mode), p.at(ATTACH_RCV_SETTLE_MODE),
             composite10(SOURCE, fields), p.at(ATTACH_TARGET), null10(), null10(), uint10(0), p.at(ATTACH_MAX_MESSAGE_SIZE)]);
     }
+    pub func fifoTookBack(c: FifoClient, e: FifoEvent): void {}
     pub safe modifier func fifoReleased(c: FifoClient, to: FifoSubscription, e: FifoEvent): void {
         match self.byTag.get(to.tag) {
             Some(found) => {

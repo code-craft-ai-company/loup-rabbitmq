@@ -21,7 +21,8 @@ def key(name): return os.path.join(KEYS, name)
 
 
 def options(prefix):
-    return "".join("%s.%s = %s\n" % (prefix, k, key(f)) for k, f in [("cacertfile", "ca.pem"), ("certfile", "s_rsa.crt"), ("keyfile", "s_rsa.key")])
+    files = [("cacertfile", "ca.pem"), ("certfile", "s_rsa.crt"), ("keyfile", "s_rsa.key")]
+    return "".join("%s.%s = %s\n" % (prefix, k, key(f)) for k, f in files)
 
 
 def node(name, **more):
@@ -149,7 +150,8 @@ def main():
     chosen = [t for t in TESTS if wanted in ([], ["all"]) or t[0] in wanted]
     failed = 0
     config = ("management.tcp.port = %(api)d\nmanagement.ssl.port = %(apis)d\nprometheus.tcp.port = %(metrics)d\n"
-              "web_mqtt.ssl.port = %(mqtts)d\nweb_stomp.ssl.port = %(stomps)d\nweb_mqtt.tcp.listener = none\nweb_stomp.tcp.listener = none\n" % P
+              "web_mqtt.ssl.port = %(mqtts)d\nweb_stomp.ssl.port = %(stomps)d\n"
+              "web_mqtt.tcp.listener = none\nweb_stomp.tcp.listener = none\n" % P
               + options("management.ssl") + options("web_mqtt.ssl") + options("web_stomp.ssl"))
     try:
         with Broker(os.path.join(logs, "http2_%d.log" % os.getpid()), config=config,

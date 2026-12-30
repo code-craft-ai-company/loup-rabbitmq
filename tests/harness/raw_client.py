@@ -4,13 +4,12 @@ import struct, time
 
 class Raw:
     """AMQP 0-9-1 as far as it is needed here, by any socket."""
-    def __init__(self, s, mechanism=b"PLAIN", first=b"\0guest\0guest", second=None):
+    def __init__(self, s, mechanism=b"PLAIN", first=b"\0guest\0guest", second=None, table=b""):
         self.s = s
         s.settimeout(5)
         s.sendall(b"AMQP\0\0\x09\x01")
         start = self.method()
         assert start[:2] == (10, 10), start
-        table = b""
         self.method_out(0, 10, 11, struct.pack(">I", len(table)) + table + self.short(mechanism) + self.long(first) + self.short(b"en_US"))
         m = self.method()
         if second is not None:
