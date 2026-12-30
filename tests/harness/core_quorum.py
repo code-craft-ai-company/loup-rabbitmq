@@ -481,4 +481,123 @@ def the_time_to_deliver(_):
     until(lambda: q.counts()[0] <= 2, q.counts)
 
 
-if __name__ == "__main__": core.run(TESTS, "core_quorum")
+# ---- rabbit_fifo_dlx_integration_SUITE: dead letters that leave the queue only when they have arrived
+
+class Source(Queue):
+    """A queue whose messages die at once, and what has been counted since it is there."""
+    def __init__(self, **more):
+        more = {k: v for k, v in dict(dict(dead_letter_exchange="", dead_letter_strategy="at-least-once",
+                                           overflow="reject-publish"), **more).items() if v is not None}
+        super().__init__(QUORUM, **{"x_" + k: v for k, v in more.items()})
+        self.start = self._now()
+
+    def _now(self): return [core.counted(w, "at_least_once") for w in ("expired", "confirmed")]
+    def news(self): return [b - a for a, b in zip(self.start, self._now())]
+    def die(self, *bodies): self.publish(*bodies, expiration="0")
+
+    def stays(self, n, expired, confirmed):
+        """So many are still there, and it stays so."""
+        until(lambda: self.counts()[0] == n, self.counts)
+        time.sleep(1)
+        assert self.counts()[0] == n and self.news() == [expired, confirmed], (self.counts(), self.news())
+
+    def done(self, n):
+        until(lambda: self.counts()[0] == 0 and self.news() == [n, n], lambda: (self.counts(), self.news()), 20)
+
+
+@test
+def letters_that_nobody_takes(_):
+    for what in ("no binding", "no exchange", "queue gone", "itself"):
+        x = "dlx " + what
+        q = Source(dead_letter_exchange="" if what == "itself" else x, dead_letter_routing_key=None if what == "itself" else "k1")
+        ch, n = q.ch, 0
+        if what in ("no binding", "queue gone"): ch.exchange_declare(x)
+        if what == "queue gone":
+            to = quorum(name="to " + what); ch.queue_bind(to.name, x, "k1")
+            q.die("m1"); to.get("m1", ack=True); q.done(1); n = 1
+            ch.queue_delete(to.name)
+        q.die("m2")
+        q.stays(1, n + 1, n)
+        if what == "no exchange": ch.exchange_declare(x)
+        to = Queue(CLASSIC, name="to " + what)
+        if what == "itself": policy("dlk", "^%s$" % q.name, {"dead-letter-routing-key": to.name})
+        else: ch.queue_bind(to.name, x, "k1")
+        q.done(n + 1)
+        to.get("m2", ack=True); assert to.header.expiration is None
+        if what == "itself": unpolicy("dlk")
+
+
+@test
+def letters_beyond_what_is_under_way(_):
+    q = Source(dead_letter_exchange="dlx many", dead_letter_routing_key="k1")
+    q.ch.exchange_declare("dlx many")
+    q.die(*["12"] * 10)
+    q.stays(10, 10, 0)
+    to = Queue(CLASSIC); q.ch.queue_bind(to.name, "dlx many", "k1")
+    q.done(10)
+    to.get(*["12"] * 10, ack=True)
+
+
+@test
+def another_strategy(_):
+    q = Source(dead_letter_exchange="nowhere", dead_letter_strategy=None)
+    policy("dls", "^%s$" % q.name, {"dead-letter-strategy": "at-least-once"})
+    q.die(*"mmmmm")
+    q.stays(5, 5, 0)
+    policy("dls", "^%s$" % q.name, {"dead-letter-strategy": "at-most-once"})
+    until(lambda: q.counts()[0] == 0, q.counts)
+    unpolicy("dls")
+    assert q.news() == [5, 0], q.news()
+    # with drop-head there is no such thing
+    q = Source(dead_letter_exchange="nowhere", overflow="drop-head")
+    q.die("m"); until(lambda: q.counts()[0] == 0, q.counts); assert q.news() == [0, 0], q.news()
+
+
+@test
+def letters_count_for_the_limits_of_their_queue(_):
+    for limit in ({"max_length": 1}, {"max_length_bytes": 4}):
+        policy("dlk", "^limited", {"dead-letter-routing-key": "fake"})
+        args = dict(QUORUM, **{"x-dead-letter-exchange": "", "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
+                               "x-message-ttl": 0}, **{"x-" + k.replace("_", "-"): v for k, v in limit.items()})
+        q, to = Queue(args, name="limited " + list(limit)[0]), Queue(CLASSIC)
+        q.ch.confirm_delivery()
+        q.publish("m", "m")
+        until(lambda: q.counts()[0] == 2, q.counts)
+        try: q.publish("m")
+        except NackError: pass
+        else: raise AssertionError("it took a third one")
+        policy("dlk", "^limited", {"dead-letter-routing-key": to.name})
+        until(lambda: q.counts()[0] == 0, q.counts, 20)
+        q.publish("m")
+        to.get("m", "m", "m", ack=True)
+        unpolicy("dlk")
+
+
+@test
+def letters_to_a_queue_that_is_full(_):
+    to = quorum(overflow="reject-publish", max_length=1)
+    q = Source(dead_letter_routing_key=to.name)
+    for i in "1234": q.publish(i, expiration=i)
+    for i in "1234": assert until(lambda: to.ch.basic_get(to.name, auto_ack=True)[2], i, 30) == i.encode()
+    q.done(4)
+    to = Queue(CLASSIC, x_overflow="reject-publish", x_max_length=1)
+    q = Source(dead_letter_routing_key=to.name)
+    q.die("m", "m")
+    q.stays(1, 2, 1)
+    to.get("m", ack=True); q.done(2); to.get("m", ack=True)
+
+
+@test
+def letters_to_a_queue_that_comes_and_goes(_):
+    q = Source(dead_letter_routing_key="comes and goes", message_ttl=1)
+    to = quorum(name="comes and goes")
+    q.publish(*["msg"] * 100); time.sleep(random.random() / 20)
+    q.ch.queue_delete(to.name)
+    q.publish(*["msg"] * 100); time.sleep(random.random() / 5)
+    to = quorum(name="comes and goes")
+    q.publish(*["msg"] * 100)
+    until(lambda: to.counts()[0] >= 200, to.counts, 20)
+    q.done(300)
+
+
+if __name__ == "__main__": core.run(TESTS, "core_quorum", advanced=core.LETTERS)

@@ -7,6 +7,7 @@ from pika.exceptions import ConnectionClosedByBroker, NackError
 import cluster
 from cluster import Cluster, Q, bodies, count, until
 from clustering import clustered, halted
+from core_queues import LETTERS
 from members import confirmed, has, leader, members, put, queues, rows, run
 
 TESTS = []
@@ -404,6 +405,157 @@ def where_members_and_leaders_are():
         for i in range(2): declare(ch, "s%d" % i, quorum_initial_group_size=3)
         there = [m for i in range(2) for m in members(a, "s%d" % i)]
         assert set(there) == {n.name for n in c.nodes} - {e.name}, there
+
+
+@test
+def a_channel_with_queues_elsewhere():
+    with Cluster(2) as c:
+        a, b = c.nodes
+        for q in ("q1", "q2"): declare(b.connect().channel(), q, quorum_initial_group_size=1)
+        ch = confirmed(a)
+        for q in ("q1", "q2"): until(lambda: count(ch, q), 0); put(ch, q, "m")
+        assert [ch.basic_get(q)[0].delivery_tag for q in ("q1", "q2")] == [1, 2]
+
+
+@test
+def a_policy_that_comes_while_the_queue_is_away():
+    """Three policies of rising priority; the last comes while no member of the queue has a leader."""
+    with Cluster(3) as c:
+        a, b, d = c.nodes
+        ch = confirmed(a); declare(ch, "q")
+        def policy(n):
+            run(a, "set_policy", "--priority", str(n), "--apply-to", "quorum_queues", "q_%d" % n, "q",
+                json.dumps({"max-length": n * 10, "overflow": "reject-publish"}))
+        def full(ch, n):
+            def fills():
+                k = 0
+                try:
+                    while k < 40: put(ch, "q", str(k)); k += 1
+                except NackError: pass
+                bodies(ch, "q")
+                return k
+            # (the queue lets one more pass)
+            until(fills, n + 1, 15)
+        policy(1); full(ch, 10)
+        policy(2); full(ch, 20)
+        for n in (b, d): n.kill()
+        b.launch(); policy(3); d.launch(); b.wait(); d.wait()
+        full(confirmed(d), 30)
+
+
+@test
+def how_long_a_consumer_may_be_away():
+    """Its messages go to others after the time that the queue, a policy or the configuration says."""
+    with Cluster(3, conf="consumer_disconnected_timeout = 9000\n") as c:
+        a, b, d = c.nodes
+        ch = confirmed(a)
+        run(a, "set_policy", "--apply-to", "quorum_queues", "away", "^policy$", '{"consumer-disconnected-timeout":6000}')
+        declare(ch, "arg", consumer_disconnected_timeout=3000); declare(ch, "policy"); declare(ch, "global")
+        k = d.connect(heartbeat=0).channel()
+        rs = {}
+        for q in ("arg", "policy", "global"):
+            until(lambda: count(k, q), 0); put(ch, q, "m")
+            rs[q] = Reader(k, q); rs[q].next("m")
+        d.pause()
+        start, came = time.time(), {}
+        while len(came) < 3 and time.time() - start < 60:
+            for q in set(rs) - set(came):
+                if count(ch, q): came[q] = time.time() - start
+            time.sleep(0.1)
+        d.go_on()
+        assert sorted(came, key=came.get) == ["arg", "policy", "global"], came
+        assert 2 < came["policy"] - came["arg"] < 5 and 2 < came["global"] - came["policy"] < 5, came
+
+
+# ---- rabbit_fifo_dlx_integration_SUITE
+
+def patient():
+    """Three nodes that try a dead letter again after two seconds, not after three minutes."""
+    c = Cluster(3, start=False)
+    for n in c.nodes:
+        with open(os.path.join(n.home, "advanced.config"), "w") as f: f.write(LETTERS)
+    c.start()
+    return c
+
+
+def die(ch, q, *bodies):
+    for b in bodies: ch.basic_publish("", q, b.encode(), pika.BasicProperties(expiration="1", delivery_mode=2))
+
+
+ONCE = dict(dead_letter_exchange="", dead_letter_strategy="at-least-once", overflow="reject-publish")
+
+
+@test
+def letters_while_their_queue_is_away():
+    with patient() as c:
+        a, b, d = c.nodes
+        ch = confirmed(a)
+        declare(ch, "from", dead_letter_routing_key="to", **ONCE)
+        declare(confirmed(b), "to", quorum_initial_group_size=1)
+        time.sleep(0.5)
+        b.kill()
+        die(ch, "from", *map(str, range(20)))
+        time.sleep(3)
+        assert count(ch, "from") == 0, "they are not to be had"
+        assert [r["messages"] for r in rows(a, "list_queues", "name", "messages", script="rabbitmqctl") if r["name"] == "from"] == [20]
+        b.launch(); b.wait()
+        die(ch, "from", *map(str, range(20, 50)))
+        until(lambda: count(ch, "to"), 50, 30)
+        assert sorted(map(int, bodies(ch, "to"))) == list(range(50))
+        until(lambda: total(a, "from"), 0, 20)
+
+
+def total(node, q): return [r["messages"] for r in rows(node, "list_queues", "name", "messages", script="rabbitmqctl") if r["name"] == q][0]
+
+
+@test
+def letters_to_queues_of_all_kinds():
+    with patient() as c:
+        a, b, d = c.nodes
+        ch = confirmed(a)
+        ch.exchange_declare("dlx")
+        declare(ch, "from", quorum_initial_group_size=1, **dict(ONCE, dead_letter_exchange="dlx", dead_letter_routing_key="k"))
+        ch.queue_declare("classic", durable=True)
+        declare(ch, "quorum", quorum_initial_group_size=3)
+        ch.queue_declare("stream", durable=True, arguments={"x-queue-type": "stream", "x-initial-cluster-size": 3})
+        for q in ("classic", "quorum", "stream"): ch.queue_bind(q, "dlx", "k")
+        die(ch, "from", "m1")
+        until(lambda: count(ch, "classic") + count(ch, "quorum"), 2)
+        assert bodies(ch, "classic") == ["m1"] == bodies(ch, "quorum")
+        k = a.connect().channel(); k.basic_qos(prefetch_count=2)
+        r = Reader(k, "stream", "ctag", x_stream_offset=0)
+        k.basic_ack(r.next("m1"))
+        until(lambda: total(a, "from"), 0)
+        # two of the three queues have no majority: it stays until they have taken it, too
+        b.kill(); d.kill()
+        die(ch, "from", "m2")
+        until(lambda: count(ch, "classic"), 1)
+        time.sleep(3)
+        assert total(a, "from") == 1
+        assert bodies(ch, "classic")[0] == "m2"
+        b.launch(); d.launch(); b.wait(); d.wait()
+        until(lambda: total(a, "from"), 0, 40)
+        assert set(bodies(ch, "quorum")) == {"m2"}
+
+
+@test
+def letters_follow_the_leader():
+    with patient() as c:
+        a, b, d = c.nodes
+        ch = confirmed(a)
+        declare(ch, "from", dead_letter_routing_key="to", **ONCE)
+        until(lambda: len(members(a, "from")), 3)
+        die(ch, "from", "1", "2", "3")
+        until(lambda: total(a, "from"), 3)
+        gone = [n for n in c.nodes if [n.name] == leader(a, "from")][0]
+        gone.kill()
+        left = [n for n in c.nodes if n is not gone]
+        until(lambda: leader(left[0], "from") in [[n.name] for n in left], True, 30)
+        ch = confirmed(left[0])
+        declare(ch, "to")
+        until(lambda: count(ch, "to"), 3, 30)
+        assert sorted(bodies(ch, "to")) == ["1", "2", "3"]
+        until(lambda: total(left[0], "from"), 0, 20)
 
 
 if __name__ == "__main__":
