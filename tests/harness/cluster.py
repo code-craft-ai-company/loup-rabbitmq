@@ -372,6 +372,50 @@ def node_of_a_classic_queue_goes():
 
 
 @test
+def classic_queue_filled_while_its_node_starts():
+    """What the log has for a queue comes back before anything from another node does, or the two would share their places."""
+    with Cluster(3) as c:
+        a, b = c.nodes[0], c.nodes[1]
+        ca = a.connect()
+        ca.channel().queue_declare("q", durable=True)
+        ca.close()
+        sent, over = [0] * 4, []
+
+        def publish(k):
+            conn = b.connect()
+            while not over:
+                # (again at once: some of it is on its way before the node is ready)
+                try:
+                    ch = conn.channel()
+                    ch.confirm_delivery()
+                    while not over:
+                        ch.basic_publish("", "q", b"%d-%d" % (k, sent[k]), pika.BasicProperties(delivery_mode=2), mandatory=True)
+                        sent[k] += 1
+                except AMQPError:
+                    if conn.is_closed: conn = b.connect()
+            conn.close()
+        all = [threading.Thread(target=publish, args=(k,), daemon=True) for k in range(4)]
+        for x in all: x.start()
+        for _ in range(8):
+            before = list(sent)
+            a.kill()
+            a.start()
+            until(lambda: all_grew(before, sent))
+        over.append(True)
+        for x in all: x.join(10)
+        conn, got = a.connect(), set()
+        ch = conn.channel()
+        for m, _, body in ch.consume("q", inactivity_timeout=3, auto_ack=True):
+            if m is None: break
+            got.add(body)
+        missing = [b"%d-%d" % (k, i) for k in range(4) for i in range(sent[k]) if b"%d-%d" % (k, i) not in got]
+        assert not missing, (len(missing), missing[:10], sent)
+
+
+def all_grew(before, now): return all(y > x + 5 for x, y in zip(before, now))
+
+
+@test
 def direct_reply_to_between_nodes():
     with Cluster() as c:
         a, b = c.nodes[0].connect(), c.nodes[1].connect()
@@ -837,8 +881,12 @@ def nodes_are_cut_off_and_killed():
 if __name__ == "__main__":
     sys.stdout.reconfigure(line_buffering=True)
     args = sys.argv[1:]
-    if args and os.path.isdir(args[0]):
-        LOGS = args.pop(0)
+    for d in [x for x in args if os.path.isdir(x)]:
+        LOGS = d
+        args.remove(d)
+    args = [x for x in args if x != "all"]
+    unknown = set(args) - {t.__name__ for t in TESTS}
+    if unknown: sys.exit("no such test: " + ", ".join(sorted(unknown)))
     failed = 0
     for t in TESTS:
         if args and t.__name__ not in args:
