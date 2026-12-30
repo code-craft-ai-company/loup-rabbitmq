@@ -1,0 +1,181 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_oauth2/src/rabbit_oauth2_resource_server.erl
+
+# For whom tokens are: a resource server is this broker under one name, with what its tokens look like.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (fieldNamed, isList, isText);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_scope import (WILDCARD);
+
+## Scopes by their other names.
+pub class ScopeAliases {
+    var all: dict[string, list[string]];
+    pub func constructor() { self.all = {}; }
+    pub modifier func add(alias: string, scopes: list[string]): void { self.all[alias] = scopes; }
+    ## Nothing for what is no alias.
+    pub func meant(by: string): list[string] {
+        var out: list[string] = [];
+        match self.all.get(by) {
+            Some(xs) => { let each = xs; for (x in each) { out.push(x); } }
+            None => {}
+        }
+        return out;
+    }
+    pub func names(): list[string] { return self.all.keys(); }
+}
+
+pub class ResourceServer {
+    pub var id: string;
+    ## The names of those below that are given; the others are as the root's.
+    pub var given: list[string];
+    pub var type_: string;
+    pub var verifiesAudience: bool;
+    pub var needsExpiry: bool;
+    pub var prefix: string;
+    ## Where else scopes are, "" for nowhere.
+    pub var otherScopes: string;
+    pub var nameClaims: list[string];
+    pub var aliases: ScopeAliases;
+    pub var provider: string;
+    pub var syntax: string;
+    pub func constructor(id: string) {
+        self.id = id;
+        self.given = [];
+        self.type_ = "";
+        self.verifiesAudience = true;
+        self.needsExpiry = true;
+        self.prefix = "";
+        self.otherScopes = "";
+        self.nameClaims = [];
+        self.aliases = ScopeAliases();
+        self.provider = "";
+        self.syntax = WILDCARD;
+    }
+    modifier func _has(what: string): void { if (not self.given.contains(what)) { self.given.push(what); } }
+    pub func has(what: string): bool { return self.given.contains(what); }
+    pub modifier func called(id: string): void { self.id = id; }
+    pub modifier func says(what: string, value: string): bool {
+        if (what == "scope_prefix") { self.prefix = value; } else if (what == "resource_server_type") { self.type_ = value; }
+        else if (what == "additional_scopes_key") { self.otherScopes = value; }
+        else if (what == "oauth_provider_id") { self.provider = value; }
+        else if (what == "scope_pattern_syntax") { self.syntax = value; } else { return false; }
+        self._has(what);
+        return true;
+    }
+    pub modifier func decides(what: string, isOn: bool): void {
+        if (what == "verify_aud") { self.verifiesAudience = isOn; } else { self.needsExpiry = isOn; }
+        self._has(what);
+    }
+    pub modifier func namesBy(claims: list[string]): void {
+        self.nameClaims = claims;
+        self._has("preferred_username_claims");
+    }
+    pub modifier func aliased(aliases: ScopeAliases): void {
+        self.aliases = aliases;
+        self._has("scope_aliases");
+    }
+    ## With all that is not given as it is at the root.
+    pub safe func complete(root: ResourceServer): ResourceServer {
+        let out = ResourceServer(self.id);
+        for (name in ["scope_prefix", "resource_server_type", "additional_scopes_key", "oauth_provider_id", "scope_pattern_syntax"]) {
+            var from_ = root;
+            if (self.has(name)) { from_ = self; }
+            if (from_.has(name)) { let known = out.says(name, from_._text(name)); }
+        }
+        if (not out.has("scope_prefix")) { let known = out.says("scope_prefix", self.id + "."); }
+        for (name in ["verify_aud", "require_exp"]) {
+            var from_ = root;
+            if (self.has(name)) { from_ = self; }
+            out.decides(name, from_._isOn(name));
+        }
+        var claims = root.nameClaims;
+        if (self.has("preferred_username_claims")) { claims = self.nameClaims; } else if (not root.has("preferred_username_claims")) {
+            claims = ["sub", "client_id"];
+        }
+        out.namesBy(claims);
+        if (self.has("scope_aliases")) { out.aliased(self.aliases); } else { out.aliased(root.aliases); }
+        return out;
+    }
+    func _text(name: string): string {
+        if (name == "scope_prefix") { return self.prefix; }
+        if (name == "resource_server_type") { return self.type_; }
+        if (name == "additional_scopes_key") { return self.otherScopes; }
+        if (name == "oauth_provider_id") { return self.provider; }
+        return self.syntax;
+    }
+    func _isOn(name: string): bool { if (name == "verify_aud") { return self.verifiesAudience; } return self.needsExpiry; }
+}
+
+pub class ResolvedServer {
+    pub let server: ResourceServer;
+    ## As Erlang writes it; "" if there is a server.
+    pub let problem: string;
+    pub func constructor(server: ResourceServer, problem: string) {
+        self.server = server;
+        self.problem = problem;
+    }
+}
+func nobody(problem: string): ResolvedServer { return ResolvedServer(ResourceServer(""), problem); }
+
+pub class ResourceServers {
+    ## The one that is configured without a name; its id can be "".
+    pub let root: ResourceServer;
+    var others: dict[string, ResourceServer];
+    pub func constructor() {
+        self.root = ResourceServer("");
+        self.others = {};
+    }
+    pub modifier func put(s: ResourceServer): void { self.others[s.id] = s; }
+    pub modifier func clear(): void { self.others.clear(); }
+    pub func ids(): list[string] { return self.others.keys(); }
+    ## The provider that it names itself, "" if it does not.
+    pub func ownProvider(id: string): string {
+        if (id == self.root.id) { return self.root.provider; }
+        match self.others.get(id) {
+            Some(s) => { return s.provider; }
+            None => { return ""; }
+        }
+    }
+    ## The server of that name, which there is, with all it needs.
+    pub safe func complete(id: string): ResourceServer {
+        if (id != self.root.id) {
+            match self.others.get(id) {
+                Some(s) => { return s.complete(self.root); }
+                None => {}
+            }
+        }
+        return self.root.complete(self.root);
+    }
+    ## Whose token it is, by its claim `aud`: a list, or names with spaces between them.
+    pub safe func forToken(claims: FieldValue): ResolvedServer {
+        var said: list[string] = [];
+        match fieldNamed(claims, "aud") {
+            Some(a) => {
+                if (isText(a)) { for (w in a.text.split(" ")) { if (w != "") { said.push(w); } } }
+                if (isList(a)) { for (i in a.items) { if (isText(i.value)) { said.push(i.value.text); } } }
+            }
+            None => { return self._onlyLenient(false); }
+        }
+        var found: list[string] = [];
+        for (s in said) { if (s != "" and (self.others.contains(s) or s == self.root.id)) { found.push(s); } }
+        if (found.length() == 0) { return self._onlyLenient(true); }
+        if (found.length() > 1) { return nobody("aud_matched_many_resource_servers_only_one_allowed"); }
+        return ResolvedServer(self.complete(found[0]), "");
+    }
+    # The one that does not care, if there is just one.
+    safe func _onlyLenient(hasAudience: bool): ResolvedServer {
+        var found: list[string] = [];
+        for (id in self.ids()) { if (id != self.root.id and not self.complete(id).verifiesAudience) { found.push(id); } }
+        if (self.root.id != "" and not self.root.verifiesAudience) { found.push(self.root.id); }
+        if (found.length() == 1) { return ResolvedServer(self.complete(found[0]), ""); }
+        if (found.length() == 0) {
+            if (hasAudience) { return nobody("no_matching_aud_found"); }
+            return nobody("no_aud_found");
+        }
+        if (hasAudience) { return nobody("too_many_resources_with_verify_aud_false"); }
+        return nobody("no_aud_found_cannot_pick_one_from_too_many_resource_servers");
+    }
+}

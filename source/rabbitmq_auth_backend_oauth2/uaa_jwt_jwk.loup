@@ -1,0 +1,149 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_oauth2/src/uaa_jwt_jwk.erl
+
+# Keys that tokens are signed with: from JSON (RFC 7517), and from PEM files. (The `alg` of a key is not looked at when a signature
+# is checked, so its other names need not be known here.)
+
+from loup_tls.tls_certificate import (KEY_ED25519, KEY_NONE, KEY_P256, KEY_P384, KEY_P521, KEY_RSA, publicKeyOf);
+from loup_tls.tls_der import (DerError, PemBlock, PemReader);
+from loup_tls.tls_files import (keyInFile);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_json import (parseJson);
+from rabbit_common.rabbit_misc import (base64Decode, codesOf);
+from rabbit_common.terms import (fieldNamed, isMap, textAt);
+
+## A secret that both sides know.
+pub const KEY_SECRET: int = 100;
+
+pub class SigningKeyError : Exception {
+    ## As Erlang writes it, such as `{fields_missing_for_kty,<<"RSA">>}`.
+    pub func constructor(message: string) { super(message); }
+}
+
+## `kind` is one of tls_certificate's or KEY_SECRET. KEY_NONE is a key with which nothing can be checked here.
+pub class JsonWebKey {
+    pub let kind: int;
+    ## n and e of RSA; the point of a curve, or the secret, and nothing.
+    pub let first: list[int];
+    pub let second: list[int];
+    pub func constructor(kind: int, first: list[int], second: list[int]) {
+        self.kind = kind;
+        self.first = first;
+        self.second = second;
+    }
+}
+
+## The bytes of base64 for URLs, with or without padding.
+pub func base64urlDecode(text: string): list[int]? {
+    if (text.contains("+") or text.contains("/")) { return None; }
+    var t = text.replace("-", "+").replace("_", "/");
+    if (not t.contains("=")) { while (t.byteLength() % 4 != 0) { t = t + "="; } }
+    return base64Decode(t);
+}
+func octetsAt(v: FieldValue, key: string): list[int] {
+    match base64urlDecode(textAt(v, key)) {
+        Some(all) => { return all; }
+        None => { throw SigningKeyError("badarg"); }
+    }
+}
+func numberAtKey(v: FieldValue, key: string): list[int] {
+    var out: list[int] = [];
+    for (b in octetsAt(v, key)) { if (b != 0 or out.length() > 0) { out.push(b); } }
+    if (out.length() == 0) { throw SigningKeyError("badarg"); }
+    return out;
+}
+func curvePoint(v: FieldValue): JsonWebKey {
+    let name = textAt(v, "crv");
+    var kind = KEY_NONE;
+    var size = 0;
+    if (name == "P-256") { kind = KEY_P256; size = 32; }
+    if (name == "P-384") { kind = KEY_P384; size = 48; }
+    if (name == "P-521") { kind = KEY_P521; size = 66; }
+    let none: list[int] = [];
+    if (kind == KEY_NONE) { return JsonWebKey(KEY_NONE, none, none); }
+    let x = octetsAt(v, "x");
+    let y = octetsAt(v, "y");
+    if (x.length() > size or y.length() > size) { throw SigningKeyError("badarg"); }
+    var point: list[int] = [4];
+    for (i in x.length()..size) { point.push(0); }
+    for (b in x) { point.push(b); }
+    for (i in y.length()..size) { point.push(0); }
+    for (b in y) { point.push(b); }
+    return JsonWebKey(kind, point, none);
+}
+func hasAll(v: FieldValue, names: list[string]): bool {
+    for (n in names) { if (fieldNamed(v, n) == None) { return false; } }
+    return true;
+}
+## The key in a JSON object; a SigningKeyError if there is none.
+pub safe func keyOfMap(v: FieldValue): JsonWebKey {
+    if (not isMap(v) or fieldNamed(v, "kty") == None) { throw SigningKeyError("no_kty"); }
+    let kty = textAt(v, "kty");
+    let none: list[int] = [];
+    if (kty == "MAC" and hasAll(v, ["value"])) {
+        let secret = codesOf(textAt(v, "value"));
+        return JsonWebKey(KEY_SECRET, secret, none);
+    }
+    if (kty == "oct" and hasAll(v, ["k"])) {
+        let secret = octetsAt(v, "k");
+        return JsonWebKey(KEY_SECRET, secret, none);
+    }
+    if (kty == "RSA" and hasAll(v, ["n", "e"])) {
+        let n = numberAtKey(v, "n");
+        let e = numberAtKey(v, "e");
+        return JsonWebKey(KEY_RSA, n, e);
+    }
+    if (kty == "OKP" and hasAll(v, ["crv", "x"])) {
+        let x = octetsAt(v, "x");
+        if (textAt(v, "crv") != "Ed25519") { return JsonWebKey(KEY_NONE, none, none); }
+        if (x.length() != 32) { throw SigningKeyError("badarg"); }
+        return JsonWebKey(KEY_ED25519, x, none);
+    }
+    if (kty == "EC") { return curvePoint(v); }
+    if (["oct", "MAC", "RSA", "OKP"].contains(kty)) { throw SigningKeyError("{fields_missing_for_kty,<<\"" + kty + "\">>}"); }
+    throw SigningKeyError("unknown_kty");
+}
+pub safe func keyOfJson(text: string): JsonWebKey {
+    var parsed: list[FieldValue] = [];
+    try {
+        let v = parseJson(text);
+        parsed.push(v);
+    } catch (Exception as e) {}
+    if (parsed.length() == 0) { throw SigningKeyError("invalid_json"); }
+    let whole = parsed[0];
+    return keyOfMap(whole);
+}
+## The key in a PEM file with one block in it: a public key, a certificate, or a private key; of one of RSA the public part counts.
+## A SigningKeyError with `problem` if there is none.
+pub safe func keyOfPem(text: string, problem: string): JsonWebKey {
+    var blocks: list[PemBlock] = [];
+    let reader = PemReader(text);
+    var more = true;
+    while (more) {
+        match reader.take() {
+            Some(b) => { blocks.push(b); }
+            None => { more = false; }
+        }
+    }
+    if (blocks.length() != 1) { throw SigningKeyError(problem); }
+    let only = blocks[0];
+    try {
+        if (only.label.endsWith("PRIVATE KEY")) {
+            let own = keyInFile(text, "");
+            if (own.kind == KEY_RSA) {
+                let n = own.n;
+                let e = own.e;
+                return JsonWebKey(KEY_RSA, n, e);
+            }
+        } else {
+            let k = publicKeyOf(only.label, only.data);
+            let first = k.first;
+            let second = k.second;
+            return JsonWebKey(k.kind, first, second);
+        }
+    } catch (DerError as e) {}
+    throw SigningKeyError(problem);
+}

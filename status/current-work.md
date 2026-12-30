@@ -3,8 +3,8 @@
 Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker with durable storage, users and permissions,
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
 streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP, Web STOMP,
-MQTT, Web MQTT, shovels, federation, TLS and the authentication backends for HTTP, LDAP, the cache and the
-loopback are done, but for what belongs to later parts. Next comes OAuth 2, then the rest.
+MQTT, Web MQTT, shovels, federation, TLS and the authentication backends for HTTP, LDAP, OAuth 2, the cache and
+the loopback are done, but for what belongs to later parts. Next come tracing, peer discovery, then the rest.
 
 ## Works
 
@@ -36,7 +36,7 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
   `queue_leader_locator` and `x-queue-leader-locator` say.
 - Definition files (`load_definitions`, a file or a directory), as RabbitMQ exports them.
 - `rabbitmq.conf` (`--config` or `RABBITMQ_CONFIG_FILE`; a file or a directory of `.conf` files). All of upstream's keys are
-  known. One that does nothing here yet is logged as a warning; OAuth 2, a backend of one's own and what else would
+  known. One that does nothing here yet is logged as a warning; a backend of one's own and what else would
   leave a node less safe than it looks stop the start.
 - TLS 1.3 and 1.2 for the clients of every protocol, and for shovels and federation upstreams: see below.
 - The management interface (`rabbitmq-plugins enable rabbitmq_management`): see below.
@@ -113,7 +113,7 @@ The API listens on port 15672 with upstream's paths, status codes, columns, pagi
 has most cases of upstream's own suite), and serves upstream's web pages; `tests/harness/web_ui.py` walks through them in a browser.
 Different or missing, each refused if it is configured or asked for:
 
-- OAuth 2 logins, and `management.credential_encryption_secret`.
+- `management.credential_encryption_secret`.
 - `rabbitmqadmin` for download. The version of Erlang is shown as `none`, the threads of the program as its processes.
 - The memory of a quorum queue is not known and shows as `?`.
 
@@ -134,7 +134,6 @@ Different or missing, each refused if it is configured or asked for:
   there is nothing of the kind. In `rabbitmq_build_info` the version of Erlang and of the client library are `none`.
 - What only an Erlang node counts is 0: reductions, garbage collections, reads and writes of files.
 - Answers are not compressed (`prometheus.tcp.compress` is taken and does nothing).
-- A bad `queue` filter is told in the words of our library for regular expressions.
 
 ## STOMP
 
@@ -183,13 +182,13 @@ than in the rest. `tests/harness/broker_tls.py` checks the broker with it.
 - `rabbitmq_trust_store`: certificates of clients that are good without an authority, from the files of a directory or from a web server, with
   `list_trust_store_certificates` and `refresh_trust_store`. As the listeners start, the files are read already, but what the web server has may still
   be on its way. Providers that are modules of Erlang are told of in the log and do nothing.
-- The web server is asked by an HTTP client of our own (`rabbit_common/rabbit_httpc.loup`): one connection for each question, no redirects.
+- The web server is asked by an HTTP client of our own (`rabbit_common/rabbit_httpc.loup`): one connection for each question.
 - `tests/harness/certificates.py` has upstream's cases of both plugins and those of `auth_SUITE` of MQTT about certificates.
 
 ## Who may log in and do what
 
 `auth_backends.N`, `.authn` and `.authz` name a chain as in RabbitMQ, for every protocol, the management API, the tools and the shovels and federation
-links inside the broker. There are `internal`, `http`, `ldap`, `cache` and `internal_loopback`; each but the first needs its plugin.
+links inside the broker. There are `internal`, `http`, `ldap`, `oauth2`, `cache` and `internal_loopback`; each but the first needs its plugin.
 
 - Whoever has to ask another server does not hold up the broker: the connection that asked waits, and everything else goes on. A check that
   has to ask starts again from its beginning when the answer is there (`source/rabbit/auth_questions.loup`), so nothing may be changed before a
@@ -205,6 +204,27 @@ links inside the broker. There are `internal`, `http`, `ldap`, `cache` and `inte
   change, if that is another one: their password goes there over the connection between the nodes, which has no TLS yet.
 - A login that another server is asked about leaves 1 to 4 KB behind, with LDAP 6 KB, and one with a certificate about 1 KB.
 - `tests/harness/auth_backends.py` has the cases of upstream's suites of the other backends.
+
+### OAuth 2
+
+`rabbitmq_auth_backend_oauth2`: whoever has a token (JWT) gives it as the password, and its scopes say what may be done. `auth_oauth2.*` with several
+resource servers and providers, scope aliases, rich authorization requests, scopes with wildcards or regular expressions, keys from files, from
+`rabbitmqctl add_signing_key` or fetched from the provider (by discovery or `jwks_uri`), and the same in `advanced.config`.
+
+- When a token ends, connections of every protocol are closed as upstream closes them. A new one is taken with `connection.update_secret`, `PUT /auth/tokens`
+  and `SaslAuthenticate`; consumers that it does not allow any longer are cancelled.
+- The management interface logs in at the provider (`management.oauth_*`), takes tokens as `Authorization: Bearer`, and with a client secret stands between
+  the browser and the provider's token endpoint.
+- Signatures: RS, PS, ES and HS with SHA-256, 384 and 512, and Ed25519; not ES256K and Ed448, whose tokens are refused.
+- Upstream looks at the keys that it has fetched again only when a token names one it does not know, and so does this.
+- `tests/harness/oauth2.py` has the cases of upstream's suites, with an identity provider of its own (`identity_provider.py`) and a login in a browser.
+
+## Regular expressions
+
+`source/loup_pcre/` is a library of our own after PCRE, as RabbitMQ has it from Erlang (Loup's own knows another kind): permissions, policies, scopes and
+filters mean the same as there, and one that would take too long is stopped. It was compared with PCRE on 45,000 made up patterns. Refused with an error, where
+PCRE has them: recursion, conditions, `(?|`, callouts, `\C`, `\K`, `\X`, verbs, names of scripts in `\p{...}`, lookbehind of several lengths, and letters
+outside ASCII in any case.
 
 ## Shovels
 
@@ -230,7 +250,7 @@ What comes after the storm has to arrive once and in order.
 
 Static shovels are written in `advanced.config` (`/etc/rabbitmq/advanced.config` or `RABBITMQ_ADVANCED_CONFIG_FILE`), as upstream has them
 now and as before 3.7. One of the nodes that have a shovel of that name runs it. Of that file only `rabbitmq_shovel` (`shovels` and
-`topology.predeclared`) and the queries of `rabbitmq_auth_backend_ldap` are ported, and `config_entry_decoder` of `rabbit`; a node does not start with anything else in it.
+`topology.predeclared`) the queries of `rabbitmq_auth_backend_ldap` and `rabbitmq_auth_backend_oauth2` are ported, and `config_entry_decoder` of `rabbit`; a node does not start with anything else in it.
 
 Values in `advanced.config` can be encrypted, `{encrypted, <<"...">>}`, such as the URIs of shovels, and so can the passwords in
 `rabbitmq.conf`, `encrypted:...`. As upstream has it, `config_entry_decoder` says how to open them and where the passphrase is: there, in a
@@ -300,8 +320,6 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 
 - Refused or missing: addresses of version 1 (upstream refuses them too, unless a deprecated feature is allowed), what is only
   for JMS clients (selectors, shared subscriptions), and message interceptors.
-- A new token (`PUT /auth/tokens`) is taken and changes nothing, as with upstream's users of the internal kind; OAuth 2 comes with its
-  plugin.
 - `rabbitmqctl sole_connection_status` shows the state of the definitions' Raft group: the container ids are kept there.
 - The cases in `tests/native/rabbit/amqp_filter_sql_test.lpscr` come from upstream's suite by `tools/gen_sql_cases.py`.
 
@@ -386,6 +404,8 @@ most were not tried again with it.
 - `io.fs.exists` and `isDir` (160 to 200 bytes each time); on paths that are taken often, open the file and look why only if that fails.
 - `IpAddr.parse` of a text that is no address (72 bytes): each failed attempt to reach a host by its name. `addressBytes` is asked first.
 - An object made inside a closure and put into a list of an object that the closure captured (268 bytes each time).
+- The list that a loop goes through right as a `match` gave it: `Some(all) => { for (x in all) … }`. `let each = all;` first.
+  `tools/check_looped_payloads.py` finds these.
 - The list that `xs.enumerate()` goes through, if `xs` is a variable that the function assigns to: `let all = xs;` first. `tools/check_enumerated_vars.py` finds these. (The key
   stretching of encrypted settings lost one list in each of its iterations.)
 - An object made in the call of an async function that takes it as an interface, `await serve(Protocol(x))`: it stays with all it refers to. Name it first.
@@ -402,8 +422,6 @@ most were not tried again with it.
   - The list that a `for` goes through, if it is a field of an object and what is done for one of its entries throws.
   - The arguments that a queue or exchange was declared with, when a comparison with them throws: `argsInequivalence` returns the error.
   - `tests/harness/refusals.py` measures what twenty kinds of refusals leave, each on a connection of its own.
-- `Regex.isMatch` and `findFirst` with a text that does not fit (73 bytes each time): every permission that was denied, and every queue
-  that a policy is not for. `Pattern` in `source/rabbit/patterns.loup` searches for something that is found always.
 
 Not looked for yet: what refusals leave in the stream protocol, the management API and most of AMQP 1.0. Lists of queues in the
 management API lose 70 to 730 bytes for each queue shown and request, by how much is shown of it; those of shovels, parameters and exchanges nothing. That a queue's method is in a `HeldMethod` costs about 5% more
@@ -420,8 +438,6 @@ imports.
 
 Also:
 
-- `Regex.compile` leaks about 1 KB each time. Compiled ones are kept (`Patterns` in `source/rabbit/patterns.loup`), except that a JMS
-  selector with a `regex` in it, which the JMS client does not write, is compiled for each message.
 - `net.tcp` cannot set `TCP_NODELAY`; `source/rabbit/socket_options.loup` does.
 - There is no name lookup and no UDP; `source/rabbit/node_names.loup` asks over TCP.
 - `dict.remove` takes time proportional to the size of the dict.

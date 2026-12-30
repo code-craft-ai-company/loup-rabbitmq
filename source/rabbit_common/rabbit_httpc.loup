@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
-# Ports: deps/rabbit_common/src/rabbit_httpc.erl (partial)
+# Ports: deps/rabbit_common/src/rabbit_httpc.erl
 
 # One request to a web server and what it answers: a client of a line (line_client.loup), over which whoever has the sockets moves
 # the bytes. The connection is of use once.
@@ -107,6 +107,7 @@ pub class HttpAsk {
         self.with_("Content-Type", contentType);
         self.body = body;
     }
+    modifier func carries(body: string): void { self.body = body; }
     pub safe func writeTo(out: WireWriter): void {
         let w = out;
         w.text(self.method + " " + self.target.path + " HTTP/1.1\r\n");
@@ -147,6 +148,94 @@ pub class WebAnswer {
     modifier func has(body: string): void { self.body = body; }
     modifier func add(h: HttpHeader): void { self.headers.push(h); }
 }
+## One that did not come.
+pub safe func noAnswer(problem: string): WebAnswer {
+    let a = WebAnswer();
+    a.fails(problem);
+    return a;
+}
+## One that is made up, of a type of content.
+pub safe func webAnswer(status: int, contentType: string, body: string): WebAnswer {
+    let a = WebAnswer();
+    a.begins(status);
+    a.headers.push(HttpHeader("content-type", contentType));
+    a.body = body;
+    return a;
+}
+## Where an answer sends whoever asked: what to ask next, if it does; or why that may not be, as Erlang writes it.
+pub class Redirection {
+    pub let next: HttpAsk?;
+    pub let problem: string;
+    pub func constructor(next: HttpAsk?, problem: string) {
+        self.next = next;
+        self.problem = problem;
+    }
+}
+const REDIRECTS: list[int] = [300, 301, 302, 303, 307, 308];
+# Not for other servers than the one that they were meant for.
+const CREDENTIALS: list[string] = ["authorization", "proxy-authorization", "cookie", "origin", "referer"];
+func withoutDots(path: string): string {
+    var query = "";
+    var plain = path;
+    let mark = plain.indexOf("?");
+    if (mark >= 0) {
+        query = plain.substring(mark, plain.length());
+        plain = plain.substring(0, mark);
+    }
+    var out: list[string] = [];
+    let parts = plain.split("/");
+    for ((i, p) in parts.enumerate()) {
+        let isLast = i == parts.length() - 1;
+        if (p == "..") { if (out.length() > 1) { let gone = out.pop(); } }
+        if (p == "." or p == "..") { if (isLast) { out.push(""); } } else { out.push(p); }
+    }
+    return out.join("/") + query;
+}
+# A reference as RFC 3986, 5.2 resolves it, from the target of the request before.
+func resolved(from_: HttpTarget, location: string): string {
+    var to = location;
+    let hash = to.indexOf("#");
+    if (hash >= 0) { to = to.substring(0, hash); }
+    var scheme = "http:";
+    if (from_.isTls) { scheme = "https:"; }
+    let colon = to.indexOf(":");
+    let slash = to.indexOf("/");
+    if (colon > 0 and (slash < 0 or colon < slash)) { return to; }
+    if (to.startsWith("//")) { return scheme + to; }
+    let server = scheme + "//" + from_.hostLine();
+    var path = from_.path;
+    let mark = path.indexOf("?");
+    if (mark >= 0) { path = path.substring(0, mark); }
+    if (to == "") { return server + from_.path; }
+    if (to.startsWith("?")) { return server + path + to; }
+    if (to.startsWith("/")) { return server + withoutDots(to); }
+    return server + withoutDots(path.substring(0, path.lastIndexOf("/") + 1) + to);
+}
+pub safe func redirection(asked: HttpAsk, a: WebAnswer): Redirection {
+    let location = a.header("location");
+    if (location == "" or not REDIRECTS.contains(a.status)) { return Redirection(None, ""); }
+    let m = asked.method;
+    if (m != "GET" and m != "HEAD" and m != "OPTIONS" and m != "TRACE" and m != "POST") { return Redirection(None, ""); }
+    let isPlain = m == "POST" and (a.status == 301 or a.status == 302 or a.status == 303);
+    let url = resolved(asked.target, location);
+    if (asked.target.isTls and not url.to_lowercase().startsWith("https:")) {
+        return Redirection(None, "{redirect_to_insecure_uri,\"" + url + "\"}");
+    }
+    let target = httpTarget(url);
+    if (target.problem != "") { return Redirection(None, target.problem); }
+    let old = asked.target;
+    let isSame = old.isTls == target.isTls and old.host.to_lowercase() == target.host.to_lowercase() and old.port == target.port;
+    var method = m;
+    if (isPlain) { method = "GET"; }
+    let next = HttpAsk(method, target);
+    for (h in asked.headers) {
+        let name = h.name.to_lowercase();
+        if ((isSame or not CREDENTIALS.contains(name)) and not (isPlain and name == "content-type")) { next.with_(h.name, h.value); }
+    }
+    if (not isPlain) { next.carries(asked.body); }
+    return Redirection(Some(next), "");
+}
+
 ## Who asked. Called once for each request.
 pub interface HttpUser {
     func answered(id: int, answer: WebAnswer): void;

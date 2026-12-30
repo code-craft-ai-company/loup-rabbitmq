@@ -1,0 +1,224 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# Logins with tokens, and what their users may do, alone and next to other backends. These tests say whether a signature is good.
+# After upstream's unit_SUITE and system_SUITE of rabbitmq_auth_backend_oauth2, and rabbit_auth_backend_cache_SUITE.
+
+from debug.assert import (expect, expectEq);
+from rabbit.auth_questions import (AskBook, NotYet, OutsideAnswer);
+from rabbit.auth_settings import (OAUTH2_BACKEND);
+from rabbit.rabbit_access_control import (AccessControl, CONFIGURE, LoginTry, READ, User, WRITE, passwordTry);
+from rabbit.rabbit_cuttlefish import (Environment, parseSettings);
+from rabbit.rabbit_db import (Definitions);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit_common.lent import (SomeBytes);
+from rabbit_common.rabbit_binary_generator import (bytesFromInts);
+from rabbit_common.rabbit_misc import (AdminError, base64url, codesOf);
+
+class Nothing implements Environment {
+    pub func constructor() {}
+    pub func lookup(name: string): string? { return None; }
+}
+class Clock implements BrokerHost {
+    pub var now: int;
+    pub let said: Said;
+    pub func constructor() {
+        self.now = 1000;
+        self.said = Said();
+    }
+    pub func randomBytes(n: int): SomeBytes {
+        var xs: list[int] = [];
+        for (i in 0..n) { xs.push(i); }
+        return SomeBytes(bytesFromInts(xs));
+    }
+    pub func nowMs(): int { return self.now; }
+    pub func wallMs(): int { return self.now + 1000000; }
+    pub safe func log(level: string, text: string): void { let s = self.said; s.add(level + ": " + text); }
+    pub func wake(): void {}
+    pub func hasPlugin(name: string): bool { return true; }
+    pub modifier func pass(ms: int): void { self.now = self.now + ms; }
+}
+class Said {
+    pub var all: list[string];
+    pub func constructor() { self.all = []; }
+    pub modifier func add(t: string): void { self.all.push(t); }
+    pub func has(t: string): bool { return self.all.contains(t); }
+}
+const ALONE: string = "auth_backends.1 = rabbit_auth_backend_oauth2\nauth_oauth2.resource_server_id = rabbitmq\n";
+class Site {
+    pub let clock: Clock;
+    pub let access: AccessControl;
+    pub let book: AskBook;
+    ## How many signatures were looked at, and what is wrong with them.
+    pub var looked: int;
+    pub var wrong: string;
+    pub safe func constructor(text: string) {
+        self.clock = Clock();
+        let s = Settings();
+        s.apply(parseSettings(text, Nothing()));
+        self.access = AccessControl(Definitions(), ["guest"], s.auth, self.clock);
+        self.book = AskBook();
+        self.looked = 0;
+        self.wrong = "";
+        let a = self.access;
+        let u = a.addUser("bunny", "x", "rabbit_password_hashing_sha256", ["policymaker"], bytesFromInts([1, 2, 3, 4]));
+        a.setPermission("bunny", "/", "^a", "^b", ".*");
+    }
+    pub modifier func finds(wrong: string): void { self.wrong = wrong; }
+    pub safe modifier func serve(): void {
+        let desk = self.access.desk;
+        match desk.take(OAUTH2_BACKEND) {
+            Some(q) => {
+                self.looked = self.looked + 1;
+                q.answer(OutsideAnswer("ok", self.wrong));
+            }
+            None => { throw AdminError("it waits for nothing"); }
+        }
+    }
+}
+class Got {
+    pub let user: User?;
+    pub let refusal: string;
+    pub func constructor(user: User?, refusal: string) { self.user = user; self.refusal = refusal; }
+}
+safe func login(site: Site, password: string): Got {
+    let s = site;
+    let t = passwordTry("whoever", password, "10.0.0.7");
+    for (i in 0..5) {
+        try {
+            let o = s.access.checkLogin(t, s.book);
+            let b = s.book;
+            b.finished();
+            return Got(o.user, o.refusal);
+        } catch (NotYet as e) { s.serve(); }
+    }
+    throw AdminError("it never ends");
+}
+safe func refresh(site: Site, u: User, secret: string): string {
+    let s = site;
+    for (i in 0..5) {
+        try {
+            let why = s.access.refresh(u, secret, s.book);
+            let b = s.book;
+            b.finished();
+            return why;
+        } catch (NotYet as e) { s.serve(); }
+    }
+    throw AdminError("it never ends");
+}
+func part(text: string): string {
+    let codes = codesOf(text);
+    return base64url(bytesFromInts(codes));
+}
+func token(claims: string): string { return part("{\"alg\":\"HS256\",\"kid\":\"k\"}") + "." + part(claims) + ".AAAA"; }
+# The wall clock starts at 1001 seconds.
+func claims(scope: string, exp: string): string {
+    return token("{\"sub\":\"bunny\",\"aud\":\"rabbitmq\",\"exp\":" + exp + ",\"scope\":\"" + scope + "\"}");
+}
+
+safe func test_a_token_logs_in(): void {
+    let s = Site(ALONE);
+    let g = login(s, claims("rabbitmq.read:*/a* rabbitmq.write:v/* rabbitmq.configure:v/q rabbitmq.tag:management rabbitmq.read:v/t/k.*", "2000"));
+    expectEq(g.refusal, "", "it is good");
+    expectEq(s.looked, 1, "looked at once");
+    let u = g.user!;
+    expectEq(u.name + " " + u.tags.join(","), "bunny management", "who");
+    expectEq(u.expiresAt(), 2000, "until then");
+    expect(u.isForeign(), "not one of the broker's");
+    expect(u.mayEnter("v") and u.mayEnter("other"), "in");
+    expect(u.may(READ, "queue", "other", "abc") and not u.may(READ, "queue", "other", "b"), "read");
+    expect(u.may(WRITE, "queue", "v", "b") and not u.may(WRITE, "queue", "other", "b"), "write");
+    expect(u.may(CONFIGURE, "queue", "v", "q") and not u.may(CONFIGURE, "queue", "v", "r"), "configure");
+    expect(u.mayTopic(READ, "v", "t", "k.1") and not u.mayTopic(READ, "v", "t", "l"), "topics");
+    expect(not u.mayTopic(WRITE, "v", "t", "k.1"), "a topic needs three parts");
+}
+safe func test_no_vhost_without_a_permission(): void {
+    let s = Site(ALONE);
+    let u = login(s, claims("rabbitmq.read:v/a rabbitmq.tag:administrator", "2000")).user!;
+    expect(u.mayEnter("v") and not u.mayEnter("w"), "only that one");
+    expectEq(u.whyNot(), "", "no more to say");
+}
+safe func test_refusals(): void {
+    let s = Site(ALONE);
+    let failed = "Authentication using an OAuth 2/JWT token failed: ";
+    expectEq(login(s, "nonsense").refusal, failed + "provided token is invalid", "no token");
+    expectEq(login(s, "").refusal, failed + "provided token is invalid", "nothing");
+    expectEq(login(s, token("{\"aud\":\"other\"}")).refusal,
+        "Authentication using OAuth 2/JWT token failed: {error,no_matching_aud_found}", "for somebody else");
+    expectEq(s.looked, 0, "nobody looked at a signature yet");
+    expectEq(login(s, claims("", "1000")).refusal,
+        failed + "\"Provided JWT token has expired at timestamp 1000 (validated at 1001)\"", "too old");
+    expect(s.clock.said.has("error: Provided JWT token has expired at timestamp 1000 (validated at 1001)"), "logged");
+    expectEq(login(s, token("{\"aud\":\"rabbitmq\"}")).refusal, failed + "\"Provided JWT token has no exp claim\"", "for ever");
+    expectEq(login(s, claims("", "\"x\"")).refusal,
+        failed + "\"Provided JWT token has an invalid exp claim: value is not a number\"", "whenever");
+    s.finds("signature_invalid");
+    expectEq(login(s, claims("", "2000")).refusal, failed + "signature_invalid", "somebody else's signature");
+    s.finds("{error,key_not_found}");
+    expectEq(login(s, claims("", "2000")).refusal, failed + "{error,key_not_found}", "nobody's");
+    expect(s.clock.said.has("debug: " + failed + "{error,key_not_found}"), "logged as well");
+}
+safe func test_what_expires(): void {
+    let s = Site(ALONE);
+    let u = login(s, claims("rabbitmq.read:*/*", "1003")).user!;
+    expect(u.may(READ, "queue", "/", "q") and not u.isExpiredAt(1002), "now");
+    let c = s.clock;
+    c.pass(2000);
+    expect(u.isExpiredAt(1003), "it is over");
+    expect(not u.may(READ, "queue", "/", "q"), "nothing any more, though it was allowed before");
+    expectEq(u.whyNot(), ", backend rabbit_auth_backend_oauth2 returned an error: "
+        + "\"Provided JWT token has expired at timestamp 1003 (validated at 1003)\"", "why");
+    expect(not u.mayEnter("/"), "nor in");
+}
+safe func test_a_fresh_token(): void {
+    let s = Site(ALONE);
+    let u = login(s, claims("rabbitmq.read:*/* rabbitmq.tag:impersonator", "1003")).user!;
+    expect(u.may(READ, "queue", "/", "q"), "before");
+    expectEq(refresh(s, u, claims("rabbitmq.write:*/* rabbitmq.tag:management", "3000")), "", "good");
+    expectEq(u.tags.join(",") + " " + u.expiresAt().to_string(), "management 3000", "what is new");
+    expect(u.may(WRITE, "queue", "/", "q") and not u.may(READ, "queue", "/", "q"), "it may other things");
+    expectEq(refresh(s, u, token("{\"sub\":\"hare\",\"aud\":\"rabbitmq\",\"exp\":4000}")),
+        "Not allowed to change username on refreshed token", "somebody else");
+    expectEq(refresh(s, u, "nonsense"), "Authentication using an OAuth 2/JWT token failed: provided token is invalid", "no token");
+    expectEq(u.expiresAt(), 3000, "as before");
+}
+safe func test_with_the_brokers_permissions(): void {
+    let s = Site("auth_backends.1.authn = oauth2\nauth_backends.1.authz = internal\nauth_oauth2.resource_server_id = rabbitmq\n");
+    let u = login(s, claims("rabbitmq.tag:monitoring", "1003")).user!;
+    expectEq(u.tags.join(","), "monitoring,policymaker", "tags of both");
+    expectEq(u.expiresAt(), 1003, "it still expires");
+    expect(u.may(WRITE, "queue", "/", "b") and not u.may(WRITE, "queue", "/", "a"), "as the broker has it");
+    expectEq(refresh(s, u, claims("", "1005")), "", "good");
+    expectEq(u.tags.join(",") + " " + u.expiresAt().to_string(), "policymaker 1005", "those of the token are gone");
+    let c = s.clock;
+    c.pass(4000);
+    expect(not u.may(WRITE, "queue", "/", "b") and not u.mayEnter("/"), "it is over");
+    expectEq(u.whyNot(),
+        " by backend rabbit_auth_backend_authn_state: credentials verified by rabbit_auth_backend_oauth2 have expired", "why");
+}
+safe func test_users_who_do_not_expire(): void {
+    let s = Site("auth_backends.1 = internal\nauth_backends.2 = oauth2\nauth_oauth2.resource_server_id = rabbitmq\n");
+    let u = passwordTry("bunny", "x", "");
+    let o = s.access.checkLogin(u, s.book);
+    expectEq(o.user!.expiresAt(), -1, "never");
+    expect(not o.user!.isExpiredAt(999999999), "never");
+    expectEq(refresh(s, o.user!, "anything"), "", "a new secret does nothing");
+    expectEq(login(s, claims("rabbitmq.read:*/*", "2000")).user!.name, "bunny", "the second backend");
+}
+safe func test_through_the_cache(): void {
+    let s = Site("auth_backends.1 = cache\nauth_cache.cached_backend = oauth2\nauth_cache.cache_ttl = 5000\n"
+        + "auth_oauth2.resource_server_id = rabbitmq\n");
+    let t = claims("rabbitmq.read:*/a", "1003");
+    let u = login(s, t).user!;
+    expect(u.may(READ, "queue", "/", "a") and not u.may(READ, "queue", "/", "b"), "as the token has it");
+    let n = s.looked;
+    let again = login(s, t).user!;
+    expectEq(s.looked, n, "nobody looked again");
+    expectEq(again.expiresAt(), 1003, "it expires all the same");
+    let c = s.clock;
+    c.pass(2000);
+    expect(login(s, t).refusal.contains("has expired"), "not kept for longer than it is good");
+}

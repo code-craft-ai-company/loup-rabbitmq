@@ -1,0 +1,470 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Regular expressions as those of PCRE2, which Erlang has: compiled into steps, and matched by trying one way after the other. As many
+# tries as PCRE2 would take for the limits that it is given are made, and then nothing is found.
+
+from loup_pcre.char_set import (CharSet);
+from loup_pcre.pcre_parser import (AT_END, AT_LAST_LINE_END, AT_LINE_END, AT_LINE_START, AT_NO_WORD_EDGE, AT_START, AT_WORD_EDGE,
+    GREEDY, LAZY, NODE_ALL_OF, NODE_ATOMIC, NODE_CHAR, NODE_FAIL, NODE_GROUP, NODE_LOOK, NODE_ONE_OF, NODE_PLACE, NODE_REPEAT,
+    NODE_SAME, NODE_SET, NO_END, POSSESSIVE, PcreError, PcreNode, PcreParser, widthOf);
+from rabbit_common.rabbit_misc import (codesOf);
+
+const MOST_STEPS: int = 400000;
+
+# Each step is a number and what belongs to it.
+const DO_CHAR: int = 1;         # code
+const DO_SET: int = 2;          # set
+const DO_EITHER: int = 3;       # where to go on first, and where then
+const DO_JUMP: int = 4;         # where to go on
+const DO_SAVE: int = 5;         # slot
+const DO_RUN: int = 6;          # code or -1, set, least, most: as many as there are, and fewer then
+const DO_PLACE: int = 7;        # which, set
+const DO_SAME: int = 8;         # group, 1 for any case
+const DO_LOOK: int = 9;         # 1 for not, where to go on; what is to be there follows, up to DO_DONE
+const DO_ATOMIC: int = 10;      # where to go on; the same
+const DO_BACK: int = 11;        # how far
+const DO_AGAIN: int = 12;       # slot, where to go on if something was found since it was saved
+const DO_FAIL: int = 13;
+const DO_DONE: int = 14;
+const DO_GROUP: int = 15;       # slot of where it begins, slot of the group: it ends here
+
+## The characters of UTF-8, or none if it is not.
+pub safe func codePoints(text: string): list[int]? {
+    let all = codesOf(text);
+    var out: list[int] = [];
+    let n = all.length();
+    var i = 0;
+    while (i < n) {
+        let b = all[i];
+        var more = 0;
+        var c = b;
+        if (b >= 240) { more = 3; c = b & 7; } else if (b >= 224) { more = 2; c = b & 15; } else if (b >= 192) { more = 1; c = b & 31; }
+        else if (b >= 128) { return None; }
+        if (i + more >= n) { return None; }
+        for (k in 1..more + 1) {
+            if (all[i + k] & 192 != 128) { return None; }
+            c = (c << 6) | (all[i + k] & 63);
+        }
+        out.push(c);
+        i = i + more + 1;
+    }
+    return Some(out);
+}
+
+class Steps {
+    pub var all: list[int];
+    pub var sets: list[CharSet];
+    pub var slots: int;
+    pub safe func constructor(slots: int) {
+        self.all = [];
+        self.sets = [];
+        self.slots = slots;
+    }
+    safe func here(): int { return self.all.length(); }
+    safe modifier func put(n: int): void { self.all.push(n); }
+    safe modifier func fix(at: int, to: int): void { self.all[at] = to; }
+    safe modifier func setOf(s: CharSet): int {
+        self.sets.push(s);
+        return self.sets.length() - 1;
+    }
+    safe modifier func newSlot(): int {
+        self.slots = self.slots + 1;
+        return self.slots - 1;
+    }
+    safe modifier func write(n: PcreNode): void {
+        if (self.all.length() > MOST_STEPS) { throw PcreError("regular expression is too large", 0); }
+        if (n.kind == NODE_CHAR) { self.put(DO_CHAR); self.put(n.value); } else if (n.kind == NODE_SET) {
+            let s = self.setOf(n.set);
+            self.put(DO_SET);
+            self.put(s);
+        } else if (n.kind == NODE_ALL_OF) { for (k in n.kids) { self.write(k); } } else if (n.kind == NODE_ONE_OF) {
+            self._oneOf(n);
+        } else if (n.kind == NODE_GROUP) {
+            # (what the group was before counts until it ends)
+            let slot = self.newSlot();
+            self.put(DO_SAVE);
+            self.put(slot);
+            for (k in n.kids) { self.write(k); }
+            self.put(DO_GROUP);
+            self.put(slot);
+            self.put(n.value * 2);
+        } else if (n.kind == NODE_REPEAT) { self._repeat(n); } else if (n.kind == NODE_PLACE) {
+            var s = 0;
+            if (n.value == AT_WORD_EDGE or n.value == AT_NO_WORD_EDGE) { s = self.setOf(n.set); }
+            self.put(DO_PLACE);
+            self.put(n.value);
+            self.put(s);
+        } else if (n.kind == NODE_SAME) {
+            self.put(DO_SAME);
+            self.put(n.value);
+            self.put(n.how);
+        } else if (n.kind == NODE_LOOK) { self._look(n); } else if (n.kind == NODE_ATOMIC) {
+            self.put(DO_ATOMIC);
+            let end = self.here();
+            self.put(0);
+            for (k in n.kids) { self.write(k); }
+            self.put(DO_DONE);
+            self.fix(end, self.here());
+        } else if (n.kind == NODE_FAIL) { self.put(DO_FAIL); }
+    }
+    safe modifier func _oneOf(n: PcreNode): void {
+        var ends: list[int] = [];
+        let count = n.kids.length();
+        for (i in 0..count) {
+            if (i < count - 1) {
+                self.put(DO_EITHER);
+                self.put(self.here() + 2);
+                let other = self.here();
+                self.put(0);
+                self.write(n.kids[i]);
+                self.put(DO_JUMP);
+                ends.push(self.here());
+                self.put(0);
+                self.fix(other, self.here());
+            } else { self.write(n.kids[i]); }
+        }
+        for (e in ends) { self.fix(e, self.here()); }
+    }
+    safe modifier func _look(n: PcreNode): void {
+        self.put(DO_LOOK);
+        self.put(n.how);
+        let end = self.here();
+        self.put(0);
+        let inside = n.kids[0];
+        if (n.value == 0) { self.write(inside); } else if (inside.kind == NODE_ONE_OF) {
+            # (each of them may be as long as it is)
+            let all = PcreNode(NODE_ONE_OF, 0, 0, 0, CharSet());
+            for (k in inside.kids) { all.add(backwards(k)); }
+            self.write(all);
+        } else { self.write(backwards(inside)); }
+        self.put(DO_DONE);
+        self.fix(end, self.here());
+    }
+    safe modifier func _repeat(n: PcreNode): void {
+        let what = n.kids[0];
+        if (n.how == POSSESSIVE) {
+            let r = PcreNode(NODE_REPEAT, n.value, n.more, GREEDY, CharSet());
+            r.add(what);
+            let a = PcreNode(NODE_ATOMIC, 0, 0, 0, CharSet());
+            a.add(r);
+            self.write(a);
+            return;
+        }
+        if (what.kind == BACKWARDS) {
+            self.put(DO_BACK);
+            self.put(n.value);
+            return;
+        }
+        if (n.how == GREEDY and (what.kind == NODE_CHAR or what.kind == NODE_SET)) {
+            var s = 0;
+            var c = -1;
+            if (what.kind == NODE_SET) { s = self.setOf(what.set); } else { c = what.value; }
+            self.put(DO_RUN);
+            self.put(c);
+            self.put(s);
+            self.put(n.value);
+            if (n.more < 0) { self.put(NO_END); } else { self.put(n.more); }
+            return;
+        }
+        for (i in 0..n.value) { self.write(what); }
+        if (n.more < 0) {
+            let w = widthOf(what);
+            var slot = -1;
+            if (w.least == 0) { slot = self.newSlot(); }
+            let start = self.here();
+            let out = self._either(n.how);
+            if (slot >= 0) {
+                self.put(DO_SAVE);
+                self.put(slot);
+            }
+            self.write(what);
+            if (slot >= 0) {
+                self.put(DO_AGAIN);
+                self.put(slot);
+            } else { self.put(DO_JUMP); }
+            self.put(start);
+            self.fix(out, self.here());
+            return;
+        }
+        var ends: list[int] = [];
+        for (i in n.value..n.more) {
+            ends.push(self._either(n.how));
+            self.write(what);
+        }
+        for (e in ends) { self.fix(e, self.here()); }
+    }
+    # Goes on here first, or last if it is lazy; the other place is still to be fixed.
+    safe modifier func _either(how: int): int {
+        self.put(DO_EITHER);
+        let at = self.here();
+        self.put(at + 2);
+        self.put(at + 2);
+        if (how == LAZY) { return at; }
+        return at + 1;
+    }
+}
+const BACKWARDS: int = 100;
+safe func backwards(n: PcreNode): PcreNode {
+    let w = widthOf(n);
+    # (a step back, written as a repeat of something that is no part of a pattern)
+    let back = PcreNode(NODE_REPEAT, w.least, 0, GREEDY, CharSet());
+    back.add(PcreNode(BACKWARDS, 0, 0, 0, CharSet()));
+    let out = PcreNode(NODE_ALL_OF, 0, 0, 0, CharSet());
+    out.add(back);
+    out.add(n);
+    return out;
+}
+
+safe func lowerOf(c: int): int { if (c >= 65 and c <= 90) { return c + 32; } return c; }
+
+# One text that is looked through.
+class Search {
+    let steps: Steps;
+    let text: list[int];
+    let limit: int;
+    # Where groups begin and end, and loops were last; -1 for nowhere.
+    pub var slots: list[int];
+    # What to put back: a slot and what was in it.
+    var undo: list[int];
+    # Where else to go on: the step, the place, how much of `undo` there was, and the first of the places back to which it may go.
+    var others: list[int];
+    var tries: int;
+    pub safe func constructor(steps: Steps, text: list[int], limit: int) {
+        self.steps = steps;
+        self.text = text;
+        self.limit = limit;
+        self.slots = [];
+        for (i in 0..steps.slots) { self.slots.push(-1); }
+        self.undo = [];
+        self.others = [];
+        self.tries = 0;
+    }
+    pub safe modifier func begin(): void { self.tries = 0; }
+    pub safe func isLate(): bool { return self.tries > self.limit; }
+    safe modifier func _set(slot: int, to: int): void {
+        self.undo.push(slot);
+        self.undo.push(self.slots[slot]);
+        self.slots[slot] = to;
+    }
+    safe modifier func _undoTo(n: int): void {
+        while (self.undo.length() > n) {
+            let v = self.undo.pop();
+            let s = self.undo.pop();
+            self.slots[s] = v;
+        }
+    }
+    safe modifier func _later(step: int, at: int, least: int): void {
+        self.others.push(step);
+        self.others.push(at);
+        self.others.push(self.undo.length());
+        self.others.push(least);
+        self.tries = self.tries + 1;
+    }
+    safe modifier func _dropTo(n: int): void { while (self.others.length() > n) { let x = self.others.pop(); } }
+    safe func _isWord(set: int, at: int): bool {
+        if (at < 0 or at >= self.text.length()) { return false; }
+        return self.steps.sets[set].has(self.text[at]);
+    }
+    safe func _isAt(which: int, set: int, at: int): bool {
+        let n = self.text.length();
+        if (which == AT_START) { return at == 0; }
+        if (which == AT_END) { return at == n; }
+        if (which == AT_LAST_LINE_END) { return at == n or (at == n - 1 and self.text[at] == 10); }
+        if (which == AT_LINE_START) { return at == 0 or (self.text[at - 1] == 10 and at < n); }
+        if (which == AT_LINE_END) { return at == n or self.text[at] == 10; }
+        return (self._isWord(set, at - 1) != self._isWord(set, at)) == (which == AT_WORD_EDGE);
+    }
+    safe func _countOf(code: int, set: int, at: int, most: int): int {
+        var n = at;
+        var end = self.text.length();
+        if (end - at > most) { end = at + most; }
+        if (code >= 0) { while (n < end and self.text[n] == code) { n = n + 1; } } else {
+            let s = self.steps.sets[set];
+            while (n < end and s.has(self.text[n])) { n = n + 1; }
+        }
+        return n - at;
+    }
+    # Where the same as in the group ends, -1 if it is not there.
+    safe func _sameEnd(group: int, isCaseless: bool, at: int): int {
+        let a = self.slots[group * 2];
+        let b = self.slots[group * 2 + 1];
+        if (a < 0 or b < 0 or at + b - a > self.text.length()) { return -1; }
+        for (i in 0..b - a) {
+            let x = self.text[a + i];
+            let y = self.text[at + i];
+            if (x != y and not (isCaseless and lowerOf(x) == lowerOf(y))) { return -1; }
+        }
+        return at + b - a;
+    }
+    ## Goes on from a step at a place up to DO_DONE. Where that is, -1 for nowhere; then all is as it was before.
+    pub safe modifier func run(from_: int, place: int): int {
+        let base = self.others.length();
+        let undone = self.undo.length();
+        var pc = from_;
+        var at = place;
+        let n = self.text.length();
+        while (true) {
+            var isGood = true;
+            let what = self.steps.all[pc];
+            if (what == DO_CHAR) {
+                isGood = at < n and self.text[at] == self.steps.all[pc + 1];
+                at = at + 1;
+                pc = pc + 2;
+            } else if (what == DO_SET) {
+                isGood = at < n and self.steps.sets[self.steps.all[pc + 1]].has(self.text[at]);
+                at = at + 1;
+                pc = pc + 2;
+            } else if (what == DO_RUN) {
+                let count = self._countOf(self.steps.all[pc + 1], self.steps.all[pc + 2], at, self.steps.all[pc + 4]);
+                let least = self.steps.all[pc + 3];
+                isGood = count >= least;
+                pc = pc + 5;
+                if (count > least) { self._later(pc, at + count - 1, at + least); }
+                at = at + count;
+            } else if (what == DO_EITHER) {
+                self._later(self.steps.all[pc + 2], at, at);
+                pc = self.steps.all[pc + 1];
+            } else if (what == DO_JUMP) { pc = self.steps.all[pc + 1]; } else if (what == DO_SAVE) {
+                self._set(self.steps.all[pc + 1], at);
+                pc = pc + 2;
+            } else if (what == DO_GROUP) {
+                let slot = self.steps.all[pc + 2];
+                self._set(slot, self.slots[self.steps.all[pc + 1]]);
+                self._set(slot + 1, at);
+                pc = pc + 3;
+            } else if (what == DO_AGAIN) {
+                if (self.slots[self.steps.all[pc + 1]] != at) { pc = self.steps.all[pc + 2]; } else { pc = pc + 3; }
+            } else if (what == DO_PLACE) {
+                isGood = self._isAt(self.steps.all[pc + 1], self.steps.all[pc + 2], at);
+                pc = pc + 3;
+            } else if (what == DO_SAME) {
+                at = self._sameEnd(self.steps.all[pc + 1], self.steps.all[pc + 2] == 1, at);
+                isGood = at >= 0;
+                pc = pc + 3;
+            } else if (what == DO_BACK) {
+                at = at - self.steps.all[pc + 1];
+                isGood = at >= 0;
+                pc = pc + 2;
+            } else if (what == DO_LOOK) {
+                let before = self.undo.length();
+                let end = self.run(pc + 3, at);
+                let isNot = self.steps.all[pc + 1] == 1;
+                isGood = (end >= 0) != isNot and not self.isLate();
+                if (end >= 0 and isNot) { self._undoTo(before); }
+                pc = self.steps.all[pc + 2];
+            } else if (what == DO_ATOMIC) {
+                at = self.run(pc + 2, at);
+                isGood = at >= 0;
+                pc = self.steps.all[pc + 1];
+            } else if (what == DO_DONE) {
+                self._dropTo(base);
+                return at;
+            } else { isGood = false; }
+            if (self.isLate()) { isGood = false; }
+            if (not isGood) {
+                if (self.others.length() == base or self.isLate()) {
+                    self._dropTo(base);
+                    self._undoTo(undone);
+                    return -1;
+                }
+                let top = self.others.length() - 4;
+                pc = self.others[top];
+                at = self.others[top + 1];
+                self._undoTo(self.others[top + 2]);
+                if (at > self.others[top + 3]) {
+                    self.others[top + 1] = at - 1;
+                    self.tries = self.tries + 1;
+                } else { self._dropTo(top); }
+            }
+        }
+        return -1;
+    }
+}
+
+pub class PcreMatch {
+    ## Where each group begins and ends, all of it first; -1 for one that has nothing. In characters, or in bytes.
+    pub let places: list[int];
+    pub safe func constructor(places: list[int]) { self.places = places; }
+}
+
+pub class Pcre {
+    let steps: Steps;
+    let groups: int;
+    let isUnicode: bool;
+    pub safe func constructor(steps: Steps, groups: int, isUnicode: bool) {
+        self.steps = steps;
+        self.groups = groups;
+        self.isUnicode = isUnicode;
+    }
+    ## The first that is found, after so many tries for each place where it may begin.
+    pub safe func find(text: string, limit: int): PcreMatch? {
+        if (self.isUnicode) {
+            match codePoints(text) {
+                Some(points) => { return self._find(points, limit); }
+                None => { return None; }
+            }
+        }
+        let codes = codesOf(text);
+        return self._find(codes, limit);
+    }
+    safe func _find(text: list[int], limit: int): PcreMatch? {
+        let s = Search(self.steps, text, limit);
+        let isOnlyFirst = self.steps.all[0] == DO_PLACE and self.steps.all[1] == AT_START;
+        var last = text.length();
+        if (isOnlyFirst) { last = 0; }
+        for (i in 0..last + 1) {
+            s.begin();
+            let end = s.run(0, i);
+            if (s.isLate()) { return None; }
+            if (end >= 0) {
+                var places: list[int] = [i, end];
+                for (g in 1..self.groups + 1) {
+                    if (s.slots[g * 2 + 1] < 0) {
+                        places.push(-1);
+                        places.push(-1);
+                    } else {
+                        places.push(s.slots[g * 2]);
+                        places.push(s.slots[g * 2 + 1]);
+                    }
+                }
+                return Some(PcreMatch(places));
+            }
+        }
+        return None;
+    }
+}
+## `isUnicode`: of characters of UTF-8 instead of bytes, and with all letters of the world in \w. A PcreError if it is no pattern.
+pub safe func compilePcre(text: string, isUnicode: bool, isCaseless: bool): Pcre {
+    var codes: list[int] = [];
+    if (isUnicode) {
+        match codePoints(text) {
+            Some(points) => { let each = points; for (c in each) { codes.push(c); } }
+            None => { throw PcreError("UTF-8 error", 0); }
+        }
+    } else { for (c in codesOf(text)) { codes.push(c); } }
+    try {
+        let p = PcreParser(codes, isUnicode, isCaseless);
+        let tree = p.whole();
+        let steps = Steps(p.groups * 2 + 2);
+        steps.write(tree);
+        steps.put(DO_DONE);
+        return Pcre(steps, p.groups, p.isUnicode);
+    } catch (PcreError as e) {
+        var place = e.place;
+        # (in bytes)
+        if (isUnicode) {
+            for (i in 0..codes.length()) {
+                if (i < e.place) { place = place + moreBytes(codes[i]); }
+            }
+        }
+        throw PcreError(e.message, place);
+    }
+}
+safe func moreBytes(code: int): int {
+    if (code < 128) { return 0; }
+    if (code < 2048) { return 1; }
+    if (code < 65536) { return 2; }
+    return 3;
+}

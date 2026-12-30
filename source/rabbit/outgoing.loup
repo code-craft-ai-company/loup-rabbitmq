@@ -27,7 +27,7 @@ from rabbit_common.lent import (Lent);
 from rabbit_common.line_client import (ClientWaker, LineClient);
 from rabbit_common.rabbit_binary_parser import (FieldValue);
 from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
-from rabbit_common.rabbit_httpc import (HttpAsk, HttpCall, HttpUser);
+from rabbit_common.rabbit_httpc import (HttpAsk, HttpCall, HttpUser, WebAnswer, noAnswer, redirection);
 from rabbit.tls_options import (TlsOptions);
 from rabbitmq_auth_backend_ldap.ldap_client import (LdapClient, LdapUser);
 from rabbitmq_auth_backend_ldap.ldap_questions import (LdapQuestion);
@@ -408,6 +408,48 @@ class LineMay implements AnswerWaiter {
     }
 }
 
+# As many as Erlang's client.
+const MOST_REDIRECTS: int = 5;
+# Whoever asked hears only of the last answer, as the one to its first request.
+class RedirectFollower implements HttpUser {
+    let lines: OutgoingLines;
+    var asks: HttpAsk;
+    let tls: TlsOptions;
+    let user: HttpUser;
+    let timeout: int;
+    var first: int;
+    var left: int;
+    pub func constructor(lines: OutgoingLines, asks: HttpAsk, tls: TlsOptions, user: HttpUser, timeout: int) {
+        self.lines = lines;
+        self.asks = asks;
+        self.tls = tls;
+        self.user = user;
+        self.timeout = timeout;
+        self.first = 0;
+        self.left = MOST_REDIRECTS;
+    }
+    modifier func is_(first: int): void { self.first = first; }
+    pub safe modifier func answered(id: int, answer: WebAnswer): void {
+        let u = self.user;
+        if (self.left == 0) { u.answered(self.first, answer); return; }
+        let r = redirection(self.asks, answer);
+        if (r.problem != "") {
+            let none = noAnswer(r.problem);
+            u.answered(self.first, none);
+            return;
+        }
+        match r.next {
+            Some(next) => {
+                self.left = self.left - 1;
+                self.asks = next;
+                let l = self.lines;
+                let n = l.ask(next, self.tls, self, self.timeout);
+            }
+            None => { u.answered(self.first, answer); }
+        }
+    }
+}
+
 pub class OutgoingLines implements BrokerPart {
     var broker: Broker?;
     var lines: dict[int, OutgoingLine];
@@ -495,6 +537,13 @@ pub class OutgoingLines implements BrokerPart {
         let to = socketParams(t.host, t.port, timeout, t.isTls, tls);
         self.lines[n] = OutgoingLine(n, to, c, none, none10, bell, false);
         self._isNew(n);
+        return n;
+    }
+    ## The same, but it goes where the server sends it, some times. Those that send elsewhere are never heard of.
+    pub safe modifier func follow(asks: HttpAsk, tls: TlsOptions, user: HttpUser, timeout: int): int {
+        let f = RedirectFollower(self, asks, tls, user, timeout);
+        let n = self.ask(asks, tls, f, timeout);
+        f.is_(n);
         return n;
     }
     ## A new connection to an LDAP server, whose first question is there already.

@@ -1,0 +1,324 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_oauth2/src/rabbit_oauth2_schema.erl
+# Ports: deps/rabbitmq_auth_backend_oauth2/priv/schema/rabbitmq_auth_backend_oauth2.schema
+
+# What the configuration says under `auth_oauth2`.
+
+from oauth2_client.oauth2_client import (OAuthProvider);
+from rabbit.rabbit_cuttlefish import (Setting, flagOf);
+from rabbit_common.rabbit_misc import (AdminError, textLess);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_provider import (InternalProvider, PEM_KEY, SigningKey);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_resource_server import (ResourceServer, ResourceServers, ScopeAliases);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_scope import (REGEX, WILDCARD);
+
+const HTTPS_URIS: list[string] = ["issuer", "jwks_uri", "jwks_url", "token_endpoint", "authorization_endpoint", "end_session_endpoint"];
+
+# Something with a number or a name of its own.
+class Numbered {
+    pub let index: string;
+    pub let value: string;
+    pub func constructor(index: string, value: string) {
+        self.index = index;
+        self.value = value;
+    }
+}
+## Values in the order of the last words of their keys.
+class InOrder {
+    var all: list[Numbered];
+    pub func constructor() { self.all = []; }
+    pub modifier func add(index: string, value: string): void {
+        var next: list[Numbered] = [];
+        let one = Numbered(index, value);
+        var isIn = false;
+        for (n in self.all) {
+            if (not isIn and textLess(index, n.index)) { next.push(one); isIn = true; }
+            if (n.index != index) { next.push(n); }
+        }
+        if (not isIn) { next.push(one); }
+        self.all = next;
+    }
+    pub func values(): list[string] {
+        var out: list[string] = [];
+        for (n in self.all) { out.push(n.value); }
+        return out;
+    }
+}
+# Aliases as they come in: `scope_aliases.name = scopes`, or `scope_aliases.1.alias` and `scope_aliases.1.scope`.
+class AliasLines {
+    var byName: dict[string, string];
+    var names: dict[string, string];
+    var scopes: dict[string, string];
+    pub func constructor() {
+        self.byName = {};
+        self.names = {};
+        self.scopes = {};
+    }
+    pub modifier func set(value: string, w: list[string], at: int): void {
+        let index = w[at];
+        if (w.length() == at + 1) { self.byName[index] = value; } else if (w[at + 1] == "alias") {
+            self.names[index] = value;
+        } else { self.scopes[index] = value; }
+    }
+    pub func isEmpty(): bool { return self.byName.length() + self.names.length() + self.scopes.length() == 0; }
+    pub safe func made(warnings: Remarks): ScopeAliases {
+        let to = warnings;
+        let out = ScopeAliases();
+        for (n in self.byName.keys()) { out.add(n, scopeWords(self.byName[n])); }
+        for (i in self.names.keys()) {
+            match self.scopes.get(i) {
+                Some(s) => { out.add(self.names[i], scopeWords(s)); }
+                None => { to.add("Skipped scope_aliases due to missing scope attribute"); }
+            }
+        }
+        for (i in self.scopes.keys()) {
+            if (not self.names.contains(i)) { to.add("Skipped scope_aliases due to missing alias attribute"); }
+        }
+        return out;
+    }
+}
+pub func scopeWords(text: string): list[string] {
+    var out: list[string] = [];
+    for (w in text.split(" ")) { if (w != "") { out.push(w); } }
+    return out;
+}
+class Remarks {
+    pub var all: list[string];
+    pub func constructor() { self.all = []; }
+    pub modifier func add(text: string): void { self.all.push(text); }
+}
+
+class ServerLines {
+    pub let server: ResourceServer;
+    pub let aliases: AliasLines;
+    pub let claims: InOrder;
+    pub func constructor(name: string) {
+        self.server = ResourceServer(name);
+        self.aliases = AliasLines();
+        self.claims = InOrder();
+    }
+    safe func finish(warnings: Remarks): void {
+        let s = self.server;
+        if (not self.aliases.isEmpty()) { s.aliased(self.aliases.made(warnings)); }
+        let names = self.claims.values();
+        if (names.length() > 0) { s.namesBy(names); }
+    }
+}
+class ProviderLines {
+    pub let provider: InternalProvider;
+    pub let algorithms: InOrder;
+    var isVerifySaid: bool;
+    pub func constructor(id: string, prefix: string) {
+        self.provider = InternalProvider(OAuthProvider(id, prefix));
+        self.algorithms = InOrder();
+        self.isVerifySaid = false;
+    }
+    safe modifier func https(s: Setting, what: string): void {
+        let t = self.provider.provider.tls;
+        if (what == "hostname_verification") {
+            # (names with a `*` in a certificate always count)
+            if (s.value != "wildcard" and s.value != "none") { throw AdminError(s.key + " must be one of none, wildcard"); }
+            return;
+        }
+        if (what == "crl_check") {
+            if (s.value != "false") { throw AdminError(s.key + ": lists of revoked certificates are not ported to loup-rabbitmq yet"); }
+            return;
+        }
+        var word = what;
+        if (what == "peer_verification") {
+            if (self.isVerifySaid) { return; }
+            word = "verify";
+        }
+        if (what == "verify") { self.isVerifySaid = true; }
+        if (not t.set(s, word)) { throw AdminError(s.key + " is not ported to loup-rabbitmq yet"); }
+    }
+    ## Takes a setting whose name begins at `at`; false if it is none of a provider.
+    safe modifier func set(s: Setting, w: list[string], at: int): bool {
+        let i = self.provider;
+        let p = i.provider;
+        let what = w[at];
+        if (HTTPS_URIS.contains(what) and not s.value.startsWith("https:")) {
+            throw AdminError(s.key + " invalid, According to the JWT Specification, Key Server URL must be https.");
+        }
+        if (what == "jwks_url") {
+            # (the older name, which gives way)
+            if (p.jwksUri == "") { return p.says("jwks_uri", s.value); }
+            return true;
+        }
+        if (what == "https") { self.https(s, w[at + 1]); return true; }
+        if (what == "default_key") { i.usesKey(s.value); return true; }
+        if (what == "signing_keys") {
+            let keys = i.configured;
+            keys.put(w[at + 1], SigningKey(CONFIG_FILE, s.value));
+            return true;
+        }
+        if (what == "algorithms") {
+            let all = self.algorithms;
+            all.add(w[at + 1], s.value);
+            return true;
+        }
+        if (what == "discovery") { p.discovers(w[at + 1], flagOf(s)); return true; }
+        if (what == "discovery_endpoint_params") { p.param(w[at + 1], s.value); return true; }
+        return p.says(what, s.value);
+    }
+    safe func finish(): void {
+        let i = self.provider;
+        let names = self.algorithms.values();
+        for (a in names) { i.allowsAlgorithm(a); }
+    }
+}
+
+## The type of a key whose file is still to be read.
+const CONFIG_FILE: string = "file";
+## Files that are to be read, with the key that names them.
+pub class KeyFile {
+    pub let setting: string;
+    pub let provider: string;
+    pub let id: string;
+    pub let path: string;
+    pub func constructor(setting: string, provider: string, id: string, path: string) {
+        self.setting = setting;
+        self.provider = provider;
+        self.id = id;
+        self.path = path;
+    }
+}
+
+pub class OauthSettings {
+    pub let servers: ResourceServers;
+    var serverLines: dict[string, ServerLines];
+    let rootServer: ServerLines;
+    var providerLines: dict[string, ProviderLines];
+    let rootProvider: ProviderLines;
+    ## The provider of whoever names none; "" for the one without a name.
+    pub var defaultProvider: string;
+    let warnings: Remarks;
+    var isSettled: bool;
+    pub func constructor() {
+        self.servers = ResourceServers();
+        self.serverLines = {};
+        self.rootServer = ServerLines("");
+        self.providerLines = {};
+        self.rootProvider = ProviderLines("", "auth_oauth2.https");
+        self.defaultProvider = "";
+        self.warnings = Remarks();
+        self.isSettled = false;
+    }
+    pub safe modifier func set(s: Setting, w: list[string]): void {
+        let what = w[1];
+        if (what == "resource_servers") {
+            let name = w[2];
+            if (not self.serverLines.contains(name)) { self.serverLines[name] = ServerLines(name); }
+            self._serves(self.serverLines[name], s, w, 3);
+        } else if (what == "oauth_providers") {
+            let name = w[2];
+            if (not self.providerLines.contains(name)) {
+                self.providerLines[name] = ProviderLines(name, "auth_oauth2.oauth_providers." + name + ".https");
+            }
+            let p = self.providerLines[name];
+            let known = p.set(s, w, 3);
+        } else if (what == "resource_server_id") { let r = self.servers.root; r.called(s.value); } else if (what == "default_oauth_provider") {
+            self.defaultsTo(s.value);
+        } else {
+            let p = self.rootProvider;
+            if (not p.set(s, w, 1)) { self._serves(self.rootServer, s, w, 1); }
+        }
+    }
+    safe func _serves(lines: ServerLines, s: Setting, w: list[string], at: int): void {
+        let l = lines;
+        var server = l.server;
+        if (at == 1) { server = self.servers.root; }
+        let what = w[at];
+        if (what == "scope_aliases") { let a = l.aliases; a.set(s.value, w, at + 1); } else if (what == "preferred_username_claims") {
+            let c = l.claims;
+            c.add(w[at + 1], s.value);
+        } else if (what == "verify_aud" or what == "require_exp") { server.decides(what, flagOf(s)); } else if (what == "id") {
+            server.called(s.value);
+        } else {
+            if (what == "scope_pattern_syntax" and s.value != WILDCARD and s.value != REGEX) {
+                throw AdminError(s.key + " must be one of wildcard, regex");
+            }
+            let known = server.says(what, s.value);
+        }
+    }
+    ## All of it is known. What it returns is to be logged as warnings.
+    pub safe modifier func settle(): list[string] {
+        var out: list[string] = [];
+        if (self.isSettled) { return out; }
+        self.isSettled = true;
+        let all = self.servers;
+        for (n in self.serverLines.keys()) {
+            let l = self.serverLines[n];
+            l.finish(self.warnings);
+            all.put(l.server);
+        }
+        let root = all.root;
+        if (not self.rootServer.aliases.isEmpty()) { root.aliased(self.rootServer.aliases.made(self.warnings)); }
+        let names = self.rootServer.claims.values();
+        if (names.length() > 0) { root.namesBy(names); }
+        let r = self.rootProvider;
+        r.finish();
+        for (n in self.providerLines.keys()) {
+            let p = self.providerLines[n];
+            p.finish();
+        }
+        for (t in self.warnings.all) { out.push(t); }
+        return out;
+    }
+    ## Those of another file take the place of all that were said before.
+    pub modifier func clearProviders(): void { self.providerLines.clear(); }
+    pub safe modifier func addProvider(id: string): InternalProvider {
+        let p = ProviderLines(id, "auth_oauth2.oauth_providers." + id + ".https");
+        self.providerLines[id] = p;
+        return p.provider;
+    }
+    pub safe modifier func defaultsTo(provider: string): void {
+        self.defaultProvider = provider;
+        let r = self.servers.root;
+        let known = r.says("oauth_provider_id", provider);
+    }
+    ## Of the resource server with this id.
+    pub func providerOf(id: string): string {
+        let own = self.servers.ownProvider(id);
+        if (own != "") { return own; }
+        return self.defaultProvider;
+    }
+    pub func providerNames(): list[string] { return self.providerLines.keys(); }
+    ## By its name; "" is the root's.
+    pub func provider(id: string): InternalProvider? {
+        if (id == "") { return Some(self.rootProvider.provider); }
+        match self.providerLines.get(id) {
+            Some(p) => { return Some(p.provider); }
+            None => { return None; }
+        }
+    }
+    ## Keys whose files nobody has read yet.
+    pub safe func keyFiles(): list[KeyFile] {
+        var out: list[KeyFile] = [];
+        self._filesOf("", "auth_oauth2.signing_keys.", self.rootProvider.provider, edits: out);
+        for (n in self.providerLines.keys()) {
+            self._filesOf(n, "auth_oauth2.oauth_providers." + n + ".signing_keys.", self.providerLines[n].provider, edits: out);
+        }
+        return out;
+    }
+    func _filesOf(name: string, setting: string, p: InternalProvider, edits out: list[KeyFile]): void {
+        for (id in p.configured.names()) {
+            match p.configured.find(id) {
+                Some(k) => { if (k.type_ == CONFIG_FILE) { out.push(KeyFile(setting + id, name, id, k.value)); } }
+                None => {}
+            }
+        }
+    }
+    ## What is in one of them.
+    pub safe func isRead(f: KeyFile, text: string): void {
+        match self.provider(f.provider) {
+            Some(p) => {
+                let keys = p.configured;
+                keys.put(f.id, SigningKey(PEM_KEY, text));
+            }
+            None => {}
+        }
+    }
+}

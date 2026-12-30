@@ -1,0 +1,251 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_auth.erl
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_schema.erl (partial)
+
+# What the pages in the browser are told of the identity providers with which one can log in: the settings under
+# `management.oauth_…`, put together with what the OAuth 2 backend knows.
+
+from oauth2_client.oauth2_client import (OAuthProvider);
+from rabbit.rabbit_cuttlefish import (Setting, flagOf);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit_common.terms import (MapOf, boolOf);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_schema import (OauthSettings);
+from rabbitmq_web_dispatch.http import (HttpField);
+
+const AUTHORIZATION_PARAMS: string = "oauth_authorization_endpoint_params";
+const TOKEN_PARAMS: string = "oauth_token_endpoint_params";
+const LOGON_TYPE: string = "oauth_initiated_logon_type";
+# What the pages get to know of one resource server, in this order.
+const SHOWN: list[string] = ["disabled", "end_session_endpoint", "id", "index", "label", AUTHORIZATION_PARAMS, "oauth_client_id",
+    LOGON_TYPE, "oauth_metadata_url", "oauth_provider_url", "oauth_response_type", "oauth_scopes", TOKEN_PARAMS];
+
+## Settings by their names without `management.`, and the parameters for two of the provider's endpoints.
+class OauthProps {
+    var texts: dict[string, string];
+    var forAuthorization: list[HttpField];
+    var forToken: list[HttpField];
+    pub func constructor() {
+        self.texts = {};
+        self.forAuthorization = [];
+        self.forToken = [];
+    }
+    pub modifier func put(name: string, value: string): void { self.texts[name] = value; }
+    pub modifier func param(of: string, name: string, value: string): void {
+        if (of == TOKEN_PARAMS) { self.forToken.push(HttpField(name, value)); } else { self.forAuthorization.push(HttpField(name, value)); }
+    }
+    ## "" for what is not there.
+    pub func text(name: string): string {
+        match self.texts.get(name) {
+            Some(v) => { return v; }
+            None => { return ""; }
+        }
+    }
+    pub func params(of: string): list[HttpField] {
+        if (of == TOKEN_PARAMS) { return self.forToken; }
+        return self.forAuthorization;
+    }
+    ## All that `other` has takes the place of what is here.
+    pub safe modifier func merge(other: OauthProps, names: list[string]): void {
+        for (n in names) {
+            let v = other.text(n);
+            if (v != "") { self.put(n, v); }
+        }
+        for (of in [AUTHORIZATION_PARAMS, TOKEN_PARAMS]) {
+            let theirs = other.params(of);
+            if (theirs.length() == 0) { continue; }
+            if (of == TOKEN_PARAMS) { self.forToken = []; } else { self.forAuthorization = []; }
+            for (p in theirs) { self.param(of, p.name, p.value); }
+        }
+    }
+}
+safe func paramsShown(all: list[HttpField]): FieldValue {
+    let m = MapOf();
+    for (p in all) { m.text(p.name, p.value); }
+    return m.value();
+}
+
+## A resource server that people can log in to.
+class LoginServer {
+    pub let id: string;
+    pub let props: OauthProps;
+    pub func constructor(id: string, props: OauthProps) {
+        self.id = id;
+        self.props = props;
+    }
+}
+## What the pages are told.
+pub class LoginFacts {
+    pub let isOn: bool;
+    pub var servers: list[LoginServer];
+    pub func constructor(isOn: bool) {
+        self.isOn = isOn;
+        self.servers = [];
+    }
+    pub modifier func add(s: LoginServer): void { self.servers.push(s); }
+    pub func names(id: string): bool {
+        for (s in self.servers) { if (s.id == id) { return true; } }
+        return false;
+    }
+    ## Where the provider of this one tells of itself, "" if that is not known.
+    pub func metadataUrl(id: string): string {
+        for (s in self.servers) {
+            if (s.id == id) {
+                let given = s.props.text("oauth_metadata_url");
+                if (given != "") { return given; }
+                var at = s.props.text("oauth_provider_url");
+                while (at.endsWith("/")) { at = at.substring(0, at.length() - 1); }
+                return at + "/.well-known/openid-configuration";
+            }
+        }
+        return "";
+    }
+}
+
+pub class ManagementOauth {
+    pub var isOn: bool;
+    let root: OauthProps;
+    var servers: dict[string, OauthProps];
+    pub func constructor() {
+        self.isOn = false;
+        self.root = OauthProps();
+        self.servers = {};
+    }
+    ## Takes a setting `management.oauth_…`.
+    pub safe modifier func set(s: Setting, w: list[string]): void {
+        let what = w[1];
+        if (what == "oauth_enabled") { self.isOn = flagOf(s); return; }
+        if (what == "oauth_resource_servers") {
+            let name = w[2];
+            if (not self.servers.contains(name)) {
+                let fresh = OauthProps();
+                fresh.put("index", (self.servers.length() + 1).to_string());
+                self.servers[name] = fresh;
+            }
+            self._put(self.servers[name], s, w, 3);
+            return;
+        }
+        self._put(self.root, s, w, 1);
+    }
+    safe func _put(of: OauthProps, s: Setting, w: list[string], at: int): void {
+        let p = of;
+        let what = w[at];
+        if (what == AUTHORIZATION_PARAMS or what == TOKEN_PARAMS) { p.param(what, w[at + 1], s.value); return; }
+        if (what == "disabled" or what == "oauth_disable_basic_auth") { let isFlag = flagOf(s); }
+        if (what == LOGON_TYPE and s.value != "sp_initiated" and s.value != "idp_initiated") {
+            throw AdminError(s.key + " must be one of sp_initiated, idp_initiated");
+        }
+        p.put(what, s.value);
+    }
+    # The server that calls itself so, if there is one.
+    func _serverOf(id: string): OauthProps? {
+        for (n in self.servers.keys()) {
+            let p = self.servers[n];
+            var its = p.text("id");
+            if (its == "") { its = n; }
+            if (its == id) { return Some(p); }
+        }
+        return None;
+    }
+    ## The secret with which tokens are asked for in the name of `id`, "" if there is none.
+    pub func secretOf(id: string, backend: OauthSettings): string {
+        match self._serverOf(id) {
+            Some(p) => {
+                let own = p.text("oauth_client_secret");
+                if (own != "") { return own; }
+                return self.root.text("oauth_client_secret");
+            }
+            None => {}
+        }
+        if (id == backend.servers.root.id) { return self.root.text("oauth_client_secret"); }
+        return "";
+    }
+
+    ## Who can be logged in to: the resource servers of the backend, but for those that are switched off here.
+    pub safe func facts(backend: OauthSettings): LoginFacts {
+        let none = LoginFacts(false);
+        if (not self.isOn) { return none; }
+        let out = LoginFacts(true);
+        var ids: list[string] = [];
+        let own = backend.servers.root.id;
+        if (own != "") { ids.push(own); }
+        for (id in backend.servers.ids()) { if (id != own) { ids.push(id); } }
+        for (id in ids) {
+            let p = self._merged(id, backend);
+            if (p.text("disabled") == "true" or p.text("oauth_provider_url") == "") { continue; }
+            var logon = p.text(LOGON_TYPE);
+            if (logon == "") { logon = self.root.text(LOGON_TYPE); }
+            if (logon != "idp_initiated" and self.root.text("oauth_client_id") == "" and p.text("oauth_client_id") == "") { continue; }
+            out.add(LoginServer(id, p));
+        }
+        if (out.servers.length() == 0) { return none; }
+        return out;
+    }
+    safe func _merged(id: string, backend: OauthSettings): OauthProps {
+        let p = OauthProps();
+        match backend.provider(backend.providerOf(id)) {
+            Some(i) => {
+                let known: OAuthProvider = i.provider;
+                if (known.issuer != "") {
+                    p.put("oauth_provider_url", known.issuer);
+                    p.put("oauth_metadata_url", known.discoveryEndpoint());
+                }
+                if (known.endSessionEndpoint != "") { p.put("end_session_endpoint", known.endSessionEndpoint); }
+            }
+            None => {}
+        }
+        p.merge(self.root, ["oauth_provider_url", "oauth_metadata_url"]);
+        match self._serverOf(id) {
+            Some(own) => {
+                var all = ["oauth_client_secret"];
+                for (n in SHOWN) { all.push(n); }
+                p.merge(own, all);
+            }
+            None => {}
+        }
+        p.put("id", id);
+        return p;
+    }
+    func _needsSecret(p: OauthProps): bool {
+        if (p.text("oauth_client_secret") != "") { return true; }
+        return self.root.text("oauth_client_secret") != ""
+            and (p.text("oauth_client_id") != "" or self.root.text("oauth_client_id") != "");
+    }
+    ## The same for the pages; `to` can have something in it already.
+    pub safe func shown(f: LoginFacts, to: MapOf): void {
+        let m = to;
+        m.flag("oauth_enabled", f.isOn);
+        if (not f.isOn) { return; }
+        let all = MapOf();
+        for (s in f.servers) { all.add(s.id, self._shownServer(s.props)); }
+        m.add("oauth_resource_servers", all.value());
+        m.flag("oauth_disable_basic_auth", self.root.text("oauth_disable_basic_auth") != "false");
+        for (n in ["oauth_client_id", "oauth_scopes"]) {
+            let v = self.root.text(n);
+            if (v != "") { m.text(n, v); }
+        }
+        if (self.root.text(LOGON_TYPE) == "idp_initiated") { m.text(LOGON_TYPE, "idp_initiated"); }
+        for (of in [AUTHORIZATION_PARAMS, TOKEN_PARAMS]) {
+            let theirs = self.root.params(of);
+            if (theirs.length() > 0) { m.add(of, paramsShown(theirs)); }
+        }
+    }
+    safe func _shownServer(p: OauthProps): FieldValue {
+        let m = MapOf();
+        for (n in SHOWN) {
+            if (n == AUTHORIZATION_PARAMS or n == TOKEN_PARAMS) {
+                let theirs = p.params(n);
+                if (theirs.length() > 0) { m.add(n, paramsShown(theirs)); }
+                continue;
+            }
+            let v = p.text(n);
+            if (v == "") { continue; }
+            if (n == "disabled") { m.add(n, boolOf(v == "true")); } else { m.text(n, v); }
+        }
+        if (self._needsSecret(p)) { m.flag("use_token_endpoint_proxy", true); }
+        return m.value();
+    }
+}

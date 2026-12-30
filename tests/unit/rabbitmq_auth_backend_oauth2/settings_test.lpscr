@@ -1,0 +1,197 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# Resource servers, identity providers, and how both are configured: the cases of upstream's rabbit_oauth2_resource_server_SUITE,
+# rabbit_oauth2_schema_SUITE and rabbit_oauth2_provider_SUITE.
+
+from debug.assert import (expect, expectEq);
+from oauth2_client.oauth2_client import (OAuthProvider);
+from rabbit.rabbit_cuttlefish import (Setting);
+from rabbit_common.rabbit_httpc import (webAnswer);
+from rabbit_common.rabbit_json import (parseJson);
+from rabbit_common.rabbit_misc import (AdminError, sortedTexts);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_provider import (InternalProvider, JSON_KEY, PEM_KEY, SigningKey, SigningKeys, keysInAnswer);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_schema import (OauthSettings);
+from rabbitmq_auth_backend_oauth2.uaa_jwt_jwt import (NO_KEY_ID);
+
+safe func configured(lines: list[string]): OauthSettings {
+    let o = OauthSettings();
+    for (l in lines) {
+        let at = l.indexOf(" = ");
+        let s = Setting("auth_oauth2." + l.substring(0, at), l.substring(at + 3, l.length()), 1);
+        o.set(s, s.words());
+    }
+    let warnings = o.settle();
+    return o;
+}
+safe func refusal(lines: list[string]): string {
+    try { let o = configured(lines); } catch (AdminError as e) { return e.message; }
+    return "";
+}
+# Whose token it is: an id, or what is wrong.
+safe func whose(o: OauthSettings, claims: string): string {
+    let r = o.servers.forToken(parseJson(claims));
+    if (r.problem != "") { return r.problem; }
+    return r.server.id;
+}
+const TWO: list[string] = ["resource_servers.1.id = rabbitmq1", "resource_servers.1.resource_server_type = some-type",
+    "resource_servers.1.scope_prefix = some-prefix", "resource_servers.1.additional_scopes_key = roles",
+    "resource_servers.1.preferred_username_claims.1 = x-username", "resource_servers.1.preferred_username_claims.2 = x-email",
+    "resource_servers.1.scope_aliases.admin = rabbitmq.tag:administrator", "resource_servers.1.oauth_provider_id = A",
+    "resource_servers.1.verify_aud = true", "resource_servers.2.id = rabbitmq2"];
+func and_(some: list[string], more: list[string]): list[string] {
+    var out: list[string] = [];
+    for (x in some) { out.push(x); }
+    for (x in more) { out.push(x); }
+    return out;
+}
+
+safe func test_one_server(): void {
+    let o = configured(["resource_server_id = rabbitmq"]);
+    expectEq(whose(o, "{\"aud\":\"rabbitmq\"}"), "rabbitmq", "its own");
+    expectEq(whose(o, "{\"aud\":[\"rabbitmq\",\"unknown\"]}"), "rabbitmq", "one of two");
+    expectEq(whose(o, "{\"aud\":\"other rabbitmq\"}"), "rabbitmq", "names with spaces between them");
+    expectEq(whose(o, "{}"), "no_aud_found", "none");
+    expectEq(whose(o, "{\"aud\":\"unknown\"}"), "no_matching_aud_found", "unknown");
+    let lenient = configured(["resource_server_id = rabbitmq", "verify_aud = false"]);
+    expectEq(whose(lenient, "{}"), "rabbitmq", "none, and nobody cares");
+    expectEq(whose(lenient, "{\"aud\":\"unknown\"}"), "rabbitmq", "unknown, and nobody cares");
+}
+safe func test_two_servers(): void {
+    let o = configured(TWO);
+    expectEq(whose(o, "{\"aud\":\"rabbitmq\"}"), "no_matching_aud_found", "neither");
+    expectEq(whose(o, "{}"), "no_aud_found", "none");
+    expectEq(whose(o, "{\"aud\":\"rabbitmq1\"}"), "rabbitmq1", "the first");
+    expectEq(whose(o, "{\"aud\":\"rabbitmq2\"}"), "rabbitmq2", "the second");
+    expectEq(whose(o, "{\"aud\":[\"rabbitmq2\",\"rabbitmq1\"]}"), "aud_matched_many_resource_servers_only_one_allowed", "both");
+    let lenient = configured(and_(TWO, ["verify_aud = false"]));
+    expectEq(whose(lenient, "{}"), "rabbitmq2", "the one that does not care");
+    expectEq(whose(lenient, "{\"aud\":\"unknown\"}"), "rabbitmq2", "the same");
+    let both = configured(["resource_servers.a.verify_aud = false", "resource_servers.b.verify_aud = false"]);
+    expectEq(whose(both, "{}"), "no_aud_found_cannot_pick_one_from_too_many_resource_servers", "two that do not care");
+    expectEq(whose(both, "{\"aud\":\"x\"}"), "too_many_resources_with_verify_aud_false", "two, with another audience");
+}
+safe func shown(o: OauthSettings, id: string): string {
+    let s = o.servers.complete(id);
+    var out: list[string] = [s.id, "type=" + s.type_, "prefix=" + s.prefix, "scopes=" + s.otherScopes, "names=" + s.nameClaims.join("+"),
+        "provider=" + s.provider, "syntax=" + s.syntax];
+    if (s.verifiesAudience) { out.push("aud"); }
+    if (s.needsExpiry) { out.push("exp"); }
+    let names = s.aliases.names();
+    for (n in sortedTexts(names)) { out.push(n + "->" + s.aliases.meant(n).join("+")); }
+    return out.join(" ");
+}
+safe func test_what_servers_are_like(): void {
+    let root = configured(["resource_server_id = rabbitmq"]);
+    expectEq(shown(root, "rabbitmq"),
+        "rabbitmq type= prefix=rabbitmq. scopes= names=sub+client_id provider= syntax=wildcard aud exp", "nothing said");
+    let two = configured(TWO);
+    expectEq(shown(two, "rabbitmq1"), "rabbitmq1 type=some-type prefix=some-prefix scopes=roles names=x-username+x-email provider=A "
+        + "syntax=wildcard aud exp admin->rabbitmq.tag:administrator", "all said");
+    expectEq(shown(two, "rabbitmq2"), "rabbitmq2 type= prefix=rabbitmq2. scopes= names=sub+client_id provider= syntax=wildcard aud exp",
+        "nothing said, and nothing of its neighbour's");
+    let below = configured(and_(TWO, ["scope_prefix = some-prefix:", "additional_scopes_key = roles", "require_exp = false",
+        "preferred_username_claims.1 = new-user", "preferred_username_claims.2 = new-email", "scope_pattern_syntax = regex",
+        "scope_aliases.admin = rabbitmq.tag:administrator", "default_oauth_provider = B", "verify_aud = false"]));
+    expectEq(shown(below, "rabbitmq2"), "rabbitmq2 type= prefix=some-prefix: scopes=roles names=new-user+new-email provider=B syntax=regex "
+        + "admin->rabbitmq.tag:administrator", "as the root");
+    expectEq(shown(below, "rabbitmq1"), "rabbitmq1 type=some-type prefix=some-prefix scopes=roles names=x-username+x-email provider=A "
+        + "syntax=regex aud admin->rabbitmq.tag:administrator", "partly its own");
+    let empty = configured(["resource_server_id = rabbitmq", "scope_prefix = "]);
+    expectEq(empty.servers.complete("rabbitmq").prefix, "", "no prefix at all");
+}
+
+safe func test_names_of_servers(): void {
+    let o = configured(["resource_servers.rabbitmq1.scope_prefix = somescope.", "resource_servers.x.id = y"]);
+    let ids = o.servers.ids();
+    expectEq(sortedTexts(ids).join(" "), "rabbitmq1 y", "by the key, or by the id");
+}
+safe func test_aliases(): void {
+    let o = configured(["resource_server_id = r", "scope_aliases.1.alias = admin", "scope_aliases.1.scope = rabbitmq.tag:administrator",
+        "scope_aliases.2.alias = developer", "scope_aliases.2.scope = rabbitmq.tag:management rabbitmq.read:*/*"]);
+    let a = o.servers.complete("r").aliases;
+    expectEq(a.meant("admin").join(","), "rabbitmq.tag:administrator", "the first");
+    expectEq(a.meant("developer").join(","), "rabbitmq.tag:management,rabbitmq.read:*/*", "the second");
+    expectEq(a.meant("nobody").length(), 0, "no alias");
+    for (half in ["scope_aliases.1.alias = admin", "scope_aliases.1.scope = rabbitmq.tag:management"]) {
+        let h = configured(["resource_server_id = r", half]);
+        expectEq(h.servers.complete("r").aliases.names().length(), 0, half);
+    }
+}
+
+safe func test_providers(): void {
+    let o = configured(["issuer = https://root", "oauth_providers.keycloak.issuer = https://keycloak",
+        "oauth_providers.keycloak.default_key = token-key", "oauth_providers.keycloak.algorithms.2 = HS256",
+        "oauth_providers.keycloak.algorithms.1 = RS256", "oauth_providers.uaa.issuer = https://uaa",
+        "oauth_providers.uaa.discovery_endpoint_path = /some-path", "oauth_providers.uaa.discovery_endpoint_params.param1 = some-value1",
+        "oauth_providers.uaa.discovery_endpoint_params.param2 = some-value2", "oauth_providers.uaa.jwks_uri = https://uaa/keys",
+        "oauth_providers.uaa.jwks_url = https://older", "oauth_providers.uaa.discovery.verify_issuer = false"]);
+    let names = o.providerNames();
+    expectEq(sortedTexts(names).join(" "), "keycloak uaa", "names");
+    let k = o.provider("keycloak")!;
+    expectEq(k.provider.issuer + " " + k.defaultKey + " " + k.algorithms.join("+"), "https://keycloak token-key RS256+HS256", "keycloak");
+    expect(k.mayUse("HS256") and not k.mayUse("ES256"), "only those");
+    expect(k.provider.verifiesIssuer and k.provider.verifiesEndpoints, "checks by default");
+    let u = o.provider("uaa")!;
+    expectEq(u.provider.discoveryEndpoint(), "https://uaa/some-path?param1=some-value1&param2=some-value2", "where to look");
+    expectEq(u.provider.jwksUri, "https://uaa/keys", "the newer name counts");
+    expect(not u.provider.verifiesIssuer and u.provider.verifiesEndpoints, "one not checked");
+    expect(u.defaultKey == NO_KEY_ID and u.mayUse("ES256"), "nothing said");
+    expectEq(o.provider("")!.provider.issuer, "https://root", "the root's");
+    expect(o.provider("nobody") == None, "none of that name");
+}
+safe func test_what_is_refused(): void {
+    let must = " invalid, According to the JWT Specification, Key Server URL must be https.";
+    expectEq(refusal(["issuer = http://x"]), "auth_oauth2.issuer" + must, "the root's issuer");
+    expectEq(refusal(["oauth_providers.keycloak.issuer = http://keycloak"]), "auth_oauth2.oauth_providers.keycloak.issuer" + must,
+        "an issuer");
+    expect(refusal(["scope_pattern_syntax = other"]) != "", "a syntax");
+}
+safe func test_files_of_keys(): void {
+    let o = configured(["signing_keys.id1 = /a.pem", "oauth_providers.keycloak.signing_keys.2 = /b.pem"]);
+    let files = o.keyFiles();
+    expectEq(files.length(), 2, "two");
+    expectEq(files[0].setting + " " + files[0].path, "auth_oauth2.signing_keys.id1 /a.pem", "the root's");
+    expectEq(files[1].setting + " " + files[1].path, "auth_oauth2.oauth_providers.keycloak.signing_keys.2 /b.pem", "the provider's");
+    o.isRead(files[1], "some pem");
+    let k = o.provider("keycloak")!.key("2")!;
+    expectEq(k.type_ + " " + k.value, PEM_KEY + " some pem", "read");
+    expectEq(o.keyFiles().length(), 1, "one left");
+}
+
+safe func names(p: InternalProvider): string {
+    let all = p.keyNames();
+    return sortedTexts(all).join(" ");
+}
+safe func fresh(ids: list[string]): SigningKeys {
+    let out = SigningKeys();
+    for (i in ids) { out.put(i, SigningKey(JSON_KEY, "new " + i)); }
+    return out;
+}
+safe func test_keys_come_and_go(): void {
+    let p = InternalProvider(OAuthProvider("", "auth_oauth2.https"));
+    let c = p.configured;
+    c.put("mykey-1", SigningKey(PEM_KEY, "old"));
+    expectEq(names(p), "mykey-1", "configured");
+    p.addKey("mykey-2", SigningKey(PEM_KEY, "added"));
+    expectEq(names(p), "mykey-1 mykey-2", "one more");
+    p.replaceKeys(fresh(["mykey-3", "mykey-1"]));
+    expectEq(names(p), "mykey-1 mykey-3", "what was fetched, and what is configured");
+    expectEq(p.key("mykey-1")!.value, "new mykey-1", "what was fetched counts");
+    p.replaceKeys(fresh(["mykey-4"]));
+    expectEq(names(p) + " " + p.key("mykey-1")!.value, "mykey-1 mykey-4 old", "again");
+    expect(p.key("mykey-3") == None, "gone");
+}
+safe func test_answers_with_keys(): void {
+    let good = keysInAnswer(webAnswer(200, "application/json", "{\"keys\":[{\"kid\":\"a\",\"kty\":\"oct\",\"k\":\"eA\"},{\"kty\":\"oct\"}]}"));
+    expectEq(good.problem, "", "good");
+    expectEq(good.keys.length(), 2, "both");
+    expect(good.keys.find("a") != None and good.keys.find(NO_KEY_ID) != None, "their names");
+    expectEq(keysInAnswer(webAnswer(200, "", "{\"keys\":[]}")).problem, "empty_jwks_response", "no keys");
+    expectEq(keysInAnswer(webAnswer(200, "", "{}")).problem, "empty_jwks_response", "no list");
+    expectEq(keysInAnswer(webAnswer(200, "", "nonsense")).problem, "invalid_jwks_response", "no JSON");
+    expectEq(keysInAnswer(webAnswer(200, "", "{\"keys\":[1]}")).problem, "invalid_jwks_response", "no key");
+    expectEq(keysInAnswer(webAnswer(503, "", "")).problem, "{unexpected_status_code,503}", "a status");
+}

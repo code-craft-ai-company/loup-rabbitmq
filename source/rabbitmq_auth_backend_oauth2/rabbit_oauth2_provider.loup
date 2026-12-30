@@ -1,0 +1,135 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_oauth2/src/rabbit_oauth2_provider.erl
+# Ports: deps/rabbitmq_auth_backend_oauth2/src/uaa_jwt.erl (partial)
+
+# The keys of each identity provider: those that are configured, and those that were fetched or added since. They are this node's.
+
+from oauth2_client.oauth2_client import (OAuthProvider);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_httpc import (WebAnswer);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.terms import (fieldNamed, isList, isMap, isText);
+from rabbitmq_auth_backend_oauth2.uaa_jwt_jwt import (NO_KEY_ID);
+
+pub const JSON_KEY: string = "json";
+pub const PEM_KEY: string = "pem";
+pub const PEM_FILE_KEY: string = "pem_file";
+
+pub class SigningKey {
+    ## JSON_KEY, PEM_KEY or PEM_FILE_KEY.
+    pub let type_: string;
+    pub let value: string;
+    pub func constructor(type_: string, value: string) {
+        self.type_ = type_;
+        self.value = value;
+    }
+}
+pub class SigningKeys {
+    var all: dict[string, SigningKey];
+    pub func constructor() { self.all = {}; }
+    pub func length(): int { return self.all.length(); }
+    pub func find(id: string): SigningKey? { return self.all.get(id); }
+    pub func names(): list[string] { return self.all.keys(); }
+    pub modifier func put(id: string, k: SigningKey): void { self.all[id] = k; }
+    pub modifier func clear(): void { self.all.clear(); }
+    modifier func becomes(o: SigningKeys): void {
+        for (id in o.names()) {
+            match o.find(id) {
+                Some(k) => { self.put(id, k); }
+                None => {}
+            }
+        }
+    }
+}
+
+pub class InternalProvider {
+    pub let provider: OAuthProvider;
+    ## NO_KEY_ID if there is none.
+    pub var defaultKey: string;
+    ## Those that may be used; empty for all that go with the key.
+    pub var algorithms: list[string];
+    pub let configured: SigningKeys;
+    let current: SigningKeys;
+    var isReplaced: bool;
+    pub func constructor(provider: OAuthProvider) {
+        self.provider = provider;
+        self.defaultKey = NO_KEY_ID;
+        self.algorithms = [];
+        self.configured = SigningKeys();
+        self.current = SigningKeys();
+        self.isReplaced = false;
+    }
+    pub modifier func usesKey(id: string): void { self.defaultKey = id; }
+    ## In what is said later: instead of what was said before.
+    pub modifier func allowsAny(): void { self.algorithms.clear(); }
+    pub modifier func allowsAlgorithm(name: string): void { self.algorithms.push(name); }
+    pub func mayUse(algorithm: string): bool { return self.algorithms.length() == 0 or self.algorithms.contains(algorithm); }
+    pub func key(id: string): SigningKey? {
+        if (self.isReplaced) { return self.current.find(id); }
+        return self.configured.find(id);
+    }
+    pub func keyNames(): list[string] {
+        if (self.isReplaced) { return self.current.names(); }
+        return self.configured.names();
+    }
+    ## Those that were fetched take the place of all that were fetched or added before.
+    pub safe modifier func replaceKeys(fresh: SigningKeys): void {
+        let c = self.current;
+        c.clear();
+        c.becomes(self.configured);
+        c.becomes(fresh);
+        self.isReplaced = true;
+    }
+    pub safe modifier func addKey(id: string, k: SigningKey): void {
+        let c = self.current;
+        if (not self.isReplaced) { c.becomes(self.configured); }
+        c.put(id, k);
+        self.isReplaced = true;
+    }
+}
+
+pub class FetchedKeys {
+    pub let keys: SigningKeys;
+    ## As Erlang writes it; "" if all is well.
+    pub let problem: string;
+    pub func constructor(keys: SigningKeys, problem: string) {
+        self.keys = keys;
+        self.problem = problem;
+    }
+}
+func noKeys(problem: string): FetchedKeys { return FetchedKeys(SigningKeys(), problem); }
+## The keys in what a web server answered (RFC 7517, 5).
+pub safe func keysInAnswer(a: WebAnswer): FetchedKeys {
+    if (a.status == 0) { return noKeys(a.problem); }
+    if (a.status != 200) { return noKeys("{unexpected_status_code," + a.status.to_string() + "}"); }
+    var parsed: list[FieldValue] = [];
+    try {
+        let v = parseJson(a.body);
+        parsed.push(v);
+    } catch (Exception as e) {}
+    if (parsed.length() == 0) { return noKeys("invalid_jwks_response"); }
+    let whole = parsed[0];
+    if (not isMap(whole)) { return noKeys("invalid_jwks_response"); }
+    let out = SigningKeys();
+    match fieldNamed(whole, "keys") {
+        Some(keys) => {
+            if (not isList(keys)) { return noKeys("invalid_jwks_response"); }
+            for (i in keys.items) {
+                let k = i.value;
+                if (not isMap(k)) { return noKeys("invalid_jwks_response"); }
+                var id = NO_KEY_ID;
+                match fieldNamed(k, "kid") {
+                    Some(x) => { if (isText(x)) { id = x.text; } else { id = "?"; } }
+                    None => {}
+                }
+                out.put(id, SigningKey(JSON_KEY, jsonOf(k)));
+            }
+        }
+        None => {}
+    }
+    if (out.length() == 0) { return noKeys("empty_jwks_response"); }
+    return FetchedKeys(out, "");
+}

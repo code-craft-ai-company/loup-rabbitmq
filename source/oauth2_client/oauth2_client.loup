@@ -1,0 +1,231 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/oauth2_client/src/oauth2_client.erl (partial)
+
+# What is known of an identity provider, and how the rest is learned from its OpenID configuration. (Tokens are never asked for
+# here: nothing in the broker does that.)
+
+from rabbit.tls_options import (TlsOptions);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_httpc import (WebAnswer);
+from rabbit_common.rabbit_json import (parseJson);
+from rabbit_common.terms import (fieldNamed, isMap, isText);
+from rabbitmq_web_dispatch.http import (percentEncoded);
+
+pub const DISCOVERY_PATH: string = "/.well-known/openid-configuration";
+pub const HTTP_TIMEOUT_MS: int = 60000;
+const NO_PROBLEM: string = "";
+
+## The parts of a URI, as they are written.
+class UriText {
+    pub let scheme: string;
+    pub let authority: string;
+    pub let path: string;
+    pub let query: string;
+    pub func constructor(uri: string) {
+        var rest = uri;
+        let at = rest.indexOf("://");
+        if (at >= 0) {
+            self.scheme = rest.substring(0, at);
+            rest = rest.substring(at + 3, rest.length());
+        } else { self.scheme = ""; }
+        let hash = rest.indexOf("#");
+        if (hash >= 0) { rest = rest.substring(0, hash); }
+        let mark = rest.indexOf("?");
+        if (mark >= 0) {
+            self.query = rest.substring(mark + 1, rest.length());
+            rest = rest.substring(0, mark);
+        } else { self.query = ""; }
+        let slash = rest.indexOf("/");
+        if (slash >= 0) {
+            self.authority = rest.substring(0, slash);
+            self.path = rest.substring(slash, rest.length());
+        } else {
+            self.authority = rest;
+            self.path = "";
+        }
+    }
+}
+pub func isHttps(uri: string): bool { return uri.to_lowercase().startsWith("https:"); }
+
+# As two of them are compared.
+func normalUri(uri: string): string {
+    var t = uri;
+    while (t.endsWith("/")) { t = t.substring(0, t.length() - 1); }
+    let u = UriText(t);
+    if (u.scheme == "") { return t; }
+    let scheme = u.scheme.to_lowercase();
+    let user = u.authority.lastIndexOf("@");
+    var host = u.authority.substring(user + 1, u.authority.length()).to_lowercase();
+    if (scheme == "https" and host.endsWith(":443")) { host = host.substring(0, host.length() - 4); }
+    if (scheme == "http" and host.endsWith(":80")) { host = host.substring(0, host.length() - 3); }
+    var out = scheme + "://" + u.authority.substring(0, user + 1) + host + u.path;
+    if (u.query != "") { out = out + "?" + u.query; }
+    return out;
+}
+
+## What the document of a provider says of it. "" is what is not there.
+pub class OpenIdConfiguration {
+    pub var problem: string;
+    pub var issuer: string;
+    pub var tokenEndpoint: string;
+    pub var authorizationEndpoint: string;
+    pub var endSessionEndpoint: string;
+    pub var jwksUri: string;
+    pub func constructor(problem: string) {
+        self.problem = problem;
+        self.issuer = "";
+        self.tokenEndpoint = "";
+        self.authorizationEndpoint = "";
+        self.endSessionEndpoint = "";
+        self.jwksUri = "";
+    }
+    modifier func read(v: FieldValue): void {
+        self.issuer = uriAt(v, "issuer");
+        self.tokenEndpoint = uriAt(v, "token_endpoint");
+        self.authorizationEndpoint = uriAt(v, "authorization_endpoint");
+        self.endSessionEndpoint = uriAt(v, "end_session_endpoint");
+        self.jwksUri = uriAt(v, "jwks_uri");
+    }
+    modifier func fails(why: string): void { self.problem = why; }
+}
+func uriAt(v: FieldValue, key: string): string {
+    match fieldNamed(v, key) {
+        # (what is no text is no URI either, and is refused as one)
+        Some(x) => { if (isText(x)) { return x.text; } else { return "?"; } }
+        None => { return ""; }
+    }
+}
+
+pub class EndpointParam {
+    pub let name: string;
+    pub let value: string;
+    pub func constructor(name: string, value: string) {
+        self.name = name;
+        self.value = value;
+    }
+}
+
+pub class OAuthProvider {
+    ## "" is the one that has no name.
+    pub let id: string;
+    pub var issuer: string;
+    pub var jwksUri: string;
+    pub var tokenEndpoint: string;
+    pub var authorizationEndpoint: string;
+    pub var endSessionEndpoint: string;
+    pub var discoveryPath: string;
+    pub var params: list[EndpointParam];
+    pub var verifiesEndpoints: bool;
+    pub var verifiesIssuer: bool;
+    pub let tls: TlsOptions;
+    pub func constructor(id: string, prefix: string) {
+        self.id = id;
+        self.issuer = "";
+        self.jwksUri = "";
+        self.tokenEndpoint = "";
+        self.authorizationEndpoint = "";
+        self.endSessionEndpoint = "";
+        self.discoveryPath = "";
+        self.params = [];
+        self.verifiesEndpoints = true;
+        self.verifiesIssuer = true;
+        self.tls = TlsOptions(prefix);
+    }
+    ## Its name in log messages.
+    pub func shownId(): string { if (self.id == "") { return "<from keyconfig>"; } return self.id; }
+    ## One of the settings that are the same with and without a name; false if it is not one.
+    pub modifier func says(what: string, value: string): bool {
+        if (what == "issuer") { self.issuer = value; } else if (what == "jwks_uri") { self.jwksUri = value; }
+        else if (what == "token_endpoint") { self.tokenEndpoint = value; }
+        else if (what == "authorization_endpoint") { self.authorizationEndpoint = value; }
+        else if (what == "end_session_endpoint") { self.endSessionEndpoint = value; }
+        else if (what == "discovery_endpoint_path") { self.discoveryPath = value; } else { return false; }
+        return true;
+    }
+    pub modifier func forgetParams(): void { self.params.clear(); }
+    pub modifier func param(name: string, value: string): void { self.params.push(EndpointParam(name, value)); }
+    pub modifier func discovers(what: string, isOn: bool): void {
+        if (what == "verify_issuer") { self.verifiesIssuer = isOn; } else { self.verifiesEndpoints = isOn; }
+    }
+    ## Where its OpenID configuration is; "" without an issuer.
+    pub func discoveryEndpoint(): string {
+        if (self.issuer == "") { return ""; }
+        let u = UriText(self.issuer);
+        var path = self.discoveryPath;
+        if (path == "") { path = DISCOVERY_PATH; }
+        if (not path.startsWith("/")) { path = "/" + path; }
+        var before = u.path;
+        if (before.endsWith("/")) { before = before.substring(0, before.length() - 1); }
+        var query: list[string] = [];
+        if (u.query != "") { query.push(u.query); }
+        for (p in self.params) { query.push(percentEncoded(p.name) + "=" + percentEncoded(p.value)); }
+        var out = u.scheme + "://" + u.authority + before + path;
+        if (query.length() > 0) { out = out + "?" + query.join("&"); }
+        return out;
+    }
+    ## What it was configured with stays where the document says nothing.
+    pub modifier func learns(c: OpenIdConfiguration): void {
+        if (c.tokenEndpoint != "") { self.tokenEndpoint = c.tokenEndpoint; }
+        if (c.authorizationEndpoint != "") { self.authorizationEndpoint = c.authorizationEndpoint; }
+        if (c.endSessionEndpoint != "") { self.endSessionEndpoint = c.endSessionEndpoint; }
+        if (c.jwksUri != "") { self.jwksUri = c.jwksUri; }
+    }
+    ## What an answer from there comes to: a `problem` as an Erlang term, if any.
+    pub safe func configurationIn(a: WebAnswer, endpoint: string): OpenIdConfiguration {
+        if (a.status == 0) { return OpenIdConfiguration(a.problem); }
+        let kind = a.header("content-type");
+        if (kind != "" and not kind.split(";").contains("application/json")) { return OpenIdConfiguration("mime_type_is_not_json"); }
+        let c = OpenIdConfiguration(NO_PROBLEM);
+        if (a.body == "") { return OpenIdConfiguration("{unexpected_status_code," + a.status.to_string() + "}"); }
+        try {
+            let v = parseJson(a.body);
+            if (isMap(v)) { c.read(v); } else { c.fails("not_json"); }
+        } catch (Exception as e) { c.fails("not_json"); }
+        if (c.problem == "" and a.status != 200 and a.status != 201) {
+            c.fails("{unexpected_status_code," + a.status.to_string() + "}");
+        }
+        if (c.problem == "") { c.fails(self._problemOf(c, endpoint)); }
+        return c;
+    }
+    func _problemOf(c: OpenIdConfiguration, endpoint: string): string {
+        if (self.verifiesIssuer and not isHttps(c.issuer)) { return badUri("invalid_issuer", c.issuer); }
+        if (self.verifiesEndpoints) {
+            if (c.jwksUri != "" and not isHttps(c.jwksUri)) { return badUri("invalid_jwks_uri", c.jwksUri); }
+            if (c.tokenEndpoint != "" and not isHttps(c.tokenEndpoint)) { return badUri("invalid_token_endpoint", c.tokenEndpoint); }
+            if (c.authorizationEndpoint != "" and not isHttps(c.authorizationEndpoint)) {
+                return badUri("invalid_authorization_endpoint", c.authorizationEndpoint);
+            }
+            if (c.endSessionEndpoint != "" and not isHttps(c.endSessionEndpoint)) {
+                return badUri("invalid_end_session_endpoint", c.endSessionEndpoint);
+            }
+        }
+        if (self.verifiesIssuer) {
+            let theirs = normalUri(c.issuer);
+            let used = normalUri(endpoint);
+            if (theirs != used and not used.startsWith(theirs + "/")) {
+                return "{issuer_mismatch,\"" + endpoint + "\",<<\"" + c.issuer + "\">>}";
+            }
+        }
+        return "";
+    }
+}
+func badUri(tag: string, uri: string): string {
+    if (uri == "") { return "{" + tag + ",undefined}"; }
+    return "{" + tag + ",<<\"" + uri + "\">>}";
+}
+## What is logged of a `problem` beside itself, "" for nothing.
+pub func remarkOnProblem(c: OpenIdConfiguration, endpoint: string): string {
+    if (c.problem.startsWith("{issuer_mismatch,")) {
+        return "Found invalid discovered OpenID issuer <<\"" + c.issuer + "\">>. It must be identical to, or a genuine path prefix of, "
+            + "the discovery endpoint \"" + endpoint + "\" used to retrieve it.";
+    }
+    if (c.problem.startsWith("{invalid_")) {
+        let comma = c.problem.indexOf(",");
+        return "Found invalid discovered OpenID URI. Reason: " + c.problem.substring(1, comma) + " Invalid URI: "
+            + c.problem.substring(comma + 1, c.problem.length() - 1) + ". This validation can be disabled. See the documentation.";
+    }
+    return "";
+}

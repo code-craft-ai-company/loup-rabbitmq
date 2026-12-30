@@ -1,0 +1,196 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_oauth2/src/rabbit_oauth2_schema.erl (partial)
+
+# What `advanced.config` says of OAuth 2, in the application's own words: what `rabbitmq.conf` says is made into the same. A key that
+# is here takes the place of all that was said of it there.
+
+from oauth2_client.oauth2_client import (OAuthProvider);
+from rabbit.rabbit_cuttlefish import (Setting);
+from rabbit_common.erlang_terms import (ATOM, BINARY, LIST, MAP, NUMBER, STRING, TUPLE, Term);
+from rabbit_common.rabbit_json import (jsonString);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_provider import (InternalProvider, JSON_KEY, PEM_FILE_KEY, PEM_KEY, SigningKey);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_resource_server import (ResourceServer, ScopeAliases);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_schema import (OauthSettings, scopeWords);
+
+const APP: string = "rabbitmq_auth_backend_oauth2";
+func wrongTerm(where_: string, what: string, t: Term): AdminError {
+    return AdminError(APP + "." + where_ + ": " + what + " is expected instead of " + t.shown());
+}
+func unknownKey(where_: string, key: string): AdminError {
+    var at = APP;
+    if (where_ != "") { at = at + "." + where_; }
+    return AdminError(at + ": " + key + " is not ported to loup-rabbitmq in this file");
+}
+func wordFrom(where_: string, t: Term): string {
+    if (t.kind == BINARY or t.kind == ATOM or t.isText()) { return t.text; }
+    throw wrongTerm(where_, "a text", t);
+}
+func flagIn(where_: string, t: Term): bool {
+    if (t.kind == ATOM and (t.text == "true" or t.text == "false")) { return t.text == "true"; }
+    throw wrongTerm(where_, "true or false", t);
+}
+# A list of pairs, or a map.
+func pairsIn(where_: string, t: Term): list[Term] {
+    if (t.kind != MAP and not t.isList()) { throw wrongTerm(where_, "a list", t); }
+    for (x in t.items) { if (x.kind != TUPLE or x.length() != 2) { throw wrongTerm(where_, "{key, value}", x); } }
+    return t.items;
+}
+func wordsFrom(where_: string, t: Term): list[string] {
+    if (not t.isList()) { throw wrongTerm(where_, "a list", t); }
+    var out: list[string] = [];
+    for (x in t.items) { let w = wordFrom(where_, x); out.push(w); }
+    return out;
+}
+## A map as JSON.
+func jsonOfTerm(where_: string, t: Term): string {
+    if (t.kind == NUMBER) { return t.text; }
+    if (t.kind == ATOM and (t.text == "true" or t.text == "false" or t.text == "null")) { return t.text; }
+    if (t.kind == BINARY or t.kind == ATOM or t.kind == STRING) { return jsonString(t.text); }
+    var parts: list[string] = [];
+    if (t.kind == MAP) {
+        for (x in t.items) { parts.push(jsonString(wordFrom(where_, x.at(0))) + ":" + jsonOfTerm(where_, x.at(1))); }
+        return "{" + parts.join(",") + "}";
+    }
+    if (t.kind != LIST) { throw wrongTerm(where_, "a map", t); }
+    for (x in t.items) { parts.push(jsonOfTerm(where_, x)); }
+    return "[" + parts.join(",") + "]";
+}
+
+safe func keysFrom(where_: string, t: Term, to: InternalProvider): void {
+    let keys = to.configured;
+    keys.clear();
+    for (x in pairsIn(where_, t)) {
+        let id = wordFrom(where_, x.at(0));
+        let k = x.at(1);
+        if (k.kind != TUPLE or k.length() != 2 or k.at(0).kind != ATOM) { throw wrongTerm(where_, "{type, key}", k); }
+        let first = k.at(0);
+        let kind = first.text;
+        if (kind == "map") { keys.put(id, SigningKey(JSON_KEY, jsonOfTerm(where_, k.at(1)))); } else if (kind == "json") {
+            if (k.at(1).kind == MAP) { keys.put(id, SigningKey(JSON_KEY, jsonOfTerm(where_, k.at(1)))); } else {
+                keys.put(id, SigningKey(JSON_KEY, wordFrom(where_, k.at(1))));
+            }
+        } else if (kind == "pem") { keys.put(id, SigningKey(PEM_KEY, wordFrom(where_, k.at(1)))); } else if (kind == "pem_file") {
+            keys.put(id, SigningKey(PEM_FILE_KEY, wordFrom(where_, k.at(1))));
+        } else { throw unknownKey(where_, kind); }
+    }
+}
+safe func httpsFrom(where_: string, t: Term, to: OAuthProvider): void {
+    let tls = to.tls;
+    var isVerifySaid = false;
+    for (x in pairsIn(where_, t)) {
+        let key = wordFrom(where_, x.at(0));
+        let v = x.at(1);
+        # (names with a `*` in a certificate always count)
+        if (key == "hostname_verification" and (v.text == "wildcard" or v.text == "none")) { continue; }
+        var what = key;
+        if (key == "peer_verification") { what = "verify"; }
+        # (the newer name counts)
+        if (key == "peer_verification" and isVerifySaid) { continue; }
+        if (what == "verify") { isVerifySaid = key == "verify"; }
+        var value = v.text;
+        if (v.kind != NUMBER) { value = wordFrom(where_, v); }
+        if (not ["verify", "cacertfile", "depth", "crl_check"].contains(what)
+            or not tls.set(Setting(APP + "." + where_ + ".https." + key, value, 0), what)) { throw unknownKey(where_ + ".https", key); }
+    }
+}
+safe func discoveryFrom(where_: string, t: Term, to: OAuthProvider): void {
+    let p = to;
+    for (x in pairsIn(where_, t)) {
+        let key = wordFrom(where_, x.at(0));
+        if (key != "verify_issuer" and key != "verify_https_endpoints") { throw unknownKey(where_, key); }
+        p.discovers(key, flagIn(where_, x.at(1)));
+    }
+}
+# One of the keys of a provider, which the root's provider has as well; false if it is none.
+safe func tellProvider(where_: string, key: string, v: Term, to: InternalProvider): bool {
+    let i = to;
+    let p = i.provider;
+    if (key == "default_key") { i.usesKey(wordFrom(where_, v)); return true; }
+    if (key == "signing_keys") { keysFrom(where_, v, i); return true; }
+    if (key == "algorithms") {
+        i.allowsAny();
+        for (a in wordsFrom(where_, v)) { i.allowsAlgorithm(a); }
+        return true;
+    }
+    if (key == "https" or key == "ssl_options") { httpsFrom(where_, v, p); return true; }
+    if (key == "discovery") { discoveryFrom(where_, v, p); return true; }
+    if (key == "discovery_endpoint_params") {
+        p.forgetParams();
+        for (x in pairsIn(where_, v)) { p.param(wordFrom(where_, x.at(0)), wordFrom(where_, x.at(1))); }
+        return true;
+    }
+    if (key == "jwks_url") {
+        if (p.jwksUri == "") { let known = p.says("jwks_uri", wordFrom(where_, v)); }
+        return true;
+    }
+    for (name in ["issuer", "jwks_uri", "token_endpoint", "authorization_endpoint", "end_session_endpoint", "discovery_endpoint_path"]) {
+        if (name == key) { return p.says(key, wordFrom(where_, v)); }
+    }
+    return false;
+}
+# One of the keys of a resource server.
+safe func tellServer(where_: string, key: string, v: Term, to: ResourceServer): bool {
+    let s = to;
+    if (key == "verify_aud" or key == "require_exp") { s.decides(key, flagIn(where_, v)); return true; }
+    if (key == "extra_scopes_source") { return s.says("additional_scopes_key", wordFrom(where_, v)); }
+    if (key == "preferred_username_claims") { s.namesBy(wordsFrom(where_, v)); return true; }
+    if (key == "scope_aliases") {
+        let all = ScopeAliases();
+        for (x in pairsIn(where_, v)) {
+            var scopes: list[string] = [];
+            let to_ = x.at(1);
+            if (to_.kind == LIST) { scopes = wordsFrom(where_, to_); } else { scopes = scopeWords(wordFrom(where_, to_)); }
+            all.add(wordFrom(where_, x.at(0)), scopes);
+        }
+        s.aliased(all);
+        return true;
+    }
+    if (key == "scope_prefix" or key == "resource_server_type" or key == "scope_pattern_syntax" or key == "oauth_provider_id") {
+        return s.says(key, wordFrom(where_, v));
+    }
+    return false;
+}
+
+## All that the application is told: `{key, value}` each.
+pub safe func oauth2From(all: list[Term], to: OauthSettings): void {
+    let o = to;
+    let root = o.provider("")!;
+    let servers = o.servers;
+    for (t in all) {
+        let name = t.at(0);
+        let key = name.text;
+        let v = t.at(1);
+        if (key == "resource_server_id") { let r = servers.root; r.called(wordFrom(key, v)); } else if (key == "default_oauth_provider") {
+            o.defaultsTo(wordFrom(key, v));
+        } else if (key == "key_config") {
+            for (x in pairsIn(key, v)) {
+                let word = wordFrom(key, x.at(0));
+                if (not tellProvider(key, word, x.at(1), root)) { throw unknownKey(key, word); }
+            }
+        } else if (key == "resource_servers") {
+            servers.clear();
+            for (x in pairsIn(key, v)) {
+                let s = ResourceServer(wordFrom(key, x.at(0)));
+                for (y in pairsIn(key, x.at(1))) {
+                    let word = wordFrom(key, y.at(0));
+                    # (it is found by its name in the map)
+                    if (word != "id" and not tellServer(key, word, y.at(1), s)) { throw unknownKey(key, word); }
+                }
+                servers.put(s);
+            }
+        } else if (key == "oauth_providers") {
+            o.clearProviders();
+            for (x in pairsIn(key, v)) {
+                let p = o.addProvider(wordFrom(key, x.at(0)));
+                for (y in pairsIn(key, x.at(1))) {
+                    let word = wordFrom(key, y.at(0));
+                    if (not tellProvider(key, word, y.at(1), p)) { throw unknownKey(key, word); }
+                }
+            }
+        } else if (not tellServer(key, key, v, servers.root) and not tellProvider(key, key, v, root)) { throw unknownKey("", key); }
+    }
+}

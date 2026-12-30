@@ -1,0 +1,242 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_oauth2/src/rabbit_auth_backend_oauth2.erl
+
+# Users who bring a token instead of a password. The token says who they are, and its scopes what they may do.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_DOUBLE, TAG_LONG);
+from rabbit_common.rabbit_json import (floatFromBits);
+from rabbit_common.rabbit_misc import (sortedTexts);
+from rabbit_common.terms import (fieldNamed, isList, isMap, isText);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_rar import (scopesOfDetails);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_resource_server import (ResourceServer);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_scope import (REGEX, scopesWithin);
+from rabbitmq_web_dispatch.http import (percentEncoded);
+
+const MOST_SCOPES: int = 2048;
+const PARTY_SCOPES: string = "authorization.permissions.scopes";
+const NEVER: int = -1;
+
+func nonEmpty(parts: list[string]): list[string] {
+    var out: list[string] = [];
+    for (p in parts) { if (p != "") { out.push(p); } }
+    return out;
+}
+
+# The scopes in a claim: a list, a text with spaces, or an object with one of them under the name of the resource server.
+func scopesIn(v: FieldValue, server: string): list[string] {
+    var out: list[string] = [];
+    if (isText(v)) { for (w in v.text.split(" ")) { if (w != "") { out.push(w); } } }
+    if (isList(v)) { for (i in v.items) { if (isText(i.value)) { out.push(i.value.text); } } }
+    if (isMap(v)) {
+        match fieldNamed(v, server) {
+            Some(x) => {
+                if (isText(x)) { for (w in x.text.split(" ")) { if (w != "") { out.push(server + "." + w); } } }
+                if (isList(x)) { for (i in x.items) { if (isText(i.value)) { out.push(server + "." + i.value.text); } } }
+            }
+            None => {}
+        }
+    }
+    return out;
+}
+# Those at the end of a path such as `realm_access.roles`; lists on the way are gone through.
+func scopesAt(v: FieldValue, path: list[string], from_: int, server: string, edits out: list[string]): void {
+    let isLast = from_ == path.length() - 1;
+    if (isMap(v)) {
+        match fieldNamed(v, path[from_]) {
+            Some(x) => {
+                if (isLast) { for (s in scopesIn(x, server)) { out.push(s); } } else if (isMap(x)) {
+                    scopesAt(x, path, from_ + 1, server, edits: out);
+                } else if (isList(x)) { scopesInItems(x, path, from_ + 1, server, edits: out); }
+            }
+            None => {}
+        }
+    }
+}
+func scopesInItems(all: FieldValue, path: list[string], from_: int, server: string, edits out: list[string]): void {
+    let isLast = from_ == path.length() - 1;
+    for (i in all.items) {
+        if (isMap(i.value)) {
+            match fieldNamed(i.value, path[from_]) {
+                Some(x) => {
+                    if (isMap(x)) {
+                        if (not isLast) { scopesAt(x, path, from_ + 1, server, edits: out); }
+                    } else if (isList(x)) {
+                        if (isLast) {
+                            for (y in x.items) { for (s in scopesIn(y.value, server)) { out.push(s); } }
+                        } else { scopesInItems(x, path, from_ + 1, server, edits: out); }
+                    } else { for (s in scopesIn(x, server)) { out.push(s); } }
+                }
+                None => {}
+            }
+        }
+    }
+}
+## The scopes at `path` in the claims.
+pub func scopesByPath(claims: FieldValue, path: string, server: string): list[string] {
+    var out: list[string] = [];
+    let pieces = path.split(".");
+    let words = nonEmpty(pieces);
+    if (words.length() > 0) { scopesAt(claims, words, 0, server, edits: out); }
+    return out;
+}
+
+## All the scopes for the resource server, from wherever they are, without its prefix.
+pub func normalScopes(claims: FieldValue, s: ResourceServer): list[string] {
+    var all: list[string] = [];
+    match fieldNamed(claims, "scope") {
+        Some(x) => { if (not isMap(x)) { for (t in scopesIn(x, s.id)) { all.push(t); } } }
+        None => {}
+    }
+    for (t in scopesByPath(claims, PARTY_SCOPES, s.id)) { all.push(t); }
+    for (p in s.otherScopes.split(" ")) { for (t in scopesByPath(claims, p, s.id)) { all.push(t); } }
+    let named = all.length();
+    for (i in 0..named) { for (t in s.aliases.meant(all[i])) { all.push(t); } }
+    match fieldNamed(claims, "authorization_details") {
+        Some(d) => { for (t in scopesOfDetails(d, s.id, s.type_)) { all.push(t); } }
+        None => {}
+    }
+    var seen: dict[string, bool] = {};
+    var out: list[string] = [];
+    for (t in scopesWithin(all, s.prefix)) {
+        if (not seen.contains(t)) {
+            seen[t] = true;
+            out.push(t);
+        }
+    }
+    return out;
+}
+
+## A token whose signature is good, for one resource server.
+pub class TokenState {
+    pub let claims: FieldValue;
+    pub let scopes: list[string];
+    pub let syntax: string;
+    let needsExpiry: bool;
+    let server: ResourceServer;
+    pub func constructor(claims: FieldValue, server: ResourceServer) {
+        self.claims = claims;
+        self.server = server;
+        self.syntax = server.syntax;
+        self.needsExpiry = server.needsExpiry;
+        let mine = normalScopes(claims, server);
+        self.scopes = mine;
+    }
+    pub func hasTooMany(): bool { return self.scopes.length() > MOST_SCOPES; }
+    ## Who it is: the first of the claims that has a text.
+    pub func name(): string { return self.nameBy(self.server.nameClaims); }
+    func nameBy(claims: list[string]): string {
+        for (c in claims) {
+            match fieldNamed(self.claims, c) {
+                Some(x) => { if (isText(x)) { return x.text; } }
+                None => {}
+            }
+        }
+        return "unknown";
+    }
+    ## Whether `fresh` can take the place of this one: it is of the same user.
+    pub func isOfSame(fresh: TokenState): bool {
+        let by = fresh.server.nameClaims;
+        return self.nameBy(by) == fresh.nameBy(by);
+    }
+    pub func tags(): list[string] {
+        let found = scopesWithin(self.scopes, "tag:");
+        return sortedTexts(found);
+    }
+    ## In seconds since 1970, -1 for never.
+    pub func expiresAt(): int {
+        match fieldNamed(self.claims, "exp") {
+            Some(x) => {
+                if (not isNumber(x)) { return NEVER; }
+                if (x.tag != TAG_DOUBLE) { return x.num; }
+                # (more seconds than an integer has are for ever)
+                let n = floatFromBits(x.num, 11, 52);
+                if (n > 1.0e15) { return 1000000000000000; }
+                if (n < 0.0) { return 0; }
+                return n as int;
+            }
+            None => { return NEVER; }
+        }
+    }
+    ## Why it does not count at that time, "" if it does.
+    pub func problemAt(now: int): string {
+        match fieldNamed(self.claims, "exp") {
+            Some(x) => {
+                if (not isNumber(x)) { return "Provided JWT token has an invalid exp claim: value is not a number"; }
+                let end = self.expiresAt();
+                if (end > now) { return ""; }
+                return "Provided JWT token has expired at timestamp " + end.to_string() + " (validated at " + now.to_string() + ")";
+            }
+            None => {
+                if (self.needsExpiry) { return "Provided JWT token has no exp claim"; }
+                return "";
+            }
+        }
+    }
+    ## The scopes with `{vhost}` and `{claim}` filled in. `isKey`: they are to be compared with the binding key of a topic, and what
+    ## is filled in must not have wildcards of topics.
+    pub func scopesFor(vhost: string, isKey: bool): list[string] {
+        var out: list[string] = [];
+        for (s in self.scopes) { if (s.contains("{")) { out.push(self._filled(s, vhost, isKey)); } else { out.push(s); } }
+        return out;
+    }
+    # Nothing at all if it cannot be done.
+    func _filled(scope: string, vhost: string, isKey: bool): string {
+        let parts = scopeParts(scope);
+        var out: list[string] = [];
+        var i = 0;
+        let n = parts.length();
+        while (i < n) {
+            if (parts[i] == "{") {
+                if (i + 1 < n) {
+                    var value = parts[i + 1];
+                    if (value == "vhost") { value = vhost; } else {
+                        match fieldNamed(self.claims, parts[i + 1]) {
+                            Some(x) => { if (isText(x)) { value = x.text; } }
+                            None => {}
+                        }
+                    }
+                    if (isKey and hasWildcardWord(value)) { return ""; }
+                    if (self.syntax == REGEX) { out.push(literalPattern(value)); } else { out.push(percentEncoded(value)); }
+                    if (i + 2 < n and parts[i + 2] != "}") { return ""; }
+                }
+                i = i + 3;
+            } else {
+                out.push(parts[i]);
+                i = i + 1;
+            }
+        }
+        return out.join("");
+    }
+}
+func isNumber(v: FieldValue): bool { return v.tag == TAG_LONG or v.tag == TAG_DOUBLE; }
+func hasWildcardWord(text: string): bool {
+    for (w in text.split(".")) { if (w == "*" or w == "#") { return true; } }
+    return false;
+}
+func literalPattern(text: string): string {
+    var out: list[string] = [];
+    for (i in 0..text.length()) {
+        let c = text.substring(i, i + 1);
+        if ("\\^$.|?*+()[]{}-".contains(c)) { out.push("\\" + c); } else if (c == "/") { out.push("\\x2F"); } else { out.push(c); }
+    }
+    return out.join("");
+}
+# Cut before and after each of `{`, `.`, `*` and `}`, without empty ones at the end.
+func scopeParts(scope: string): list[string] {
+    var out: list[string] = [];
+    var from_ = 0;
+    let n: int = scope.length();
+    for (i in 0..n) {
+        let c = scope.substring(i, i + 1);
+        if (c == "{" or c == "." or c == "*" or c == "}") {
+            out.push(scope.substring(from_, i));
+            out.push(c);
+            from_ = i + 1;
+        }
+    }
+    if (from_ < n) { out.push(scope.substring(from_, n)); }
+    return out;
+}

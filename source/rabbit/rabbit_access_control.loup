@@ -4,14 +4,15 @@
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
 # Ports: deps/rabbit/src/rabbit_access_control.erl (partial)
 # Ports: deps/rabbit/src/rabbit_auth_backend_internal.erl (partial)
+# Ports: deps/rabbit/src/rabbit_auth_backend_authn_state.erl
 
 # Users, their permissions, and the checks on them.
 
 from rabbit_common.lent import (Lent);
 from rabbit.auth_questions import (AskBook, OutsideAnswer, QuestionDesk);
 from rabbit.auth_settings import (AuthSettings, BackendChain, ChainLink, DUMMY_BACKEND, INTERNAL_BACKEND, LOOPBACK_BACKEND,
-    pluginOfBackend);
-from rabbit.patterns import (BadPattern, Pattern, Patterns);
+    OAUTH2_BACKEND, pluginOfBackend);
+from rabbit.patterns import (BadPattern, Pattern, Patterns, escapedPattern);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64);
 from rabbit_common.terms import (MapOf, textList);
 from io.buffer import (BufferView);
@@ -25,6 +26,9 @@ from rabbitmq_auth_backend_cache.rabbit_auth_cache import (AuthCache, AuthVerdic
 from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap import (FOR_RESOURCE, FOR_TOPIC, FOR_VHOST, LDAP_BACKEND, LdapCheck,
     withoutWildcards);
 from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap_util import (LdapArgs);
+from rabbitmq_auth_backend_oauth2.rabbit_auth_backend_oauth2 import (TokenState);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_scope import (ScopeCheck);
+from rabbitmq_auth_backend_oauth2.uaa_jwt_jwt import (JsonWebToken);
 from rabbitmq_auth_backend_http.rabbit_auth_backend_http import (ASK_RESOURCE, ASK_TOPIC, ASK_USER, ASK_VHOST, HTTP_BACKEND,
     QueryParts);
 
@@ -79,17 +83,6 @@ class Permission {
     }
 }
 
-## `text` with what is special in a pattern taken as itself.
-func escaped(text: string): string {
-    var out = "";
-    for (var i = 0; i < text.length(); i = i + 1) {
-        let c = text.substring(i, i + 1);
-        if ("\\^$.[]|()?*+{}-#".contains(c)) { out = out + "\\"; }
-        out = out + c;
-    }
-    return out;
-}
-
 func hasWildcard(text: string): bool {
     for (w in text.split(".")) { if (w == "*" or w == "#") { return true; } }
     return false;
@@ -113,8 +106,8 @@ class TopicPermission {
         self.ofClients = Patterns();
         self.write = write;
         self.read = read;
-        self.writeText = write.replace("{username}", escaped(user)).replace("{vhost}", escaped(vhost));
-        self.readText = read.replace("{username}", escaped(user)).replace("{vhost}", escaped(vhost));
+        self.writeText = write.replace("{username}", escapedPattern(user)).replace("{vhost}", escapedPattern(vhost));
+        self.readText = read.replace("{username}", escapedPattern(user)).replace("{vhost}", escapedPattern(vhost));
         let writable = self.writeText;
         let readable = self.readText;
         self.writeNames = namePattern(writable, by);
@@ -130,11 +123,11 @@ class TopicPermission {
         let all = self.ofClients;
         if (what == WRITE) {
             if (not self.write.contains("{client_id}")) { return self.covers(what, key); }
-            return namePattern(self.writeText.replace("{client_id}", escaped(client)), all).covers(key);
+            return namePattern(self.writeText.replace("{client_id}", escapedPattern(client)), all).covers(key);
         }
         if (not self.read.contains("{client_id}")) { return self.covers(what, key); }
         if (self.neverReads or hasWildcard(client)) { return false; }
-        return namePattern(self.readText.replace("{client_id}", escaped(client)), all).covers(key);
+        return namePattern(self.readText.replace("{client_id}", escapedPattern(client)), all).covers(key);
     }
 }
 
@@ -169,6 +162,19 @@ pub class User {
     pub func book(): AskBook { return self.rights.book; }
     ## Why the last check failed, if a backend says.
     pub func whyNot(): string { return self.rights.why; }
+    ## When what it logged in with expires, in seconds since 1970; -1 for never.
+    pub func expiresAt(): int { return self.rights.expiresAt(); }
+    ## Takes a new token, with the tags in it, instead of the one that it logged in with; false if that is another user's.
+    pub safe modifier func renews(t: TokenState, tags: list[string]): bool {
+        let r = self.rights;
+        if (not r.isSame(t)) { return false; }
+        self.tags = r.renew(t, tags);
+        return true;
+    }
+    pub func isExpiredAt(now: int): bool {
+        let end = self.expiresAt();
+        return end >= 0 and end <= now;
+    }
     pub func hasTag(tag: string): bool {
         for (t in self.tags) { if (t == tag) { return true; } }
         return false;
@@ -594,7 +600,8 @@ pub class AccessControl {
             let l = chain.at(i);
             let v = self._authenticate(l.authn, t, book);
             if (v.isYes) {
-                let w = self._authorise(l.authz, v.name, t, book);
+                var w = v;
+                if (l.authn != OAUTH2_BACKEND or l.authz != OAUTH2_BACKEND) { w = self._authorise(l.authz, v.name, t, book); }
                 if (w.isYes) { return self._welcome(l, v, w, t, book); }
                 refusal = w.why;
             } else { refusal = v.why; }
@@ -615,7 +622,17 @@ pub class AccessControl {
         for (x in w.tags) { if (not tags.contains(x)) { tags.push(x); } }
         let u = User(v.name, tags, "", []);
         let mine = [self];
-        u.hold(Rights(mine, l.authz, v.name, tags, t, w.dn, book));
+        let r = Rights(mine, l.authz, v.name, tags, t, w.dn, book);
+        match v.token {
+            Some(x) => { r.vouches(self._behind(l.authn), x, w.tags); }
+            None => {}
+        }
+        # (what is verified once is good for both)
+        match w.token {
+            Some(x) => { r.allows(x); }
+            None => {}
+        }
+        u.hold(r);
         return LoginOutcome(Some(u), "");
     }
     func _isThere(module: string): bool {
@@ -630,6 +647,11 @@ pub class AccessControl {
         if (module == CACHE_BACKEND) { return self._throughCache("user_login_authentication", self.auth.cache.authn, t, book); }
         if (module == HTTP_BACKEND) { return self._byWeb(t, book); }
         if (module == LDAP_BACKEND) { return self._byLdap(t, book); }
+        if (module == OAUTH2_BACKEND) {
+            let v = self._byToken(t.password, book);
+            if (v.why != "") { self.host.log("debug", Lent(v.why).text); }
+            return v;
+        }
         return failedWithin(t.name);
     }
     safe func _authorise(module: string, name: string, t: LoginTry, book: AskBook): AuthVerdict {
@@ -649,6 +671,14 @@ pub class AccessControl {
             let v = self._byLdap(t.called(name), book);
             if (v.isYes) { return v; }
             return AuthVerdict(false, name, [], v.why.replace(" failed authenticating ", " failed authorizing "), v.isError);
+        }
+        if (module == OAUTH2_BACKEND) {
+            let v = self._byToken(t.password, book);
+            if (not v.isYes) { return v; }
+            # (whoever says who it is says its tags as well)
+            let w = AuthVerdict(true, name, [], "", false);
+            w.brings(v.token!);
+            return w;
         }
         return failedWithin(name);
     }
@@ -711,9 +741,83 @@ pub class AccessControl {
         if (what == "user_login_authentication") { v = self._authenticate(module, t, book); } else {
             v = self._authorise(module, t.name, t, book);
         }
-        c.keep(key, v, now, -1);
+        var until = -1;
+        match v.token {
+            Some(x) => { if (x.expiresAt() >= 0) { until = now + x.expiresAt() * 1000 - self.host.wallMs(); } }
+            None => {}
+        }
+        # (what is expired already is not kept)
+        if (until > now or until == -1) { c.keep(key, v, now, until); }
         return v;
     }
+
+    # ---- users with a token
+
+    pub func wallSeconds(): int { return self.host.wallMs() / 1000; }
+    # The backend behind the cache.
+    func _behind(module: string): string {
+        if (module != CACHE_BACKEND) { return module; }
+        return self.auth.cache.authn;
+    }
+    # Whether the token is good, and what it says. A refusal has no name with it.
+    safe func _byToken(token: string, book: AskBook): AuthVerdict {
+        let failed = "Authentication using an OAuth 2/JWT token failed: ";
+        let read = JsonWebToken(token);
+        if (not read.isOne) { return refusedLogin(failed + "provided token is invalid"); }
+        let found = self.auth.oauth.servers.forToken(read.claims);
+        if (found.problem != "") {
+            return refusedLogin(NOT_FOR_US + "{error," + found.problem + "}");
+        }
+        let b = book;
+        # (the broker looks at the desk when it wakes)
+        self.host.wake();
+        let a = b.ask(self.desk, OAUTH2_BACKEND, found.server.provider + "\n" + token);
+        if (a.problem != "") { return refusedLogin(failed + a.problem); }
+        let state = TokenState(read.claims, found.server);
+        if (state.hasTooMany()) { return refusedLogin(failed + "{error,too_many_scopes}"); }
+        let why = state.problemAt(self.wallSeconds());
+        if (why != "") {
+            self.host.log("error", Lent(why).text);
+            return refusedLogin(failed + "\"" + why + "\"");
+        }
+        let v = AuthVerdict(true, state.name(), state.tags(), "", false);
+        v.brings(state);
+        return v;
+    }
+    ## Something new instead of what the user logged in with: "" if that is good, else why not. (Throws NotYet; it is asked once
+    ## more then. A user whose login does not expire has no use for it.)
+    pub safe func refresh(of: User, secret: string, book: AskBook): string {
+        if (of.expiresAt() < 0) { return ""; }
+        let v = self._byToken(secret, book);
+        if (not v.isYes) {
+            # (that is an error, not a refusal: it starts with `{error,`)
+            if (v.why.startsWith(NOT_FOR_US)) { return v.why.substring(NOT_FOR_US.length(), v.why.length()); }
+            return v.why;
+        }
+        let fresh = v.token!;
+        let u = of;
+        if (not u.renews(fresh, v.tags)) { return "Not allowed to change username on refreshed token"; }
+        return "";
+    }
+    safe func tokenMay(state: TokenState, q: AccessQuestion): AuthVerdict {
+        let why = state.problemAt(self.wallSeconds());
+        if (why != "") {
+            self.host.log("error", Lent(why).text);
+            return AuthVerdict(false, "", [], "\"" + why + "\"", true);
+        }
+        let c = ScopeCheck(state.syntax, self.store.patterns);
+        let what = permissionName(q.what);
+        let scopes = state.scopesFor(q.vhost, q.of == "topic" and q.what == READ);
+        var isYes = false;
+        if (q.of == "vhost") { isYes = c.opensVhost(scopes, q.vhost); } else if (q.of == "resource") {
+            isYes = c.allows(scopes, what, q.vhost, q.name);
+        } else { isYes = c.allowsTopic(scopes, what, q.vhost, q.name, q.key_); }
+        for (x in c.warnings) { self.host.log("warning", Lent(x).text); }
+        return AuthVerdict(isYes, "", [], "", false);
+    }
+
+    # ---- users of other servers
+
     safe func _byWeb(t: LoginTry, book: AskBook): AuthVerdict {
         let q = QueryParts();
         q.add("username", t.name);
@@ -873,7 +977,7 @@ pub class Rights {
     pub let isUsed: bool;
     let module: string;
     let name: string;
-    let tags: list[string];
+    var tags: list[string];
     let address: string;
     let client: string;
     let hasClient: bool;
@@ -882,6 +986,11 @@ pub class Rights {
     let password: string;
     let hasPassword: bool;
     pub let book: AskBook;
+    # What it brought to the backend that knows it, with that backend and the tags from elsewhere; and to the one that allows things.
+    var voucher: TokenState?;
+    var vouchedBy: string;
+    var otherTags: list[string];
+    var token: TokenState?;
     ## What the refusal of the last check says after its usual words.
     pub var why: string;
     pub func constructor(access: list[AccessControl], module: string, name: string, tags: list[string], t: LoginTry, dn: string,
@@ -899,11 +1008,68 @@ pub class Rights {
         self.hasPassword = not t.isVouched();
         self.book = book;
         self.why = "";
+        self.voucher = None;
+        self.vouchedBy = "";
+        self.otherTags = [];
+        self.token = None;
+    }
+    modifier func vouches(module: string, state: TokenState, others: list[string]): void {
+        self.voucher = Some(state);
+        self.vouchedBy = module;
+        self.otherTags = others;
+    }
+    modifier func allows(state: TokenState): void { self.token = Some(state); }
+    pub func expiresAt(): int {
+        match self.token {
+            Some(t) => { return t.expiresAt(); }
+            None => {}
+        }
+        match self.voucher {
+            Some(t) => { return t.expiresAt(); }
+            None => { return -1; }
+        }
+    }
+    func isSame(fresh: TokenState): bool {
+        match self.token {
+            Some(t) => { return t.isOfSame(fresh); }
+            None => {}
+        }
+        match self.voucher {
+            Some(t) => { return t.isOfSame(fresh); }
+            None => { return true; }
+        }
+    }
+    # The tags there are now. (Those of the other backends stay, if they were asked for what the user may do.)
+    safe modifier func renew(fresh: TokenState, tags: list[string]): list[string] {
+        var out: list[string] = [];
+        for (t in tags) { out.push(t); }
+        if (self.token == None) {
+            for (t in self.otherTags) { if (not out.contains(t)) { out.push(t); } }
+        } else { self.token = Some(fresh); }
+        if (self.voucher != None) { self.voucher = Some(fresh); }
+        self.tags = out;
+        let b = self.book;
+        b.revoke();
+        return out;
+    }
+    # Why nothing is allowed any more, whatever the backend says.
+    func _lapsed(): string {
+        if (self.token != None or self.voucher == None) { return ""; }
+        let end = self.expiresAt();
+        if (end < 0 or end > self.access[0].wallSeconds()) { return ""; }
+        return "credentials verified by " + self.vouchedBy + " have expired";
     }
     pub safe modifier func mayEnter(vhost: string): bool {
         let q = AccessQuestion("vhost", 0, "", vhost, "", "");
         let module = self.module;
+        if (self._isLapsed()) { return false; }
         return self._settled(self._ask(module, q));
+    }
+    modifier func _isLapsed(): bool {
+        let why = self._lapsed();
+        if (why == "") { return false; }
+        self.why = " by backend rabbit_auth_backend_authn_state: " + why;
+        return true;
     }
     pub safe modifier func may(what: int, kind: string, vhost: string, name: string): bool {
         return self._lasting(AccessQuestion("resource", what, kind, vhost, name, ""));
@@ -913,9 +1079,11 @@ pub class Rights {
     }
     # What was allowed is so for a while.
     safe modifier func _lasting(q: AccessQuestion): bool {
+        if (self._isLapsed()) { return false; }
         let b = self.book;
         let key = q.key();
-        if (b.isGranted(key)) { return true; }
+        let end = self.expiresAt();
+        if (b.isGranted(key) and (end < 0 or end > self.access[0].wallSeconds())) { return true; }
         let module = self.module;
         if (not self._settled(self._ask(module, q))) { return false; }
         b.grant(key);
@@ -932,6 +1100,11 @@ pub class Rights {
     safe func _ask(module: string, q: AccessQuestion): AuthVerdict {
         let a = self.access[0];
         if (not a._isThere(module)) { return AuthVerdict(false, "", [], "undef", true); }
+        match self.token {
+            # (what a token allows is in it: there is nothing to keep in the cache)
+            Some(t) => { return a.tokenMay(t, q); }
+            None => {}
+        }
         if (module == CACHE_BACKEND) { return self._cached(q); }
         if (module == HTTP_BACKEND) { return self._web(q); }
         if (module == LDAP_BACKEND) { return self._ldap(q); }
@@ -1041,6 +1214,9 @@ class AccessQuestion {
     }
     pub func key(): string { return [self.of, self.what.to_string(), self.kind, self.vhost, self.name, self.key_].join("\0"); }
 }
+
+# Before the reason why no resource server is for a token.
+const NOT_FOR_US: string = "Authentication using OAuth 2/JWT token failed: ";
 
 ## Somebody without a name who may do everything in this virtual host.
 pub safe func anyoneIn(vhost: string): User {

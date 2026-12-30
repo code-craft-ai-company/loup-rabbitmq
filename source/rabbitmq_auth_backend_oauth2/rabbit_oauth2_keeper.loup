@@ -1,0 +1,291 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_auth_backend_oauth2/src/uaa_jwt.erl (partial)
+# Ports: deps/rabbitmq_auth_backend_oauth2/src/uaa_jwks.erl
+# Ports: deps/oauth2_client/src/oauth2_client.erl (partial)
+
+# Looks at the signatures of tokens, and fetches the keys for that from the identity providers when one is not known. Whoever asks
+# while they are being fetched waits for the same answer.
+
+from oauth2_client.oauth2_client import (HTTP_TIMEOUT_MS, remarkOnProblem);
+from rabbit.auth_questions import (AuthQuestion, OutsideAnswer);
+from rabbit.auth_settings import (OAUTH2_BACKEND);
+from rabbit.outgoing import (OutgoingLines);
+from rabbit.rabbit import (Broker, BrokerPart);
+from rabbit.rabbit_ctl import (Request);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.readable_file import (textOfFile);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_httpc import (HttpAsk, HttpUser, WebAnswer, httpTarget);
+from rabbit_common.terms import (ListOf);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_provider import (InternalProvider, JSON_KEY, PEM_FILE_KEY, PEM_KEY, SigningKey,
+    keysInAnswer);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_schema import (OauthSettings);
+from rabbitmq_auth_backend_oauth2.uaa_jwt_jwk import (JsonWebKey, SigningKeyError, keyOfJson, keyOfPem);
+from rabbitmq_auth_backend_oauth2.uaa_jwt_jwt import (JsonWebToken, NO_KEY_ID);
+from rabbitmq_management.rabbit_mgmt_oauth_token_proxy import (PROVIDER_REQUEST, answerWith);
+from rabbitmq_auth_backend_oauth2.uaa_jwt_signature import (isSignedToken);
+
+func good(): OutsideAnswer { return OutsideAnswer("ok", ""); }
+func failedWith(why: string): OutsideAnswer { return OutsideAnswer("", "{error," + why + "}"); }
+
+safe func webKeyOf(k: SigningKey): JsonWebKey {
+    if (k.type_ == JSON_KEY) { return keyOfJson(k.value); }
+    if (k.type_ == PEM_KEY) { return keyOfPem(k.value, "invalid_pem_string"); }
+    match textOfFile(k.value) {
+        Some(there) => { let text: string = there; return keyOfPem(text, "invalid_pem_file"); }
+        None => { throw SigningKeyError("enoent"); }
+    }
+}
+safe func verified(t: JsonWebToken, k: SigningKey): OutsideAnswer {
+    try {
+        let key = webKeyOf(k);
+        if (isSignedToken(t, key)) { return good(); }
+        return OutsideAnswer("", "signature_invalid");
+    } catch (SigningKeyError as e) { return failedWith(e.message); }
+}
+
+# What is asked of one identity provider now, and who waits for that.
+class Errand {
+    pub let id: string;
+    pub let of: InternalProvider;
+    # The document that tells where everything is, or the keys.
+    pub let isDiscovery: bool;
+    pub let from_: string;
+    pub var waiting: list[AuthQuestion];
+    pub func constructor(id: string, of: InternalProvider, isDiscovery: bool, from_: string) {
+        self.id = id;
+        self.of = of;
+        self.isDiscovery = isDiscovery;
+        self.from_ = from_;
+        self.waiting = [];
+    }
+    pub modifier func waits(q: AuthQuestion): void { self.waiting.push(q); }
+}
+class KeyInbox implements HttpUser {
+    pub var out: dict[int, Errand];
+    # Answers that nobody has looked at yet.
+    pub var came: list[Arrival];
+    let broker: Broker;
+    pub func constructor(broker: Broker) {
+        self.out = {};
+        self.came = [];
+        self.broker = broker;
+    }
+    pub modifier func sent(id: int, e: Errand): void { self.out[id] = e; }
+    pub safe modifier func answered(id: int, answer: WebAnswer): void {
+        match self.out.remove(id) {
+            Some(e) => { self.came.push(Arrival(e, answer)); }
+            None => {}
+        }
+        let b = self.broker;
+        b.wake();
+    }
+    pub modifier func take(): Arrival? {
+        if (self.came.length() == 0) { return None; }
+        let first = self.came[0];
+        self.came.remove(0);
+        return Some(first);
+    }
+    pub func errandTo(id: string, isDiscovery: bool): Errand? {
+        for (e in self.out.values()) { if (e.id == id and e.isDiscovery == isDiscovery) { return Some(e); } }
+        return None;
+    }
+}
+# Requests that the management interface makes to a provider for a browser.
+class ProxyInbox implements HttpUser {
+    var out: dict[int, AuthQuestion];
+    let broker: Broker;
+    pub func constructor(broker: Broker) {
+        self.out = {};
+        self.broker = broker;
+    }
+    pub modifier func sent(id: int, q: AuthQuestion): void { self.out[id] = q; }
+    pub safe modifier func answered(id: int, answer: WebAnswer): void {
+        match self.out.remove(id) {
+            Some(q) => {
+                let a = answerWith(answer);
+                q.answer(a);
+            }
+            None => {}
+        }
+        let b = self.broker;
+        b.wake();
+    }
+}
+class Arrival {
+    pub let errand: Errand;
+    pub let answer: WebAnswer;
+    pub func constructor(errand: Errand, answer: WebAnswer) {
+        self.errand = errand;
+        self.answer = answer;
+    }
+}
+
+pub class OauthKeeper implements BrokerPart {
+    let broker: Broker;
+    let outgoing: OutgoingLines;
+    let settings: OauthSettings;
+    let inbox: KeyInbox;
+    let proxied: ProxyInbox;
+    pub func constructor(broker: Broker, outgoing: OutgoingLines, settings: Settings) {
+        self.broker = broker;
+        self.outgoing = outgoing;
+        self.settings = settings.auth.oauth;
+        self.inbox = KeyInbox(broker);
+        self.proxied = ProxyInbox(broker);
+    }
+    func _log(level: string, text: string): void { self.broker.log(level, text); }
+    pub func tick(now: int): void {}
+    pub safe modifier func work(): void {
+        let desk = self.broker.accessControl().desk;
+        let box_ = self.inbox;
+        var more = true;
+        while (more) {
+            match box_.take() {
+                Some(a) => { self._arrived(a.errand, a.answer); }
+                None => { more = false; }
+            }
+        }
+        more = true;
+        while (more) {
+            match desk.take(PROVIDER_REQUEST) {
+                Some(q) => { self._proxy(q); }
+                None => { more = false; }
+            }
+        }
+        more = true;
+        while (more) {
+            match desk.take(OAUTH2_BACKEND) {
+                Some(q) => { self._look(q, true); }
+                None => { more = false; }
+            }
+        }
+    }
+    # As `PROVIDER_REQUEST` tells: the provider, the method, the URL, and what to send, on lines.
+    safe func _proxy(q: AuthQuestion): void {
+        let parts = q.text.split("\n");
+        let target = httpTarget(parts[2]);
+        if (target.problem != "") { q.answer(OutsideAnswer("", target.problem)); return; }
+        let asks = HttpAsk(parts[1], target);
+        if (parts[1] == "POST") { asks.sends("application/x-www-form-urlencoded", parts[3]); }
+        let of = self.settings.provider(parts[0])!;
+        let o = self.outgoing;
+        let b = self.proxied;
+        let n = o.follow(asks, of.provider.tls, b, HTTP_TIMEOUT_MS);
+        b.sent(n, q);
+    }
+    # `mayFetch`: whether what is missing can be asked of the provider. It can once.
+    safe func _look(q: AuthQuestion, mayFetch: bool): void {
+        let at = q.text.indexOf("\n");
+        let id = q.text.substring(0, at);
+        let what = q.text.substring(at + 1, q.text.length());
+        match self.settings.provider(id) {
+            Some(p) => { self._token(q, id, p, what, mayFetch); }
+            None => {
+                if (self.settings.providerNames().length() == 0) { q.answer(failedWith("oauth_providers_not_found")); } else {
+                    q.answer(failedWith("{oauth_provider_not_found,<<\"" + id + "\">>}"));
+                }
+            }
+        }
+    }
+    safe func _token(q: AuthQuestion, id: string, p: InternalProvider, token: string, mayFetch: bool): void {
+        let t = JsonWebToken(token);
+        var keyId = t.keyId;
+        if (keyId == NO_KEY_ID) { keyId = p.defaultKey; }
+        match p.key(keyId) {
+            Some(k) => {
+                if (not p.mayUse(t.algorithm)) { q.answer(OutsideAnswer("", "signature_invalid")); return; }
+                q.answer(verified(t, k));
+                return;
+            }
+            None => {}
+        }
+        var shown = "undefined";
+        if (keyId != NO_KEY_ID) { shown = "<<\"" + keyId + "\">>"; }
+        if (not mayFetch) {
+            self._log("debug", "Signing key '" + shown + "' not found. Downloading is not allowed");
+            q.answer(failedWith("key_not_found"));
+            return;
+        }
+        self._log("debug", "Signing key '" + shown + "' not found. Downloading it... ");
+        if (p.provider.jwksUri != "") { self._fetchKeys(q, id, p); return; }
+        self._discover(q, id, p);
+    }
+    safe func _discover(q: AuthQuestion, id: string, p: InternalProvider): void {
+        let from_ = p.provider.discoveryEndpoint();
+        if (from_ == "") {
+            q.answer(failedWith("{missing_oauth_provider_attributes,[issuer]}"));
+            return;
+        }
+        self._send(q, id, p, true, from_);
+    }
+    safe func _fetchKeys(q: AuthQuestion, id: string, p: InternalProvider): void {
+        let from_ = p.provider.jwksUri;
+        self._send(q, id, p, false, from_);
+    }
+    safe func _send(q: AuthQuestion, id: string, p: InternalProvider, isDiscovery: bool, from_: string): void {
+        match self.inbox.errandTo(id, isDiscovery) {
+            Some(e) => { e.waits(q); return; }
+            None => {}
+        }
+        let target = httpTarget(from_);
+        if (target.problem != "") { q.answer(failedWith(target.problem)); return; }
+        if (isDiscovery) { self._log("debug", "Downloading oauth_provider using \"" + from_ + "\" "); } else {
+            self._log("debug", "Downloading signing keys from \"" + from_ + "\"");
+        }
+        let e = Errand(id, p, isDiscovery, from_);
+        e.waits(q);
+        let asks = HttpAsk("GET", target);
+        let o = self.outgoing;
+        let b = self.inbox;
+        let n = o.follow(asks, p.provider.tls, b, HTTP_TIMEOUT_MS);
+        b.sent(n, e);
+    }
+    safe func _arrived(e: Errand, a: WebAnswer): void {
+        var why = "";
+        if (e.isDiscovery) {
+            let p = e.of.provider;
+            let c = p.configurationIn(a, e.from_);
+            why = c.problem;
+            let remark = remarkOnProblem(c, e.from_);
+            if (remark != "") { self._log("error", remark); }
+            if (why == "") { p.learns(c); }
+        } else {
+            let f = keysInAnswer(a);
+            why = f.problem;
+            if (why == "") {
+                let p = e.of;
+                let keys = f.keys;
+                p.replaceKeys(keys);
+                self._log("debug", "Downloaded " + f.keys.length().to_string() + " signing keys");
+            } else { self._log("error", "Failed to download signing keys from \"" + e.from_ + "\": {error," + why + "}"); }
+        }
+        for (q in e.waiting) {
+            if (why != "") { q.answer(failedWith(why)); } else if (e.isDiscovery) {
+                # (now it is known where the keys are)
+                if (e.of.provider.jwksUri == "") { q.answer(failedWith("{missing_oauth_provider_attributes,[jwks_uri]}")); } else {
+                    self._fetchKeys(q, e.id, e.of);
+                }
+            } else { self._look(q, false); }
+        }
+    }
+    pub func hasWork(): bool {
+        let desk = self.broker.accessControl().desk;
+        return self.inbox.came.length() > 0 or desk.asks(OAUTH2_BACKEND) or desk.asks(PROVIDER_REQUEST);
+    }
+    pub func forced(user: string, vhost: string, why: string): void {}
+    pub func goodbye(now: int): bool { return true; }
+    pub func letGo(): void {}
+    ## A key more, on this node until it stops.
+    pub safe func answerTo(command: string, request: FieldValue, to: ListOf): void {
+        if (command != "add_signing_key") { return; }
+        let r = Request(request);
+        let root = self.settings.provider("")!;
+        if (r.has("json")) { root.addKey(r.arg(0), SigningKey(JSON_KEY, r.option("json"))); } else if (r.has("pem")) {
+            root.addKey(r.arg(0), SigningKey(PEM_KEY, r.option("pem")));
+        } else { root.addKey(r.arg(0), SigningKey(PEM_FILE_KEY, r.option("pem_file"))); }
+    }
+}

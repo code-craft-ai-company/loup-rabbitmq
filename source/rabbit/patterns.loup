@@ -1,77 +1,99 @@
 @mode(host.dual)
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_re.erl (partial)
 
-# Regular expressions, and those that were compiled before. Definitions are read again for each change that an administrator makes
-# on trial, with the patterns of all permissions and policies in them, and what a compiled one takes is not given back.
+# Regular expressions of users: neither too long nor tried for too long. Those that were compiled before are kept: definitions are read
+# again for each change that an administrator makes on trial, with the patterns of all permissions and policies in them.
 
-from system.regex import (Regex);
+from loup_pcre.pcre import (Pcre, compilePcre);
+from loup_pcre.pcre_parser import (PcreError);
+from rabbit_common.rabbit_misc import (codesOf, textOfCodes);
 
 # (more are there only when they have the ids of clients in them)
 const MOST_PATTERNS: int = 10000;
+pub const MATCH_LIMIT: int = 50000;
+pub const MAX_PATTERN_LENGTH: int = 4096;
+pub const TOO_LONG: string = "pattern_too_long";
+pub const HEAP_LIMIT: string = "heap_limit_not_allowed";
+const METACHARACTERS: string = "\\^$.|?*+()[]{}-";
 
+## `message` as Erlang shows the reason. If the pattern is wrong at a place: `what` is, and `place`; else that is -1.
 pub class BadPattern : Exception {
-    pub func constructor(message: string) { super(message); }
+    pub let what: string;
+    pub let place: int;
+    pub func constructor(message: string, what: string, place: int) {
+        super(message);
+        self.what = what;
+        self.place = place;
+    }
 }
 
-## A regular expression. (Natively, Loup 1.36.1 loses the places of the groups, 73 bytes, each time that one is not found in a text.
-## So what is searched for here is found always: either the pattern, behind anything, or a last group with nothing in it.)
+## A regular expression.
 pub class Pattern {
-    let regex: Regex;
-    let last: int;
-    pub func constructor(regex: Regex, last: int) {
-        self.regex = regex;
-        self.last = last;
-    }
+    let compiled: Pcre;
+    pub func constructor(compiled: Pcre) { self.compiled = compiled; }
     ## Whether it is somewhere in `text`.
-    pub func isMatch(text: string): bool {
-        match self.regex.findFirst(text) {
-            Some(m) => { return m.groupByIndex(self.last) == None; }
+    pub safe func isMatch(text: string): bool { return self.isMatchWithin(text, MATCH_LIMIT); }
+    ## The same, but not if it takes more tries.
+    pub safe func isMatchWithin(text: string, limit: int): bool {
+        match self.compiled.find(text, limit) {
+            Some(m) => { return true; }
             None => { return false; }
         }
     }
     ## Whether the first that is found is all of `text`.
-    pub func isAllOf(text: string): bool {
-        match self.regex.findFirst(text) {
-            Some(m) => { return m.groupByIndex(self.last) == None and m.groupByIndex(1) == Some(text); }
+    pub safe func isAllOf(text: string): bool {
+        match self.compiled.find(text, MATCH_LIMIT) {
+            Some(m) => { return m.places[0] == 0 and m.places[1] == text.byteLength(); }
             None => { return false; }
         }
     }
 }
+safe func patternMade(text: string, isUnicode: bool, isCaseless: bool): Pattern {
+    if (text.byteLength() > MAX_PATTERN_LENGTH) { throw BadPattern(TOO_LONG, TOO_LONG, -1); }
+    if (text.contains("(*LIMIT_HEAP=")) { throw BadPattern(HEAP_LIMIT, HEAP_LIMIT, -1); }
+    try {
+        let p = compilePcre(text, isUnicode, isCaseless);
+        return Pattern(p);
+    } catch (PcreError as e) {
+        let what = e.message;
+        throw BadPattern("{\"" + what.split("\\").join("\\\\") + "\"," + e.place.to_string() + "}", what, e.place);
+    }
+}
 pub safe func compilePattern(text: string): Result[Pattern, string] {
-    # (first as it is, for what is wrong with it)
-    match Regex.compile(text) {
-        Ok(r) => {}
-        Err(e) => { return Err(e); }
+    try {
+        let p = patternMade(text, false, false);
+        return Ok(p);
+    } catch (BadPattern as e) { return Err(e.message); }
+}
+## A pattern for just this text.
+pub func escapedPattern(text: string): string {
+    var out: list[int] = [];
+    for (c in codesOf(text)) {
+        if (c < 128 and METACHARACTERS.contains(textOfCodes([c]))) { out.push(92); }
+        out.push(c);
     }
-    match Regex.compile("(?:[\\s\\S]*?(" + text + "))|()") {
-        Ok(r) => {
-            var last = 0;
-            match r.findFirst("") {
-                Some(m) => { last = m.groupCount() - 1; }
-                None => {}
-            }
-            return Ok(Pattern(r, last));
-        }
-        Err(e) => { return Err(e); }
-    }
+    return textOfCodes(out);
 }
 
 pub class Patterns {
     var known: dict[string, Pattern];
     pub func constructor() { self.known = {}; }
-    pub safe modifier func compiled(text: string): Pattern {
-        match self.known.get(text) {
+    pub safe modifier func compiled(text: string): Pattern { return self._kept("b" + text, text, false, false); }
+    ## With letters of any case.
+    pub safe modifier func caseless(text: string): Pattern { return self._kept("i" + text, text, false, true); }
+    ## Of characters instead of bytes, with all letters of the world in \w.
+    pub safe modifier func unicode(text: string): Pattern { return self._kept("u" + text, text, true, false); }
+    safe modifier func _kept(key: string, text: string, isUnicode: bool, isCaseless: bool): Pattern {
+        match self.known.get(key) {
             Some(r) => { return r; }
             None => {}
         }
-        match compilePattern(text) {
-            Ok(r) => {
-                if (self.known.length() >= MOST_PATTERNS) { self.known.clear(); }
-                self.known[text] = r;
-                return r;
-            }
-            Err(e) => { throw BadPattern(e); }
-        }
+        let r = patternMade(text, isUnicode, isCaseless);
+        if (self.known.length() >= MOST_PATTERNS) { self.known.clear(); }
+        self.known[key] = r;
+        return r;
     }
 }

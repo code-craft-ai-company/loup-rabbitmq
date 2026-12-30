@@ -6,7 +6,7 @@
 # Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_static.erl
 # Ports: deps/rabbitmq_management/src/rabbit_mgmt_wm_redirect.erl
 # Ports: deps/rabbitmq_management/src/rabbit_mgmt_login.erl
-# Ports: deps/rabbitmq_management/src/rabbit_mgmt_oauth_bootstrap.erl (partial)
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_oauth_bootstrap.erl
 # Ports: deps/rabbitmq_web_dispatch/src/rabbit_web_dispatch_access_control.erl (partial)
 # Ports: deps/rabbitmq_web_dispatch/src/rabbit_cowboy_stream_h.erl
 
@@ -14,8 +14,11 @@
 
 from rabbit.auth_questions import (NotYet);
 from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_json import (jsonOf, jsonString);
 from rabbit_common.rabbit_misc import (codesOf, textBefore);
+from rabbit_common.terms import (MapOf);
 from rabbit.rabbit_store import (crc32c);
+from rabbitmq_management.rabbit_mgmt_oauth_token_proxy import (externalAuthority, proxyMetadata, proxyToken);
 from rabbitmq_management.rabbit_mgmt_util import (Backstage, Call, Halt, POLICYMAKERS, halt,
     hasTagOf, notFound, originAllowed);
 from rabbitmq_management.rabbit_mgmt_wm_definitions import (bulkDeleteApi, clusterNameApi, definitionsApi,
@@ -364,8 +367,7 @@ safe func signIn(call: Call): void {
         }
         throw halt(400, "bad_request", "Malformed authorization header");
     }
-    # (tokens are of OAuth 2, which is not there: nobody is called "")
-    if (kind.startsWith("bearer ")) { c.login("", said.substring(7, said.length())); return; }
+    if (kind.startsWith("bearer ")) { c.loginWithToken(said.substring(7, said.length())); return; }
     let why = "HTTP access denied: no credentials";
     c.stage.broker.log("warning", why);
     if (c.stage.settings.basicAuthOff) { throw halt(401, "not_authorised", why); }
@@ -535,6 +537,8 @@ pub class ManagementSite implements HttpSite {
             self._login(c);
         } else if (name == "js/oidc-oauth/bootstrap.js") {
             self._bootstrap(c);
+        } else if (name.startsWith(TOKEN_ENDPOINT) and (rest.length() == 4 or (rest.length() == 5 and rest[4] == "openid-configuration"))) {
+            if (rest.length() == 4) { proxyToken(c, rest[3]); } else { proxyMetadata(c, rest[3], self.prefix); }
         } else if (name == "api" or name == "stats" or name == "doc/stats.html") {
             self._redirect(c, self.prefix + "/api/index.html");
         } else if (name == "cli") {
@@ -623,7 +627,8 @@ pub class ManagementSite implements HttpSite {
         }
     }
     func _home(c: Call, query: string): string {
-        let at = "http://" + c.request.header("host") + self.prefix + "/";
+        let r = c.request;
+        let at = externalAuthority(r.scheme(), r.host(), r.port(), "", "", "") + self.prefix + "/";
         if (query == "") { return at; }
         return at + "?" + query;
     }
@@ -636,6 +641,19 @@ pub class ManagementSite implements HttpSite {
     func _cookie(name: string, value: string, seconds: int): string {
         return name + "=" + value + "; Max-Age=" + seconds.to_string() + "; Path=" + self.prefix
             + "/js/oidc-oauth/bootstrap.js; HttpOnly; SameSite=Strict";
+    }
+    # One that tells the page something, which it asks for at once.
+    func _briefly(c: Call, name: string, value: string): string {
+        if (c.request.isTls) { return self._cookie(name, value, 30) + "; Secure"; }
+        return self._cookie(name, value, 30);
+    }
+    safe func _loginWithToken(call: Call, token: string): void {
+        let c = call;
+        try { c.loginWithToken(token); } catch (Halt as h) {
+            self._goHome(c, "error=Not_Authorized", "");
+            return;
+        }
+        self._goHome(c, "", self._briefly(c, ACCESS_TOKEN, token));
     }
     # How the user interface is told in which way to log in.
     safe func _login(call: Call): void {
@@ -650,8 +668,10 @@ pub class ManagementSite implements HttpSite {
                 None => { isFine = false; }
             }
             if (not isFine) { c.send(HttpReply(400, "", "")); return; }
-            # (a token is of OAuth 2)
-            if (fieldIn(form, "access_token") != None) { self._goHome(c, "error=Not_Authorized", ""); return; }
+            match fieldIn(form, ACCESS_TOKEN) {
+                Some(t) => { self._loginWithToken(c, t); return; }
+                None => {}
+            }
         } else if (not c.is_("GET")) {
             wrongMethod(c);
             return;
@@ -663,37 +683,77 @@ pub class ManagementSite implements HttpSite {
                 None => { if (value == "" and c.is_("POST")) { value = c.request.header("x-" + name); } }
             }
             if (value != "") {
-                if (isMechanism(value)) { self._goHome(c, "", self._cookie(name, value, 30)); } else { self._goHome(c, "", ""); }
+                if (isMechanism(value)) { self._goHome(c, "", self._briefly(c, name, value)); } else { self._goHome(c, "", ""); }
                 return;
             }
         }
-        if (c.is_("GET") and c.request.param("access_token") != None) { wrongMethod(c); return; }
+        if (c.is_("GET") and c.request.param(ACCESS_TOKEN) != None) { wrongMethod(c); return; }
         self._goHome(c, "", "");
     }
+    # The page asks for this before all else: how to log in, and the token if there is one already.
     safe func _bootstrap(call: Call): void {
         let c = call;
-        var settings = "{\"oauth_enabled\":false}";
+        let own = self.stage.settings.oauth;
+        let facts = own.facts(self.stage.broker.settings.auth.oauth);
         let r = HttpReply(200, "text/javascript; charset=utf-8", "");
-        for (name in ["preferred_auth_mechanism", "strict_auth_mechanism"]) {
-            var value = c.request.header("x-" + name);
-            match c.request.cookie(name) {
-                Some(v) => {
-                    value = v;
-                    r.setHeader("set-cookie", self._cookie(name, "", 0));
-                }
-                None => {}
-            }
-            if (value == "basic") { settings = "{\"" + name + "\":{\"type\":\"basic\"},\"oauth_enabled\":false}"; }
+        let all = MapOf();
+        let m = mechanismAsked(c.request);
+        if (m.isInCookie) { r.addHeader("set-cookie", self._cookie(m.name, "", 0)); }
+        if (m.value == "basic" or (m.value.startsWith("oauth2:") and facts.names(m.value.substring(7, m.value.length())))) {
+            let how = MapOf();
+            how.text("type", textBefore(m.value, ":"));
+            if (m.value != "basic") { how.text("resource_id", m.value.substring(7, m.value.length())); }
+            all.add(m.name, how.value());
         }
-        var text = "import {" + HELPERS.join(",") + "} from './helper.js';set_oauth_settings(" + settings + ");";
-        for (h in HELPERS) { text = text + "window." + h + " = " + h + ";"; }
-        r.setText(text);
+        own.shown(facts, all);
+        var parts = ["import {" + HELPERS.join(",") + "} from './helper.js';set_oauth_settings(" + jsonOf(all.value()) + ");"];
+        if (facts.isOn) {
+            let said = c.request.header("authorization");
+            var token = "";
+            if (said.to_lowercase().startsWith("bearer ")) { token = said.substring(7, said.length()).trim(); } else {
+                match c.request.cookie(ACCESS_TOKEN) {
+                    Some(t) => {
+                        token = t;
+                        r.addHeader("set-cookie", self._cookie(ACCESS_TOKEN, "", 0));
+                    }
+                    None => {}
+                }
+            }
+            if (token != "") { parts.push("set_token_auth(" + jsonString(token) + ");"); }
+        }
+        for (h in HELPERS) { parts.push("window." + h + " = " + h + ";"); }
+        r.setText(parts.join(""));
         c.noCache();
         c.send(r);
     }
 }
+# Which way to log in the browser was told to take.
+class MechanismAsked {
+    pub let name: string;
+    pub let value: string;
+    pub let isInCookie: bool;
+    pub func constructor(name: string, value: string, isInCookie: bool) {
+        self.name = name;
+        self.value = value;
+        self.isInCookie = isInCookie;
+    }
+}
+func mechanismAsked(r: HttpRequest): MechanismAsked {
+    let names = ["strict_auth_mechanism", "preferred_auth_mechanism"];
+    for (n in names) {
+        match r.cookie(n) {
+            Some(v) => { return MechanismAsked(n, v, true); }
+            None => {}
+        }
+    }
+    for (n in names) { if (r.hasHeader("x-" + n)) { return MechanismAsked(n, r.header("x-" + n), false); } }
+    return MechanismAsked("", "", false);
+}
+const ACCESS_TOKEN: string = "access_token";
 const HELPERS: list[string] = ["oauth_initialize_if_required", "hasAnyResourceServerReady", "oauth_initialize", "oauth_initiate",
     "oauth_initiateLogin", "oauth_initiateLogout", "oauth_completeLogin", "oauth_completeLogout", "set_oauth_settings"];
+
+const TOKEN_ENDPOINT: string = "js/oidc-oauth/token-endpoint/";
 
 func isMechanism(value: string): bool {
     if (value == "basic") { return true; }

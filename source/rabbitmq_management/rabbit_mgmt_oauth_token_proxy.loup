@@ -1,0 +1,286 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_management/src/rabbit_mgmt_oauth_token_proxy.erl
+
+# Stands between a browser and an identity provider that only gives tokens to whoever knows a secret: the browser does not know
+# it, so it asks here, and the secret is put into the request that goes on to the provider.
+
+from oauth2_client.oauth2_client import (OpenIdConfiguration, remarkOnProblem);
+from rabbit.auth_questions import (OutsideAnswer);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_httpc import (WebAnswer, noAnswer, webAnswer);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.rabbit_misc import (withoutField);
+from rabbit_common.terms import (MapOf, isMap);
+from rabbitmq_auth_backend_oauth2.rabbit_oauth2_provider import (InternalProvider);
+from rabbitmq_management.rabbit_mgmt_util import (Call);
+from rabbitmq_web_dispatch.http import (HttpField, HttpReply, HttpRequest, fieldIn, formFields, percentEncoded);
+
+## A request to an identity provider: the name of the provider, the method, the URL and what is sent, on lines. Its answer is the
+## status, the type and what came, on lines.
+pub const PROVIDER_REQUEST: string = "oauth_request";
+const JSON_TYPE: string = "application/json";
+
+pub safe func webAnswerIn(a: OutsideAnswer): WebAnswer {
+    if (a.problem != "") { return noAnswer(a.problem); }
+    let first = a.text.indexOf("\n");
+    let rest = a.text.substring(first + 1, a.text.length());
+    let second = rest.indexOf("\n");
+    var status = 0;
+    match parseInt(a.text.substring(0, first)) {
+        Ok(n) => { status = n; }
+        Err(e) => {}
+    }
+    return webAnswer(status, rest.substring(0, second), rest.substring(second + 1, rest.length()));
+}
+pub func answerWith(a: WebAnswer): OutsideAnswer {
+    if (a.status == 0) { return OutsideAnswer("", a.problem); }
+    return OutsideAnswer(a.status.to_string() + "\n" + a.header("content-type") + "\n" + a.body, "");
+}
+
+## "" if it is one of the two that browsers need.
+pub func grantProblem(form: list[HttpField]): string {
+    var given: list[string] = [];
+    for (f in form) { if (f.name == "grant_type") { given.push(f.value); } }
+    if (given.length() != 1) { return "invalid_request"; }
+    if (given[0] == "authorization_code" or given[0] == "refresh_token") { return ""; }
+    return "unsupported_grant_type";
+}
+## The form to go on with.
+pub func withSecret(form: list[HttpField], secret: string): string {
+    var parts: list[string] = [];
+    for (f in form) { parts.push(percentEncoded(f.name) + "=" + percentEncoded(f.value)); }
+    if (fieldIn(form, "client_secret") == None) { parts.push("client_secret=" + percentEncoded(secret)); }
+    return parts.join("&");
+}
+pub safe func withTokenEndpoint(metadata: FieldValue, at: string): string {
+    let m = MapOf();
+    for (e in withoutField(metadata.items, "token_endpoint")) { m.add(e.key, e.value); }
+    m.text("token_endpoint", at);
+    return jsonOf(m.value());
+}
+
+# ---- as whom browsers know this node
+
+## A host and a port, -1 for none.
+class Authority {
+    pub let host: string;
+    pub let port: int;
+    pub func constructor(host: string, port: int) {
+        self.host = host;
+        self.port = port;
+    }
+}
+func validPort(text: string): int {
+    if (text.length() == 0 or text.length() > 9) { return -1; }
+    for (i in 0..text.byteLength()) { if (text.byteAt(i) < 48 or text.byteAt(i) > 57) { return -1; } }
+    match parseInt(text) {
+        Ok(n) => { if (n > 0 and n < 65536) { return n; } }
+        Err(e) => {}
+    }
+    return -1;
+}
+func isHostText(t: string): bool {
+    if (t == "") { return false; }
+    for (i in 0..t.byteLength()) {
+        let c = t.byteAt(i) as int;
+        if (c <= 32 or c > 126 or "/?#@\"<>\\^`{|}[]:%".indexOf(t.substring(i, i + 1)) >= 0) { return false; }
+    }
+    return true;
+}
+func forwardedHost(value: string): Authority? {
+    var host = value;
+    var port = "";
+    if (value.startsWith("[")) {
+        let end = value.indexOf("]");
+        if (end < 0) { return None; }
+        host = value.substring(0, end + 1);
+        let rest = value.substring(end + 1, value.length());
+        if (rest != "" and not rest.startsWith(":")) { return None; }
+        if (rest != "") { port = rest.substring(1, rest.length()); }
+        for (part in host.substring(1, end).split(":")) { if (part != "" and not isHostText(part)) { return None; } }
+    } else {
+        let at = value.indexOf(":");
+        if (at >= 0) {
+            host = value.substring(0, at);
+            port = value.substring(at + 1, value.length());
+        }
+        if (not isHostText(host)) { return None; }
+    }
+    for (i in 0..port.byteLength()) { if (port.byteAt(i) < 48 or port.byteAt(i) > 57) { return None; } }
+    return Some(Authority(host, validPort(port)));
+}
+func lastValue(value: string): string {
+    let at = value.lastIndexOf(",");
+    return value.substring(at + 1, value.length()).trim();
+}
+## The scheme, host and port at which the browser came, also when something stands before this node.
+pub func externalAuthority(scheme: string, host: string, port: int, proto: string, forwarded: string, forwardedPort: string): string {
+    var s = scheme;
+    var p = port;
+    let said = lastValue(proto).to_lowercase();
+    if (said == "http") { s = said; p = 80; }
+    if (said == "https") { s = said; p = 443; }
+    var h = host;
+    match forwardedHost(lastValue(forwarded)) {
+        Some(a) => {
+            h = a.host;
+            if (a.port > 0) { p = a.port; }
+        }
+        None => {}
+    }
+    let last = validPort(lastValue(forwardedPort));
+    if (last > 0) { p = last; }
+    if ((s == "http" and p == 80) or (s == "https" and p == 443)) { return s + "://" + h; }
+    return s + "://" + h + ":" + p.to_string();
+}
+func pathEncoded(id: string): string {
+    var parts: list[string] = [];
+    for (i in 0..id.length()) {
+        let c = id.substring(i, i + 1);
+        if ("!$&'()*+,:;=@".indexOf(c) >= 0) { parts.push(c); } else if (c == " ") { parts.push("%20"); } else { parts.push(percentEncoded(c)); }
+    }
+    return parts.join("");
+}
+func proxyUrl(r: HttpRequest, prefix: string, id: string): string {
+    return externalAuthority(r.scheme(), r.host(), r.port(), r.header("x-forwarded-proto"), r.header("x-forwarded-host"),
+        r.header("x-forwarded-port")) + prefix + "/js/oidc-oauth/token-endpoint/" + pathEncoded(id);
+}
+
+# ---- the two of them
+
+# With whom a resource server deals.
+class Behind {
+    pub let secret: string;
+    pub let from_: string;
+    pub let providerId: string;
+    pub let provider: InternalProvider;
+    pub func constructor(secret: string, from_: string, providerId: string, provider: InternalProvider) {
+        self.secret = secret;
+        self.from_ = from_;
+        self.providerId = providerId;
+        self.provider = provider;
+    }
+}
+safe func behind(c: Call, id: string): Behind? {
+    let own = c.stage.settings.oauth;
+    let backend = c.stage.broker.settings.auth.oauth;
+    let secret = own.secretOf(id, backend);
+    if (secret == "") { return None; }
+    let from_ = own.facts(backend).metadataUrl(id);
+    if (from_ == "") { return None; }
+    let name = backend.providerOf(id);
+    match backend.provider(name) {
+        Some(p) => { return Some(Behind(secret, from_, name, p)); }
+        None => { return None; }
+    }
+}
+# May throw NotYet: then all of the request is done once more.
+safe func providerSaid(c: Call, of: Behind, method: string, url: string, body: string): WebAnswer {
+    let b = c.stage.broker;
+    b.wake();
+    let book = c.request.book;
+    return webAnswerIn(book.ask(b.accessControl().desk, PROVIDER_REQUEST, of.providerId + "\n" + method + "\n" + url + "\n" + body));
+}
+safe func bare(call: Call, status: int): void {
+    let c = call;
+    c.send(HttpReply(status, "", ""));
+}
+safe func replyOf(call: Call, status: int, kind: string, text: string): void {
+    let c = call;
+    c.setField("cache-control", "no-store");
+    c.send(HttpReply(status, kind, text));
+}
+func answerShown(a: WebAnswer): string {
+    if (a.status == 0) { return "{error," + a.problem + "}"; }
+    return "{ok," + a.status.to_string() + "}";
+}
+safe func remark(c: Call, of: Behind, d: OpenIdConfiguration): void {
+    let more = remarkOnProblem(d, of.from_);
+    if (more != "") { c.stage.broker.log("error", more); }
+}
+
+## The document of the provider, but that tokens are to be asked for here.
+pub safe func proxyMetadata(c: Call, id: string, prefix: string): void {
+    let b = c.stage.broker;
+    match behind(c, id) {
+        Some(of) => {
+            let a = providerSaid(c, of, "GET", of.from_, "");
+            let start = "OAuth 2 token proxy could not ";
+            if (a.status != 200) {
+                b.log("error", start + "fetch " + of.from_ + ": " + answerShown(a));
+                bare(c, 502);
+                return;
+            }
+            var out = "";
+            var why = "";
+            try {
+                let v = parseJson(a.body);
+                if (isMap(v)) { out = withTokenEndpoint(v, proxyUrl(c.request, prefix, id)); } else { why = "not a JSON object"; }
+            } catch (Exception as e) { why = e.message; }
+            if (why != "") {
+                b.log("error", start + "parse the discovery document at " + of.from_ + ": " + why);
+                bare(c, 502);
+                return;
+            }
+            let p = of.provider.provider;
+            let d = p.configurationIn(webAnswer(200, JSON_TYPE, a.body), of.from_);
+            if (d.problem != "") {
+                remark(c, of, d);
+                b.log("error", "OAuth 2 token proxy rejected the discovery document at " + of.from_ + ": " + d.problem);
+                bare(c, 502);
+                return;
+            }
+            replyOf(c, 200, JSON_TYPE, out);
+        }
+        None => { bare(c, 404); }
+    }
+}
+## A request for a token, or for a fresh one.
+pub safe func proxyToken(c: Call, id: string): void {
+    if (not c.is_("POST")) {
+        let r = HttpReply(405, "", "");
+        r.setHeader("allow", "POST");
+        c.send(r);
+        return;
+    }
+    match behind(c, id) {
+        Some(of) => {
+            var form: list[HttpField] = [];
+            var why = "";
+            try {
+                match formFields(c.request.body.toText()) {
+                    Some(f) => { form = f; }
+                    None => { why = "invalid_request"; }
+                }
+            } catch (ValueError as e) { why = "invalid_request"; }
+            if (why == "") { why = grantProblem(form); }
+            if (why != "") {
+                replyOf(c, 400, JSON_TYPE, "{\"error\":\"" + why + "\"}");
+                return;
+            }
+            let b = c.stage.broker;
+            let p = of.provider.provider;
+            let d = p.configurationIn(providerSaid(c, of, "GET", of.from_, ""), of.from_);
+            if (d.problem != "") {
+                remark(c, of, d);
+                b.log("error", "OAuth 2 token proxy could not resolve token endpoint from " + of.from_ + ": " + d.problem);
+                bare(c, 502);
+                return;
+            }
+            let a = providerSaid(c, of, "POST", d.tokenEndpoint, withSecret(form, of.secret));
+            if (a.status == 0) {
+                b.log("error", "OAuth 2 token proxy request to " + d.tokenEndpoint + " failed: " + a.problem);
+                bare(c, 502);
+                return;
+            }
+            var kind = a.header("content-type");
+            if (kind == "") { kind = JSON_TYPE; }
+            replyOf(c, a.status, kind, a.body);
+        }
+        None => { bare(c, 404); }
+    }
+}

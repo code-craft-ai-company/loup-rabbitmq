@@ -29,7 +29,7 @@ from rabbit.mc_amqpl import (tableOf10);
 from rabbit.pid import (pidOfKey);
 from rabbit.protocol_connection import (Protocol, ProtocolConnection, ProtocolEntry, ProtocolHome);
 from rabbit.rabbit import (Broker);
-from rabbit.auth_questions import (AskBook, NotYet);
+from rabbit.auth_questions import (AnswerWaiter, AskBook, NotYet);
 from rabbit.rabbit_access_control import (User);
 from rabbit.rabbit_amqp_session import (Session10, SessionOwner);
 from rabbit.rabbit_fifo_msg import (nodeOf);
@@ -91,6 +91,8 @@ class Login10 {
     pub var asked: int;
     ## `goOn` will be called.
     pub var isCalled: bool;
+    ## A token that is to take the place of the one before.
+    pub var fresh: string?;
     pub func constructor() {
         self.book = AskBook();
         self.comesAgain = false;
@@ -102,10 +104,11 @@ class Login10 {
         self.isSole = false;
         self.asked = -1;
         self.isCalled = false;
+        self.fresh = None;
     }
 }
 
-pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
+pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter, AnswerWaiter {
     let login: Login10;
     let id: int;
     let key: string;
@@ -232,7 +235,56 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
         if (self.done or self.state == DEAD) { at = n; }
         self.bytesIn = self.bytesIn + at;
         self._flush();
+        if (self.login.fresh != None and not self.login.book.isWaiting()) { self._renew(); }
         return at;
+    }
+    pub safe modifier func renew(token: string): void {
+        self._log("info", "updating credential");
+        self.login.fresh = Some(token);
+    }
+    ## The auth backends told what they think of the new token, or what it may do.
+    pub safe modifier func answersCame(): void { self._renew(); }
+    # (it is done from the start once more if somebody has to be asked)
+    safe modifier func _renew(): void {
+        if (self.done or self.state != RUNNING or self.login.fresh == None) { return; }
+        let token = self.login.fresh!;
+        let u: User = self.login.user!;
+        let b = self.login.book;
+        let access = self.home.accessControl();
+        var problem = "";
+        var detail = "";
+        try {
+            detail = access.refresh(u, token, b);
+            if (detail != "") { problem = "credential update failed"; } else if (not u.mayEnter(self.login.vhostName)) {
+                problem = "access to vhost '" + self.login.vhostName + "' failed for new credential";
+                detail = "access to vhost '" + self.login.vhostName + "' refused for user '" + u.name + "'" + u.whyNot();
+            } else {
+                for (channel in self.sessions.keys()) {
+                    let s = self.sessions.get(channel)!;
+                    let x = s.session;
+                    self._mark(channel);
+                    x.recheck();
+                }
+            }
+        } catch (NotYet as e) {
+            let desk = access.desk;
+            desk.waitFor(b, self);
+            return;
+        }
+        self.login.fresh = None;
+        b.finished();
+        if (problem != "") { self._fail(0, E_UNAUTHORIZED, problem, detail); }
+        self._flush();
+    }
+    func _expiredFor(): int {
+        match self.login.user {
+            Some(u) => {
+                let now = self.host.wallMs() / 1000;
+                if (u.isExpiredAt(now)) { return (now - u.expiresAt()) * 1000; }
+            }
+            None => {}
+        }
+        return -1;
     }
     safe modifier func _header(h: BufferView): void {
         if (h.sliceText(0, 4) == "AMQP" and h.byteAt(4) == 0 and h.byteAt(5) == 1 and h.byteAt(6) == 0 and h.byteAt(7) == 0) {
@@ -417,6 +469,8 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
         if (self.login.comesAgain) { return; }
         let b = self.login.book;
         b.finished();
+        let late = self._expiredFor();
+        if (late >= 0) { throw Error10(E_UNAUTHORIZED, "credential expired " + late.to_string() + " ms ago"); }
         self.container = name.text;
         # (its values are parts of what was read)
         let given = p.entries(OPEN_PROPERTIES);
@@ -746,6 +800,10 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter {
             self.sentAt = now;
         }
         if (self.state != RUNNING) { return; }
+        if (self._expiredFor() >= 0) {
+            self._fail(0, E_UNAUTHORIZED, "credential expired", "credential expired");
+            return;
+        }
         for (s in self.sessions.values()) {
             let x = s.session;
             x.tick();

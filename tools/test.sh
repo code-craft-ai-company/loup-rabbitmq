@@ -15,4 +15,5 @@ python3 -I tools/check_unheld_enums.py
 python3 -I tools/check_thrown_past.py
 python3 -I tools/check_enumerated_vars.py
 python3 -I tools/check_objects_to_async.py
+python3 -I tools/check_looped_payloads.py
 exec loup test --strict --timeout 120 --jobs "${JOBS:-4}" "${@:-tests/unit}"

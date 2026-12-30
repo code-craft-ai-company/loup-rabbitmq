@@ -1047,6 +1047,12 @@ pub class Connection implements ChannelHome, OpWaiter {
         }
     }
 
+    func _hasExpired(): bool {
+        match self.login.user {
+            Some(u) => { return u.isExpiredAt(self.host.wallMs() / 1000); }
+            None => { return false; }
+        }
+    }
     ## Time passed: heartbeats and deadlines.
     pub safe modifier func tick(): void {
         let now = self.host.nowMs();
@@ -1054,6 +1060,10 @@ pub class Connection implements ChannelHome, OpWaiter {
             for (s in self.flow.slots.values()) {
                 let c = s.channel;
                 c.tick();
+            }
+            if (self._hasExpired()) {
+                self._log("warning", "closing AMQP connection " + self.name + " of user '" + self._userName() + "': credential has expired");
+                self.terminate("credential expired");
             }
         }
         if (self.deadline >= 0 and now >= self.deadline) {
@@ -1141,14 +1151,60 @@ pub class Connection implements ChannelHome, OpWaiter {
             }
             AmqpMethod.ConnectionUpdateSecret(x) => {
                 if (self.state == RUNNING) {
-                    # the internal backend's users do not change with a new secret
-                    o.method(0, ConnectionUpdateSecretOk());
+                    # (it comes once more when the answers are there)
+                    let secret = x.newSecret;
+                    let reason = x.reason;
+                    try { self._renew(secret, reason); } catch (NotYet as e) { self.login.comesAgain = true; }
                     return;
                 }
             }
             _ => {}
         }
         throw AmqpError("channel_error", "unexpected method in connection state " + stateName(self.state));
+    }
+
+    # The user has something new to show. (If a backend has to be asked, all of it is done once more.)
+    safe modifier func _renew(secret: bytes, reason: string): void {
+        let u: User = self.login.user!;
+        let b = self.login.book;
+        let of = "connection " + self.name;
+        var word = "";
+        # (what is no text is no token)
+        let v = viewOf(secret);
+        try { word = v.sliceText(0, v.length()); } catch (Exception as e) {}
+        let why = self.home.accessControl().refresh(u, word, b);
+        let vhost = self.vhostName;
+        if (why == "") { checkVhostAccess(u, vhost, true); }
+        var lost: list[string] = [];
+        for (n in self.flow.slots.keys()) {
+            let c = self.flow.slots.get(n)!;
+            let tags = c.channel.unreadable();
+            for (t in tags) { lost.push(n.to_string() + " " + t); }
+        }
+        b.finished();
+        self._log("debug", of + " of user '" + u.name + "': asked to update secret, reason: " + reason);
+        if (why.startsWith("{error,")) {
+            self._log("error", "Secret update for user '" + u.name + "' failed: " + why);
+            throw AmqpError("not_allowed", "Secret update failed");
+        }
+        if (why != "") {
+            self._log("error", "Secret update was refused for user '" + u.name + "': " + why);
+            throw AmqpError("not_allowed", "New secret was refused by one of the backends");
+        }
+        for (x in lost) {
+            let at = x.indexOf(" ");
+            match parseInt(x.substring(0, at)) {
+                Ok(n) => {
+                    let c = self.flow.slots.get(n)!;
+                    let to = c.channel;
+                    to.cancelUnreadable([x.substring(at + 1, x.length())]);
+                }
+                Err(e) => {}
+            }
+        }
+        let o = self.out;
+        o.method(0, ConnectionUpdateSecretOk());
+        self._log("info", of + ": user '" + u.name + "' updated secret, reason: " + reason);
     }
 
     safe modifier func _startOk(x: ConnectionStartOk): void {
