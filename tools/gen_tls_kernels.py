@@ -26,8 +26,10 @@ TAKES = {
     "word_at": ("wordAt", [("address", "rdi")]),
     "put_word": ("putWord", [("address", "rdi"), ("word", "rsi")]),
     "knows_aes": ("knowsAes", []),
+    "knows_crc32c": ("knowsCrc32c", []),
+    "crc32c": ("crc32cAt", [("address", "rdi"), ("count", "rsi")]),
 }
-ANSWERS = {"word_at", "knows_aes"}
+ANSWERS = {"word_at", "knows_aes", "knows_crc32c", "crc32c"}
 LOST = ["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]
 HEAD = """@mode(host.native)
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was

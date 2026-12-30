@@ -1,0 +1,80 @@
+@mode(host.scripted)
+# A queue that is so long that the log takes its messages out of memory.
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.rabbit_binary_parser import (TableEntry);
+from rabbit.mc import (Message, newMessage, decodeProperties);
+from rabbit.rabbit_store import (Place, Stored);
+from rabbit.rabbit_amqqueue_process import (ClassicQueue, Consumer, QueueClient, QueueHost, QueuedMessage);
+
+class TestHost implements QueueHost {
+    pub var now: int;
+    pub var dead: list[string];
+    pub func constructor() { self.now = 1000; self.dead = []; }
+    pub func nowMs(): int { return self.now; }
+    pub func wallMs(): int { return self.now + 1000000; }
+    pub func settlePlace(p: Place): void {}
+    pub func forgetPlace(p: Place): void {}
+    pub func hasExchange(name: string): bool { return name == "dlx"; }
+    pub func died(kind: int, reason: string): void {}
+    pub safe modifier func deadLetter(q: ClassicQueue, m: Message, reason: string): void {
+        self.dead.push(m.body.toText() + ":" + reason);
+    }
+    pub modifier func pass(ms: int): void { self.now = self.now + ms; }
+}
+class TestClient implements QueueClient {
+    pub var got: list[string];
+    pub var held: list[QueuedMessage];
+    pub var blocked: bool;
+    pub func constructor() { self.got = []; self.held = []; self.blocked = false; }
+    pub func isBlocked(): bool { return self.blocked; }
+    pub func pid(): string { return "<rabbit@localhost.1.1.1>"; }
+    pub func tagOf(tag: string): string { return tag; }
+    pub safe modifier func deliver(c: Consumer, q: ClassicQueue, m: QueuedMessage): void {
+        var mark = "";
+        if (m.redelivered) { mark = "!"; }
+        self.got.push(c.tag + "=" + m.whole().body.toText() + mark);
+        self.held.push(m);
+    }
+    pub safe modifier func consumerCancelled(tag: string): void { self.got.push(tag + " cancelled"); }
+    pub modifier func block(on: bool): void { self.blocked = on; }
+}
+
+func viewOf(s: string): BufferView { let b = Buffer.allocate(64); b.appendText(s); return b.filled(); }
+func msg(body: string): Message { return prioMsg(body, -1); }
+func prioMsg(body: string, p: int): Message {
+    var raw = [0, 0];
+    if (p >= 0) { raw = [8, 0, p]; }
+    let props = BufferView.of(bytesFromInts(raw));
+    return newMessage("", "k", props, viewOf(body), decodeProperties(props));
+}
+func queueWith(h: TestHost, args: list[TableEntry]): ClassicQueue {
+    return ClassicQueue(h, 1, "/", "q", true, false, args);
+}
+func add(queue: ClassicQueue, c: TestClient, tag: string, prefetch: int, priority: int): Consumer {
+    let q = queue;
+    let k = Consumer(c, tag, true, prefetch, priority, false, []);
+    safe { q.addConsumer(k); q.run(); }
+    return k;
+}
+func put(queue: ClassicQueue, bodies: list[string]): void {
+    let q = queue;
+    for (b in bodies) { safe { let ok = q.publish(msg(b)); } }
+}
+
+safe func test_long_queues_want_messages_out_of_memory(): void {
+    let q = queueWith(TestHost(), []);
+    for (i in 0..2047) { let ok = q.publish(msg("x")); }
+    let early = Stored(msg("early"));
+    expect(q.take(msg("early"), Some(early)), "taken");
+    expectEq(early.live, 0, "a message that need not last has no place in the log");
+    expect(q.isLong(), "now it is long");
+    let late = Stored(msg("late"));
+    expect(q.take(msg("late"), Some(late)), "taken");
+    expectEq(late.live, 1, "from here on they have one");
+    expectEq(late.lasting(), 0, "but not to last");
+    let c = TestClient();
+    let k = add(q, c, "a", 0, 0);
+    expectEq(c.got.length(), 2049, "all come");
+    expectEq(c.got[2048], "a=late", "the last from the log");
+}

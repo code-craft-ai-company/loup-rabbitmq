@@ -579,5 +579,31 @@ k_knows_aes:
     sete cl
     mov rax, rcx
     pop rbx
+# rax = 1 if it has the instruction of k_crc32c (SSE4.2)
+k_knows_crc32c:
+    push rbx
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    mov eax, ecx
+    shr eax, 20
+    and eax, 1
+    pop rbx
+# rax = the CRC-32C of the rsi bytes at rdi (for the broker's log, not for TLS)
+k_crc32c:
+    mov eax, 0xffffffff
+1:  cmp rsi, 8
+    jb 2f
+    crc32 rax, qword ptr [rdi]
+    add rdi, 8
+    sub rsi, 8
+    jmp 1b
+2:  test rsi, rsi
+    jz 3f
+    crc32 eax, byte ptr [rdi]
+    add rdi, 1
+    sub rsi, 1
+    jmp 2b
+3:  not eax
 
 k_end:

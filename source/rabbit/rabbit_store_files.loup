@@ -7,6 +7,7 @@
 
 from io.buffer import (Buffer, BufferView);
 from io.fs import (DirHandle, DirRights, FileHandle, OpenMode, createDir, directory, remove);
+from rabbit.log_windows import (FastSums, windowOf);
 from rabbit.paths import (isFolder, isThere);
 from rabbit_common.numbers import (parseInt);
 from rabbit.rabbit_store import (Portion, Store, StoreError, StoreWaiter);
@@ -20,6 +21,9 @@ pub const FCHMOD: int = 91;
 const OPENAT: int = 257;
 const DIRECTORY_CLOEXEC: int = 589824;
 const LOCK_AT_ONCE: int = 6;
+# As much of a segment as is looked at together: all of it, usually.
+const WINDOW: int = 20971520;
+const PAGE: int = 4096;
 # A buffer that grew larger than this is not kept.
 const KEPT: int = 4194304;
 
@@ -90,8 +94,13 @@ pub class StoreFiles {
     let lock: FileHandle;
     var file: FileHandle?;
     var number: int;
+    # The window on that file, and what is its first byte.
+    var window: BufferView?;
+    var windowAt: int;
 
     pub func constructor(path: string) {
+        self.window = None;
+        self.windowAt = 0;
         let fresh = not isThere(path);
         if (fresh) { createDir(path); }
         if (not isFolder(path)) { throw StoreError("the data directory " + path + " is not a directory"); }
@@ -144,6 +153,7 @@ pub class StoreFiles {
         checked("fsync", systemCall(FSYNC, self.syncable, 0));
         self.file = Some(f);
         self.number = number;
+        self.window = None;
         return f;
     }
 
@@ -154,7 +164,26 @@ pub class StoreFiles {
             None => {}
         }
         self.file = None;
+        self.window = None;
         self.number = 0;
+    }
+    ## What was just written to the file of `fileOf`, as that has it.
+    pub safe modifier func shownBy(p: Portion): BufferView {
+        let end = p.from_ + p.data.length();
+        match self.window {
+            Some(w) => { if (end <= self.windowAt + w.length()) { return w.slice(p.from_ - self.windowAt, end - self.windowAt); } }
+            None => {}
+        }
+        let first = p.from_ / PAGE * PAGE;
+        var size = end - first;
+        if (size < WINDOW) { size = WINDOW; }
+        # (what a file is opened for writing with does not do for a look at it)
+        let f = self.reading(self.number);
+        let made = windowOf(f.osHandle(), first, size);
+        f.close();
+        self.window = Some(made);
+        self.windowAt = first;
+        return made.slice(p.from_ - first, end - first);
     }
     ## All that is stored goes; the last first, as what is left by a crash in between must be of one piece.
     pub modifier func wipe(): void {
@@ -175,28 +204,24 @@ pub class StoreFiles {
     }
 }
 
-safe func replayInto(store: Store, number: int, data: BufferView): int {
-    let s = store;
-    return s.replay(number, data);
-}
-
 ## Reads what there is into `store`; what was wrong with it, if anything ("" otherwise).
-# (Not with `readBytes`: `bytes` take fourteen times their length in natively compiled Loup 1.36.1.)
-pub async func readFiles(files: StoreFiles, store: Store): Task[string] {
+pub safe func readFiles(files: StoreFiles, store: Store): string {
     let s = store;
+    s.setChecksums(FastSums());
     var warning = "";
     let numbers = files.numbers();
     for (var i = 0; i < numbers.length(); i = i + 1) {
         let f = files.reading(numbers[i]);
         let size = f.info().size;
-        let data = Buffer.allocate(size + 1);
-        var n = 1;
-        while (n > 0 and data.length() < size) { n = await f.readAt(data, data.length()); }
+        var good = 0;
+        if (size > 0) {
+            let whole = windowOf(f.osHandle(), 0, size);
+            good = s.replay(numbers[i], whole.slice(0, size));
+        }
         f.close();
-        let good = replayInto(s, numbers[i], data.filled());
         if (good < size) { warning = files.damaged(numbers[i], good, size, i == numbers.length() - 1); }
     }
-    safe { s.start(); }
+    s.start();
     return warning;
 }
 
@@ -241,7 +266,10 @@ pub async func keepWriting(store: Store, files: StoreFiles, signal: Signal): Tas
             while (s.hasWork()) {
                 let p = portionOf(s, spare);
                 if (p.data.length() > 0) { await writePortion(fileFor(f, p), p); }
-                safe { f.delete(s.wrote(p)); }
+                safe {
+                    if (p.data.length() > 0) { p.isShownBy(f.shownBy(p)); }
+                    f.delete(s.wrote(p));
+                }
                 if (p.data.capacity() > KEPT) { spare = Buffer.allocate(65536); } else { spare = p.data; }
             }
             if (on) { on = await nextCall(signal); }

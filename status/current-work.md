@@ -20,6 +20,11 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
   direct reply-to.
 - Storage: durable queues, exchanges, bindings and persistent messages survive `kill -9`. Confirms, `tx.commit-ok` and the
   replies to declarations come after the data is synced. One append-only log for each node, tidied as it goes.
+- Messages of classic and quorum queues are not in memory once the log has them safely: the log's files are looked at through memory that the
+  kernel fills and takes back (`source/rabbit/log_windows.loup`). A waiting message takes about 600 bytes of the broker's own memory, as large
+  as it may be. Messages that need not survive a restart go to the log, too, when 2048 others wait before them in a classic queue. What
+  publishers send faster than the disk takes it is in memory until then. The memory that the alarm goes by is without what of the log is
+  looked at that way (`tests/harness/backlog.py`).
 - Virtual hosts with metadata, users (SHA-256, SHA-512 and MD5 password hashes), permissions, topic permissions, limits of
   users, virtual hosts and the node.
 - Policies and operator policies for queues and exchanges.
@@ -143,7 +148,7 @@ missing, always with an error where something is asked for that is not there:
 - `environment` shows the settings of the broker itself, and `report` leaves out the arguments of the Erlang machine.
 - `--format erlang` of definitions has the kinds of terms that definitions are made of; no tuples, functions or numbers beyond 63 bits.
 - Titles are not bold, and the `erlang` formatter prints on one line.
-- The memory of queues is an estimate from the sizes of their messages.
+- The memory of queues is an estimate from the number and the sizes of their messages.
 - The tools do not look for a cookie that lies only in the node's data directory.
 
 Passwords can be hashed with PBKDF2 (`password_hashing_module = rabbit_password_hashing_pbkdf2_sha256`). A login then takes about a
@@ -418,7 +423,7 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
 - SIGTERM and SIGINT stop a node in good order, as `rabbitmqctl stop` does; while
   it is still starting they end it at once.
-- Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
+- A disk that fails when the log is read from it ends the broker at once.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
 - Upstream's own test suites cannot run here yet: they need Erlang.
@@ -450,8 +455,8 @@ most were not tried again with it.
 
 - (This one wastes memory without losing it.) Every object is as large as one of the class with the most fields in the whole program, 8 bytes
   a field. So wide classes have their fields in parts (`self.quorum.members`), `tools/check_wide_classes.py` finds those that grew, and what
-  every message holds is shared where it is empty (`emptyView()`). A waiting message of 200 bytes takes about 3.5 KB in a classic queue and
-  2.5 KB in a quorum queue.
+  every message holds is shared where it is empty (`emptyView()`). What waits in a queue
+  is two such objects a message (`QueuedMessage` and `Stored`, or `FifoMessage` and `LogEntry`), about 600 bytes.
 - An enum with an object in it, held in an optional field of a class.
 - `return w.view().toBytes()` loses the buffer; bytes in a variable that is then returned, and what `toBytes()` gives when a function returns
   it, are never released either. `bytesOfView` in `rabbit_binary_parser` is what works.

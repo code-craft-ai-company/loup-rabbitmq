@@ -21,12 +21,17 @@
 # the segment is deleted. So a record that takes something back is always gone later than what it takes back.
 #
 # It does no I/O itself: the program around it writes what `take` returns, syncs, and calls `wrote`.
+#
+# What is safe need not be in memory: with a portion that was written the program can give a view of the same bytes in the
+# file, and messages and entries are from then on what that shows. So a long queue takes a few hundred bytes a message, as
+# large as the messages may be. Messages that need not survive a restart are written, too, when a queue is long; when the
+# log is read back they are passed over.
 
 from io.buffer import (Buffer, BufferView);
 from rabbit_common.rabbit_binary_parser import (WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from amqp10_common.amqp10_binary_parser import (noValues);
-from rabbit.mc import (Death, Message, decodeProperties);
+from rabbit.mc import (Death, Message, Properties, decodeProperties, PERSISTENT);
 from rabbit.mc_convert import (readTen, writeTen);
 
 const PUT: int = 1;
@@ -38,6 +43,8 @@ const SETTLED: int = 4;
 const ENTRY: int = 5;
 const ENTRY_AGAIN: int = 6;
 const ENTRY_KEPT: int = 7;
+# A message that is here only to be out of the way; nothing is said of its places.
+const PASSING: int = 8;
 
 const HEAD: int = 8;
 const MOST_SETTLED: int = 4096;
@@ -66,31 +73,55 @@ pub class StoreError : Exception {
     pub func constructor(message: string) { super(message); }
 }
 
+## Computes what `crc32c` does, only faster.
+pub interface Checksums {
+    func sumOf(v: BufferView): int;
+}
+
 ## Told once when the store has something to write, or when it has written something.
 pub interface StoreWaiter {
     func storeCalls(): void;
 }
 
-## A stored message's place in a queue.
+## A stored message's place in a queue. (What a queue has of a message is one, so that there is one object less for each.)
 pub class Place {
     pub let queue: int;
     pub let seq: int;
-    ## Milliseconds since 1970, -1 for never.
-    pub let expiry: int;
-    ## None once the place is settled.
+    ## When the message expires, in milliseconds since 1970, -1 for never.
+    pub let until: int;
+    ## Whether it is to survive a restart.
+    pub let lasts: bool;
+    ## None as long as the log does not have the message, and once the place is settled.
     pub var of: Stored?;
-    pub func constructor(queue: int, seq: int, expiry: int, of: Stored) {
+    pub func constructor(queue: int, seq: int, until: int, lasts: bool) {
         self.queue = queue;
         self.seq = seq;
-        self.expiry = expiry;
-        self.of = Some(of);
+        self.until = until;
+        self.lasts = lasts;
+        self.of = None;
     }
+    pub modifier func isIn(s: Stored): void { self.of = Some(s); }
     pub modifier func forget(): void { self.of = None; }
 }
+
+pub func noMessage(): Message {
+    let props = ownCopy(emptyView());
+    let none = noValues();
+    return Message("", [""], [], props, props, plainProperties(), [], false, none, props, 0, props);
+}
+func plainProperties(): Properties { return Properties(false, [], 0, -1, -1, "", false, ""); }
 
 ## A message on its way to the log, or in it.
 pub class Stored {
     pub var message: Message?;
+    ## Where it was written: the number of the segment, and its place there.
+    pub var segment: int;
+    pub var at: int;
+    pub var length: int;
+    # Instead of the message, once the log's file can be looked at: what shows the message as it was written, among others,
+    # and where. (An object of its own for the message's own bytes would be larger than most messages.)
+    var window: BufferView?;
+    var windowAt: int;
     pub var places: list[Place];
     ## Places not settled.
     pub var live: int;
@@ -100,6 +131,11 @@ pub class Stored {
     var isOnItsWay: bool;
     pub func constructor(message: Message) {
         self.message = Some(message);
+        self.window = None;
+        self.windowAt = 0;
+        self.segment = 0;
+        self.at = 0;
+        self.length = 0;
         self.places = [];
         self.live = 0;
         self.written = false;
@@ -112,15 +148,85 @@ pub class Stored {
         self.isOnItsWay = false;
         if (self.live == 0) { self.letGo(); }
     }
-    pub safe modifier func add(queue: int, seq: int, expiry: int): Place {
-        let p = Place(queue, seq, expiry, self);
+    pub safe modifier func put(place: Place): void {
+        let p = place;
+        p.isIn(self);
         self.places.push(p);
         self.live = self.live + 1;
+    }
+    ## Of a queue in which the message is to survive a restart.
+    pub safe modifier func add(queue: int, seq: int, until: int): Place {
+        let p = Place(queue, seq, until, true);
+        self.put(p);
         return p;
+    }
+    ## `b` comes in the place of `a`.
+    pub safe modifier func swap(a: Place, b: Place): void {
+        let old = a;
+        let new_ = b;
+        for (i in 0..self.places.length()) {
+            let p = self.places[i];
+            if (p.queue == old.queue and p.seq == old.seq) { self.places[i] = new_; }
+        }
+        new_.isIn(self);
+        old.forget();
+    }
+    pub func isPersistent(): bool {
+        match self.message {
+            Some(m) => { return m.parsed.deliveryMode == PERSISTENT; }
+            None => { return false; }
+        }
+    }
+    ## How many of its places are to survive a restart.
+    pub func lasting(): int {
+        var n = 0;
+        for (p in self.places) { if (p.lasts and p.of != None) { n = n + 1; } }
+        return n;
+    }
+    pub func whole(): Message {
+        match self.message {
+            Some(m) => { return m; }
+            None => {}
+        }
+        match self.window {
+            Some(v) => { return readMessage(WireReader(v.slice(self.windowAt, self.windowAt + self.length))); }
+            None => { return noMessage(); }
+        }
+    }
+    ## How many bytes it takes, about.
+    pub func room(): int {
+        match self.message {
+            Some(m) => { return m.wholeSize(); }
+            None => { return self.length; }
+        }
+    }
+    pub safe func writeTo(edits p: WireWriter): void {
+        match self.message {
+            Some(m) => {
+                writeMessage(edits: p, m);
+                return;
+            }
+            None => {}
+        }
+        match self.window {
+            Some(v) => { p.bytesOf(v.slice(self.windowAt, self.windowAt + self.length)); }
+            None => {}
+        }
     }
     pub modifier func wroteAs(size: int): void {
         self.written = true;
         self.size = size;
+    }
+    pub modifier func isAt(segment: int, at: int, length: int): void {
+        self.segment = segment;
+        self.at = at;
+        self.length = length;
+    }
+    ## The message as the log has it is from `at` on in `window`.
+    pub modifier func isSeen(window: BufferView, at: int): void {
+        self.window = Some(window);
+        self.windowAt = at;
+        self.message = None;
     }
     # The places point back here, so they must be let go for either to be freed.
     pub safe modifier func settled(): void {
@@ -130,7 +236,16 @@ pub class Stored {
     pub modifier func letGo(): void {
         self.places = [];
         self.message = None;
+        self.window = None;
     }
+}
+
+# One that was read back.
+safe func storedAs(window: BufferView, at: int, length: int): Stored {
+    let s = Stored(noMessage());
+    s.isAt(0, 0, length);
+    s.isSeen(window, at);
+    return s;
 }
 
 ## An entry of a Raft log.
@@ -141,7 +256,10 @@ pub class LogEntry {
     pub let kind: int;
     ## When the leader took it, in milliseconds since 1970.
     pub let time: int;
-    pub let data: BufferView;
+    # What shows its data, and where: `data` itself to begin with, and later the log's file.
+    var window: BufferView;
+    var windowAt: int;
+    pub let length: int;
     ## The state machine refers to it, so it outlives the snapshots that cover it.
     pub var needed: bool;
     ## The store has it and must not lose it.
@@ -151,21 +269,32 @@ pub class LogEntry {
     pub var kept: bool;
     ## How often the log had been given up for another node's snapshot when this was written.
     pub var era: int;
-    # The number of the segment it is in.
+    # The number of the segment it is in, and where its data are there.
     pub var place: int;
+    pub var at: int;
     pub func constructor(group: int, index: int, term: int, kind: int, time: int, data: BufferView) {
         self.group = group;
         self.index = index;
         self.term = term;
         self.kind = kind;
         self.time = time;
-        self.data = data;
+        self.window = data;
+        self.windowAt = 0;
+        self.length = data.length();
         self.needed = false;
         self.live = false;
         self.size = 0;
         self.kept = false;
         self.era = 0;
         self.place = 0;
+        self.at = 0;
+    }
+    pub modifier func isAt(at: int): void { self.at = at; }
+    pub func data(): BufferView { return self.window.slice(self.windowAt, self.windowAt + self.length); }
+    ## Its data as the log has them are from `at` on in `window`.
+    pub modifier func isSeen(window: BufferView, at: int): void {
+        self.window = window;
+        self.windowAt = at;
     }
     pub modifier func setPlace(segment: int): void { self.place = segment; }
     pub modifier func setEra(n: int): void { self.era = n; }
@@ -296,15 +425,57 @@ class Segment {
     }
 }
 
+## What came to the log since the last portion.
+pub class News {
+    pub var messages: list[Stored];
+    pub var entries: list[LogEntry];
+    pub func constructor() {
+        self.messages = [];
+        self.entries = [];
+    }
+    pub modifier func add(m: Stored): void { self.messages.push(m); }
+    pub modifier func addEntry(e: LogEntry): void { self.entries.push(e); }
+}
+
 ## What to write next: `data` at the end of segment `segment`.
 pub class Portion {
     pub let segment: int;
+    ## Where in the segment.
+    pub let from_: int;
     pub let data: Buffer;
     pub let upTo: int;
-    pub func constructor(segment: int, data: Buffer, upTo: int) {
+    ## The messages and entries in it.
+    pub let news: News;
+    # The same bytes as the file has them, if they can be looked at.
+    var shown: BufferView?;
+    pub func constructor(segment: int, from_: int, data: Buffer, upTo: int, news: News) {
         self.segment = segment;
+        self.from_ = from_;
         self.data = data;
         self.upTo = upTo;
+        self.news = news;
+        self.shown = None;
+    }
+    ## To be told once the bytes are safe, and before `wrote`.
+    pub modifier func isShownBy(v: BufferView): void { self.shown = Some(v); }
+    # What was written here and is still wanted here is from now on what the file has.
+    safe func settleDown(): void {
+        match self.shown {
+            Some(v) => {
+                let n = v.length();
+                for (s in self.news.messages) {
+                    let at = s.at - self.from_;
+                    if (s.live > 0 and s.segment == self.segment and at >= 0 and at + s.length <= n) {
+                        s.isSeen(v, at);
+                    }
+                }
+                for (e in self.news.entries) {
+                    let at = e.at - self.from_;
+                    if (e.live and e.place == self.segment and at >= 0 and at + e.length <= n) { e.isSeen(v, at); }
+                }
+            }
+            None => {}
+        }
     }
 }
 
@@ -322,6 +493,8 @@ pub class Store {
     let floor: int;
     var segments: list[Segment];
     var w: WireWriter;
+    var news: News;
+    var sums: Checksums?;
     var definitions: dict[string, Definition];
     var total: int;
     var live: int;
@@ -355,6 +528,8 @@ pub class Store {
         self.floor = floor;
         self.segments = [];
         self.w = WireWriter(4096);
+        self.news = News();
+        self.sums = None;
         self.definitions = {};
         self.total = 0;
         self.live = 0;
@@ -386,6 +561,7 @@ pub class Store {
         self.waiting = [];
         self.found = {};
         self.logs = {};
+        self.news = News();
         self.w = WireWriter(16);
     }
 
@@ -395,6 +571,14 @@ pub class Store {
         return s;
     }
     modifier func switchOff(): void { self.on = false; }
+
+    pub modifier func setChecksums(sums: Checksums): void { self.sums = Some(sums); }
+    func _sumOf(v: BufferView): int {
+        match self.sums {
+            Some(s) => { return s.sumOf(v); }
+            None => { return crc32c(v); }
+        }
+    }
 
     ## A number for a new queue.
     pub modifier func newQueue(): int {
@@ -441,7 +625,7 @@ pub class Store {
         let n = v.length();
         let w = self.w;
         w.u32(n);
-        w.u32(crc32c(v));
+        w.u32(self._sumOf(v));
         w.bytesOf(v);
         let size = n + HEAD;
         let t = self._tail();
@@ -495,22 +679,29 @@ pub class Store {
     pub safe modifier func add(what: Stored): void {
         let s = what;
         if (s.live == 0) { return; }
-        let m: Message = s.message!;
-        let p = WireWriter(256 + m.wholeSize());
-        p.u8(MESSAGE);
-        p.u32(s.live);
-        for (x in s.places) {
-            if (x.of != None) {
-                p.u64(x.queue);
-                p.u64(x.seq);
-                p.u64(x.expiry);
+        let p = WireWriter(256 + s.room());
+        let lasting = s.lasting();
+        if (lasting == 0) { p.u8(PASSING); } else {
+            p.u8(MESSAGE);
+            p.u32(lasting);
+            for (x in s.places) {
+                if (x.lasts and x.of != None) {
+                    p.u64(x.queue);
+                    p.u64(x.seq);
+                    p.u64(x.until);
+                }
             }
         }
-        writeMessage(edits: p, m);
+        let start = p.length();
+        s.writeTo(edits: p);
+        let length = p.length() - start;
         let size = self._end(p);
         let t = self._tail();
         t.addMessage(s);
         s.wroteAs(size);
+        s.isAt(t.number, t.bytes - length, length);
+        let n = self.news;
+        n.add(s);
         self.live = self.live + size;
     }
 
@@ -522,7 +713,7 @@ pub class Store {
     safe modifier func _addEntry(what: LogEntry, kind: int): void {
         if (not self.on) { return; }
         let e = what;
-        let p = WireWriter(48 + e.data.length());
+        let p = WireWriter(48 + e.length);
         p.u8(kind);
         p.u64(e.group);
         p.u64(e.index);
@@ -530,11 +721,14 @@ pub class Store {
         p.u8(e.kind);
         p.u64(e.time);
         p.u32(e.era);
-        p.bytesOf(e.data);
+        p.bytesOf(e.data());
         let size = self._end(p);
         e.wroteAs(size, kind == ENTRY_KEPT);
         let t = self._tail();
         t.addEntry(e);
+        e.isAt(t.bytes - e.length);
+        let n = self.news;
+        n.addEntry(e);
         self.live = self.live + size;
     }
 
@@ -566,8 +760,11 @@ pub class Store {
                 p.forget();
                 s.settled();
                 if (not s.written) { return; }
-                if (s.live == 0) { self.live = self.live - s.size; }
-                if (say) {
+                if (s.live == 0) {
+                    self.live = self.live - s.size;
+                    if (not p.lasts and self._wantsRoom()) { self._callWriter(); }
+                }
+                if (say and p.lasts) {
                     if (self.settledQueue != p.queue or self.settledSeqs.length() >= MOST_SETTLED) { self._writeSettled(); }
                     self.settledQueue = p.queue;
                     self.settledSeqs.push(p.seq);
@@ -611,13 +808,17 @@ pub class Store {
         let data = w.exchange(spare);
         # (only now: what is written above calls too)
         self.called = false;
+        let from_ = t.bytes - data.length();
         if (t.bytes >= self.segmentSize) { self.segments.push(Segment(number + 1)); }
-        return Portion(number, data, self.lsn);
+        let news = self.news;
+        self.news = News();
+        return Portion(number, from_, data, self.lsn, news);
     }
 
     ## The portion is safe. The segments with these numbers are to be deleted, in this order.
     pub safe modifier func wrote(p: Portion): list[int] {
         self.synced = p.upTo;
+        p.settleDown();
         var out: list[int] = [];
         if (self.emptying and self.emptyAt >= 0 and self.synced >= self.emptyAt) {
             let old = self.segments[0];
@@ -682,7 +883,7 @@ pub class Store {
 
     # ---- reading back
 
-    ## Reads a segment (they come in ascending order). Returns how many bytes of it are good; an incomplete end is only
+    ## Reads a segment (they come in ascending order), of which messages and entries go on using `data`. Returns how many bytes of it are good; an incomplete end is only
     ## to be expected of the last segment, which a crash may have cut short.
     pub safe modifier func replay(number: int, data: BufferView): int {
         let t = Segment(number);
@@ -695,16 +896,16 @@ pub class Store {
             let crc = r.u32();
             if (size < 1 or n - at - HEAD < size) { return at; }
             let v = data.slice(at + HEAD, at + HEAD + size);
-            if (crc32c(v) != crc) { return at; }
+            if (self._sumOf(v) != crc) { return at; }
             t.grew(size + HEAD);
             self.total = self.total + size + HEAD;
-            self._replayRecord(v, size + HEAD);
+            self._replayRecord(v, size + HEAD, data, at + HEAD);
             at = at + HEAD + size;
         }
         return at;
     }
 
-    safe modifier func _replayRecord(v: BufferView, size: int): void {
+    safe modifier func _replayRecord(v: BufferView, size: int, all: BufferView, at: int): void {
         let r = WireReader(v);
         let kind = r.u8();
         if (kind == PUT) {
@@ -727,7 +928,7 @@ pub class Store {
                 seqs.push(r.u64());
                 expiries.push(r.u64());
             }
-            let s = Stored(readMessage(r));
+            let s = storedAs(all, at + r.position(), r.left());
             for (var i = 0; i < count; i = i + 1) {
                 let f = self._foundOf(queues[i], seqs[i]);
                 # a copy made when room was won back takes the place of the first
@@ -742,6 +943,8 @@ pub class Store {
             self.live = self.live + size;
             let t = self._tail();
             t.addMessage(s);
+        } else if (kind == PASSING) {
+            # its queue is gone, or was to forget it
         } else if (kind == SETTLED) {
             let queue = r.u64();
             while (r.left() > 0) {
@@ -759,8 +962,9 @@ pub class Store {
             let what = r.u8();
             let time = r.u64();
             let era = r.u32();
-            let e = LogEntry(group, index, term, what, time, ownCopy(r.slice(r.left())));
+            let e = LogEntry(group, index, term, what, time, r.slice(r.left()));
             e.setEra(era);
+            e.isSeen(all, at + size - HEAD - e.length);
             let f = self._logOf(group);
             if (kind == ENTRY) {
                 for (var i = index; i <= f.last; i = i + 1) {

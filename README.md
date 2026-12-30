@@ -33,6 +33,7 @@ python3 tests/harness/interop_pyamqp.py
 python3 tests/harness/admin.py        # users, policies, definitions, rabbitmq.conf
 python3 tests/harness/durability.py   # kills the broker and looks at what is left
 python3 tests/harness/quorum.py       # quorum queues
+python3 tests/harness/backlog.py      # queues with many messages
 python3 tests/harness/cluster.py      # three nodes: killed, cut off, restarted
 python3 tests/harness/in_cluster.py interop_pika.py   # a suite for one node, in a cluster
 python3 tests/harness/members.py      # nodes and members of queues that come and go

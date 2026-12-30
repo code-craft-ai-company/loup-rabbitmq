@@ -1,0 +1,74 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Files looked at through memory: the kernel reads what is looked at and forgets it again when it needs the room, so what a
+# window shows takes nothing of the broker's own memory. And the checksum of the log, by the processor's own instruction.
+
+from io.buffer import (Buffer, BufferView);
+from loup_tls.tls_kernels import (crc32cAt, knowsCrc32c);
+from rabbit.rabbit_store import (Checksums, StoreError, crc32c);
+
+const MMAP: int = 9;
+const PAGE: int = 4096;
+const READ: int = 1;
+const READ_WRITE: int = 3;
+const PRIVATE_FIXED: int = 18;
+const ANONYMOUS_FIXED: int = 50;
+
+func mapAt(address: int, length: int, rights: int, how: int, file: int, from_: int): int {
+    var r = 0;
+    unsafe("asm: maps pages within a buffer of the caller's, which nobody reads or writes as yet or any more") asm {
+        "syscall"
+        out: r = "=rax"
+        in: "rax" = MMAP, "rdi" = address, "rsi" = length, "rdx" = rights, "r10" = how, "r8" = file, "r9" = from_
+        clobbers: ["rcx", "r11", "memory"]
+    }
+    return r;
+}
+
+# The storage of a buffer, whose whole pages show a file. They must be common memory again before the storage is given back:
+# whoever gets it next writes to it.
+class WindowBuffer : Buffer {
+    let at: int;
+    let size: int;
+    var shows: bool;
+    pub func constructor(size: int) {
+        super(size + 2 * PAGE);
+        self.size = size;
+        let h = self._handle();
+        # (the first words of storage that is given back are the allocator's)
+        self.at = (h + 16 + PAGE - 1) / PAGE * PAGE;
+        self.shows = false;
+    }
+    pub func skipped(): int { return self.at - self._handle(); }
+    pub modifier func show(file: int, from_: int): void {
+        self.shows = true;
+        let r = mapAt(self.at, self.size, READ, PRIVATE_FIXED, file, from_);
+        if (r != self.at) { throw StoreError("cannot map the log: error " + (0 - r).to_string()); }
+        self._filledBy(self.skipped() + self.size);
+    }
+    pub override func finalize(): void {
+        if (self.shows) { let r = mapAt(self.at, self.size, READ_WRITE, ANONYMOUS_FIXED, -1, 0); }
+        super.finalize();
+    }
+}
+
+## The bytes of an open file from `from_` (a multiple of 4096) on, `size` of them. There may be fewer in it: those that it
+## gets later are seen, too, but those that it does not have must not be looked at.
+pub safe func windowOf(file: int, from_: int, size: int): BufferView {
+    let pages = (size + PAGE - 1) / PAGE * PAGE;
+    let b = WindowBuffer(pages);
+    b.show(file, from_);
+    let skipped = b.skipped();
+    return BufferView(b, skipped, skipped + pages);
+}
+
+pub class FastSums implements Checksums {
+    let has: bool;
+    pub func constructor() { self.has = knowsCrc32c() == 1; }
+    pub func sumOf(v: BufferView): int {
+        if (not self.has) { return crc32c(v); }
+        return crc32cAt(v.buf._handle() + v.start, v.length());
+    }
+}

@@ -8,7 +8,7 @@
 from debug.assert import (expect, expectEq);
 from io.buffer import (Buffer, BufferView);
 from rabbit.mc import (Message, Properties, newMessage, decodeProperties);
-from rabbit.rabbit_store import (Place, Store, Stored);
+from rabbit.rabbit_store import (LogEntry, Place, Store, Stored);
 
 func viewOf(s: string): BufferView {
     let b = Buffer.allocate(s.byteLength() + 1);
@@ -48,6 +48,14 @@ safe func sync(s0: Store, d0: Disk): void {
     d.append(p.segment, p.data.filled());
     for (n in s.wrote(p)) { d.delete(n); }
 }
+safe func syncAndShow(s0: Store, d0: Disk): void {
+    let s = s0;
+    let d = d0;
+    let p = s.take(Buffer.allocate(64));
+    d.append(p.segment, p.data.filled());
+    p.isShownBy(d.files[p.segment].view(p.from_, p.from_ + p.data.length()));
+    for (n in s.wrote(p)) { d.delete(n); }
+}
 safe func open(d: Disk, segment: int, floor: int): Store {
     let s = Store(segment, floor);
     var numbers = d.files.keys();
@@ -63,7 +71,7 @@ safe func told(s0: Store, queue: int): string {
     var out = "";
     for (p in s.messagesOf(queue)) {
         let of: Stored = p.of!;
-        let m: Message = of.message!;
+        let m = of.whole();
         out = out + p.seq.to_string() + m.body.toText() + " ";
     }
     return out;
@@ -96,7 +104,7 @@ safe func test_definitions_and_messages_come_back(): void {
     expectEq(valueOf(t, "b"), "-", "dropped");
     expectEq(told(t, 1), "2two ", "one is settled");
     expectEq(told(t, 2), "7one ", "but not here");
-    expectEq(t.messagesOf(2)[0].expiry, 99, "expiry");
+    expectEq(t.messagesOf(2)[0].until, 99, "expiry");
     expectEq(t.newQueue(), 3, "queues");
     expectEq(t.highestSeq(1), 2, "seqs");
     expectEq(t.liveBytes(), s.liveBytes(), "the same count of live bytes");
@@ -161,4 +169,69 @@ safe func test_lost_queue_is_forgotten(): void {
     expect(t.liveBytes() > 0, "live");
     t.recovered([2]);
     expectEq(t.liveBytes(), 0, "not any more");
+}
+
+safe func test_what_is_safe_is_not_in_memory(): void {
+    let d = Disk();
+    # (a segment ends with each portion, and room is won back at once)
+    let s = open(d, 10, 10);
+    let m = Stored(message("one"));
+    let p = m.add(1, 1, -1);
+    let q = m.add(2, 1, -1);
+    s.add(m);
+    let e = LogEntry(7, 3, 1, 1, 50, viewOf("entry"));
+    s.addEntry(e);
+    let gone = Stored(message("gone"));
+    let g = gone.add(1, 2, -1);
+    s.add(gone);
+    s.settle(g);
+    expect(m.message != None, "not written yet");
+    syncAndShow(s, d);
+    expect(m.message == None, "the message itself is let go");
+    expect(gone.whole().body.length() == 0, "nothing of what is settled");
+    expectEq(m.whole().body.toText(), "one", "it is read back");
+    expectEq(m.whole().exchange, "x", "all of it");
+    expectEq(e.data().toText(), "entry", "the entry's data");
+    expectEq(e.length, 5, "and no more");
+    s.settle(p);
+    # what is still needed moves on from segment to segment
+    for (var i = 0; i < 20; i = i + 1) {
+        s.put("n", viewOf(i.to_string()));
+        syncAndShow(s, d);
+        expectEq(m.whole().body.toText(), "one", "still there");
+        expectEq(e.data().toText(), "entry", "and so is the entry");
+    }
+    expect(not d.files.contains(1), "the first segment is gone");
+    let t = open(d, 1000000, 1000000);
+    expectEq(told(t, 1), "", "settled");
+    expectEq(told(t, 2), "1one ", "the other place");
+    expectEq(t.takeLog(7).entries[3].data().toText(), "entry", "the entry");
+    expectEq(t.liveBytes(), s.liveBytes(), "the same count of live bytes");
+}
+
+safe func test_passing_messages_do_not_come_back(): void {
+    let d = Disk();
+    let s = open(d, 1000000, 1000000);
+    let m = Stored(message("one"));
+    let p = Place(1, 4, -1, false);
+    m.put(p);
+    s.add(m);
+    let n = Stored(message("two"));
+    let a = n.add(1, 5, -1);
+    let b = Place(2, 1, -1, false);
+    n.put(b);
+    s.add(n);
+    syncAndShow(s, d);
+    expect(m.message == None, "out of memory");
+    expectEq(m.whole().body.toText(), "one", "and yet there");
+    let t = open(d, 1000000, 1000000);
+    expectEq(told(t, 1), "5two ", "only what is to last");
+    expectEq(told(t, 2), "", "nothing of the other queue");
+    expectEq(t.highestSeq(1), 5, "seqs");
+    s.settle(p);
+    s.settle(a);
+    expectEq(n.whole().body.toText(), "two", "one place is left");
+    expect(s.liveBytes() > 0, "so it is live");
+    s.settle(b);
+    expectEq(s.liveBytes(), 0, "nothing is left");
 }
