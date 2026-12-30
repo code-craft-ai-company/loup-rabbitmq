@@ -1,0 +1,377 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# The PROXY protocol, versions 1 and 2: what a load balancer says about a client before the client's own bytes. The texts
+# of what is wrong are those that RabbitMQ 4.4.2 logs.
+
+from io.buffer import (BufferView);
+
+const V2_START: list[int] = [13, 10, 13, 10, 0, 13, 10, 81, 85, 73, 84, 10];
+const V1_START: list[int] = [80, 82, 79, 88, 89, 32];
+const SHORTEST: int = 15;
+const LONGEST_LINE: int = 107;
+const NOT_KNOWN: string = "The PROXY protocol header signature was not recognized. (PP 2.1, PP 2.2)";
+const BAD_LINE: string = "Malformed or incomplete PROXY protocol header line. (PP 2.1)";
+const LONG_LINE: string = "The PROXY protocol header line exceeds 107 bytes. (PP 2.1)";
+const BAD_FAMILY: string = "The INET protocol and family string was not recognized. (PP 2.1)";
+const BAD_PORT: string = "Failed to parse a port number in the PROXY protocol header line. (PP 2.1)";
+const BAD_TLV: string = "Invalid TLV length in the PROXY protocol binary header. (PP 2.2)";
+const SHORT: string = "Missing data in the PROXY protocol binary header. (PP 2.2)";
+
+pub class ProxyError : Exception {
+    pub func constructor(message: string) { super(message); }
+}
+
+## What the header says.
+pub class ProxyInfo {
+    ## The proxy speaks for itself (it looks whether the node is there), or does not know who the client is.
+    pub var isSilent: bool;
+    ## The bytes of the addresses: 4 or 16 of them.
+    pub var from_: list[int];
+    pub var fromPort: int;
+    pub var to: list[int];
+    pub var toPort: int;
+    ## Of the client's TLS connection, which ended at the proxy; "" where there is none.
+    pub var tlsVersion: string;
+    pub var cipher: string;
+    pub func constructor() {
+        self.isSilent = true;
+        self.from_ = [];
+        self.fromPort = 0;
+        self.to = [];
+        self.toPort = 0;
+        self.tlsVersion = "";
+        self.cipher = "";
+    }
+    pub modifier func ends(from_: list[int], fromPort: int, to: list[int], toPort: int): void {
+        self.isSilent = false;
+        self.from_ = from_;
+        self.fromPort = fromPort;
+        self.to = to;
+        self.toPort = toPort;
+    }
+    pub modifier func over(version: string, cipher: string): void {
+        self.tlsVersion = version;
+        self.cipher = cipher;
+    }
+}
+
+func startsAs(have: BufferView, start: list[int]): bool {
+    for ((i, c) in start.enumerate()) {
+        if (i >= have.length()) { return true; }
+        if (have.byteAt(i) as int != c) { return false; }
+    }
+    return true;
+}
+func wordAt(b: BufferView, at: int): int { return ((b.byteAt(at) as int) << 8) + (b.byteAt(at + 1) as int); }
+
+## How many bytes more there are for sure, 0 when the header is whole or can be none. Not one byte of the client's own is
+## asked for: they are for whoever reads after this.
+pub func headerNeeds(have: BufferView): int {
+    let n = have.length();
+    if (n == 0) { return SHORTEST; }
+    if (startsAs(have, V2_START)) {
+        if (n < 16) { return 16 - n; }
+        let whole = 16 + wordAt(have, 14);
+        if (n < whole) { return whole - n; }
+        return 0;
+    }
+    if (not startsAs(have, V1_START)) { return 0; }
+    if (n < SHORTEST) { return SHORTEST - n; }
+    let last = have.byteAt(n - 1) as int;
+    if (last == 10 and have.byteAt(n - 2) as int == 13) { return 0; }
+    if (n > LONGEST_LINE) { return 0; }
+    if (last == 13) { return 1; }
+    return 2;
+}
+
+## What a whole header says; a ProxyError tells what is wrong with it.
+pub func proxyHeader(b: BufferView): ProxyInfo {
+    if (b.length() >= V2_START.length() and startsAs(b, V2_START)) { return binaryHeader(b); }
+    if (b.length() < V1_START.length() or not startsAs(b, V1_START)) { throw ProxyError(NOT_KNOWN); }
+    let n = b.length();
+    for (i in 0..n) { if (b.byteAt(i) as int > 127) { throw ProxyError(BAD_LINE); } }
+    if (b.byteAt(n - 1) as int != 10 or b.byteAt(n - 2) as int != 13) {
+        if (n > LONGEST_LINE) { throw ProxyError(LONG_LINE); }
+        throw ProxyError(BAD_LINE);
+    }
+    if (n > LONGEST_LINE) { throw ProxyError(LONG_LINE); }
+    return lineHeader(b.sliceText(V1_START.length(), n - 2));
+}
+func lineHeader(line: string): ProxyInfo {
+    let out = ProxyInfo();
+    if (line == "UNKNOWN" or line.startsWith("UNKNOWN ")) { return out; }
+    let isNew = line.startsWith("TCP6 ");
+    if (not isNew and not line.startsWith("TCP4 ")) { throw ProxyError(BAD_FAMILY); }
+    let w = line.split(" ");
+    let from_ = headerAddress(w, 1, isNew);
+    let to = headerAddress(w, 2, isNew);
+    if (w.length() != 5) { throw ProxyError(BAD_PORT); }
+    let fromPort = portIn(w[3]);
+    let toPort = portIn(w[4]);
+    safe { out.ends(from_, fromPort, to, toPort); }
+    return out;
+}
+func headerAddress(w: list[string], at: int, isNew: bool): list[int] {
+    var out: list[int] = [];
+    if (w.length() <= at + 1) { throw ProxyError(BAD_LINE); }
+    let text = w[at];
+    if (isNew) { out = newAddress(text); } else { out = oldBytes(text); }
+    if (out.length() > 0) { return out; }
+    var kind = "IPv4";
+    if (isNew) { kind = "IPv6"; }
+    throw ProxyError("Failed to parse an " + kind + " address in the PROXY protocol header line. (PP 2.1)");
+}
+# A number without needless zeros; -1 for none.
+func plainNumber(text: string, digits: int, most: int): int {
+    let n = text.byteLength();
+    if (n == 0 or n > digits or (n > 1 and text.byteAt(0) as int == 48)) { return -1; }
+    var v = 0;
+    for (i in 0..n) {
+        let c = text.byteAt(i) as int;
+        if (c < 48 or c > 57) { return -1; }
+        v = v * 10 + c - 48;
+    }
+    if (v > most) { return -1; }
+    return v;
+}
+func portIn(text: string): int {
+    let v = plainNumber(text, 5, 65535);
+    if (v < 0) { throw ProxyError(BAD_PORT); }
+    return v;
+}
+func oldBytes(text: string): list[int] {
+    var out: list[int] = [];
+    let parts = text.split(".");
+    var isGood = parts.length() == 4;
+    for (p in parts) {
+        let v = plainNumber(p, 3, 255);
+        if (v < 0) { isGood = false; }
+        out.push(v);
+    }
+    if (not isGood) { out.clear(); }
+    return out;
+}
+func hexGroup(text: string): int {
+    let n = text.byteLength();
+    if (n == 0 or n > 4) { return -1; }
+    var v = 0;
+    for (i in 0..n) {
+        let c = text.byteAt(i) as int;
+        var d = -1;
+        if (c >= 48 and c <= 57) { d = c - 48; } else if (c >= 97 and c <= 102) { d = c - 87; } else if (c >= 65 and c <= 70) { d = c - 55; }
+        if (d < 0) { return -1; }
+        v = v * 16 + d;
+    }
+    return v;
+}
+# One side of the "::": its bytes, or a -1 at the end if it is wrong.
+func groupsIn(half: string, endsIt: bool): list[int] {
+    var out: list[int] = [];
+    if (half == "") { return out; }
+    let words = half.split(":");
+    let n = words.length();
+    for ((i, word) in words.enumerate()) {
+        if (endsIt and i == n - 1 and word.contains(".")) {
+            let four = oldBytes(word);
+            if (four.length() == 0) { out.push(-1); }
+            for (b in four) { out.push(b); }
+            return out;
+        }
+        let v = hexGroup(word);
+        if (v < 0) {
+            out.push(-1);
+            return out;
+        }
+        out.push(v >> 8);
+        out.push(v & 255);
+    }
+    return out;
+}
+func newAddress(text: string): list[int] {
+    var out: list[int] = [];
+    let halves = text.split("::");
+    if (halves.length() > 2) { return out; }
+    let isShort = halves.length() == 2;
+    let before = groupsIn(halves[0], not isShort);
+    var after: list[int] = [];
+    if (isShort) { after = groupsIn(halves[1], true); }
+    for (b in before) { if (b < 0) { return out; } }
+    for (b in after) { if (b < 0) { return out; } }
+    let missing = 16 - before.length() - after.length();
+    if (missing < 0 or (isShort and missing < 2) or (not isShort and missing != 0)) { return out; }
+    for (b in before) { out.push(b); }
+    for (i in 0..missing) { out.push(0); }
+    for (b in after) { out.push(b); }
+    return out;
+}
+
+# ---- version 2
+
+func headerBytes(b: BufferView, at: int, n: int): list[int] {
+    var out: list[int] = [];
+    for (i in 0..n) { out.push(b.byteAt(at + i) as int); }
+    return out;
+}
+func binaryHeader(b: BufferView): ProxyInfo {
+    let out = ProxyInfo();
+    let n = b.length();
+    if (n < 13) { throw ProxyError(SHORT); }
+    let first = b.byteAt(12) as int;
+    if (first >> 4 != 2) { throw ProxyError("Invalid version in the PROXY protocol binary header. (PP 2.2)"); }
+    if ((first & 15) > 1) { throw ProxyError("Invalid command in the PROXY protocol binary header. (PP 2.2)"); }
+    if (n < 16) { throw ProxyError(SHORT); }
+    let isLocal = (first & 15) == 0;
+    let family = (b.byteAt(13) as int) >> 4;
+    let protocol = (b.byteAt(13) as int) & 15;
+    if (not isLocal and family > 3) { throw ProxyError("Invalid address family in the PROXY protocol binary header. (PP 2.2)"); }
+    if (not isLocal and protocol > 2) { throw ProxyError("Invalid transport protocol in the PROXY protocol binary header. (PP 2.2)"); }
+    if (n < 16 + wordAt(b, 14)) { throw ProxyError(SHORT); }
+    if (isLocal or family == 0 or protocol == 0) { return out; }
+    var size = 4;
+    if (family == 2) { size = 16; }
+    var used = 2 * size + 4;
+    if (family == 3) { used = 216; }
+    if (n < 16 + used) {
+        throw ProxyError("Invalid length in the PROXY protocol binary header. (PP 2.2)");
+    }
+    # (a client on a Unix domain socket of the proxy's machine has no address that means anything here)
+    if (family != 3) {
+        let from_ = headerBytes(b, 16, size);
+        let to = headerBytes(b, 16 + size, size);
+        safe { out.ends(from_, wordAt(b, 16 + 2 * size), to, wordAt(b, 18 + 2 * size)); }
+    }
+    readExtras(b, 16 + used, out);
+    return out;
+}
+# What may follow the addresses.
+func readExtras(b: BufferView, from_: int, into: ProxyInfo): void {
+    let n = b.length();
+    var at = from_;
+    var isChecked = false;
+    var others = 0;
+    while (at < n) {
+        if (at + 3 > n) { throw ProxyError(BAD_TLV); }
+        let kind = b.byteAt(at) as int;
+        let size = wordAt(b, at + 1);
+        let end = at + 3 + size;
+        if (end > n) { throw ProxyError(BAD_TLV); }
+        if (kind == 3) {
+            if (size != 4) { throw ProxyError(BAD_TLV); }
+            if (isChecked) { throw ProxyError("Duplicate CRC32C TLV in PROXY protocol binary header. (PP 2.2)"); }
+            if (checksumWithout(b, at + 3) != (wordAt(b, at + 3) << 16) + wordAt(b, at + 5)) {
+                throw ProxyError("Failed CRC32C verification in PROXY protocol binary header. (PP 2.2)");
+            }
+            isChecked = true;
+        } else if (kind == 5) {
+            if (size > 128) { throw ProxyError("Invalid TLV length in the PROXY protocol binary header. (PP 2.2, PP 2.2.5)"); }
+        } else if (kind == 32) {
+            if (size < 5) { throw ProxyError(BAD_TLV); }
+            readTls(b, at + 8, end, into);
+        } else if (kind != 1 and kind != 2 and kind != 4 and kind != 48) {
+            others = others + size + 3;
+            if (others > 1024) { throw ProxyError("Unknown TLV exceeds 1024 bytes in PROXY protocol binary header. (PP 2.2)"); }
+        }
+        at = end;
+    }
+}
+func readTls(b: BufferView, from_: int, end: int, into: ProxyInfo): void {
+    var at = from_;
+    var version = "";
+    var cipher = "";
+    while (at < end) {
+        if (at + 3 > end) { throw ProxyError(BAD_TLV); }
+        let kind = b.byteAt(at) as int;
+        let next = at + 3 + wordAt(b, at + 1);
+        if (next > end) { throw ProxyError(BAD_TLV); }
+        if (kind < 0x21 or kind > 0x28) {
+            throw ProxyError("Invalid TLV subtype for PP2_TYPE_SSL in PROXY protocol binary header. (PP 2.2)");
+        }
+        if (kind == 0x21) { version = asciiAt(b, at + 3, next); } else if (kind == 0x23) { cipher = asciiAt(b, at + 3, next); }
+        at = next;
+    }
+    let i = into;
+    safe { i.over(version, cipher); }
+}
+func asciiAt(b: BufferView, from_: int, end: int): string {
+    for (i in from_..end) { if (b.byteAt(i) as int > 126 or b.byteAt(i) as int < 32) { return ""; } }
+    return b.sliceText(from_, end);
+}
+## CRC-32C of the header, with zeros where the checksum itself stands.
+pub func checksumWithout(b: BufferView, at: int): int {
+    var crc = 0xffffffff;
+    for (i in 0..b.length()) {
+        var c = b.byteAt(i) as int;
+        if (i >= at and i < at + 4) { c = 0; }
+        crc = crc ^ c;
+        for (k in 0..8) {
+            if ((crc & 1) == 1) { crc = (crc >> 1) ^ 0x82f63b78; } else { crc = crc >> 1; }
+        }
+    }
+    return crc ^ 0xffffffff;
+}
+
+# ---- the TLS connection that ended at the proxy
+
+## A cipher suite by its parts, as lists of connections have them.
+pub class SuiteParts {
+    pub let exchange: string;
+    pub let cipher: string;
+    pub let hash: string;
+    pub func constructor(exchange: string, cipher: string, hash: string) {
+        self.exchange = exchange;
+        self.cipher = cipher;
+        self.hash = hash;
+    }
+}
+const EXCHANGES: list[string] = ["ECDHE_ECDSA", "ECDHE_RSA", "ECDH_ECDSA", "ECDH_RSA", "DHE_RSA", "DHE_DSS"];
+const CIPHERS: list[string] = ["AES_128_GCM aes_128_gcm", "AES_256_GCM aes_256_gcm", "AES_128_CCM_8 aes_128_ccm_8",
+    "AES_256_CCM_8 aes_256_ccm_8", "AES_128_CCM aes_128_ccm", "AES_256_CCM aes_256_ccm",
+    "CHACHA20_POLY1305 chacha20_poly1305", "AES_128_CBC aes_128_cbc", "AES_256_CBC aes_256_cbc", "AES_128 aes_128_cbc",
+    "AES_256 aes_256_cbc", "3DES_EDE_CBC 3des_ede_cbc"];
+## The suite of that name, OpenSSL's or the standard's; None for one that is not known.
+pub func suiteParts(name: string): SuiteParts? {
+    var left = name.replace("-", "_").replace("AES128", "AES_128").replace("AES256", "AES_256").replace("CCM8", "CCM_8");
+    var exchange = "rsa";
+    let isNewest = name.startsWith("TLS_AES_") or name.startsWith("TLS_CHACHA20_");
+    if (left.startsWith("TLS_")) { left = left.substring(4, left.length()); }
+    if (isNewest) { exchange = "any"; } else {
+        for (x in EXCHANGES) {
+            if (exchange == "rsa" and left.startsWith(x + "_")) {
+                exchange = x.to_lowercase();
+                left = left.substring(x.length() + 1, left.length());
+            }
+        }
+        if (left.startsWith("RSA_")) { left = left.substring(4, left.length()); }
+        if (left.startsWith("WITH_")) { left = left.substring(5, left.length()); }
+    }
+    for (c in CIPHERS) {
+        let two = c.split(" ");
+        if (left != two[0] and not left.startsWith(two[0] + "_")) { continue; }
+        let its = two[1];
+        var end = "";
+        if (left != two[0]) { end = left.substring(two[0].length() + 1, left.length()); }
+        if (its.endsWith("cbc")) {
+            if (end != "SHA" and end != "SHA256" and end != "SHA384") { return None; }
+            return Some(SuiteParts(exchange, its, end.to_lowercase()));
+        }
+        if (end != "" and end != "SHA256" and end != "SHA384") { return None; }
+        return Some(SuiteParts(exchange, its, "aead"));
+    }
+    return None;
+}
+## `tlsv1.2` for `TLSv1.2`; "" for one that is not known.
+pub func protocolCalled(name: string): string {
+    for (known in ["TLSv1.3", "TLSv1.2", "TLSv1.1", "TLSv1", "SSLv3", "SSLv2"]) {
+        if (name == known) { return known.to_lowercase(); }
+    }
+    return "";
+}
+
+## What a proxy said about a client on its way in.
+pub class Passage {
+    pub var proxy: ProxyInfo?;
+    pub func constructor() { self.proxy = None; }
+    pub modifier func says(info: ProxyInfo): void { self.proxy = Some(info); }
+}

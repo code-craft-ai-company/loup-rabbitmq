@@ -1,0 +1,205 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_quorum_queue_periodic_membership_reconciliation.erl
+# Ports: deps/rabbit/src/rabbit_quorum_event_subscriber.erl
+
+# `quorum_queue.continuous_membership_reconciliation.*`: the leaders of quorum queues give them members until there are as
+# many as there should be, and take away those on nodes that are no longer in the cluster.
+#
+# That is looked after now and then, and soon after a node came or went, a queue was made, or a policy changed.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.lent import (Lent);
+from rabbit_common.terms import (ListOf);
+from ra.ra_msg import (PROMOTABLE);
+from rabbit.amqqueue import (AmqQueue);
+from rabbit.desk import (Asker);
+from rabbit.queue_members import (MemberJob);
+from rabbit.rabbit import (Broker, BrokerPart);
+from rabbit.rabbit_amqqueue import (numberArg);
+from rabbit.quorum_membership_settings import (MembershipSettings);
+
+const LOOK_MS: int = 1000;
+const JOIN_MS: int = 5000;
+
+## How many members the queue is to have.
+pub func wantedMembers(q: AmqQueue, size: int): int {
+    var n = size;
+    let argument = numberArg(q.args, "x-quorum-target-group-size");
+    let policy = numberArg(q.policy, "target-group-size");
+    if (argument > n) { n = argument; }
+    if (policy > n) { n = policy; }
+    return n;
+}
+## Whether a queue with `members` is to get one of the `free` nodes: never so that it stays with an even number of them.
+pub func mayGrow(members: int, free: int, wanted: int): bool {
+    return free > 0 and members < wanted and (members % 2 == 0 or free > 1);
+}
+
+# Nobody waits for the answer.
+class NobodyAsks implements Asker {
+    pub func constructor() {}
+    pub func answer(v: FieldValue): void {}
+}
+# What is being done with a queue.
+class MemberChange {
+    pub let queue: AmqQueue;
+    pub let node: string;
+    pub let joins: bool;
+    pub let wanted: int;
+    pub let free: int;
+    pub let job: MemberJob;
+    pub func constructor(queue: AmqQueue, node: string, joins: bool, wanted: int, free: int, job: MemberJob) {
+        self.queue = queue;
+        self.node = node;
+        self.joins = joins;
+        self.wanted = wanted;
+        self.free = free;
+        self.job = job;
+    }
+}
+
+pub class MembershipKeeper implements BrokerPart {
+    let broker: Broker;
+    let settings: MembershipSettings;
+    var dueAt: int;
+    var lookAt: int;
+    # What was there at the last look.
+    var up: list[string];
+    var newest: int;
+    var sizes: int;
+    var changes: list[MemberChange];
+    pub safe func constructor(broker: Broker, settings: MembershipSettings) {
+        self.broker = broker;
+        self.settings = settings;
+        self.dueAt = broker.nowMs() + settings.intervalMs;
+        self.lookAt = 0;
+        self.up = [];
+        self.newest = 0;
+        self.sizes = 0;
+        self.changes = [];
+    }
+    func _log(level: string, text: string): void {
+        let b = self.broker;
+        safe { b.log(level, Lent(text).text); }
+    }
+    func _upNodes(): list[string] {
+        let out = [self.broker.nodeName];
+        for (n in self.broker.links.upNodes()) { out.push(n); }
+        return out;
+    }
+
+    safe func _knownNodes(): list[string] {
+        let out: list[string] = [];
+        for (n in self.broker.realm.clusterNodes()) { out.push(n.host); }
+        return out;
+    }
+
+    pub safe modifier func tick(now: int): void {
+        if (not self.settings.isOn or not self.broker.isReady) { return; }
+        self._follow();
+        if (now >= self.lookAt) {
+            self.lookAt = now + LOOK_MS;
+            self._watch(now);
+        }
+        if (now < self.dueAt or self.changes.length() > 0) { return; }
+        if (self._reconcile()) { self.dueAt = now + self.settings.triggerMs; } else { self.dueAt = now + self.settings.intervalMs; }
+    }
+    modifier func _soon(now: int, why: string): void {
+        self._log("debug", "Quorum Queue membership reconciliation scheduled: " + why);
+        let at = now + self.settings.triggerMs;
+        if (at < self.dueAt) { self.dueAt = at; }
+    }
+    safe modifier func _watch(now: int): void {
+        let up = self._upNodes();
+        for (n in up) { if (not self.up.contains(n)) { self._soon(now, "{node_up,'" + n + "'}"); } }
+        for (n in self.up) { if (not up.contains(n)) { self._soon(now, "{node_down,'" + n + "'}"); } }
+        self.up = up;
+        var newest = 0;
+        var sizes = 0;
+        for (q in self.broker.ledQueues()) {
+            if (q.id > newest) { newest = q.id; }
+            sizes = sizes + wantedMembers(q, 0);
+        }
+        if (newest > self.newest) {
+            self.newest = newest;
+            self._soon(now, "queue_created");
+        } else if (sizes != self.sizes) { self._soon(now, "policy_set"); }
+        self.sizes = sizes;
+    }
+
+    # Whether there was something to do.
+    safe modifier func _reconcile(): bool {
+        let b = self.broker;
+        if (b.isDrained()) { return false; }
+        let known = self._knownNodes();
+        let up = self._upNodes();
+        var some = false;
+        for (q in self.broker.ledQueues()) {
+            if (q.isChanging()) { continue; }
+            if (self._removesFrom(q, known) or self._addsTo(q, up)) { some = true; }
+        }
+        return some;
+    }
+    safe modifier func _removesFrom(q: AmqQueue, known: list[string]): bool {
+        if (not self.settings.removes) { return false; }
+        var some = false;
+        for (n in q.nodes) {
+            if (not known.contains(n)) {
+                self._change(q, n, false, 0, 0);
+                some = true;
+            }
+        }
+        return some;
+    }
+    safe modifier func _addsTo(q: AmqQueue, up: list[string]): bool {
+        let free: list[string] = [];
+        for (n in up) { if (q.place(n) == None and not self.broker.isDrainedNode(n)) { free.push(n); } }
+        for (n in q.nodes) { if (not up.contains(n)) { return false; } }
+        let wanted = wantedMembers(q, self.settings.size);
+        if (not mayGrow(q.nodes.length(), free.length(), wanted)) { return false; }
+        let drawn = self.broker.realm.randomBytes(2);
+        let at = ((drawn.all[0] as int) * 256 + (drawn.all[1] as int)) % free.length();
+        let node = free[at];
+        self._change(q, node, true, wanted, free.length());
+        return true;
+    }
+    safe modifier func _change(q: AmqQueue, node: string, joins: bool, wanted: int, free: int): void {
+        let nobody = NobodyAsks();
+        let job = MemberJob(self.broker, nobody, joins, false, false, JOIN_MS);
+        job.add(q, node, PROMOTABLE);
+        self.changes.push(MemberChange(q, node, joins, wanted, free, job));
+    }
+    # Those that are done are said to be.
+    safe modifier func _follow(): void {
+        if (self.changes.length() == 0) { return; }
+        let left: list[MemberChange] = [];
+        for (c in self.changes) {
+            let job = c.job;
+            if (job.look()) { self._say(c, job.changes[0].problem); } else { left.push(c); }
+        }
+        self.changes = left;
+    }
+    safe func _say(c: MemberChange, problem: string): void {
+        let rs = c.queue.rs();
+        if (c.joins and problem == "") {
+            self._log("debug", "Added node " + c.node + " as a member to " + rs + " as the queues target group size(#"
+                + c.wanted.to_string() + ") is not met and there are enough new nodes(#" + c.free.to_string() + ") in the cluster");
+        } else if (c.joins) {
+            self._log("warning", rs + ": failed to add member (replica) on node '" + c.node + "', error: " + problem);
+        } else if (problem == "") {
+            self._log("debug", rs + ": Successfully removed member (replica) on node '" + c.node + "'");
+        } else {
+            self._log("debug", rs + ": failed to remove member (replica) on node '" + c.node + "', error: " + problem);
+        }
+    }
+
+    pub func work(): void {}
+    pub func hasWork(): bool { return false; }
+    pub func forced(user: string, vhost: string, why: string): void {}
+    pub func goodbye(now: int): bool { return true; }
+    pub func letGo(): void {}
+    pub func answerTo(command: string, request: FieldValue, to: ListOf): void {}
+}

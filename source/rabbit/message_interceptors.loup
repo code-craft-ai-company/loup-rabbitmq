@@ -1,0 +1,123 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_msg_interceptor.erl
+# Ports: deps/rabbit/src/rabbit_msg_interceptor_routing_node.erl
+# Ports: deps/rabbit/src/rabbit_msg_interceptor_timestamp.erl
+# Ports: deps/rabbitmq_mqtt/src/rabbit_mqtt_msg_interceptor_client_id.erl
+
+# What `message_interceptors.*` in rabbitmq.conf has the broker add to messages: which node took one, when it came, when it
+# went to its consumer, and which client of MQTT sent it.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_LONG, TAG_VOID);
+from rabbit_common.rabbit_misc import (AdminError, lookupField);
+from amqp10_common.amqp10_binary_parser import (V_LONG, V_TIMESTAMP, Value10, noValues, number10, symbol10, utf810);
+from rabbit.mc import (Message, Properties, rebuildProperties, timestampOf);
+from rabbit.mc_amqp import (annotation);
+from rabbit.mc_convert import (NoteList, annotated, stamped);
+from rabbit.rabbit_basic import (FieldSet);
+from rabbit.rabbit_cuttlefish import (Setting, flagOf);
+
+const ROUTED_BY: string = "x-routed-by";
+const RECEIVED: string = "timestamp_in_ms";
+const RECEIVED_10: string = "x-opt-rabbitmq-received-time";
+const SENT: string = "x-opt-rabbitmq-sent-time";
+const CLIENT_ID: string = "x-opt-mqtt-client-id";
+
+pub class Interceptors {
+    ## This node.
+    pub var node: string;
+    ## Messages that come get `x-routed-by`, also instead of one that they have.
+    var routes: bool;
+    var routesAgain: bool;
+    ## The same with the time.
+    var stamps: bool;
+    var stampsAgain: bool;
+    ## Messages that go to a consumer get the time.
+    pub var sends: bool;
+    pub func constructor() {
+        self.node = "";
+        self.routes = false;
+        self.routesAgain = false;
+        self.stamps = false;
+        self.stampsAgain = false;
+        self.sends = false;
+    }
+    pub modifier func livesAt(node: string): void { self.node = node; }
+    ## Whether the setting is one of these.
+    pub modifier func set(s: Setting): bool {
+        if (not s.key.startsWith("message_interceptors.")) { return false; }
+        if (s.key == "message_interceptors.incoming.set_header_routing_node.overwrite") {
+            self.routes = true;
+            self.routesAgain = flagOf(s);
+        } else if (s.key == "message_interceptors.incoming.set_header_timestamp.overwrite") {
+            self.stamps = true;
+            self.stampsAgain = flagOf(s);
+        } else if (s.key == "message_interceptors.outgoing.timestamp.enabled") {
+            self.sends = flagOf(s);
+        } else { throw AdminError(s.key + " is invalid"); }
+        return true;
+    }
+    pub func changesIncoming(): bool { return self.routes or self.stamps; }
+
+    ## The message as the broker takes it at `nowMs`. `client`: the id of the client of MQTT it is from, "" for none.
+    pub safe func incoming(m: Message, nowMs: int, client: string): Message {
+        if (m.isTen) { return self._incoming10(m, nowMs); }
+        let p = m.parsed;
+        let h = FieldSet();
+        h.addAll(p.headers);
+        if (client != "") { h.set(CLIENT_ID, FieldValue.longstr(client)); }
+        if (self.routes and (self.routesAgain or not hasHeader(m, ROUTED_BY))) { h.set(ROUTED_BY, FieldValue.longstr(self.node)); }
+        var seconds = -1;
+        if (self.stamps) {
+            if (self.stampsAgain or not hasHeader(m, RECEIVED)) { h.set(RECEIVED, FieldValue.number(TAG_LONG, nowMs)); }
+            if (self.stampsAgain or timestampOf(m.props) < 0) { seconds = nowMs / 1000; }
+        }
+        return withHeaders(m, h, seconds);
+    }
+    safe func _incoming10(m: Message, nowMs: int): Message {
+        let these = NoteList();
+        if (self.routes and (self.routesAgain or annotation(m.notes, ROUTED_BY) == None)) { these.add(ROUTED_BY, utf810(self.node)); }
+        if (self.stamps) { these.add(RECEIVED_10, number10(V_TIMESTAMP, nowMs)); }
+        let items = these.items;
+        let out = annotated(m, items);
+        if (self.stamps and (self.stampsAgain or timestampOf(out.props) < 0)) { return stamped(out, nowMs / 1000); }
+        return out;
+    }
+
+    ## The message as it goes to a client at `nowMs`.
+    pub safe func outgoing(m: Message, nowMs: int): Message {
+        let h = FieldSet();
+        let p = m.parsed;
+        h.addAll(p.headers);
+        h.set(SENT, FieldValue.number(TAG_LONG, nowMs));
+        return withHeaders(m, h, -1);
+    }
+    ## The same for clients of AMQP 1.0: `more` are the annotations that the message is to get.
+    pub func outgoing10(edits more: list[Value10], nowMs: int): void {
+        if (self.sends) {
+            more.push(symbol10(SENT));
+            more.push(number10(V_LONG, nowMs));
+        }
+    }
+}
+
+func hasHeader(m: Message, name: string): bool {
+    let all = m.parsed.headers;
+    match lookupField(all, name) {
+        Some(v) => { return v.tag != TAG_VOID; }
+        None => { return false; }
+    }
+}
+
+# With these headers, and this timestamp unless it is -1.
+safe func withHeaders(m: Message, h: FieldSet, seconds: int): Message {
+    let p = m.parsed;
+    let table = h.table();
+    let headers = table.items;
+    let props = rebuildProperties(m.props, true, headers, "", false, "", seconds);
+    let parsed = Properties(true, headers, p.deliveryMode, p.priority, p.ttl, p.replyTo, p.hasUserId, p.userId);
+    return Message(m.exchange, m.routingKeys, m.bccKeys, props, m.body, parsed, m.deaths, m.isTen, m.notes, m.bare, m.failures,
+        m.origin);
+}

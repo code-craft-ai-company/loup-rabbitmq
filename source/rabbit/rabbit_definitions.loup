@@ -10,6 +10,7 @@
 
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_ARRAY, TAG_BOOL, TAG_LONG, TAG_LONGSTR,
     TAG_TABLE, TAG_VOID);
+from rabbit_common.lent import (Lent);
 from rabbit_common.rabbit_json import (parseJson);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, SERVER_VERSION, base64, base64Decode, formatFieldTerm, lookupField,
     rsExchange,
@@ -18,14 +19,16 @@ from rabbit_common.terms import (ListOf, MapOf);
 from rabbit.amqqueue import (AmqQueue, CLASSIC, STREAM, kindFor, kindName);
 from rabbit.rabbit_access_control import (User);
 from rabbit.rabbit_realm import (Realm);
-from rabbit.rabbit_amqqueue import (groupSizeIn, textArg, checkQuorumFits, checkStreamFits, augmentDeclareArgs,
+from rabbit.rabbit_amqqueue import (textArg, checkQuorumFits, checkStreamFits, augmentDeclareArgs,
     checkDeclareArguments);
+from rabbit.rabbit_definitions_hashing import (HASH_PARAMETER, contentHash, documentHash);
 from rabbit.rabbit_exchange import (Binding, Exchange);
 from rabbit.rabbit_password import (MD5, SHA256, isHashingAlgorithm);
 from rabbit.rabbit_policy import (OPERATOR_POLICY, POLICY);
+from rabbit.declare_checks import (declareProblem, exchangeProblem);
 from rabbit.rabbit_settings import (queueTypeName);
 from rabbit.rabbit_runtime_parameters import (askedBy, setRuntimeParameter);
-from rabbit.rabbit_vhost import (LIMITS, VHost, VHostMetadata);
+from rabbit.rabbit_vhost import (BrokerHost, LIMITS, VHost, VHostMetadata);
 
 const MOST_TAGS: int = 32;
 
@@ -143,7 +146,7 @@ func itemsOf(all: list[TableEntry], key: string): list[Item] {
 }
 
 pub const INVALID_FILE: string = "invalid_definitions_file";
-pub const ORPHANS: string = "Definitions import: some queues, exchanges or bindings in the definition file are missing the virtual "
+const ORPHANS: string = "Definitions import: some queues, exchanges or bindings in the definition file are missing the virtual "
     + "host field. Such files are produced when definitions of a single virtual host are exported. They cannot be used to import "
     + "definitions at boot time";
 # Files with the objects of one virtual host do not say which it was.
@@ -277,6 +280,8 @@ safe func addExchange(into: Realm, x: Item): void {
     if (not v.hasExchangeType(kind)) {
         throw AdminError(rsExchange(v.name, name) + ": unknown exchange type '" + kind + "'");
     }
+    let no = exchangeProblem(into.settings, kind);
+    if (no != "") { throw AdminError(no); }
     let given = x.arguments();
     let made = v.addExchange(name, kind, x.flagOr("durable", true), x.flagOr("auto_delete", false),
         x.flagOr("internal", false), given);
@@ -297,7 +302,10 @@ safe func addQueue(into: Realm, x: Item): void {
     let kind = kindFor(args);
     if (kind != CLASSIC) { checkQuorumFits(rsQueue(v.name, name), durable, false, autoDelete); }
     if (kind == STREAM) { checkStreamFits(args); }
-    let nodes = b.placeQueue(kind, groupSizeIn(args), textArg(args, "x-queue-leader-locator"));
+    let why = declareProblem(b.settings, b.host, b.homeNode, rsQueue(v.name, name), kind, args, false);
+    if (why != "") { throw AdminError(why); }
+    let wish = v.wishFor(name, kind, args);
+    let nodes = b.placeQueue(kind, wish.size, wish.locator);
     v.addQueue(AmqQueue(v.name, name, durable, autoDelete, "", args, kind, b.newId(), nodes.all));
 }
 
@@ -328,18 +336,49 @@ safe func setPolicy(into: Realm, x: Item): void {
             None => {}
         }
     }
-    v.setParameter(POLICY, x.text("name"), FieldValue.table(out));
+    let name = x.text("name");
+    let value = FieldValue.table(out);
+    into.checkParameter(POLICY, name, value);
+    v.setParameter(POLICY, name, value);
 }
 
-## Takes the definitions of a file; `from_` is its name, `by` who wants it ("": the broker).
-## Stops at the first thing that cannot be.
-pub safe func importDefinitions(into: Realm, text: string, from_: string, by: string = ""): void {
-    let b = into;
-    if (text.trim() == "") { return; }
-    let top = parseJson(text);
+## What the text of a file says; `from_` is its name.
+pub func parsedDefinitions(text: string, from_: string): FieldValue {
+    var plain = text;
+    if (plain.startsWith("\u{feff}")) { plain = plain.substring(1, plain.length()); }
+    if (plain.trim() == "") { return FieldValue.table([]); }
+    let top = parseJson(plain);
     if (top.tag != TAG_TABLE) { throw AdminError(from_ + ": invalid_definitions_file"); }
+    return top;
+}
+safe func itemsToTake(host: BrokerHost, all: list[TableEntry], key: string): list[Item] {
+    let out = itemsOf(all, key);
+    if (out.length() > 0) {
+        var how = "concurrently ";
+        if (key == "global_parameters" or key == "policies" or key == "parameters") { how = "sequentially "; }
+        var what = key;
+        if (key == "topic_permissions") { what = "topic permissions"; }
+        else if (key == "parameters") { what = "runtime parameters"; }
+        else if (key == "global_parameters") { what = "global runtime parameters"; }
+        host.log("info", Lent("Importing " + how + out.length().to_string() + " " + what + "...").text);
+    }
+    return out;
+}
+## Whether as many nodes are in the cluster as there are to be.
+pub safe func hasAllNodes(b: Realm): bool { return b.clusterNodes().length() >= b.settings.nodes.targetClusterSize; }
+
+## Takes definitions; `from_` is where they are from, `by` who wants it ("": the broker). Stops at the first thing that cannot be.
+pub safe func importDefinitions(into: Realm, top: FieldValue, from_: string, by: string = ""): void {
+    let b = into;
+    let host = b.host;
     let all = top.items;
-    checkNotOrphaned(all);
+    var who = by;
+    if (who == "") { who = "rmq-internal"; }
+    host.log("info", Lent("Asked to import definitions. Acting user: " + who).text);
+    try { checkNotOrphaned(all); } catch (AdminError as e) {
+        if (e.message == INVALID_FILE) { host.log("error", ORPHANS); }
+        throw AdminError(e.message);
+    }
     var version = "";
     for (k in ["rabbit_version", "rabbitmq_version"]) {
         match lookupField(all, k) {
@@ -350,43 +389,52 @@ pub safe func importDefinitions(into: Realm, text: string, from_: string, by: st
     # which thing it is about, for the message
     var what = "";
     try {
-        for (x in itemsOf(all, "users")) {
+        for (x in itemsToTake(host, all, "users")) {
             what = "user " + x.textOr("name", "?");
             putUser(b, x, version);
         }
-        for (x in itemsOf(all, "vhosts")) {
+        for (x in itemsToTake(host, all, "vhosts")) {
             what = "vhost " + x.textOr("name", "?");
             addVhost(b, x);
         }
-        for (x in itemsOf(all, "permissions")) {
+        for (x in itemsToTake(host, all, "permissions")) {
             what = "permissions of " + x.textOr("user", "?");
             b.setPermission(x.text("user"), vhostOf(b, x).name, x.text("configure"), x.text("write"), x.text("read"));
         }
-        for (x in itemsOf(all, "exchanges")) {
+        for (x in itemsToTake(host, all, "exchanges")) {
             what = "exchange " + x.textOr("name", "?");
             addExchange(b, x);
         }
-        for (x in itemsOf(all, "topic_permissions")) {
+        for (x in itemsToTake(host, all, "topic_permissions")) {
             what = "topic permissions of " + x.textOr("user", "?");
             b.setTopicPermission(x.text("user"), vhostOf(b, x).name, x.text("exchange"), x.text("write"), x.text("read"));
         }
-        for (x in itemsOf(all, "global_parameters")) {
+        for (x in itemsToTake(host, all, "global_parameters")) {
             what = "global parameter " + x.textOr("name", "?");
             b.setGlobal(x.text("name"), x.value("value"));
         }
-        for (x in itemsOf(all, "policies")) {
+        for (x in itemsToTake(host, all, "policies")) {
             what = "policy " + x.textOr("name", "?");
             setPolicy(b, x);
         }
-        for (x in itemsOf(all, "parameters")) {
+        for (x in itemsToTake(host, all, "parameters")) {
             what = "parameter " + x.textOr("name", "?");
             setParameter(b, x, x.text("component"), by);
         }
-        for (x in itemsOf(all, "queues")) {
+        var queues: list[Item] = [];
+        var bindings: list[Item] = [];
+        if (hasAllNodes(b)) {
+            queues = itemsToTake(host, all, "queues");
+            bindings = itemsToTake(host, all, "bindings");
+        } else {
+            host.log("info", Lent("There are fewer than target cluster size (" + b.settings.nodes.targetClusterSize.to_string()
+                + ") nodes online, skipping queue and binding import from definitions").text);
+        }
+        for (x in queues) {
             what = "queue " + x.textOr("name", "?");
             addQueue(b, x);
         }
-        for (x in itemsOf(all, "bindings")) {
+        for (x in bindings) {
             what = "binding of " + x.textOr("source", "?") + " to " + x.textOr("destination", "?");
             addBinding(b, x);
         }
@@ -394,6 +442,58 @@ pub safe func importDefinitions(into: Realm, text: string, from_: string, by: st
         throw AdminError(from_ + ": " + what + ": " + e.message);
     } catch (AmqpError as e) {
         throw AdminError(from_ + ": " + what + ": " + e.name + ": " + e.explanation);
+    }
+}
+
+# ---- what was taken before
+
+safe func hashBefore(b: Realm): string {
+    match b.globalParameter(HASH_PARAMETER) {
+        Some(v) => { return v.text; }
+        None => { return "undefined"; }
+    }
+}
+func shortHash(hash: string): string { if (hash.length() > 12) { return hash.substring(0, 12); } return hash; }
+
+safe func skipsSame(b: Realm): bool { return b.settings.general.definitions.skipsSame and hasAllNodes(b); }
+
+## Takes what an administrator sends, but not if it is what was taken last and the configuration has that skipped.
+pub safe func importUnlessSame(into: Realm, top: FieldValue, by: string): void {
+    let b = into;
+    if (not skipsSame(b)) { importDefinitions(b, top, "definitions", by); return; }
+    let before = hashBefore(b);
+    let hash = documentHash(b.settings.general.definitions.algorithm, top);
+    if (hash == before) {
+        b.host.log("info", Lent("Submitted definition content hash matches the stored one: " + shortHash(before)).text);
+        return;
+    }
+    b.host.log("debug", Lent("Submitted definition content hash: " + shortHash(before) + ", stored one: " + shortHash(hash)).text);
+    importDefinitions(b, top, "definitions", by);
+    b.setGlobal(HASH_PARAMETER, FieldValue.longstr(hash));
+}
+## Takes the texts of one source, whose names come with them, unless they are what was taken last and the configuration has that
+## skipped.
+pub safe func importTexts(into: Realm, texts: list[string], names: list[string]): void {
+    let b = into;
+    let skips = skipsSame(b);
+    var hash = "";
+    if (skips) {
+        let before = hashBefore(b);
+        b.host.log("debug", Lent("Previously stored hash value of imported definitions: " + shortHash(before) + "...").text);
+        hash = contentHash(b.settings.general.definitions.algorithm, texts);
+        if (hash == before) {
+            b.host.log("info", "Hash value of imported definitions matches current contents");
+            return;
+        }
+    }
+    for ((i, t) in texts.enumerate()) {
+        let from_ = names[i];
+        let top = parsedDefinitions(t, from_);
+        importDefinitions(b, top, from_);
+    }
+    if (skips) {
+        b.host.log("debug", Lent("Hash value of imported definitions has changed to " + shortHash(hash)).text);
+        b.setGlobal(HASH_PARAMETER, FieldValue.longstr(hash));
     }
 }
 
@@ -512,7 +612,7 @@ pub safe func exportedGlobals(b: Realm): FieldValue {
     let out = ListOf();
     let globalNames = b.globalNames();
     for (n in sortedTexts(globalNames)) {
-        if (not n.startsWith("internal")) {
+        if (not n.startsWith("internal") and n != HASH_PARAMETER) {
             let m = MapOf();
             m.text("name", n);
             m.add("value", b.globalParameter(n)!);

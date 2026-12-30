@@ -52,6 +52,8 @@ python3 tests/harness/mqtt_suite.py all /tmp/logs       # MQTT; with `web` at th
 python3 tests/harness/mqtt_cluster.py /tmp/logs         # MQTT with three nodes
 tests/harness/tls.sh                  # the TLS library against OpenSSL and Python
 python3 tests/harness/broker_tls.py all /tmp/logs       # TLS in the broker: pip install rstream stomp.py python-qpid-proton
+python3 tests/harness/revocation.py all /tmp/logs       # certificates that were taken back
+python3 tests/harness/features.py all /tmp/logs         # limits, deprecated features, interceptors and more; definitions_sources.py, proxy_protocol.py
 python3 tests/harness/certificates.py all /tmp/logs     # logins by certificate and the trust store
 python3 tests/harness/auth_backends.py all /tmp/logs    # logins that others decide: HTTP, the cache, the loopback
 python3 tests/harness/ldap.py all /tmp/logs             # and LDAP: needs slapd and ldap-utils

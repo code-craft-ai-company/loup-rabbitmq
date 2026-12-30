@@ -35,7 +35,7 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
 - Clusters: definitions are kept by a Raft group of all nodes. Any queue can be used from any node, direct reply-to
   included. Quorum queues go on while more than half of their members are there. New queues are placed as
   `queue_leader_locator` and `x-queue-leader-locator` say.
-- Definition files (`load_definitions`, a file or a directory), as RabbitMQ exports them.
+- Definitions (`load_definitions`, or `definitions.*` with a file, a directory or a web server), as RabbitMQ exports them: see below.
 - `rabbitmq.conf` (`--config` or `RABBITMQ_CONFIG_FILE`; a file or a directory of `.conf` files). All of upstream's keys are
   known. One that does nothing here yet is logged as a warning; a backend of one's own and what else would
   leave a node less safe than it looks stop the start.
@@ -47,6 +47,40 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
 Checked with unit tests (`tools/test.sh`, `tools/test-native.sh`) and real clients (`tests/harness/`). `cluster.py` kills nodes
 and cuts them off at random while clients publish, and looks for every confirmed message; `in_cluster.py` runs the suites for
 one node against a follower of three.
+
+## Limits, deprecated features, definitions, and listeners behind a proxy
+
+`tests/harness/features.py`, `definitions_sources.py`, `proxy_protocol.py` and `members.py` check these.
+
+- Settings come from `/etc/rabbitmq/rabbitmq.conf` or `RABBITMQ_CONFIG_FILE`, and from `/etc/rabbitmq/conf.d/*.conf` or `RABBITMQ_CONFIG_FILES` (a
+  directory or a pattern; `*` and `?` only in the name of the file); `include FILES` and `$(<FILE)` work as in upstream, relative to the file they are in. The last word
+  on a key counts. A main file that is named but missing stops the node, where upstream goes on without it.
+- `policies.max_*`, `runtime_parameters.*` and the limits for each kind of parameter; `classic_queues.enabled` and its like;
+  `product.name`, `product.version` and `motd_file`; `initial_frame_max`; `prevent_startup_if_node_was_reset`.
+- `deprecated_features.permit.*`: those that upstream 4.4.2 has, with their warnings, and `rabbitmqctl list_deprecated_features`. With
+  `amqp_address_v1` permitted, AMQP 1.0 takes addresses of version 1. A limit for the whole channel (`basic.qos` with `global`) works
+  if `global_qos` is permitted, but not for a classic queue that another node leads: consuming from one is refused then (540).
+- Policies place queues: `queue-leader-locator`, `initial-cluster-size` for streams, and `queue-master-locator` where that is permitted.
+- `definitions.import_backend` is `local_filesystem` or `https` (`definitions.https.url`, with `definitions.tls.*`; `http` works, too). With
+  `definitions.skip_if_unchanged` a node remembers the hash of what it imported (`definitions.hashing.algorithm`) and does not import
+  the same again. Such a hash is of our own making: one that upstream wrote says nothing here, and then the import is done once more. A certificate that
+  no authority of the system or of `definitions.tls.cacertfile` signed is refused.
+- `rabbitmqctl import_definitions --skip-if-unchanged` does what its help says. (Upstream's looks for the option in the wrong
+  place, and imports always.) Definitions as Erlang terms (`--format erlang`) are not ported.
+- `proxy_protocol`, and `mqtt.`, `stomp.`, `web_mqtt.` and `web_stomp.proxy_protocol`: a load balancer says with the PROXY protocol, version 1 or 2, who the
+  client is, before TLS begins. For streams upstream has no such key in `rabbitmq.conf`; `{rabbitmq_stream, [{proxy_protocol, true}]}` in
+  `advanced.config` does it. A client that says it comes from this machine is believed only on a connection from this machine.
+- `tcp_listen_options.*`, and the same for `mqtt`, `stomp` and `stream`: `backlog` (1024 unless it is said, upstream has 128), `nodelay`, `keepalive`,
+  `recbuf`, `sndbuf`, `tos`, `priority`, `dontroute`, `linger.*` and `send_timeout`. What is for Erlang's own buffers has no meaning
+  and is warned of; so are `fd` and `port`. Unlike upstream, a closed connection sends what is left unless `linger` says otherwise.
+
+- `message_interceptors.incoming.*` and `outgoing.*`: the node, the time and the MQTT client id in what comes in, and the time in what goes out. A
+  message that says itself when it was sent, in both places that the broker would write, counts as stamped. Wills
+  that MQTT holds back for a while are not changed.
+- `quorum_queue.continuous_membership_reconciliation.*`: quorum queues get members on nodes that join, up to the size they aim at, and lose those of nodes
+  that were forgotten. The leaders' nodes look after it, some time after a node came or went, and otherwise once an hour.
+- systemd: `READY=1`, `STATUS=`, `STOPPING=1` and the watchdog go to `NOTIFY_SOCKET`; a terminal shows the state in its title. Tested with
+  a socket of the suite's own, not with systemd.
 
 ## A cluster
 
@@ -128,9 +162,12 @@ that upstream does not know is ignored with a warning, as there.
 
 The API listens on port 15672 with upstream's paths, status codes, columns, paging, sorting and rates (`tests/harness/management.py`
 has most cases of upstream's own suite), and serves upstream's web pages; `tests/harness/web_ui.py` walks through them in a browser.
+`http_dispatch.access_log_dir` and `management.http_log_dir` say where the requests to all of these pages are logged, with upstream's lines and file names (the size is always that of what was sent); as there, nobody rotates
+these files.
+With `management.credential_encryption_secret` browsers keep an encrypted token instead of the password; nodes of upstream with the same secret can read it.
+The passwords that the program itself holds in memory are not disguised there, as upstream does for its crash dumps.
 Different or missing, each refused if it is configured or asked for:
 
-- `management.credential_encryption_secret`.
 - `rabbitmqadmin` for download. The version of Erlang is shown as `none`, the threads of the program as its processes.
 - The memory of a quorum queue is not known and shows as `?`.
 
@@ -156,12 +193,11 @@ Different or missing, each refused if it is configured or asked for:
 
 `rabbitmq-plugins enable rabbitmq_stomp`: port 61613, STOMP 1.0, 1.1 and 1.2, with upstream's destinations, headers, errors, `stomp.*`
 settings and `list_stomp_connections`. Upstream's own Python suite passes (`tests/harness/stomp_python.py`), and the cases of its
-`system_SUITE` were written again (`tests/harness/stomp_suite.py`). There is no
-proxy protocol yet; it is refused if it is configured.
+`system_SUITE` were written again (`tests/harness/stomp_suite.py`).
 
 `rabbitmq_web_stomp` has the same by WebSockets, on port 15674 at `/ws`, with `web_stomp.*`: origins, HTTP authentication, compression,
 limits and close codes as upstream has them (`tests/harness/web_stomp.py`). A compressed message stands by itself
-(`no_context_takeover`), there is no HTTP/2, and settings for the number of acceptors, the backlog and the lengths of headers are
+(`no_context_takeover`), there is no HTTP/2, and settings for the number of acceptors and the lengths of headers are
 taken with a warning and do nothing. `rabbitmq_web_stomp_examples` serves upstream's pages on port 15670.
 
 ## MQTT
@@ -174,8 +210,7 @@ properties, flow control, delayed wills and reason codes; as with upstream, no s
 messages are, as upstream has it, only known to the node they were published at and only found by a filter without wildcards.
 `rabbitmq_web_mqtt` has the same by WebSockets, on port 15675 at `/ws`. The cases of upstream's suites were written again
 (`tests/harness/mqtt_suite.py`, also by WebSockets, and `mqtt_cluster.py`). A node that hears that one of its clients is at another node now
-asks that node whether it still is before it sends the client away: what it heard may be older than its own connection. There is no proxy protocol, and no
-message interceptor yet.
+asks that node whether it still is before it sends the client away: what it heard may be older than its own connection.
 
 ## Tracing and top
 
@@ -223,9 +258,14 @@ than in the rest. `tests/harness/broker_tls.py` checks the broker with it.
   `amqp_client.ssl_options.*` and `amqp10_client.ssl_options.*`, and the parameters of `amqps://` URIs. Certificate files are read again every two minutes.
 - Suites: AES-GCM and ChaCha20-Poly1305, with ECDHE over X25519, P-256, P-384 and P-521; certificates with RSA, ECDSA and Ed25519 keys. AES is only offered on
   processors with instructions for it, as anything else would tell of the key by its time.
-- Not there, and refused if it is configured: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman, lists of revoked certificates, pre-shared keys. Also not
+- Not there, and refused if it is configured: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman, pre-shared keys. Also not
   there: resumed sessions (every connection makes a whole handshake), name constraints, keys that 3DES protects.
-- Not yet: TLS between nodes, `definitions.tls.*`, `log.syslog.ssl_options.*`.
+- Not yet: TLS between nodes.
+- Certificates that were taken back: `crl_check` (`true`, `peer` or `best_effort`) wherever upstream has it, and `ssl_options.crl_sources.*`.
+  With an `http` source each handshake fetches the lists that the client's certificates name, as upstream does, once the client is
+  known to hold its key and before the broker reads anything from it. A `dir` source is any set of files, PEM or DER, read again every two minutes; upstream reads that key
+  but its own cache does not go by it. Where there is no source nothing can be known, so `true` and `peer` refuse every certificate and
+  `best_effort` lets all in. Lists by delta, by reason or by another issuer count as none. `tests/harness/revocation.py` checks this.
 
 ### Logins by certificate, and the trust store
 
@@ -361,7 +401,7 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
 - The login `RABBIT-CR-DEMO`, a demonstration of upstream's, is refused in `auth_mechanisms`
   (shovels and links can use it with `auth_mechanism=crdemo`).
-- No consumer timeouts of classic queues. SIGTERM and SIGINT stop a node in good order, as `rabbitmqctl stop` does; while
+- SIGTERM and SIGINT stop a node in good order, as `rabbitmqctl stop` does; while
   it is still starting they end it at once.
 - Pages of the management API that ask all nodes for statistics leave 1 to 3 KB behind for each request; the others nothing.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
@@ -372,8 +412,8 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 
 ## AMQP 1.0
 
-- Refused or missing: addresses of version 1 (upstream refuses them too, unless a deprecated feature is allowed), what is only
-  for JMS clients (selectors, shared subscriptions), and message interceptors.
+- Refused or missing: addresses of version 1 (upstream refuses them too, unless a deprecated feature is allowed) and what is only
+  for JMS clients (selectors, shared subscriptions).
 - `rabbitmqctl sole_connection_status` shows the state of the definitions' Raft group: the container ids are kept there.
 - The cases in `tests/native/rabbit/amqp_filter_sql_test.lpscr` come from upstream's suite by `tools/gen_sql_cases.py`.
 
@@ -381,7 +421,6 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 
 - As upstream's, a stream's files are written but not synced before a message is confirmed: what protects it is that most
   members have it. The files have a format of their own.
-- There is no PROXY protocol for them yet.
 - Compressed batches go to clients of the stream protocol as they are; consumers over AMQP do not get them, as upstream.
 
 ## Loup pitfalls met here (natively compiled code)

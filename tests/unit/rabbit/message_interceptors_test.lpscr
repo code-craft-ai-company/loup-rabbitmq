@@ -1,0 +1,156 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# What the broker adds to messages that come and go, and when quorum queues get members.
+from debug.assert import (expect, expectEq);
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_LONG, TableEntry, WireReader);
+from rabbit_common.rabbit_binary_generator import (WireWriter, viewOf);
+from rabbit_common.rabbit_misc import (AdminError, lookupField);
+from amqp10_common.amqp10_binary_parser import (SECTION_PROPERTIES, SECTION_VALUE, V_TIMESTAMP, Value10, noValues, null10, number10, utf810);
+from amqp10_common.amqp10_binary_generator import (writeDescriptor10, writeValue10);
+from rabbit.mc import (Message, decodeProperties, newMessage, rebuildProperties, timestampOf);
+from rabbit.mc_amqp import (Message10, annotation, readMessage10, writeListSection);
+from rabbit.mc_convert import (deadLettered, message10, newMessage10);
+from rabbit.message_interceptors import (Interceptors);
+from rabbit.quorum_membership import (mayGrow);
+from rabbit.rabbit_cuttlefish import (Setting);
+from rabbit.rabbit_store import (readMessage, writeMessage);
+
+const NOW: int = 1798761600123;
+
+safe func marks(settings: list[string]): Interceptors {
+    let i = Interceptors();
+    i.livesAt("rabbit@here");
+    for (s in settings) {
+        let isOn = s.endsWith("+");
+        var value = "false";
+        if (isOn) { value = "true"; }
+        let key = s.substring(0, s.length() - 1);
+        expect(i.set(Setting("message_interceptors." + key, value, 1)), key);
+    }
+    return i;
+}
+func header(m: Message, key: string): string {
+    match lookupField(m.parsed.headers, key) {
+        Some(v) => { return v.num.to_string() + ":" + v.text; }
+        None => { return "none"; }
+    }
+}
+func found(m: Message10, key: string): string {
+    match annotation(m.annotations, key) {
+        Some(v) => { return v.num.to_string() + ":" + v.text; }
+        None => { return "none"; }
+    }
+}
+safe func stored(m: Message): Message {
+    let w = WireWriter(256);
+    writeMessage(edits: w, m);
+    return readMessage(WireReader(w.view()));
+}
+safe func old(headers: list[TableEntry], timestamp: int): Message {
+    let props = rebuildProperties(viewOf(b"\0\0"), headers.length() > 0, headers, "", false, "", timestamp);
+    return newMessage("ex", "key", props, viewOf(b"body"), decodeProperties(props));
+}
+safe func ten(created: int): Message {
+    let w = WireWriter(128);
+    let none = null10();
+    var at = none;
+    if (created >= 0) { at = number10(V_TIMESTAMP, created); }
+    writeListSection(edits: w, SECTION_PROPERTIES, [none, none, none, none, none, none, none, none, none, at]);
+    writeDescriptor10(edits: w, SECTION_VALUE);
+    writeValue10(edits: w, utf810("v"));
+    return newMessage10(readMessage10(w.view(), true), "ex", ["key"]);
+}
+
+const ROUTES: string = "incoming.set_header_routing_node.overwrite";
+const STAMPS: string = "incoming.set_header_timestamp.overwrite";
+
+safe func test_incoming(): void {
+    let empty: list[TableEntry] = [];
+    let own = [TableEntry("z", FieldValue.longstr("z")), TableEntry("x-routed-by", FieldValue.longstr("me")),
+        TableEntry("timestamp_in_ms", FieldValue.number(TAG_LONG, 1000))];
+    for (again in ["+", "-"]) {
+        let i = marks([ROUTES + again, STAMPS + again]);
+        expect(i.changesIncoming(), "there is something to do");
+        let m = stored(i.incoming(old(empty, -1), NOW, ""));
+        expectEq(header(m, "x-routed-by"), "0:rabbit@here", "the node");
+        expectEq(header(m, "timestamp_in_ms"), NOW.to_string() + ":", "when it came");
+        expectEq(timestampOf(m.props), NOW / 1000, "in seconds too");
+        let n = i.incoming(old(own, 1), NOW, "");
+        let names: list[string] = [];
+        for (h in n.parsed.headers) { names.push(h.key); }
+        expectEq(names.join(","), "timestamp_in_ms,x-routed-by,z", "in the order of their names");
+        if (again == "+") {
+            expectEq(header(n, "x-routed-by") + " " + timestampOf(n.props).to_string(), "0:rabbit@here " + (NOW / 1000).to_string(),
+                "instead of the client's");
+        } else {
+            expectEq(header(n, "x-routed-by") + " " + header(n, "timestamp_in_ms") + " " + timestampOf(n.props).to_string(),
+                "0:me 1000: 1", "the client's stay");
+        }
+    }
+    let i = marks([ROUTES + "+"]);
+    let m = i.incoming(old(empty, 5), NOW, "client");
+    expectEq(header(m, "x-opt-mqtt-client-id") + " " + header(m, "timestamp_in_ms"), "0:client none", "only what is asked for");
+    expectEq(timestampOf(m.props), 5, "timestamp");
+}
+
+safe func test_incoming_with_amqp10(): void {
+    let none = noValues();
+    for (again in ["+", "-"]) {
+        let i = marks([ROUTES + again, STAMPS + again]);
+        for (created in [-1, 5000]) {
+            let m = stored(i.incoming(ten(created), NOW, ""));
+            var want = NOW / 1000;
+            if (again == "-" and created >= 0) { want = 5; }
+            expectEq(timestampOf(m.props), want, "the timestamp for AMQP 0-9-1 is kept with it");
+            expectEq(header(m, "timestamp_in_ms") + header(m, "x-routed-by"), NOW.to_string() + ":0:rabbit@here", "headers");
+            let out = readMessage10(message10(m, true, 0, none), true);
+            expectEq(found(out, "x-opt-rabbitmq-received-time") + found(out, "x-routed-by"), NOW.to_string() + ":0:rabbit@here", "annotations");
+            let dead = stored(deadLettered(m, "rejected", "q", "dlx", false, "", NOW + 9));
+            expectEq(timestampOf(dead.props), want, "a dead letter has it too");
+        }
+    }
+    # one of AMQP 0-9-1 for a client of AMQP 1.0
+    let i = marks([STAMPS + "+"]);
+    let empty: list[TableEntry] = [];
+    let out = readMessage10(message10(i.incoming(old(empty, -1), NOW, ""), true, 0, none), true);
+    expectEq(found(out, "x-opt-rabbitmq-received-time"), NOW.to_string() + ":", "it is an annotation");
+    expectEq(out.applicationProperties.length(), 0, "and no property");
+    let own = [TableEntry("timestamp_in_ms", FieldValue.number(TAG_LONG, 1000))];
+    let theirs = readMessage10(message10(old(own, -1), true, 0, none), true);
+    expectEq(found(theirs, "x-opt-rabbitmq-received-time"), "none", "a client's own header is none of the broker's");
+    expectEq(theirs.applicationProperties.length(), 2, "but a property");
+}
+
+safe func test_outgoing(): void {
+    let empty: list[TableEntry] = [];
+    let on = marks(["outgoing.timestamp.enabled+"]);
+    let off = marks(["outgoing.timestamp.enabled-"]);
+    expect(on.sends and not on.changesIncoming() and not off.sends, "only messages that go");
+    expectEq(header(on.outgoing(old(empty, -1), NOW), "x-opt-rabbitmq-sent-time"), NOW.to_string() + ":", "header");
+    let more = noValues();
+    off.outgoing10(edits: more, NOW);
+    expectEq(more.length(), 0, "nothing");
+    on.outgoing10(edits: more, NOW);
+    let out = readMessage10(message10(ten(-1), true, 0, more), true);
+    expectEq(found(out, "x-opt-rabbitmq-sent-time"), NOW.to_string() + ":", "annotation");
+}
+
+safe func test_settings(): void {
+    let i = Interceptors();
+    expect(not i.set(Setting("message_interceptor", "true", 1)), "another setting");
+    var said = "";
+    try {
+        let ok = i.set(Setting("message_interceptors.incoming.other.overwrite", "true", 1));
+    } catch (AdminError as e) { said = e.message; }
+    expectEq(said, "message_interceptors.incoming.other.overwrite is invalid", "one that there is not");
+}
+
+safe func test_when_a_queue_grows(): void {
+    expect(mayGrow(1, 2, 3), "from one to three");
+    expect(not mayGrow(1, 1, 3), "not to two when there is no third");
+    expect(mayGrow(2, 1, 3), "from two to three");
+    expect(not mayGrow(3, 2, 3), "it is as large as it is to be");
+    expect(not mayGrow(2, 0, 3), "nowhere to grow to");
+}

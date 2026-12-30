@@ -115,6 +115,24 @@ class Capacity {
     }
 }
 
+## How much the consumers of a channel may hold together (`rabbit_limiter`): `basic.qos` with `global`.
+pub class SharedLimit {
+    ## 0 for no limit.
+    pub var most: int;
+    pub var held: int;
+    pub func constructor() {
+        self.most = 0;
+        self.held = 0;
+    }
+    pub func isReached(): bool { return self.most > 0 and self.held >= self.most; }
+    pub modifier func begin(most: int, held: int): void {
+        self.most = most;
+        self.held = held;
+    }
+    pub modifier func more(): void { self.held = self.held + 1; }
+    pub modifier func less(): void { if (self.held > 0) { self.held = self.held - 1; } }
+}
+
 pub class Consumer {
     pub let client: QueueClient;
     pub let tag: string;
@@ -132,6 +150,7 @@ pub class Consumer {
     pub var waiting: bool;
     pub var gone: bool;
     pub var next: Consumer?;
+    var common: SharedLimit?;
     pub func constructor(client: QueueClient, tag: string, ackRequired: bool, prefetch: int, priority: int,
             exclusive: bool, args: list[TableEntry], deliveryCount: int = -1) {
         self.client = client;
@@ -147,8 +166,28 @@ pub class Consumer {
         self.waiting = false;
         self.gone = false;
         self.next = None;
+        self.common = None;
+    }
+    pub safe modifier func sharesLimit(limit: SharedLimit): void { self.common = Some(limit); }
+    pub safe modifier func takes_(): void {
+        match self.common {
+            Some(l) => { l.more(); }
+            None => {}
+        }
+    }
+    pub safe modifier func gaveBack(): void {
+        match self.common {
+            Some(l) => { l.less(); }
+            None => {}
+        }
     }
     pub func canTake(): bool {
+        if (self.ackRequired) {
+            match self.common {
+                Some(l) => { if (l.isReached()) { return false; } }
+                None => {}
+            }
+        }
         if (self.credited) {
             if (self.credit <= 0) { return false; }
         } else if (self.prefetch > 0 and self.ackRequired and self.credit <= 0) { return false; }
@@ -633,6 +672,7 @@ pub class ClassicQueue {
         }
         if (c.ackRequired) {
             q.holder = Some(c);
+            c.takes_();
             self.unacked = self.unacked + 1;
             self.unackedBytes = self.unackedBytes + q.message.size();
             if (c.prefetch > 0) { c.credit = c.credit - 1; }
@@ -691,6 +731,13 @@ pub class ClassicQueue {
         }
     }
 
+    # A client is done with a message, whether or not the queue is still there.
+    func _shares(m: QueuedMessage): void {
+        match m.holder {
+            Some(c) => { safe { c.gaveBack(); } }
+            None => {}
+        }
+    }
     # Takes a message back from its client.
     safe modifier func _settled(m: QueuedMessage): void {
         let q = m;
@@ -711,11 +758,13 @@ pub class ClassicQueue {
 
     ## What a client had comes back, each message once. After `ack`, `discard` and `requeue` the caller calls `run`.
     pub safe modifier func ack(m: QueuedMessage): void {
+        self._shares(m);
         if (not self.closed) { self._settled(m); }
         self._release(m);
     }
 
     pub safe modifier func discard(m: QueuedMessage): void {
+        self._shares(m);
         if (not self.closed) {
             self._settled(m);
             self._deadLetter(m, "rejected");
@@ -724,6 +773,7 @@ pub class ClassicQueue {
     }
 
     pub safe modifier func requeue(back: list[QueuedMessage]): void {
+        for (m in back) { self._shares(m); }
         if (self.closed) {
             for (m in back) { self._release(m); }
             return;

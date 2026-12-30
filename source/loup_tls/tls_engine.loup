@@ -15,12 +15,13 @@ from loup_tls.tls_hash import (expandLabel, hmacOf, prf12, sameBytes, sha2Digest
 from loup_tls.tls_kernels import (putWord, wordAt);
 from loup_tls.tls_messages import (ALERT_BAD_CERTIFICATE, ALERT_BAD_RECORD, ALERT_CANCELED, ALERT_CERTIFICATE_REQUIRED, ALERT_CLOSE,
     ALERT_DECODE, ALERT_DECRYPT, ALERT_EXPIRED, ALERT_HANDSHAKE, ALERT_ILLEGAL, ALERT_INTERNAL, ALERT_MISSING_EXTENSION,
-    ALERT_NO_RENEGOTIATION, ALERT_OVERFLOW, ALERT_UNEXPECTED, ALERT_UNKNOWN_CA, ALERT_UNSUPPORTED_CERTIFICATE, ALERT_VERSION,
+    ALERT_NO_RENEGOTIATION, ALERT_OVERFLOW, ALERT_REVOKED, ALERT_UNEXPECTED, ALERT_UNKNOWN_CA, ALERT_UNSUPPORTED_CERTIFICATE, ALERT_VERSION,
         Octets,
     SuiteFacts, TLS12, TLS13, TlsHello, TlsTrouble, X25519, alertName, octetsOf, suiteNumbered);
 from loup_tls.tls_names import (goesByName);
 from loup_tls.tls_numbers import (curve25519, curveBytes, curvePublic, curveShared, isScalar);
-from loup_tls.tls_signatures import (FOR_CLIENTS, FOR_SERVERS, chainProblem, goesWith, isSignedBy, randomOctets,
+from loup_tls.tls_revocation import (REVOKED, Revocations);
+from loup_tls.tls_signatures import (ChainPath, FOR_CLIENTS, FOR_SERVERS, chainProblem, goesWith, isSignedBy, randomOctets,
     signWith);
 
 const CHUNK: int = 16384;
@@ -69,6 +70,10 @@ class JudgeBox {
     pub let judge: TlsJudge;
     pub func constructor(judge: TlsJudge) { self.judge = judge; }
 }
+class ListsBox {
+    pub let lists: Revocations;
+    pub func constructor(lists: Revocations) { self.lists = lists; }
+}
 class KeyBox {
     pub let key: PrivateKey;
     pub func constructor(key: PrivateKey) { self.key = key; }
@@ -81,6 +86,8 @@ pub class TlsContext {
     pub let trusted: Certificates;
     var key: KeyBox?;
     var judge: JudgeBox?;
+    ## Who was taken back by their authority, if that is asked.
+    pub var revoked: ListsBox?;
     pub var verifies: bool;
     ## Whether a client without a certificate is turned away.
     pub var needsPeer: bool;
@@ -101,6 +108,7 @@ pub class TlsContext {
         self.trusted = Certificates();
         self.key = None;
         self.judge = None;
+        self.revoked = None;
         self.verifies = false;
         self.needsPeer = false;
         self.depth = 10;
@@ -114,6 +122,7 @@ pub class TlsContext {
     }
     pub modifier func own(key: PrivateKey): void { self.key = Some(KeyBox(key)); }
     pub modifier func judgedBy(judge: TlsJudge): void { self.judge = Some(JudgeBox(judge)); }
+    pub modifier func looksInto(lists: Revocations): void { self.revoked = Some(ListsBox(lists)); }
     pub modifier func allow(suite: int): void { self.suites.push(suite); }
     pub func kind(): int {
         match self.key { Some(k) => { return k.key.kind; } None => { return KEY_NONE; } }
@@ -122,10 +131,10 @@ pub class TlsContext {
         let k = self.key!;
         return signWith(k.key, scheme, data);
     }
-    pub func problemOf(chain: Certificates, now: int): string {
+    pub func problemOf(chain: Certificates, now: int, path: ChainPath): string {
         var purpose = FOR_SERVERS;
         if (self.isServer) { purpose = FOR_CLIENTS; }
-        let problem = chainProblem(chain, self.trusted, self.depth, purpose, now);
+        let problem = chainProblem(chain, self.trusted, self.depth, purpose, now, path);
         match self.judge {
             Some(j) => { if (chain.items.length() > 0) { return judgement(j.judge, chain.items[0], problem); } }
             None => {}
@@ -210,6 +219,10 @@ pub class TlsEngine {
     ## What is wrong, "" if nothing is; and whether that is the other side's word.
     pub var problem: string;
     pub var isTold: bool;
+    # Who vouches for whom among them.
+    let path: ChainPath;
+    ## Lists that may say more of them are there: they are to be fetched, and given to `heard`, before anything else is done.
+    pub var missing: list[string];
 
     ## `clock` is the time, in seconds since 1970.
     pub safe func constructor(context: TlsContext, name: string, isNameSaid: bool, clock: int) {
@@ -242,6 +255,8 @@ pub class TlsEngine {
         self.peer = Certificates();
         self.problem = "";
         self.isTold = false;
+        self.path = ChainPath();
+        self.missing = [];
         let random = randomOctets(32);
         self.secrets.random.add(random);
         if (not context.isServer) {
@@ -793,7 +808,7 @@ pub class TlsEngine {
             return;
         }
         if (not c.verifies) { return; }
-        let problem = c.problemOf(self.peer, self.clock);
+        let problem = c.problemOf(self.peer, self.clock, self.path);
         if (problem != "") {
             var alert = ALERT_BAD_CERTIFICATE;
             if (problem == "unknown_ca" or problem == "selfsigned_peer") { alert = ALERT_UNKNOWN_CA; }
@@ -803,6 +818,31 @@ pub class TlsEngine {
         }
         if (not c.isServer and self.name != "" and not goesByName(self.peer.items[0], self.name)) {
             throw TlsTrouble(ALERT_HANDSHAKE, "hostname_check_failed");
+        }
+        match c.revoked {
+            Some(b) => {
+                let nothing = Revocations("", false);
+                let places = b.lists.placesFor(self.path, self.clock);
+                for (p in places) { self.missing.push(p); }
+                if (places.length() == 0) { self._mayBeRevoked(b.lists.problemOf(self.path, nothing.all, self.clock)); }
+            }
+            None => {}
+        }
+    }
+    modifier func _mayBeRevoked(why: string): void {
+        if (why == REVOKED) { throw TlsTrouble(ALERT_REVOKED, why); }
+        if (why != "") { throw TlsTrouble(ALERT_BAD_CERTIFICATE, why); }
+    }
+    ## What came of the lists that were missing.
+    pub safe modifier func heard(more: Revocations): void {
+        self.missing.clear();
+        match self.context.revoked {
+            Some(b) => {
+                try { self._mayBeRevoked(b.lists.problemOf(self.path, more.all, self.clock)); } catch (TlsTrouble as e) {
+                    self._fail(e.alert, e.message);
+                }
+            }
+            None => {}
         }
     }
     safe modifier func _verify(body: list[int]): void {

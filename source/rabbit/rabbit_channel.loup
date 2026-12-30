@@ -30,13 +30,15 @@ from rabbit.mc import (Message, MessageTray, Properties, decodeProperties, newMe
 from rabbit.rabbit_access_control import (User, CONFIGURE, WRITE, READ, checkResourceAccess, checkTopicAccess,
     checkAnyResourceAccess,
     checkUserId);
-from rabbit.rabbit_amqqueue import (groupSizeIn, augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments,
+from rabbit.rabbit_amqqueue import (augmentDeclareArgs, checkConsumeArguments, checkDeclareArguments,
     checkQuorumFits, checkStreamFits,
     deliveryTime, isQuorum, isStream, textArg);
+from rabbit.declare_checks import (declareProblem, exchangeProblem, mayUseDeprecated);
+from rabbit.rabbit_deprecated_features import (GLOBAL_QOS);
 from rabbit.amqqueue import (AmqQueue, CLASSIC, NodeNames, QUORUM, STREAM, kindFor);
 from rabbit.rabbit_stream_client import (AcceptAll, StreamConsumer, StreamUser, streamMatcher, streamStart);
 from rabbit.rabbit_stream_queue import (StreamMember);
-from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, QueueClient, QueuedMessage);
+from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, QueueClient, QueuedMessage, SharedLimit);
 from rabbit.rabbit_db import (exchangeValue);
 from rabbit.rabbit_exchange import (Binding, Exchange);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoSubscription, FifoUser, Unconfirmed);
@@ -300,14 +302,6 @@ class TxAcks {
 
 func refused(text: string): AmqpError { return AmqpError("precondition_failed", text); }
 
-pub func transientQueueWarning(): string {
-    return "Feature `transient_nonexcl_queues` is deprecated.\nBy default, this feature is not permitted anymore.\n"
-        + "The feature will be removed from a future major RabbitMQ version, regardless of the configuration; actual "
-        + "version to be determined.\nTo continue using this feature when it is not permitted by default, set the "
-        + "following parameter in your configuration:\n"
-        + "    \"deprecated_features.permit.transient_nonexcl_queues = true\"";
-}
-
 func isGoing(r: AmqQueue): bool {
     match r.classic {
         Some(q) => { return q.isGoing; }
@@ -382,6 +376,18 @@ const FOR_QUEUES: int = -1;
 
 # So long has a client to cancel a consumer that took too long.
 const CANCEL_OK_TIMEOUT_MS: int = 10000;
+
+# What it is besides a channel of AMQP 0-9-1.
+class ChannelKind {
+    ## Of a local shovel.
+    pub let isShovels: bool;
+    ## Whether its consumers hear when they were sent a message.
+    pub let saysWhen: bool;
+    pub func constructor(protocol: string, settings: Settings) {
+        self.isShovels = protocol == LOCAL_SHOVEL;
+        self.saysWhen = settings.general.interceptors.sends and protocol != LOCAL_SHOVEL and not protocol.startsWith("mqtt");
+    }
+}
 
 # What a channel has asked the broker for and waits for.
 class ChannelWish {
@@ -486,7 +492,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     # of AMQP 0-9-1 have, such as direct reply-to and shards, is not there otherwise.
     let isAmqp: bool;
     # The end of a local shovel, which upstream makes without a channel, and counts in its own way.
-    let isShovels: bool;
+    let kind: ChannelKind;
     pub let number: int;
     # The connection's number, and its name in the definitions.
     let connection: int;
@@ -508,6 +514,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     var nextTag: int;
     let unacked: PendingAcks;
     var prefetch: int;
+    let common: SharedLimit;
     var consumers: dict[string, Subscription];
     # This channel's side of quorum queues, by queue.
     var fifos: dict[int, FifoClient];
@@ -529,7 +536,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.confirms = ChannelConfirms();
         self.tx = ChannelTx();
         self.isAmqp = protocol == "amqp091";
-        self.isShovels = protocol == LOCAL_SHOVEL;
+        self.kind = ChannelKind(protocol, settings);
         self.key = key;
         self.metrics = metrics;
         self.isKnown = false;
@@ -546,11 +553,12 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.user = user;
         self.out = out;
         self.cancelNotify = cancelNotify;
-        if (self.isAmqp or self.isShovels) { self.state = CHANNEL_STARTING; } else { self.state = CHANNEL_RUNNING; }
+        if (self.isAmqp or self.kind.isShovels) { self.state = CHANNEL_STARTING; } else { self.state = CHANNEL_RUNNING; }
         self.calledBy = "";
         self.nextTag = 1;
         self.unacked = PendingAcks();
         self.prefetch = 0;
+        self.common = SharedLimit();
         self.consumers = {};
         self.fifos = {};
         self.lastQueue = "";
@@ -566,7 +574,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     pub modifier func isOf(connection: string): void { self.calledBy = connection; }
     safe modifier func _traced(m: Message, queue: string, isAgain: bool): void {
         let v = self.vhost;
-        if (v.isTraced() and not self.isShovels) { v.traceDelivery(m, queue, isAgain, self.calledBy, self.number, self.user.name); }
+        if (v.isTraced() and not self.kind.isShovels) { v.traceDelivery(m, queue, isAgain, self.calledBy, self.number, self.user.name); }
     }
     pub safe modifier func announce(connection: string): void {
         self.isKnown = true;
@@ -656,7 +664,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let o = self.out;
         let what = m.message;
         self._traced(what, q.name, m.redelivered);
-        o.deliver(self.number, c.tag, tag, m.redelivered, what);
+        o.deliver(self.number, c.tag, tag, m.redelivered, self._leaving(what));
     }
 
     safe modifier func _delivered(queue: int, name: string, kind: int, ack: bool, isAgain: bool): void {
@@ -665,12 +673,12 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let all = self.all;
         if (ack) {
             n.delivered(DELIVER, isAgain);
-            if (not self.isShovels) { all.delivered(kind, CONSUMED_ACK, isAgain); }
+            if (not self.kind.isShovels) { all.delivered(kind, CONSUMED_ACK, isAgain); }
         } else {
             n.delivered(DELIVER_NO_ACK, isAgain);
-            if (not self.isShovels) { all.delivered(kind, CONSUMED_NO_ACK, isAgain); }
+            if (not self.kind.isShovels) { all.delivered(kind, CONSUMED_NO_ACK, isAgain); }
         }
-        if (self.isShovels) { all.delivered(kind, DELIVERED, false); }
+        if (self.kind.isShovels) { all.delivered(kind, DELIVERED, false); }
     }
     safe modifier func _got(queue: int, name: string, kind: int, noAck: bool, isAgain: bool): void {
         let c = self.counts;
@@ -701,7 +709,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.nextTag = tag + 1;
         let o = self.out;
         self._traced(m, self.replyName, false);
-        o.deliver(self.number, self.replyTag, tag, false, m);
+        o.deliver(self.number, self.replyTag, tag, false, self._leaving(m));
         let all = self.all;
         all.delivered(VOLATILE, CONSUMED_NO_ACK, false);
     }
@@ -799,7 +807,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let o = self.out;
         let what = messageOf(c.queue, d);
         self._traced(what, c.queue.name, d.acquired > 0);
-        o.deliver(self.number, to.tag, tag, d.acquired > 0, what);
+        o.deliver(self.number, to.tag, tag, d.acquired > 0, self._leaving(what));
     }
 
     pub func fifoCredits(c: FifoClient, to: FifoSubscription, r: CreditReply): void {}
@@ -815,7 +823,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self._delivered(q.id, q.name, STREAM, true, false);
         let o = self.out;
         self._traced(m, q.name, false);
-        o.deliver(self.number, c.tag, tag, false, m);
+        o.deliver(self.number, c.tag, tag, false, self._leaving(m));
     }
     pub safe modifier func streamEnded(c: StreamConsumer): void {
         let x = c;
@@ -1057,7 +1065,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             let msg = messageOf(q, d);
             self._traced(msg, q.name, d.acquired > 0);
             let o = self.out;
-            o.content(self.number, BasicGetOk(tag, d.acquired > 0, msg.exchange, msg.routingKey(), a.first), msg);
+            o.content(self.number, BasicGetOk(tag, d.acquired > 0, msg.exchange, msg.routingKey(), a.first), self._leaving(msg));
         }
     }
 
@@ -1177,8 +1185,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                 if (x.prefetchSize != 0) {
                     throw AmqpError("not_implemented", "prefetch_size!=0 (" + x.prefetchSize.to_string() + ")");
                 }
-                # `global` is a deprecated feature, off by default: it means the same as without
-                self.prefetch = x.prefetchCount;
+                self._qos(x.prefetchCount, x.globalQos);
                 self._send(BasicQosOk());
             }
             AmqpMethod.BasicRecover(x) => {
@@ -1302,6 +1309,18 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
 
     # ---- publishing
 
+    # What the broker is to add to messages that come, and to those that go.
+    safe func _entering(m: Message): Message {
+        let marks = self.settings.general.interceptors;
+        if (self.kind.isShovels or not marks.changesIncoming()) { return m; }
+        return marks.incoming(m, self.host.wallMs(), "");
+    }
+    safe func _leaving(m: Message): Message {
+        if (not self.kind.saysWhen) { return m; }
+        let marks = self.settings.general.interceptors;
+        return marks.outgoing(m, self.host.wallMs());
+    }
+
     ## What is published from now on comes as whole messages, in the same order as the methods.
     pub modifier func publishFrom(t: MessageTray): void { self.trays.push(t); }
     safe modifier func _publish(x: BasicPublish, props0: BufferView, body: BufferView): void {
@@ -1317,7 +1336,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         if (e.internal) { throw AmqpError("access_refused", "cannot publish to internal " + e.rs()); }
         if (self.trays.length() > 0) {
             let t = self.trays[0];
-            let whole = t.take();
+            let taken = t.take();
+            let whole = self._entering(taken);
             let there = v.route(e, whole);
             let n = self.publishMessage(whole, there, x.mandatory, self.confirms.confirming);
             return;
@@ -1330,7 +1350,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             props = rebuildProperties(props, parsed.hasHeaders, headers_, self.replyName, false);
             parsed = decodeProperties(props);
         }
-        let m = newMessage(exchange, x.routingKey, props, body, parsed);
+        let sent = newMessage(exchange, x.routingKey, props, body, parsed);
+        let m = self._entering(sent);
         let user = self.user;
         if (e.kind == "topic") {
             let vhost = v.name;
@@ -1350,7 +1371,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         count.published();
         let all = self.all;
         all.received(m.body.length(), self.tx.inTx or confirms);
-        if (v.isTraced() and not self.isShovels) { v.tracePublish(m, to, self.calledBy, self.number, self.user.name); }
+        if (v.isTraced() and not self.kind.isShovels) { v.tracePublish(m, to, self.calledBy, self.number, self.user.name); }
         if (self.tx.inTx) {
             self.tx.txPublishes.push(TxPublish(m, to, mandatory));
             return 0;
@@ -1417,7 +1438,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         if (to.isEmpty()) {
             count.unroutable(mandatory);
             # (upstream calls it returned when a local shovel waits for nothing)
-            if (mandatory or (self.isShovels and not self.confirms.confirming)) { all.add(UNROUTABLE_RETURNED, 1); } else { all.add(UNROUTABLE_DROPPED, 1); }
+            if (mandatory or (self.kind.isShovels and not self.confirms.confirming)) { all.add(UNROUTABLE_RETURNED, 1); } else { all.add(UNROUTABLE_DROPPED, 1); }
             if (mandatory) {
                 let o = self.out;
                 let r = BasicReturn(amqpErrorCode("no_route"), amqpErrorText("no_route"), m.exchange, m.routingKey());
@@ -1450,7 +1471,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                 self._enqueue(message, route, Some(Unconfirmed(0, quorum, 0)));
             }
         }
-        for (t in acks) { self._perform(t.op, t.acks); }
+        for (t in acks) {
+            let acked = t.acks;
+            self._perform(t.op, acked);
+        }
         if (not all) { self.tx.txRefused = true; }
         if (self.tx.txLeft > 0) {
             self.wish.then = THEN_COMMIT;
@@ -1503,7 +1527,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         }
     }
 
-    safe modifier func _perform(op: int, acks: list[PendingAck]): void {
+    safe modifier func _settleAll(op: int, acks: list[PendingAck]): void {
         if (acks.length() == 0) { return; }
         if (acks.length() == 1) {
             match acks[0].queue {
@@ -1583,6 +1607,33 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         q.run();
     }
 
+    # `global` is a deprecated feature: when it is not permitted, it means the same as without.
+    safe modifier func _qos(count: int, isGlobal: bool): void {
+        let l = self.common;
+        let had = l.isReached();
+        if (isGlobal and mayUseDeprecated(self.settings, GLOBAL_QOS, self.host)) {
+            l.begin(count, self.unackedCount());
+        } else {
+            self.prefetch = count;
+            l.begin(0, 0);
+        }
+        if (had and not l.isReached()) { self._goOn(); }
+    }
+    # The consumers of classic queues, that share a limit.
+    safe modifier func _goOn(): void {
+        for (s in self.consumers.values()) {
+            match s.queue {
+                Some(q) => { let consumer = s.consumer!; q.resume(consumer); }
+                None => {}
+            }
+        }
+    }
+    safe modifier func _perform(op: int, acks: list[PendingAck]): void {
+        let had = self.common.isReached();
+        self._settleAll(op, acks);
+        if (had and not self.common.isReached()) { self._goOn(); }
+    }
+
     safe modifier func _recover(requeue: bool): void {
         if (not requeue) { throw AmqpError("not_implemented", "requeue=false"); }
         let all = self._collect(0, true);
@@ -1621,7 +1672,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                 self._traced(msg, q.name, m.redelivered);
                 let o = self.out;
                 o.content(self.number, BasicGetOk(tag, m.redelivered, msg.exchange, msg.routingKey(), q.messageCount()),
-                    msg);
+                    self._leaving(msg));
             }
             None => {
                 self._nothing(q.id, q.name, CLASSIC);
@@ -1658,6 +1709,10 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             Some(v) => { priority = v.num; }
             None => {}
         }
+        # (a classic queue on another node cannot know what the others of the channel hold)
+        if (self.common.most > 0 and (r.kind == STREAM or r.isApart())) {
+            throw AmqpError("not_implemented", r.rs() + " does not support global qos");
+        }
         if (r.kind == STREAM) {
             self._consumeStream(x, tag, r);
             return;
@@ -1679,6 +1734,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         }
         let q = here(r);
         let c = Consumer(self, tag, not x.noAck, self.prefetch, priority, x.exclusive, x.arguments);
+        c.sharesLimit(self.common);
         q.addConsumer(c);
         self.consumers[tag] = Subscription(tag, Some(q), Some(c), None, None, None);
         self._reply(x.nowait, BasicConsumeOk(tag));
@@ -1936,16 +1992,16 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             None => {}
         }
         checkDeclareArguments(rs, args);
-        if (not durable and not x.exclusive and not self.settings.queues.transientQueues) { throw AmqpError("internal_error",
-            transientQueueWarning()); }
         if (self.settings.most.queueMax >= 0 and v.queueCount() >= self.settings.most.queueMax) {
             throw refused("cannot declare queue '" + name + "': queue limit in cluster (" + self.settings.most.queueMax.to_string()
                 + ") is reached");
         }
         let kind = kindFor(args);
+        let why = declareProblem(self.settings, self.host, self.home.homeNode(), rs, kind, args, not durable and not x.exclusive);
+        if (why != "") { throw AmqpError("internal_error", why); }
         if (kind != CLASSIC) { checkQuorumFits(rs, x.durable, x.exclusive, x.autoDelete); }
         if (kind == STREAM) { checkStreamFits(args); }
-        let nodes = self._nodesFor(kind, args, owner);
+        let nodes = self._nodesFor(name, kind, args, owner);
         let q = AmqQueue(v.name, name, durable, x.autoDelete, owner, args, kind, 0, nodes.all);
         q.by(self.user.name);
         self._change(queueAddOp(v.name, name, q.value()), "failed to perform operation on " + rs + " due to timeout",
@@ -1953,13 +2009,14 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self._declareLater(x, name);
     }
 
-    safe func _nodesFor(kind: int, args: list[TableEntry], owner: string): NodeNames {
+    safe func _nodesFor(name: string, kind: int, args: list[TableEntry], owner: string): NodeNames {
         let h = self.home;
         if (owner != "") {
             let here = [h.homeNode()];
             return NodeNames(here);
         }
-        return h.placeQueue(kind, groupSizeIn(args), Lent(textArg(args, "x-queue-leader-locator")).text);
+        let wish = self.vhost.wishFor(name, kind, args);
+        return h.placeQueue(kind, wish.size, wish.locator);
     }
 
     func _defaultQueueType(): string {
@@ -2152,6 +2209,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             }
             let made = Exchange(v.name, name, x.kind, x.durable, x.autoDelete, x.internal, x.arguments, "");
             made.check();
+            let no = exchangeProblem(self.settings, x.kind);
+            if (no != "") { throw refused(no); }
             self._change(exchangeAddOp(v.name, name, exchangeValue(made)), "failed to declare " + made.rs()
                 + " because the operation timed out", THEN_DECLARE_EXCHANGE);
             self.wish.exchangeToDeclare = Some(x);

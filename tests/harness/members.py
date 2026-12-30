@@ -405,7 +405,7 @@ def maintenance():
         ch = confirmed(b)
         put(ch, "q0", "x")
         for i in range(9):
-            ch.queue_declare("c%d" % i, durable=True, arguments={"x-queue-master-locator": "min-masters"})
+            ch.queue_declare("c%d" % i, durable=True, arguments={"x-queue-leader-locator": "balanced"})
         there = [r["name"] for r in rows(a, "list_queues", "name", "--local", script="rabbitmqctl")]
         assert not any(n.startswith("c") for n in there), there
         has(run(a, "revive", script="rabbitmq-upgrade"), "Will put node %s back into regular operating mode" % a.name)
@@ -417,6 +417,57 @@ def maintenance():
         run(a, "stop_app")
         run(a, "start_app")
         until(lambda: connects(a))
+
+
+RECONCILES = "".join("quorum_queue.continuous_membership_reconciliation.%s\n" % s for s in (
+    "enabled = true", "auto_remove = true", "interval = 5000", "trigger_interval = 1000", "target_group_size = 3"))
+
+
+def stays(f, want, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        got = f()
+        assert got == want, got
+        time.sleep(0.5)
+
+
+# quorum_queue_member_reconciliation_SUITE
+@test
+def queues_grow_and_shrink_by_themselves():
+    with Cluster(3, conf=RECONCILES, apart=True) as c:
+        a, b, d = c.nodes
+        ch = confirmed(a)
+        ch.queue_declare("q", durable=True, arguments=Q)
+        put(ch, "q", "one", "two")
+        # with two nodes, the size that is wanted cannot be reached
+        run(b, "join_cluster", at(a), timeout=60)
+        stays(lambda: list(members(a, "q")), [a.name], 7)
+        # and one under maintenance does not count
+        run(b, "drain", script="rabbitmq-upgrade")
+        run(d, "join_cluster", at(a), timeout=60)
+        stays(lambda: list(members(a, "q")), [a.name], 7)
+        run(b, "revive", script="rabbitmq-upgrade")
+        until(lambda: sorted(k for _, k in members(a, "q").values()), ["voter"] * 3, 15)
+        put(ch, "q", "three")
+        # a queue made now is whole at once
+        ch.queue_declare("new", durable=True, arguments=Q)
+        assert len(members(a, "new")) == 3
+        run(d, "stop_app")
+        time.sleep(2)
+        run(a, "forget_cluster_node", d.name)
+        until(lambda: sorted(members(a, "q")), [a.name, b.name], 15)
+        until(lambda: sorted(members(a, "new")), [a.name, b.name], 15)
+        assert bodies(ch, "q") == ["one", "two", "three"]
+
+
+@test
+def members_of_forgotten_nodes_stay_unless_told():
+    with Cluster(4, conf=RECONCILES.replace("auto_remove = true", "auto_remove = false")) as c:
+        a, b, d, e = c.nodes
+        ch = confirmed(a)
+        ch.queue_declare("q", durable=True, arguments=dict(Q, **{"x-quorum-initial-group-size": 1}))
+        until(lambda: len(members(a, "q")), 3, 15)
+        stays(lambda: len(members(a, "q")), 3, 6)
 
 
 if __name__ == "__main__":

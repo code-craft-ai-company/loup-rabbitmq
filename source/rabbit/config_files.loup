@@ -1,0 +1,119 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_prelaunch/src/rabbit_prelaunch_conf.erl (partial)
+
+# Which files the settings come from: `rabbitmq.conf`, those that `RABBITMQ_CONFIG_FILES` names or that are in `conf.d`, and what they
+# include. Where a key stands more than once, the last one counts.
+
+from io.fs import (DirRights, directory, exists, isDir, readText);
+from rabbit_common.lent import (Lent);
+from rabbit_common.rabbit_misc import (AdminError, textLess);
+from rabbit.rabbit_cuttlefish import (Environment, INCLUDE, Setting, fileNameIn, fitsPattern, parseSettings);
+from rabbit.readable_file import (textOfFile);
+
+# How deep files may include each other: a file that includes itself would never end.
+const DEEPEST: int = 20;
+
+# `path` and what is under its last slash; both parts in a list.
+func partsOfPath(path: string): list[string] {
+    let at = path.lastIndexOf("/");
+    if (at < 0) { return [".", path]; }
+    if (at == 0) { return ["/", path.substring(1, path.length())]; }
+    return [path.substring(0, at), path.substring(at + 1, path.length())];
+}
+func pathIn(folder: string, name: string): string {
+    if (name.startsWith("/")) { return name; }
+    if (folder == "/") { return "/" + name; }
+    return folder + "/" + name;
+}
+
+## The files that `pattern` fits, by name; `*` and `?` stand for something only after the last slash. None if there is no such directory.
+pub func filesLike(pattern: string): list[string] {
+    var out: list[string] = [];
+    let parts = partsOfPath(pattern);
+    let folder = parts[0];
+    let name = parts[1];
+    if (not isDir(folder)) { return out; }
+    let d = directory(folder, DirRights.Read);
+    for (e in d.list(".")) {
+        if (not fitsPattern(e.name, name) or isDir(pathIn(folder, e.name))) { continue; }
+        var at = out.length();
+        out.push(e.name);
+        while (at > 0 and textLess(e.name, out[at - 1])) {
+            out[at] = out[at - 1];
+            at = at - 1;
+        }
+        out[at] = e.name;
+    }
+    d.close();
+    for (i in 0..out.length()) { out[i] = pathIn(folder, out[i]); }
+    return out;
+}
+
+## The files to read, for these: a file or a directory of them, "" for none; and a pattern or a directory.
+pub func configFiles(main: string, more: string): list[string] {
+    var out: list[string] = [];
+    if (main != "") {
+        if (not exists(main)) { throw AdminError(main + ": file does not exist or cannot be read by the node"); }
+        if (isDir(main)) {
+            let inside = filesLike(main + "/*.conf");
+            for (f in inside) { out.push(f); }
+        } else { out.push(main); }
+    }
+    if (more == "") { return out; }
+    var pattern = more;
+    if (isDir(more)) { pattern = more + "/*"; }
+    let others = filesLike(pattern);
+    for (f in others) { out.push(f); }
+    return out;
+}
+
+# A key keeps the place where it stood first, with what it says last.
+func putLast(edits all: list[Setting], s: Setting): void {
+    for (i in 0..all.length()) { if (all[i].key == s.key) { all[i] = s; return; } }
+    all.push(s);
+}
+class SettingsRead {
+    pub var all: list[Setting];
+    pub func constructor() { self.all = []; }
+    pub modifier func put(s: Setting): void { putLast(edits: self.all, s); }
+}
+
+safe func readFrom(file: string, by: Environment, to: SettingsRead, depth: int): void {
+    if (depth > DEEPEST) { throw AdminError(file + ": files include each other without end"); }
+    let where_ = partsOfPath(file);
+    let folder = where_[0];
+    var found: list[Setting] = [];
+    try { found = parseSettings(readText(file), by); } catch (AdminError as e) { throw AdminError(file + ": " + e.message); }
+    let all = SettingsRead();
+    for (s in found) {
+        if (s.key == INCLUDE) {
+            let files = filesLike(pathIn(folder, s.value));
+            for (f in files) { readFrom(f, by, all, depth + 1); }
+            continue;
+        }
+        let name = fileNameIn(s.value);
+        if (name == "") { all.put(s); continue; }
+        let path = pathIn(folder, name);
+        match textOfFile(path) {
+            Some(there) => {
+                let text: string = there;
+                var end = text.length();
+                if (text.endsWith("\n") or text.endsWith("\r")) { end = end - 1; }
+                all.put(Setting(s.key, Lent(text.substring(0, end)).text, s.line));
+            }
+            None => { throw AdminError(file + ": line " + s.line.to_string() + ": unable to open " + path); }
+        }
+    }
+    let target = to;
+    for (s in all.all) { target.put(s); }
+}
+## What all of these files say.
+pub safe func settingsIn(files: list[string], by: Environment): list[Setting] {
+    let read = SettingsRead();
+    for (f in files) { readFrom(f, by, read, 0); }
+    let out = read.all;
+    return out;
+}

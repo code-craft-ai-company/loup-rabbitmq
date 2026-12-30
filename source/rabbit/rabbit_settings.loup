@@ -19,6 +19,12 @@ from rabbit_common.rabbit_misc import (AdminError, codesOf);
 from rabbit.rabbit_alarm import (Limit, informationUnit, shareOf);
 from rabbit.rabbit_amqqueue import (isLocator);
 from rabbit.log_settings import (LogSettings);
+from rabbit.message_interceptors import (Interceptors);
+from rabbit.quorum_membership_settings import (MembershipSettings);
+from rabbit.listen_options import (ListenerWay, optionIn);
+from rabbit.parameter_limits import (ParameterLimits);
+from rabbit.product import (ProductInfo);
+from rabbit.rabbit_deprecated_features import (Deprecations, METRICS_COLLECTION);
 from rabbit.rabbit_cuttlefish import (ListenAddress, Setting, bytesOf, durationOf, flagOf, integerOf, limitOf, listenAddress);
 from rabbit.rabbit_password import (MD5, SHA256, SHA512, isHashingAlgorithm);
 from rabbitmq_management.management_settings import (ManagementSettings);
@@ -29,12 +35,14 @@ from rabbitmq_prometheus.prometheus_settings import (PrometheusSettings);
 from rabbitmq_mqtt.mqtt_settings import (MqttSettings);
 from rabbitmq_federation_common.rabbit_federation_settings import (FederationSettings);
 from rabbitmq_trust_store.rabbit_trust_store import (TrustStore);
+from rabbit.amqqueue import (CLASSIC, QUORUM, STREAM);
 from rabbit.auth_settings import (AuthSettings, BackendChain, backendCalled);
 from rabbitmq_shovel.rabbit_shovel_settings import (ShovelSettings);
 from rabbitmq_stomp.stomp_settings import (StompSettings);
 from rabbitmq_web_dispatch.web_settings import (WebSettings);
 from rabbitmq_stream.stream_settings import (StreamSettings);
 from rabbit.rabbit_ssl import (CertificateLogin, TlsFacts);
+from rabbit.definitions_sources import (DefinitionsSettings);
 from rabbit.tls_options import (TlsOptions);
 from rabbit.rabbit_schema import (coreKeys, pluginKeys);
 
@@ -226,7 +234,9 @@ pub class MostSettings {
 
 ## How queues are declared, and how long their consumers may take.
 pub class DeclareSettings {
-    pub var transientQueues: bool;
+    ## The types of queues that nobody may declare.
+    pub var typesOff: list[int];
+    pub var localRandom: bool;
     ## In milliseconds, for consumers of quorum queues: to acknowledge a message, and to come back when their node cannot
     ## be reached.
     pub var consumerTimeout: int;
@@ -237,7 +247,8 @@ pub class DeclareSettings {
     pub var relaxedQuorum: bool;
     pub var leaderLocator: string;
     pub func constructor() {
-        self.transientQueues = false;
+        self.typesOff = [];
+        self.localRandom = true;
         self.consumerTimeout = 1800000;
         self.disconnectedTimeout = 60000;
         self.timeoutCancels = true;
@@ -355,7 +366,40 @@ pub class PluginSettings {
     }
 }
 
+## What is about the node as a whole.
+pub class GeneralSettings {
+    pub let product: ProductInfo;
+    pub let limits: ParameterLimits;
+    pub let deprecated: Deprecations;
+    ## Where there are some to take when the node starts.
+    pub let definitions: DefinitionsSettings;
+    ## Of the listeners for AMQP.
+    pub let way: ListenerWay;
+    pub let interceptors: Interceptors;
+    ## Of quorum queues.
+    pub let membership: MembershipSettings;
+    ## Of frames before the login is done.
+    pub var firstFrameMax: int;
+    ## Not to start as a new node when it was started before.
+    pub var guardsReset: bool;
+    ## It was, as far as that is looked after.
+    pub var wasStarted: bool;
+    pub func constructor() {
+        self.product = ProductInfo();
+        self.limits = ParameterLimits();
+        self.deprecated = Deprecations();
+        self.definitions = DefinitionsSettings();
+        self.way = ListenerWay();
+        self.interceptors = Interceptors();
+        self.membership = MembershipSettings();
+        self.firstFrameMax = 8192;
+        self.guardsReset = false;
+        self.wasStarted = false;
+    }
+}
+
 pub class Settings {
+    pub let general: GeneralSettings;
     pub let defaults: DefaultSettings;
     pub let most: MostSettings;
     pub let queues: DeclareSettings;
@@ -379,7 +423,6 @@ pub class Settings {
     ## The file that says which plugins are on.
     pub var pluginsFile: string;
     ## A definition file or a directory of them; "" for none.
-    pub var definitions: string;
     pub let management: ManagementSettings;
     pub let stream: StreamSettings;
     pub let stomp: StompSettings;
@@ -397,6 +440,7 @@ pub class Settings {
     var _mechanisms: list[Mechanism];
 
     pub func constructor() {
+        self.general = GeneralSettings();
         self.defaults = DefaultSettings();
         self.most = MostSettings();
         self.queues = DeclareSettings();
@@ -417,7 +461,6 @@ pub class Settings {
         self.handshakeTimeout = 10000;
         self.maxMessageSize = 16777216;
         self.pluginsFile = "";
-        self.definitions = "";
         self.management = ManagementSettings();
         self.stream = StreamSettings();
         self.stomp = StompSettings();
@@ -452,7 +495,7 @@ pub class Settings {
     pub modifier func pluginsIn(file: string): void { self.pluginsFile = file; }
     pub func collectsMetrics(): bool {
         let m = self.management;
-        return m.isOn("rabbitmq_management") and not m.collectorOff;
+        return m.isOn("rabbitmq_management") and not m.collectorOff and self.general.deprecated.isPermitted(METRICS_COLLECTION);
     }
 
     ## Whether clients may log in with it that came in that way.
@@ -494,6 +537,10 @@ pub class Settings {
                 self._set(s, w);
             }
         }
+        let pages = self.management;
+        # (wherever it stands, it counts before `management.http_log_dir`)
+        for (s in all) { if (s.key == "http_dispatch.access_log_dir") { pages.logsTo(s.value); } }
+        self.tls.lists.settle();
         let auth = self.auth;
         auth.settle();
         let oauth = auth.oauth;
@@ -573,8 +620,12 @@ pub class Settings {
             self._certificateLogin(s, k);
         } else if (first == "auth_backends") {
             self._backend(self.auth.chain, s, w, 1);
-        } else if (k == "proxy_protocol" and flagOf(s)) {
-            throw AdminError(k + ": the PROXY protocol is not ported to loup-rabbitmq yet");
+        } else if (k == "proxy_protocol") {
+            let way = self.general.way;
+            way.hasProxy(flagOf(s));
+        } else if (first == "tcp_listen_options" and isAmong(coreKeys(), w)) {
+            let way = self.general.way;
+            if (not way.set(s, optionIn(w, 0))) { self.warnings.push(k + " has no meaning for loup-rabbitmq and does nothing"); }
         } else if (first == "credential_validator") {
             self.logins.credentials.set(s);
         } else if (first == "cluster_tags" and w.length() == 2) {
@@ -679,8 +730,17 @@ pub class Settings {
         } else if (first == "distribution" and self._listensForNodes(s)) {
         } else if (k == "cluster_name") {
             self.nodes.clusterName = s.value;
-        } else if (k == "deprecated_features.permit.transient_nonexcl_queues") {
-            self.queues.transientQueues = flagOf(s);
+        } else if (w.length() == 3 and first == "deprecated_features" and w[1] == "permit") {
+            let d = self.general.deprecated;
+            let why = d.permit(w[2], flagOf(s));
+            if (why != "") { self.warnings.push(why); }
+        } else if (first == "queue_types" and w.length() == 3) {
+            let kind = queueKind(w[1]);
+            if (kind < 0 or w[2] != "enabled") { throw AdminError("You've tried to set " + k + ", but there is no setting with that name."); }
+            if (not flagOf(s)) { self.queues.typesOff.push(kind); }
+        } else if (k == "exchange_types.local_random.enabled") {
+            self.queues.localRandom = flagOf(s);
+        } else if (self._isGeneral(s, w)) {
         } else if (k == "track_auth_attempt_source") {
             self.logins.tracksLogins = flagOf(s);
         } else if (k == "consumer_timeout") {
@@ -699,12 +759,8 @@ pub class Settings {
         } else if (k == "queue_leader_locator") {
             if (not isLocator(s.value)) { throw AdminError(k + ": there is no " + s.value); }
             self.queues.leaderLocator = s.value;
-        } else if (k == "load_definitions" or k == "definitions.local.path") {
-            self.definitions = s.value;
-        } else if (k == "definitions.import_backend") {
-            if (s.value != "local_filesystem" and s.value != "local") {
-                throw AdminError(k + ": definitions can only come from files in loup-rabbitmq yet");
-            }
+        } else if (k == "queue_master_locator") {
+            # (upstream reads it and does nothing with it)
         } else if (k.startsWith("cluster_formation.classic_config.nodes.")) {
             self.nodes.clusterNodes.push(nodeAddress(s));
         } else if (k == "cluster_formation.discovery_retry_limit") {
@@ -729,7 +785,10 @@ pub class Settings {
         } else if ((first == "management" or first == "management_agent") and isAmong(pluginKeys(), w)) {
             let m = self.management;
             if (not m.set(s, w)) { self.warnings.push(k + " is not ported to loup-rabbitmq yet and does nothing"); }
-            if (m.definitions != "") { self.definitions = m.definitions; }
+            if (m.definitions != "") {
+                let d = self.general.definitions;
+                d.manages(m.definitions);
+            }
         } else if (first == "stream" and isAmong(pluginKeys(), w)) {
             let m = self.stream;
             if (not m.set(s, w)) { self.warnings.push(k + " is not ported to loup-rabbitmq yet and does nothing"); }
@@ -752,6 +811,9 @@ pub class Settings {
         } else if (first == "shovel" and isAmong(pluginKeys(), w)) {
             let m = self.shovel;
             m.set(s, w);
+        } else if (k == "http_dispatch.access_log_dir" and isAmong(pluginKeys(), w)) {
+            let m = self.management;
+            m.logsTo(s.value);
         } else if (first == "http_dispatch" and w[1] == "auth_backends" and isAmong(pluginKeys(), w)) {
             self._backend(self.auth.webChain, s, w, 2);
         } else if (first == "auth_http" and isAmong(pluginKeys(), w)) {
@@ -795,6 +857,28 @@ pub class Settings {
         }
     }
 
+    safe modifier func _isGeneral(s: Setting, w: list[string]): bool {
+        let g = self.general;
+        let l = g.limits;
+        if (l.set(s, w)) { return true; }
+        let d = g.definitions;
+        if (d.set(s, w)) { return true; }
+        let i = g.interceptors;
+        if (i.set(s)) { return true; }
+        let m = g.membership;
+        if (m.set(s)) { return true; }
+        let p = g.product;
+        if (s.key == "product.name") { p.call(s.value); } else if (s.key == "product.version") {
+            p.is_(s.value);
+        } else if (s.key == "motd_file") {
+            p.saysFrom(s.value);
+        } else if (s.key == "initial_frame_max") {
+            g.firstFrameMax = bytesOf(s);
+        } else if (s.key == "prevent_startup_if_node_was_reset") {
+            g.guardsReset = flagOf(s);
+        } else { return false; }
+        return true;
+    }
     safe modifier func _discovers(s: Setting, w: list[string]): bool {
         if (not isAmong(coreKeys(), w) and not isAmong(pluginKeys(), w)) { return false; }
         let d = self.nodes.discovery;
@@ -834,6 +918,13 @@ pub func queueTypeName(name: string): string {
     if (name == "quorum" or name == "rabbit_quorum_queue") { return "quorum"; }
     if (name == "stream" or name == "rabbit_stream_queue") { return "stream"; }
     throw AdminError("invalid queue type '" + name + "'");
+}
+
+func queueKind(name: string): int {
+    if (name == "classic") { return CLASSIC; }
+    if (name == "quorum") { return QUORUM; }
+    if (name == "stream") { return STREAM; }
+    return -1;
 }
 
 func isAmong(keys: string, words: list[string]): bool {

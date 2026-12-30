@@ -16,7 +16,7 @@ from amqp10_common.amqp10_binary_parser import (SECTION_MESSAGE_ANNOTATIONS, V_M
     V_UTF8, Value10, array10, map10, noValues, number10, readValue10, symbol10, utf810);
 from amqp10_common.amqp10_binary_generator import (writeValue10);
 from rabbit.rabbit_basic import (FieldSet);
-from rabbit.mc import (Death, Message, Properties, deadLettered091, rebuildProperties);
+from rabbit.mc import (Death, Message, Properties, deadLettered091, rebuildProperties, timestampOf);
 from rabbit.mc_amqp import (Header10, Message10, readMessage10, writeHeader10, writeMapSection);
 from rabbit.mc_amqpl import (Converted10, fromAmqp10, to091, toAmqp10);
 from rabbitmq_mqtt.mc_mqtt import (hasMqttProps, mqttToAmqp10);
@@ -50,6 +50,27 @@ func deathsValue(all: list[Death]): Value10 {
     let maps = noValues();
     for (d in all) { maps.push(deathValue(d)); }
     return array10(V_MAP, maps);
+}
+
+## The message with this timestamp among its properties for AMQP 0-9-1.
+pub safe func stamped(m: Message, seconds: int): Message {
+    let p = m.parsed;
+    let props = rebuildProperties(m.props, p.hasHeaders, p.headers, "", false, "", seconds);
+    return Message(m.exchange, m.routingKeys, m.bccKeys, props, m.body, p, m.deaths, m.isTen, m.notes, m.bare, m.failures,
+        m.origin);
+}
+# `now`, which was made from `m`, with the timestamp that the broker may have given `m`.
+safe func asStamped(m: Message, now: Message): Message {
+    let seconds = stampOf(m);
+    if (seconds < 0) { return now; }
+    return stamped(now, seconds);
+}
+# The timestamp of a message that came by AMQP 1.0 where the broker noted when it did, else -1.
+func stampOf(m: Message): int {
+    for ((i, k) in m.notes.enumerate()) {
+        if (i % 2 == 0 and k.text == "x-opt-rabbitmq-received-time") { return timestampOf(m.props); }
+    }
+    return -1;
 }
 
 ## The annotations with these instead of any of their names. `these`: keys and values in turn. (All at once: natively, a variable
@@ -140,7 +161,8 @@ pub safe func deadLettered(m: Message, reason: string, queue: string, dlx: strin
         these.push(utf810(m.exchange));
     }
     let notes = withNotes(m.notes, these);
-    return tenOf(readMessage10(m.bare, false), headerOf(m, -1), notes, dlx, d.routingKeys, d.deaths, m.failures);
+    let out = tenOf(readMessage10(m.bare, false), headerOf(m, -1), notes, dlx, d.routingKeys, d.deaths, m.failures);
+    return asStamped(m, out);
 }
 
 ## The message with annotations that consumers gave it.
@@ -148,8 +170,9 @@ pub safe func annotated(m: Message, notes: list[Value10]): Message {
     if (notes.length() == 0) { return m; }
     if (m.isTen) {
         let all = withNotes(m.notes, notes);
-        return tenOf(readMessage10(m.bare, false), headerOf(m, m.parsed.ttl), all, m.exchange, m.routingKeys, m.deaths,
+        let out = tenOf(readMessage10(m.bare, false), headerOf(m, m.parsed.ttl), all, m.exchange, m.routingKeys, m.deaths,
             m.failures);
+        return asStamped(m, out);
     }
     let p = m.parsed;
     let h = FieldSet();
@@ -166,12 +189,17 @@ pub safe func annotated(m: Message, notes: list[Value10]): Message {
         m.failures, m.origin);
 }
 
+# Added to the delivery mode when a timestamp comes after the header.
+const STAMPED: int = 128;
+
 ## What `writeMessage` has for such a message, and back.
 pub safe func writeTen(edits w: WireWriter, m: Message): void {
     let p = m.parsed;
-    w.u8(p.deliveryMode);
+    let seconds = stampOf(m);
+    if (seconds >= 0) { w.u8(p.deliveryMode + STAMPED); } else { w.u8(p.deliveryMode); }
     w.u64(p.priority);
     w.u64(p.ttl);
+    if (seconds >= 0) { w.u64(seconds); }
     let inner = WireWriter(256);
     for (v in m.notes) { writeValue10(edits: inner, v); }
     w.u32(inner.length());
@@ -181,14 +209,19 @@ pub safe func writeTen(edits w: WireWriter, m: Message): void {
 pub safe func readTen(view: BufferView, exchange: string, keys: list[string], deaths: list[Death],
         failures: int): Message {
     let r = WireReader(view);
-    let mode = r.u8();
+    let first = r.u8();
+    let mode = first % STAMPED;
     let priority = r.u64();
     let header = Header10(mode - 1, priority, r.u64());
+    var seconds = -1;
+    if (first >= STAMPED) { seconds = r.u64(); }
     let end = r.u32() + r.position();
     let notes = noValues();
     while (r.position() < end) { notes.push(readValue10(r)); }
     let bare = view.slice(end, view.length());
-    return tenOf(readMessage10(bare, false), header, notes, exchange, keys, deaths, failures);
+    let out = tenOf(readMessage10(bare, false), header, notes, exchange, keys, deaths, failures);
+    if (seconds < 0) { return out; }
+    return stamped(out, seconds);
 }
 
 ## A message that did not come by AMQP 1.0, for its clients.

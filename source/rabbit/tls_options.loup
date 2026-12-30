@@ -42,7 +42,80 @@ const OLD_VERSIONS: list[string] = ["sslv3", "tlsv1", "tlsv1.1"];
 const NOTHING_TO_DO: list[string] = ["reuse_sessions", "reuse_session", "secure_renegotiate", "client_renegotiation",
     "honor_ecc_order",
     "bypass_pem_cache", "log_alert", "backlog"];
-const NOT_HERE: list[string] = ["cert", "key", "cacerts", "dh", "dhfile", "psk_identity", "crl_sources"];
+const NOT_HERE: list[string] = ["cert", "key", "cacerts", "dh", "dhfile", "psk_identity"];
+
+const CRL_CHECKS: list[string] = ["true", "false", "peer", "best_effort"];
+
+class ListSource {
+    pub let index: string;
+    pub var kind: string;
+    pub var timeout: int;
+    pub var path: string;
+    pub func constructor(index: string) {
+        self.index = index;
+        self.kind = "";
+        self.timeout = -1;
+        self.path = "";
+    }
+    pub modifier func is_(kind: string): void { self.kind = kind; }
+    pub modifier func waits(ms: int): void { self.timeout = ms; }
+    pub modifier func lies(path: string): void { self.path = path; }
+}
+## Whether certificates that were taken back are refused, and where the lists of them come from.
+pub class ListSettings {
+    ## `false`, `true`, `peer` or `best_effort`.
+    pub var check: string;
+    var sources: list[ListSource];
+    pub func constructor() {
+        self.check = "false";
+        self.sources = [];
+    }
+    pub modifier func checks(how: string): void { self.check = how; }
+    pub func isOn(): bool { return self.check != "false"; }
+    safe modifier func _source(index: string): ListSource {
+        for (s in self.sources) { if (s.index == index) { return s; } }
+        let made = ListSource(index);
+        self.sources.push(made);
+        return made;
+    }
+    pub safe modifier func set(s: Setting): void {
+        let w = s.words();
+        let n = w.length();
+        var at = 0;
+        for ((i, x) in w.enumerate()) { if (x == "crl_sources") { at = i + 1; } }
+        if (at == n) { throw AdminError(s.key + " needs a number"); }
+        let to = self._source(w[at]);
+        if (at == n - 1) {
+            if (s.value != "http" and s.value != "dir") { throw AdminError(s.key + " must be one of dir, http"); }
+            to.is_(s.value);
+        } else if (w[n - 1] == "timeout") { to.waits(integerOf(s)); } else { to.lies(s.value); }
+    }
+    ## An AdminError if they do not fit together.
+    pub func settle(): void {
+        for (s in self.sources) {
+            if (s.kind == "http" and s.path != "") { throw AdminError("http source only supports 'timeout' option"); }
+            if (s.kind == "dir" and s.timeout >= 0) { throw AdminError("dir source only supports 'path' option"); }
+            if (s.kind == "") { throw AdminError("ssl_options.crl_sources." + s.index + " is neither http nor dir"); }
+        }
+    }
+    ## How long a web server may take, in milliseconds; -1 if none is asked.
+    pub func timeout(): int {
+        for (s in self.sources) {
+            if (s.kind == "http") { if (s.timeout < 0) { return 5000; } return s.timeout; }
+        }
+        return -1;
+    }
+    pub func listFolders(): list[string] {
+        var out: list[string] = [];
+        for (s in self.sources) { if (s.kind == "dir" and s.path != "") { out.push(s.path); } }
+        return out;
+    }
+    pub safe modifier func like(o: ListSettings): void {
+        self.check = o.check;
+        self.sources = [];
+        for (s in o.sources) { self.sources.push(s); }
+    }
+}
 
 pub class TlsOptions {
     ## What its keys begin with, for messages.
@@ -63,6 +136,7 @@ pub class TlsOptions {
     pub var serverName: string;
     ## The protocol that a client says it speaks over TLS (ALPN), "" for none.
     pub var protocol: string;
+    pub let lists: ListSettings;
     pub let versions: Picks;
     pub let ciphers: Picks;
     pub let groups: Picks;
@@ -81,6 +155,7 @@ pub class TlsOptions {
         self.ownOrder = true;
         self.serverName = "";
         self.protocol = "";
+        self.lists = ListSettings();
         self.versions = Picks();
         self.ciphers = Picks();
         self.groups = Picks();
@@ -116,7 +191,12 @@ pub class TlsOptions {
             if (groupNumbered(v) == 0) { throw AdminError(s.key + ": the group " + v + " is not ported to loup-rabbitmq"); }
             self.groups.add(s);
         } else if (what == "crl_check") {
-            if (v != "false") { throw AdminError(s.key + ": lists of revoked certificates are not ported to loup-rabbitmq yet"); }
+            if (not CRL_CHECKS.contains(v)) { throw AdminError(s.key + " must be one of best_effort, peer, false, true"); }
+            let l = self.lists;
+            l.checks(v);
+        } else if (what == "crl_sources") {
+            let l = self.lists;
+            l.set(s);
         } else if (NOT_HERE.contains(what)) {
             throw AdminError(s.key + ": this is not ported to loup-rabbitmq");
         } else if (what == "log_level") {
@@ -175,6 +255,8 @@ pub class TlsOptions {
         if (o.depth >= 0) { self.depth = o.depth; }
         if (o.serverName != "") { self.serverName = o.serverName; }
         self.protocol = o.protocol;
+        let mine = self.lists;
+        if (o.lists.isOn()) { mine.like(o.lists); }
         if (o.versions.all.length() > 0) {
             self.versions.all.clear();
             for (p in o.versions.all) { self.versions.all.push(p); }
@@ -193,6 +275,7 @@ pub class TlsOptions {
     ## Equal for equal options.
     pub func key(): string {
         let all = [self.cacertfile, self.certfile, self.keyfile, self.password, self.verify, self.depth.to_string(),
+            self.lists.check,
             self.versions.values().join(","), self.ciphers.values().join(","), self.groups.values().join(","), self.protocol];
         return all.join("\n");
     }
@@ -210,6 +293,8 @@ pub class TlsOptions {
         self.password = o.password;
         self.depth = o.depth;
         self.ownOrder = o.ownOrder;
+        let mine = self.lists;
+        mine.like(o.lists);
         for (p in o.versions.all) { self.versions.all.push(p); }
         for (p in o.ciphers.all) { self.ciphers.all.push(p); }
         for (p in o.groups.all) { self.groups.all.push(p); }

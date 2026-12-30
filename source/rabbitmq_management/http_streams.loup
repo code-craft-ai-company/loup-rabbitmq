@@ -2,17 +2,19 @@
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
-# Ports: deps/rabbitmq_web_dispatch/src/rabbit_web_dispatch_access_log.erl (partial)
+# Ports: deps/rabbitmq_web_dispatch/src/rabbit_web_dispatch_access_log.erl
 
 # The connections of browsers and of what else speaks HTTP: moves bytes between sockets and a site.
 
 from core.time import (Duration, sleep);
 from io.buffer import (Buffer);
-from io.fs import (DirRights, OpenMode, appendText, directory, exists, isDir);
+from io.fs import (DirRights, OpenMode, appendText, createDir, directory, exists, isDir);
 from net.addressing import (SocketAddr);
 from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
 from rabbit.client_streams import (Door, addressOf);
+from rabbit.listen_options import (ListenerWay);
 from rabbit.protocol_serving import (shut);
+from rabbit.proxy_header import (Passage);
 from rabbit.node_facts import (Machinery, programDirectory);
 from rabbit.node_streams import (KEPT, TaskWaker);
 from rabbit.rabbit_cuttlefish import (ListenAddress);
@@ -23,7 +25,8 @@ from rabbit.signal import (Signal, nextCall);
 from rabbit.socket_options import (addressText, sendAtOnce);
 from rabbit_common.lent import (Lent);
 from rabbit_common.rabbit_binary_generator import (roomierBuffer);
-from rabbitmq_management.rabbit_mgmt_dispatcher import (AccessLog, WebFiles);
+from rabbitmq_management.rabbit_mgmt_dispatcher import (WebFiles);
+from rabbitmq_web_dispatch.http import (AccessLog);
 from rabbitmq_web_dispatch.http_connection import (HttpConnection, HttpLimits, HttpSite);
 from rabbitmq_web_dispatch.http_listener import (HttpListener, HttpService);
 
@@ -71,14 +74,36 @@ pub async func readUserInterface(files: WebFiles, host: BrokerHost): Task[void] 
 
 pub class AccessLogFile implements AccessLog {
     let path: string;
+    let folder: string;
     let host: BrokerHost;
+    var isOpen: bool;
     var isBroken: bool;
     pub func constructor(folder: string, host: BrokerHost) {
         if (folder == "") { self.path = ""; } else { self.path = folder + "/access.log"; }
+        self.folder = folder;
         self.host = host;
+        self.isOpen = false;
         self.isBroken = false;
     }
+    ## Makes the file, and the directories above it.
+    pub safe modifier func open(): void {
+        if (self.path == "" or self.isOpen) { return; }
+        self.isOpen = true;
+        try {
+            var above = "";
+            for (p in self.folder.split("/")) {
+                above = above + p;
+                if (above != "" and not exists(above)) { createDir(above); }
+                above = above + "/";
+            }
+            appendText(self.path, "");
+        } catch (Exception as e) {
+            self.isBroken = true;
+            self.host.log("error", Lent("Failed to set up HTTP API access log handler: " + self.path + ": " + e.message).text);
+        }
+    }
     pub safe modifier func line(text: string): void {
+        self.open();
         if (self.path == "" or self.isBroken) { return; }
         try { appendText(self.path, text + "\n"); } catch (Exception as e) {
             self.isBroken = true;
@@ -204,7 +229,8 @@ async func serveBrowser(s: Stream, gate: TlsGate, site: HttpSite, limits: HttpLi
     var made: Wire? = None;
     safe { made = Some(g.wireFor(s)); }
     let w: Wire = made!;
-    if (not await passGate(gate, w, peer)) { return; }
+    let passage = Passage();
+    if (not await passGate(gate, w, peer, passage)) { return; }
     let c = HttpConnection(site, limits, waker, peer, isLoopback);
     if (not w.isPlain) { safe { c.overTls(); } }
     var id = 0;
@@ -286,8 +312,8 @@ pub async func letBrowsersIn(door: Door, site: HttpSite, service: HttpService, h
                             let o = service.optionsOf(w);
                             source = Some(TlsSource(o, host, true, service.trust));
                         }
-                        gates.push(tlsGate(as_, source!, host, service.tlsHandshakeMs));
-                    } else { gates.push(plainGate(as_, host)); }
+                        gates.push(tlsGate(as_, source!, host, service.tlsHandshakeMs, ListenerWay()));
+                    } else { gates.push(plainGate(as_, host, ListenerWay())); }
                     let at = addressOf(ListenAddress(w.host, w.port));
                     listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
                     let v = Visits();

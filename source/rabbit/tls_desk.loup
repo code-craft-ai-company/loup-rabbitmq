@@ -6,14 +6,22 @@
 
 # Certificates and keys from their files, for listeners and for connections to elsewhere, and the greetings of TLS that are under way.
 
+from core.time import (Duration, sleep);
+from io.buffer import (Buffer);
+from io.fs import (DirRights, directory, readBytes);
 from loup_tls.tls_certificate import (Certificates);
 from loup_tls.tls_engine import (TlsContext, TlsEngine);
 from loup_tls.tls_files import (CertificateFile, keyInFile);
+from loup_tls.tls_revocation import (Revocations, addLists);
 from loup_tls.tls_stream import (Wire);
 from net.tcp import (Stream);
 from rabbit_common.lent import (Lent);
+from rabbit_common.rabbit_httpc import (HttpAsk, HttpUser, WebAnswer, httpTarget);
 from rabbit_common.rabbit_misc import (AdminError);
+from rabbit.listen_options import (ListenerWay);
+from rabbit.outgoing import (OutgoingLines);
 from rabbit.protocol_serving import (shut);
+from rabbit.proxy_header import (Passage, ProxyError, headerNeeds, proxyHeader);
 from rabbit.rabbit_ssl import (TlsFacts, tlsFacts, withoutTls);
 from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.readable_file import (textOfFile);
@@ -24,6 +32,8 @@ from rabbitmq_trust_store.rabbit_trust_store import (TrustStore);
 const BAD_PEM: string = " invalid, PEM file does not exist, cannot be read, or does not contain valid PEM-encoded X.509 certificate "
     + "or private key data";
 # How long the files are taken as they were: Erlang forgets them as often.
+# How often it is looked whether clients take what they are sent.
+const WATCH_MS: int = 1000;
 const FRESH_MS: int = 120000;
 const LARGEST_FILE: int = 4194304;
 const SYSTEM_FILES: list[string] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
@@ -70,8 +80,33 @@ safe func completeChain(of: TlsContext): void {
         }
     }
 }
+# All that is in a directory with lists of revoked certificates, whatever the files are called.
+safe func readLists(to: Revocations, path: string, host: BrokerHost): void {
+    try {
+        let d = directory(path, DirRights.Read);
+        for (e in d.list(".")) {
+            if (e.name.startsWith(".")) { continue; }
+            let file = path + "/" + e.name;
+            var data: list[int] = [];
+            match textOfFile(file) {
+                Some(text) => { addLists(to, text, data); }
+                None => {
+                    try {
+                        let raw = readBytes(file);
+                        if (raw.length() > LARGEST_FILE) { continue; }
+                        for (b in raw) { data.push(b as int); }
+                        addLists(to, "", data);
+                    } catch (Exception as x) {}
+                }
+            }
+        }
+        d.close();
+    } catch (Exception as e) {
+        host.log("warning", Lent("cannot read the lists of revoked certificates in " + path + ": " + e.message).text);
+    }
+}
 ## What TLS goes by with those options; an AdminError if it cannot be.
-pub safe func tlsContext(o: TlsOptions, isServer: bool, trust: TrustStore, isJudged: bool): TlsContext {
+pub safe func tlsContext(o: TlsOptions, isServer: bool, trust: TrustStore, isJudged: bool, host: BrokerHost): TlsContext {
     let c = TlsContext(isServer);
     if (o.certfile != "") {
         addAll(c.chain, fileText(o.prefix + ".certfile", o.certfile), true, o.prefix + ".certfile");
@@ -99,6 +134,12 @@ pub safe func tlsContext(o: TlsOptions, isServer: bool, trust: TrustStore, isJud
     if (isServer) { c.verifies = o.verify == "verify_peer"; } else { c.verifies = o.verify != "verify_none"; }
     if (isServer and o.isTrusting) { c.verifies = true; }
     if (isJudged) { c.judgedBy(trust); }
+    if (c.verifies and o.lists.isOn()) {
+        let lists = Revocations(o.lists.check, o.lists.timeout() >= 0);
+        let places = o.lists.listFolders();
+        for (p in places) { readLists(lists, p, host); }
+        c.looksInto(lists);
+    }
     if (isServer and c.verifies and o.cacertfile == "" and not o.isTrusting) {
         throw AdminError(o.prefix + ".verify = verify_peer needs " + o.prefix + ".cacertfile");
     }
@@ -137,7 +178,7 @@ pub class TlsSource {
         self.context = TlsContext(isServer);
         self.problem = "";
         self.at = host.nowMs();
-        try { self.context = tlsContext(options, isServer, trust, self.isJudged); } catch (Exception as e) {
+        try { self.context = tlsContext(options, isServer, trust, self.isJudged, host); } catch (Exception as e) {
             self.problem = e.message;
             return;
         }
@@ -151,7 +192,9 @@ pub class TlsSource {
     pub safe modifier func now(): TlsContext {
         if (self.host.nowMs() - self.at > FRESH_MS) {
             self.at = self.host.nowMs();
-            try { self.context = tlsContext(self.options, self.isServer, self.trust, self.isJudged); } catch (Exception as e) {
+            try {
+                self.context = tlsContext(self.options, self.isServer, self.trust, self.isJudged, self.host);
+            } catch (Exception as e) {
                 self.host.log("error", Lent("the files of " + self.options.prefix + " cannot be read again, the old ones stay: "
                     + e.message).text);
             }
@@ -191,6 +234,17 @@ pub class ClientSources {
     }
 }
 
+class ListInbox implements HttpUser {
+    pub var answer: WebAnswer?;
+    pub func constructor() { self.answer = None; }
+    pub modifier func answered(id: int, answer: WebAnswer): void { self.answer = Some(answer); }
+    pub safe func readTo(lists: Revocations): void {
+        match self.answer {
+            Some(a) => { addLists(lists, a.body, a.bytes_); }
+            None => {}
+        }
+    }
+}
 class Greeting {
     pub let stream: Stream;
     pub var left: int;
@@ -207,18 +261,44 @@ pub class TlsGate {
     pub let protocol: string;
     pub let isOn: bool;
     var source: SourceBox?;
+    # By which lists of revoked certificates are fetched.
+    let lines: OutgoingLines?;
     let host: BrokerHost;
-    let timeout: int;
+    pub let timeout: int;
+    pub let way: ListenerWay;
     var open_: dict[int, Greeting];
+    # Those whose client must not keep them waiting.
+    var sending: dict[int, Wire];
+    var sinceLooked: int;
     var last: int;
-    pub func constructor(protocol: string, source: SourceBox?, host: BrokerHost, timeout: int) {
+    pub func constructor(protocol: string, source: SourceBox?, host: BrokerHost, timeout: int, way: ListenerWay,
+            lines: OutgoingLines?) {
+        self.lines = lines;
         self.protocol = protocol;
         self.isOn = source != None;
         self.source = source;
         self.host = host;
         self.timeout = timeout;
+        self.way = way;
+        self.sending = {};
+        self.sinceLooked = 0;
         self.open_ = {};
         self.last = 0;
+    }
+    ## Asks for a list of revoked certificates; false if nobody can be asked.
+    pub safe func fetches(place: string, inbox: ListInbox): bool {
+        match self.lines {
+            Some(l) => {
+                let target = httpTarget(place);
+                if (target.problem != "") { return false; }
+                let o = l;
+                let asks = HttpAsk("GET", target);
+                let options = self.source!.source.options;
+                let id = o.follow(asks, options, inbox, options.lists.timeout());
+                return true;
+            }
+            None => { return false; }
+        }
     }
     ## An AdminError if it cannot be listened there, for want of a certificate.
     pub safe func place(interface_: string, port: int): TlsPlace {
@@ -244,15 +324,38 @@ pub class TlsGate {
             None => { return Wire(s, None); }
         }
     }
-    pub safe modifier func begins(s: Stream): int {
+    pub safe modifier func begins(s: Stream, timeout: int): int {
         self.last = self.last + 1;
-        self.open_[self.last] = Greeting(s, self.timeout);
+        self.open_[self.last] = Greeting(s, timeout);
         return self.last;
     }
+    ## The connection is open; 0 if nobody has to look after what it sends.
+    pub safe modifier func watches(w: Wire): int {
+        if (self.way.sendTimeout == 0) { return 0; }
+        self.last = self.last + 1;
+        self.sending[self.last] = w;
+        return self.last;
+    }
+    pub safe modifier func forgets(id: int): void { if (id != 0) { let gone = self.sending.remove(id); } }
     pub safe modifier func ends(id: int): void { let gone = self.open_.remove(id); }
     ## So much time is over.
     pub safe modifier func passes(ms: int): void {
         for (g in self.open_.values()) { if (g.passes(ms)) { shut(g.stream); } }
+        self.sinceLooked = self.sinceLooked + ms;
+        if (self.sinceLooked < WATCH_MS) { return; }
+        for (w in self.sending.values()) {
+            if (w.passes(self.sinceLooked, self.way.sendTimeout)) {
+                self.host.log("warning", Lent("closing a connection of the '" + self.protocol + "' listener: its client took nothing for "
+                    + self.way.sendTimeout.to_string() + " ms (send_timeout)").text);
+                shut(w.stream);
+            }
+        }
+        self.sinceLooked = 0;
+    }
+    pub safe func failedAtProxy(why: string): void {
+        var text = "'" + why + "'";
+        if (why == "closed") { text = "TCP socket was closed prematurely"; }
+        self.host.log("debug", Lent("error when receiving proxy header: " + text).text);
     }
     pub safe func failed(why: string, peer: string, isTold: bool): void {
         if (why == "closed") { return; }
@@ -266,17 +369,77 @@ pub class TlsGate {
             + "' and peer " + peer).text);
     }
 }
-pub func plainGate(protocol: string, host: BrokerHost): TlsGate { return TlsGate(protocol, None, host, 0); }
-pub func tlsGate(protocol: string, source: TlsSource, host: BrokerHost, timeout: int): TlsGate {
-    return TlsGate(protocol, Some(SourceBox(source)), host, timeout);
+pub func plainGate(protocol: string, host: BrokerHost, way: ListenerWay): TlsGate {
+    return TlsGate(protocol, None, host, 0, way, None);
+}
+pub func tlsGate(protocol: string, source: TlsSource, host: BrokerHost, timeout: int, way: ListenerWay,
+        lines: OutgoingLines? = None): TlsGate {
+    return TlsGate(protocol, Some(SourceBox(source)), host, timeout, way, lines);
+}
+# The header, and nothing of what comes after it; what is wrong, "" for nothing.
+async func readProxyHeader(s: Stream, into: Passage): Task[string] {
+    let p = into;
+    var have = Buffer.allocate(1024);
+    try {
+        var missing = headerNeeds(have.filled());
+        while (missing > 0) {
+            var one = missing;
+            if (one > 1024) { one = 1024; }
+            let piece = Buffer.allocate(one);
+            let n = await s.read(piece);
+            if (n == 0) { return "closed"; }
+            if (have._freeLength() < n) {
+                let larger = Buffer.allocate(have.capacity() * 2);
+                larger.append(have.filled());
+                have = larger;
+            }
+            have.append(piece.filled());
+            missing = headerNeeds(have.filled());
+        }
+    } catch (IoError as e) { return "closed"; }
+    try {
+        let info = proxyHeader(have.filled());
+        safe { p.says(info); }
+    } catch (ProxyError as e) { return e.message; }
+    return "";
+}
+# The lists that the client's certificates name, before it is let in; what is wrong with those, "" for nothing.
+async func lookIntoLists(gate: TlsGate, w: Wire, t: TlsEngine): Task[string] {
+    let lists = Revocations("", false);
+    var places: list[string] = [];
+    for (p in t.missing) { places.push(p); }
+    for (p in places) {
+        let inbox = ListInbox();
+        if (gate.fetches(p, inbox)) { while (inbox.answer == None) { await sleep(Duration.milliseconds(1)); } }
+        inbox.readTo(lists);
+    }
+    let engine = t;
+    safe { engine.heard(lists); }
+    if (t.problem != "") { try { await w.push(); } catch (IoError as e) {} }
+    return t.problem;
 }
 ## Whether the client may go on.
-pub async func passGate(gate: TlsGate, w: Wire, peer: string): Task[bool] {
-    if (not gate.isOn) { return true; }
+pub async func passGate(gate: TlsGate, w: Wire, peer: string, passage: Passage): Task[bool] {
     let g = gate;
+    if (gate.way.isProxied) {
+        var its = 0;
+        safe { its = g.begins(w.stream, gate.way.proxyMs); }
+        let wrong = await readProxyHeader(w.stream, passage);
+        safe { g.ends(its); }
+        if (wrong != "") {
+            g.failedAtProxy(wrong);
+            try { w.stream.close(); } catch (IoError as e) {}
+            return false;
+        }
+    }
+    if (not gate.isOn) { return true; }
     var id = 0;
-    safe { id = g.begins(w.stream); }
-    let why = await w.greet();
+    safe { id = g.begins(w.stream, gate.timeout); }
+    var why = await w.greet();
+    if (why == "") {
+        let t: TlsEngine = w.tls!;
+        if (t.missing.length() > 0) { why = await lookIntoLists(gate, w, t); }
+    }
     safe { g.ends(id); }
     if (why == "") { return true; }
     g.failed(why, peer, w.tls!.isTold);

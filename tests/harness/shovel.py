@@ -1068,7 +1068,8 @@ def commands():
     out = ctl("delete_shovel", "guarded", code=69)
     assert "Cannot delete protected shovel 'guarded' in virtual host '/'." in out, out
     assert api("DELETE", "/shovels/vhost/%2F/guarded") == (405, b"Protected")
-    assert "[error] Failed to delete shovel 'guarded' on vhost '/', reason: \"Cannot delete protected shovel" in open(B.log.name).read()
+    why = "[error] <0.0.0> Failed to delete shovel 'guarded' on vhost '/', reason: \"Cannot delete protected shovel"
+    assert why in open(B.log.name).read()
     assert state("guarded") == "running"
     ctl("delete_shovel", "guarded", "--force")
     until(lambda: state("guarded") == "none")
@@ -1151,7 +1152,7 @@ def settings():
             ctl("clear_parameter", "shovel", "away")
             for x in ("Asked to start a dynamic Shovel named 'away' in virtual host '/'",
                       "Shovel 'away' in virtual host '/' will use reconnection delay of 1",
-                      "Asked to stop a dynamic Shovel named 'away' in virtual host '/'"): until(lambda: "[debug] " + x in log())
+                      "Asked to stop a dynamic Shovel named 'away' in virtual host '/'"): until(lambda: "[debug] <0.0.0> " + x in log())
         for mode in "library", "alternative":
             with Broker(sys.argv[2] + "/shovel-settings-%s.log" % mode, plugins=["rabbitmq_shovel_management"],
                         config="shovel.operating_mode = %s\n" % mode) as B:
@@ -1197,10 +1198,10 @@ def pages():
     until(lambda: api("GET", "/shovels")[1] == [])
     assert api("DELETE", "/shovels/vhost/%2F/my-dynamic") == (204, None)
     said = open(B.log.name).read()
-    for x in ("[info] Asked to restart shovel 'my-dynamic' in vhost 'v' on node 'rabbit@localhost'",
-              "[info] Asked to delete shovel 'my-dynamic' in vhost '/' on node 'rabbit@localhost'",
-              "[error] Shovel with the name 'other' was not found on virtual host 'v'. It may be failing to connect",
-              "[error] Could not find shovel data for shovel 'my-dynamic' in vhost: '/'"): assert x in said, x
+    for x in ("[info] <0.0.0> Asked to restart shovel 'my-dynamic' in vhost 'v' on node 'rabbit@localhost'",
+              "[info] <0.0.0> Asked to delete shovel 'my-dynamic' in vhost '/' on node 'rabbit@localhost'",
+              "[error] <0.0.0> Shovel with the name 'other' was not found on virtual host 'v'. It may be failing to connect",
+              "[error] <0.0.0> Could not find shovel data for shovel 'my-dynamic' in vhost: '/'"): assert x in said, x
     assert {"javascript": ["shovel_management-ejs.js", "shovel.js"]} in api("GET", "/extensions")[1]
     for f in ("shovel.js", "shovel_management-ejs.js"):
         assert urllib.request.urlopen("http://127.0.0.1:%d/js/%s" % (B.management_port, f)).status == 200

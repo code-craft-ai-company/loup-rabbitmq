@@ -24,18 +24,22 @@ from rabbit_common.terms import (atomOf, fieldNamed, sayError, sayOk, sayResult,
     textOf);
 from rabbit.auth_settings import (keepUsable);
 from rabbit.protocol_streams import (letProtocolIn);
+from rabbit.boot_state import (BootStates);
 from rabbit.client_streams import (Door, FrontDoor, letClientsIn);
+from rabbit.listen_options import (ListenerWay);
 from rabbit.protocol_serving import (CONNECTION_TICK_MS, Sockets);
 from rabbit.rabbit_amqp_reader import (Amqp10Protocol);
 from rabbit.control_desk import (ControlDesk, arguments);
 from rabbit.desk import (ASKS, Asker, Desk);
-from rabbit.node_facts import (Machinery, lookAtMemory);
+from rabbit.node_facts import (Machinery, ownNumber, lookAtMemory);
+from rabbit.quorum_membership import (MembershipKeeper);
 from rabbit.log_exchange import (LogExchange);
 from rabbit.log_files import (logAfter, logTail);
 from rabbit.log_server import (LogServer);
 from rabbit.machine_desk import (cookieHash, networkInterfaces, resolvedHere);
 from rabbit.node_names import (KnownHosts, SeedLooks, askedAddress, lookForSeeds);
 from rabbit.node_streams import (broke, linkWith);
+from rabbit.definitions_sources import (DefinitionsInbox, FETCH_TIMEOUT);
 from rabbit.outgoing import (OutgoingLines);
 from rabbit.program_options import (Import, Options, enabledPlugins, pluginsOf, settingsFor);
 from rabbit.kept_records import (isKeptKey);
@@ -324,6 +328,8 @@ pub class Application {
     pub let pages: WebFiles;
     ## "booting", "running", "stopping" or "stopped".
     pub var state: string;
+    ## What systemd is told.
+    pub let boot: BootStates;
     pub var links: NodeLinks?;
     var settings: Settings;
     var orders: list[Order];
@@ -363,6 +369,7 @@ pub class Application {
         self.outgoing = OutgoingLines();
         self.pages = WebFiles();
         self.state = "booting";
+        self.boot = BootStates(node, settings.general.product.version(), ownNumber());
         self.links = None;
         self.orders = [];
         self.starter = None;
@@ -396,7 +403,11 @@ pub class Application {
             a.tell();
         }
     }
-    pub modifier func setState(s: string): void { self.state = s; }
+    pub safe modifier func setState(s: string): void {
+        self.state = s;
+        let b = self.boot;
+        if (s == "running") { b.set("core_started"); } else { b.set(s); }
+    }
     ## The configuration as it is now; it is read each time that the application starts, but for the first.
     pub safe modifier func configured(): Settings {
         if (self.hasRun) {
@@ -569,14 +580,14 @@ class PagesDoor implements Door {
     pub func isOpen(): bool { return self.life.isServing and self.settings.management.isOn("rabbitmq_management"); }
     pub func isOver(): bool { return self.life.isOver(); }
 }
-async func showPages(of: Application, pages: Pages, life: Life, settings: Settings, machine: Machine): Task[void] {
+async func showPages(of: Application, pages: Pages, life: Life, settings: Settings, machine: Machine,
+        log: AccessLogFile): Task[void] {
     let app = of;
     let l = life;
     let door = PagesDoor(life, settings);
     while (not door.isOpen() and not door.isOver()) { await sleep(Duration.milliseconds(LOOK_MS)); }
     if (door.isOver()) { return; }
     if (app.pages.all.length() == 0) { await readUserInterface(app.pages, machine); }
-    let log = AccessLogFile(settings.management.logDirectory, machine);
     let site = ManagementSite(pages.stage, app.pages, log);
     let m = settings.management;
     let wanted = m.listeners();
@@ -599,11 +610,12 @@ class PluginDoor implements Door {
     pub func isOpen(): bool { return self.life.isOpen() and self.settings.management.isOn(self.plugin); }
     pub func isOver(): bool { return self.life.isOver(); }
 }
-async func showMetrics(of: Application, broker: Broker, life: Life, settings: Settings, machine: Machine): Task[void] {
+async func showMetrics(of: Application, broker: Broker, life: Life, settings: Settings, machine: Machine,
+        log: AccessLogFile): Task[void] {
     let app = of;
     let l = life;
     let door = PluginDoor(life, settings, "rabbitmq_prometheus");
-    let site = PrometheusSite(broker, app.facts, settings.more.prometheus);
+    let site = PrometheusSite(broker, app.facts, settings.more.prometheus, log);
     let wanted = settings.more.prometheus.listeners();
     let service = HttpService("http/prometheus", "Prometheus metrics", wanted, 65536, false, settings.tls,
         settings.tlsHandshakeMs, settings.trust);
@@ -616,7 +628,7 @@ async func speakStream(app: Application, broker: Broker, life: Life, settings: S
     let door = PluginDoor(life, settings, "rabbitmq_stream");
     let protocol = StreamProtocol(broker, machine, settings.stream);
     let tlsPlaces = settings.stream.tlsListeners;
-    let gate = gateFor("stream/ssl", tlsPlaces, settings.tls, settings, machine);
+    let gate = gateFor("stream/ssl", tlsPlaces, settings.tls, settings, machine, settings.stream.way, app.outgoing);
     let why = await letProtocolIn(door, protocol, streamPlaces(settings), broker, sockets, machine, app.facts, -1, tlsPlaces,
         gate);
     if (why != "") { safe { l.fail(why); } }
@@ -627,7 +639,7 @@ async func speakStomp(app: Application, broker: Broker, life: Life, settings: Se
     let door = PluginDoor(life, settings, "rabbitmq_stomp");
     let protocol = StompProtocol(broker, machine, settings.stomp);
     let tlsPlaces = pluginTlsPlaces(settings.stomp.tcp);
-    let gate = gateFor("stomp/ssl", tlsPlaces, settings.tls, settings, machine);
+    let gate = gateFor("stomp/ssl", tlsPlaces, settings.tls, settings, machine, settings.stomp.tcp.way, app.outgoing);
     let why = await letProtocolIn(door, protocol, stompPlaces(settings), broker, sockets, machine, app.facts, -1, tlsPlaces,
         gate);
     if (why != "") { safe { l.fail(why); } }
@@ -639,7 +651,7 @@ async func speakWebStomp(app: Application, broker: Broker, life: Life, settings:
     let web = settings.more.webStomp;
     let protocol = WebStompProtocol(broker, machine, settings.stomp, web);
     let tlsPlaces = webTlsPlaces(web);
-    let gate = gateFor("https/web-stomp", tlsPlaces, web.tls, settings, machine);
+    let gate = gateFor("https/web-stomp", tlsPlaces, web.tls, settings, machine, web.way, app.outgoing);
     let why = await letProtocolIn(door, protocol, webPlaces(web), broker, sockets, machine, app.facts, web.maxConnections,
         tlsPlaces,
         gate);
@@ -651,7 +663,7 @@ async func speakMqtt(app: Application, broker: Broker, life: Life, settings: Set
     let door = PluginDoor(life, settings, "rabbitmq_mqtt");
     let protocol = MqttProtocol(broker, machine, settings.more.mqtt);
     let tlsPlaces = pluginTlsPlaces(settings.more.mqtt.tcp);
-    let gate = gateFor("mqtt/ssl", tlsPlaces, settings.tls, settings, machine);
+    let gate = gateFor("mqtt/ssl", tlsPlaces, settings.tls, settings, machine, settings.more.mqtt.tcp.way, app.outgoing);
     let why = await letProtocolIn(door, protocol, mqttPlaces(settings), broker, sockets, machine, app.facts, -1, tlsPlaces,
         gate);
     if (why != "") { safe { l.fail(why); } }
@@ -663,7 +675,7 @@ async func speakWebMqtt(app: Application, broker: Broker, life: Life, settings: 
     let web = settings.more.webMqtt;
     let protocol = WebMqttProtocol(broker, machine, settings.more.mqtt, web);
     let tlsPlaces = webTlsPlaces(web);
-    let gate = gateFor("https/web-mqtt", tlsPlaces, web.tls, settings, machine);
+    let gate = gateFor("https/web-mqtt", tlsPlaces, web.tls, settings, machine, web.way, app.outgoing);
     let why = await letProtocolIn(door, protocol, webPlaces(web), broker, sockets, machine, app.facts, web.maxConnections,
         tlsPlaces,
         gate);
@@ -685,7 +697,7 @@ class ExamplesDoor implements Door {
     pub func isOpen(): bool { return self.life.isOpen() and hasExamples(self.settings); }
     pub func isOver(): bool { return self.life.isOver(); }
 }
-async func showExamples(of: Application, life: Life, settings: Settings, machine: Machine): Task[void] {
+async func showExamples(of: Application, life: Life, settings: Settings, machine: Machine, log: AccessLogFile): Task[void] {
     let app = of;
     let l = life;
     let door = ExamplesDoor(life, settings);
@@ -702,7 +714,7 @@ async func showExamples(of: Application, life: Life, settings: Settings, machine
         and l.why == "") {
         await sleep(Duration.milliseconds(LOOK_MS));
     }
-    let site = StaticSite(machine);
+    let site = StaticSite(machine, log);
     safe {
         if (settings.management.isOn("rabbitmq_web_stomp_examples")) {
             site.add(StaticContext("rabbitmq_web_stomp_examples", "web-stomp-examples", "WEB-STOMP: examples", stomp));
@@ -718,11 +730,12 @@ async func showExamples(of: Application, life: Life, settings: Settings, machine
     if (why != "") { safe { l.fail(why); } }
 }
 # (without listeners for it, certificates are not looked at)
-func gateFor(protocol: string, places: list[ListenAddress], o: TlsOptions, settings: Settings, machine: Machine): TlsGate {
-    if (places.length() == 0) { return plainGate(protocol, machine); }
+func gateFor(protocol: string, places: list[ListenAddress], o: TlsOptions, settings: Settings, machine: Machine,
+        way: ListenerWay, lines: OutgoingLines): TlsGate {
+    if (places.length() == 0) { return plainGate(protocol, machine, way); }
     safe {
         let source = TlsSource(o, machine, true, settings.trust);
-        return tlsGate(protocol, source, machine, settings.tlsHandshakeMs);
+        return tlsGate(protocol, source, machine, settings.tlsHandshakeMs, way, Some(lines));
     }
 }
 func webTlsPlaces(web: WebSettings): list[ListenAddress] { safe { return web.tlsPlaces(); } }
@@ -787,7 +800,15 @@ async func answerStarter(of: Application, life: Life): Task[void] {
         or app.facts.listensFor("amqp/ssl")))) {
         await sleep(Duration.milliseconds(1));
     }
-    if (l.why == "") { safe { app.tellStarter(); } }
+    if (l.why == "") {
+        safe {
+            if (l.isOpen()) {
+                let b = app.boot;
+                b.set("ready");
+            }
+            app.tellStarter();
+        }
+    }
 }
 
 func isIn(facts: Machinery, settings: Settings, plugin: string, protocol: string, places: int, tlsPlaces: int): bool {
@@ -862,8 +883,29 @@ async func startUp(of: Application, broker: Broker, life: Life, settings: Settin
     let l = life;
     while (not broker.isReady and not l.isOver() and l.why == "") { await sleep(Duration.milliseconds(1)); }
     if (not broker.isReady or l.isOver()) { return; }
-    if (settings.definitions != "" and app.target == None) {
-        let w = Import(settings.definitions, machine);
+    let sources = settings.general.definitions;
+    if (sources.isAny() and app.target == None) {
+        var fetched = "";
+        if (sources.isFromWeb()) {
+            let inbox = DefinitionsInbox();
+            let o = app.outgoing;
+            var problem = "";
+            try {
+                safe {
+                    sources.check();
+                    let asks = sources.request();
+                    let n = o.follow(asks, sources.tls, inbox, FETCH_TIMEOUT);
+                }
+                while (inbox.answer == None and not l.isOver() and l.why == "") { await sleep(Duration.milliseconds(1)); }
+                if (inbox.answer == None) { return; }
+                fetched = sources.bodyOf(inbox.answer!);
+            } catch (AdminError as e) { problem = e.message; }
+            if (problem != "") {
+                safe { l.fail("cannot import the definitions: " + problem); }
+                return;
+            }
+        }
+        let w = Import(sources, fetched, machine);
         let b = broker;
         safe { b.administer(w); }
         while (not w.done and not l.isOver()) { await sleep(Duration.milliseconds(1)); }
@@ -893,7 +935,7 @@ async func startUp(of: Application, broker: Broker, life: Life, settings: Settin
     # (plugins listen before the broker lets clients in, so that all is there once a client can connect)
     while (not areListening(app.facts, settings) and not l.isOver() and l.why == "") { await sleep(Duration.milliseconds(1)); }
     let newer = Amqp10Protocol(broker, machine);
-    let gate = gateFor("amqp/ssl", settings.tlsListeners, settings.tls, settings, machine);
+    let gate = gateFor("amqp/ssl", settings.tlsListeners, settings.tls, settings, machine, settings.general.way, app.outgoing);
     await letClientsIn(l, broker, sockets, settings, machine, app.facts, newer, gate);
 }
 
@@ -1069,10 +1111,13 @@ async func runOnce(of: Application): Task[string] {
         broker.addPart(keeper);
         app.finds(Some(keeper));
         broker.addPart(o);
+        if (settings.general.membership.isOn) { broker.addPart(MembershipKeeper(broker, settings.general.membership)); }
         if (settings.logging.hasServer()) { broker.addPart(LogServer(broker, settings.logging, o)); }
         if (settings.logging.hasExchange()) { broker.addPart(LogExchange(broker, settings.logging)); }
     }
     let pages: Pages = shown!;
+    let access = AccessLogFile(settings.management.logDirectory, machine);
+    if (settings.management.isOn("rabbitmq_web_dispatch")) { safe { access.open(); } }
     await group {
         spawn lookForSeeds(seeds);
         spawn keepWriting(filled!, app.files, written);
@@ -1080,14 +1125,14 @@ async func runOnce(of: Application): Task[string] {
         spawn readStreams(broker.disk, streams, diskCalls.looks);
         spawn runAll(broker, machine);
         spawn tickAll(broker, sockets, app.facts, life, pages);
-        spawn showPages(app, pages, life, settings, machine);
-        spawn showMetrics(app, broker, life, settings, machine);
+        spawn showPages(app, pages, life, settings, machine, access);
+        spawn showMetrics(app, broker, life, settings, machine, access);
         spawn speakStream(app, broker, life, settings, machine, sockets);
         spawn speakStomp(app, broker, life, settings, machine, sockets);
         spawn speakWebStomp(app, broker, life, settings, machine, sockets);
         spawn speakMqtt(app, broker, life, settings, machine, sockets);
         spawn speakWebMqtt(app, broker, life, settings, machine, sockets);
-        spawn showExamples(app, life, settings, machine);
+        spawn showExamples(app, life, settings, machine, access);
         spawn answerStarter(app, life);
         spawn tellOfPlugins(app, broker, life, settings, machine);
         spawn startUp(app, broker, life, settings, machine, sockets);
@@ -1234,7 +1279,11 @@ async func prepareJoin(of: Application, o: Order, staysOn: bool): Task[bool] {
 }
 
 async func leaveProgram(app: Application, o: Order): Task[void] {
-    safe { o.over(""); }
+    let b = app.boot;
+    safe {
+        b.leaves();
+        o.over("");
+    }
     # (the answer is to arrive)
     await sleep(Duration.milliseconds(200));
     exitNow(app.exitCode);

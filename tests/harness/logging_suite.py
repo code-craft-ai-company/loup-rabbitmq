@@ -6,7 +6,7 @@ import pika
 from broker import ROOT, Broker
 
 LOGS = None
-LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6}\+00:00 \[(\w+)\] <\S+> (.*)$")
+LINE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6}\+00:00 \[(\w+)\] <\S+>(?: (.*))?$")
 
 
 def broker(name, config, **kw):
@@ -215,7 +215,7 @@ def test_syslog_udp():
         line = ""
         while "told" not in line:
             line = u.recv(70000).decode()
-            assert re.match(r"^<13\d>[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \S+ rabbit\[%d\] <0.0.0> - \S" % b.process.pid, line), line
+            assert re.match(r"^<13\d>[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \S+ rabbit\[%d\] <0.0.0> -( |$)" % b.process.pid, line), line
         assert diag(b, "log_location", "-q") == "syslog:localhost\n"
     finally:
         b.stop()

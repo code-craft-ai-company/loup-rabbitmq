@@ -1,0 +1,137 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_definitions_import_https.erl
+
+# Where the configuration has definitions from: files, or a web server.
+
+from rabbit_common.rabbit_httpc import (HttpAsk, HttpUser, WebAnswer, httpTarget);
+from rabbit_common.rabbit_misc import (AdminError, base64);
+from rabbit.rabbit_cuttlefish import (Setting, flagOf);
+from rabbit.rabbit_definitions_hashing import (HASHES);
+from rabbit.tls_options import (TlsOptions);
+
+const LOCAL_BACKENDS: list[string] = ["local_filesystem", "local", "rabbit_definitions_import_local_filesystem",
+    "rabbitmq_definitions_import_local_filesystem"];
+const WEB_BACKENDS: list[string] = ["https", "http", "rabbit_definitions_import_https", "rabbitmq_definitions_import_http"];
+## In milliseconds.
+pub const FETCH_TIMEOUT: int = 120000;
+
+pub class DefinitionsSettings {
+    ## `load_definitions`, and the management plugin's; "" if they are not there.
+    pub var file: string;
+    pub var managed: string;
+    # Whether anything begins with `definitions.`.
+    var isModern: bool;
+    # "", "local" or "https".
+    var backend: string;
+    var path: string;
+    pub var url: string;
+    pub let tls: TlsOptions;
+    ## Whether what was taken before is not taken again.
+    pub var skipsSame: bool;
+    pub var algorithm: string;
+    pub func constructor() {
+        self.file = "";
+        self.managed = "";
+        self.isModern = false;
+        self.backend = "";
+        self.path = "";
+        self.url = "";
+        self.tls = TlsOptions("definitions.tls");
+        self.skipsSame = false;
+        self.algorithm = "sha256";
+    }
+    ## Whether the setting is one of these; `w` are its words.
+    pub safe modifier func set(s: Setting, w: list[string]): bool {
+        let k = s.key;
+        if (k == "load_definitions") { self.file = s.value; return true; }
+        if (w[0] != "definitions") { return false; }
+        if (k == "definitions.local.path") { self.path = s.value; } else if (k == "definitions.import_backend") {
+            if (LOCAL_BACKENDS.contains(s.value)) { self.backend = "local"; } else if (WEB_BACKENDS.contains(s.value)) {
+                self.backend = "https";
+            } else { throw AdminError(k + ": there is no " + s.value + " in loup-rabbitmq"); }
+        } else if (k == "definitions.skip_if_unchanged") { self.skipsSame = flagOf(s); }
+        else if (k == "definitions.hashing.algorithm") {
+            if (not HASHES.contains(s.value)) { throw AdminError(k + " must be one of " + HASHES.join(", ")); }
+            self.algorithm = s.value;
+        } else if (k == "definitions.https.url") { self.url = s.value; }
+        else if (w.length() > 2 and w[1] == "tls") {
+            let t = self.tls;
+            if (not t.set(s, w[2])) { return false; }
+        } else { return false; }
+        self.isModern = true;
+        return true;
+    }
+    pub modifier func manages(file: string): void { self.managed = file; }
+    ## Whether there is any to take, and so nothing to begin with that every new broker has.
+    pub func isAny(): bool { return self.file != "" or self.managed != "" or self.isModern; }
+    ## An AdminError if what there is to take does not say from where.
+    pub func check(): void {
+        if (self.isModern and self.backend == "") {
+            throw AdminError("definition import source is configured but definitions.import_backend is not set");
+        }
+        if (self.backend == "local" and self.path == "") {
+            throw AdminError("local definition file path is not configured: local_path is not set");
+        }
+        if (self.backend == "https" and self.url == "") { throw AdminError("definitions.https.url is not set"); }
+    }
+    pub func isFromWeb(): bool { return self.backend == "https"; }
+    ## Files, or directories of them, in the order in which they are taken.
+    pub func paths(): list[string] {
+        var out: list[string] = [];
+        for (p in [self.managed, self.file]) { if (p != "") { out.push(p); } }
+        if (self.backend == "local") { out.push(self.path); }
+        return out;
+    }
+    ## Without who asks, for messages.
+    pub func shownUrl(): string {
+        let user = userOf(self.url);
+        if (user == "") { return self.url; }
+        let at = self.url.indexOf("//") + 2;
+        return self.url.substring(0, at) + self.url.substring(at + user.length() + 1, self.url.length());
+    }
+    ## What to ask the server; an AdminError if there is none at that URL.
+    pub safe func request(): HttpAsk {
+        let target = httpTarget(self.url);
+        if (target.problem != "") { throw AdminError(self.failure("no_scheme")); }
+        let asks = HttpAsk("GET", target);
+        let user = userOf(self.url);
+        if (user != "") {
+            var all: list[int] = [];
+            for (i in 0..user.byteLength()) { all.push(user.byteAt(i) as int); }
+            asks.with_("Authorization", "Basic " + base64(bytesFromInts(all)));
+        }
+        return asks;
+    }
+    func failure(why: string): string { return "{could_not_read_defs,{\"" + self.shownUrl() + "\"," + why + "}}"; }
+    ## The definitions that the server sent; an AdminError if it did not.
+    pub func bodyOf(a: WebAnswer): string {
+        if (a.problem != "") { throw AdminError(self.failure(a.problem)); }
+        if (a.status < 200 or a.status > 299) {
+            throw AdminError(self.failure("\"URL request failed with response code " + a.status.to_string() + "\""));
+        }
+        return a.body;
+    }
+}
+# The name and password in a URL, "" if there are none.
+func userOf(url: string): string {
+    let begin = url.indexOf("//");
+    if (begin < 0) { return ""; }
+    var rest = url.substring(begin + 2, url.length());
+    for (mark in ["/", "?", "#"]) {
+        let end = rest.indexOf(mark);
+        if (end >= 0) { rest = rest.substring(0, end); }
+    }
+    let at = rest.lastIndexOf("@");
+    if (at < 0) { return ""; }
+    return rest.substring(0, at);
+}
+
+## Waits for the server's answer.
+pub class DefinitionsInbox implements HttpUser {
+    pub var answer: WebAnswer?;
+    pub func constructor() { self.answer = None; }
+    pub modifier func answered(id: int, answer: WebAnswer): void { self.answer = Some(answer); }
+}

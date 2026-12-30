@@ -1,0 +1,198 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Lists of certificates that their authorities take back (RFC 5280, sections 5 and 6.3), and what they say of a chain.
+
+from loup_tls.tls_certificate import (Certificate, namesOfPlaces, numberInHex, sameRange, schemeOf);
+from loup_tls.tls_der import (DER_BITS, DER_CHOICE, DER_INT, DER_LIST, DER_NAME, DER_OCTETS, DerError, DerPart, PemReader, derBits,
+    derName, derNeeded, derPart, derSlice, derTime, secondsOfDate);
+from loup_tls.tls_signatures import (ChainPath, isSignedBy);
+
+## One such list.
+pub class RevocationList {
+    let der: list[int];
+    let signed: DerPart;
+    let scheme: int;
+    let signature: list[int];
+    let issuer: DerPart;
+    let from_: string;
+    # "" if it does not say
+    var until: string;
+    # The numbers of the certificates.
+    var gone: dict[string, bool];
+    # Where it is to be found; with that it speaks only of certificates that name one of these places.
+    var places: list[string];
+    var isForUsers: bool;
+    var isForAuthorities: bool;
+    ## Whether there is something in it that is not known here, so that it cannot be gone by.
+    pub var isStrange: bool;
+    pub safe func constructor(der: list[int]) {
+        self.der = der;
+        self.gone = {};
+        self.places = [];
+        self.isForUsers = false;
+        self.isForAuthorities = false;
+        self.isStrange = false;
+        self.until = "";
+        let whole = derNeeded(der, 0, der.length(), DER_LIST);
+        let body = derNeeded(der, whole.from_, whole.end, DER_LIST);
+        self.signed = body;
+        let how = derNeeded(der, body.end, whole.end, DER_LIST);
+        self.scheme = schemeOf(der, how);
+        let bits = derNeeded(der, how.end, whole.end, DER_BITS);
+        self.signature = derBits(der, bits);
+        var p = derPart(der, body.from_, body.end);
+        if (p.tag == DER_INT) { p = derPart(der, p.end, body.end); }
+        let issuer = derNeeded(der, p.end, body.end, DER_LIST);
+        self.issuer = issuer;
+        let first = derPart(der, issuer.end, body.end);
+        self.from_ = derTime(der, first);
+        var at = first.end;
+        while (at < body.end) {
+            let q = derPart(der, at, body.end);
+            at = q.end;
+            if (q.tag == 23 or q.tag == 24) { self.until = derTime(der, q); }
+            if (q.tag == DER_LIST) { self._readNumbers(q); }
+            if (q.tag == DER_CHOICE) { self._readAbout(q); }
+        }
+    }
+    modifier func _readNumbers(q: DerPart): void {
+        let d = self.der;
+        var at = q.from_;
+        while (at < q.end) {
+            let one = derNeeded(d, at, q.end, DER_LIST);
+            at = one.end;
+            let n = derNeeded(d, one.from_, one.end, DER_INT);
+            self.gone[numberInHex(d, n)] = true;
+            let when = derPart(d, n.end, one.end);
+            if (when.end < one.end) {
+                let more = derNeeded(d, when.end, one.end, DER_LIST);
+                self._readMore(more);
+            }
+        }
+    }
+    modifier func _readAbout(q: DerPart): void {
+        let all = derNeeded(self.der, q.from_, q.end, DER_LIST);
+        self._readMore(all);
+    }
+    modifier func _readMore(all: DerPart): void {
+        let d = self.der;
+        var at = all.from_;
+        while (at < all.end) {
+            let one = derNeeded(d, at, all.end, DER_LIST);
+            at = one.end;
+            let name = derNeeded(d, one.from_, one.end, DER_NAME);
+            var v = derPart(d, name.end, one.end);
+            var isCritical = false;
+            if (v.tag == 1) {
+                isCritical = v.length() == 1 and d[v.from_] != 0;
+                v = derPart(d, v.end, one.end);
+            }
+            if (v.tag != DER_OCTETS) { throw DerError("an extension without a value"); }
+            let what = derName(d, name);
+            if (what == "2.5.29.28") { self._readPlace(v); } else if (isCritical or what == "2.5.29.27") { self.isStrange = true; }
+        }
+    }
+    modifier func _readPlace(v: DerPart): void {
+        let d = self.der;
+        let s = derNeeded(d, v.from_, v.end, DER_LIST);
+        var at = s.from_;
+        while (at < s.end) {
+            let x = derPart(d, at, s.end);
+            at = x.end;
+            if (x.tag == DER_CHOICE) {
+                let found = namesOfPlaces(d, x);
+                for (f in found) { self.places.push(f); }
+                if (found.length() == 0) { self.isStrange = true; }
+                continue;
+            }
+            if (x.length() == 0 or (x.length() == 1 and d[x.from_] == 0)) { continue; }
+            # (lists for some reasons only, those of other authorities' certificates, and those of attribute certificates)
+            if (x.tag == 129) { self.isForUsers = true; } else if (x.tag == 130) { self.isForAuthorities = true; }
+            else { self.isStrange = true; }
+        }
+    }
+    ## Whether it says anything of that certificate, which `by` signed.
+    pub func speaksOf(c: Certificate, by: Certificate, now: int): bool {
+        if (self.isStrange or self.scheme == 0 or not sameRange(self.der, self.issuer, c.der, c.issuer)) { return false; }
+        if ((self.isForUsers and c.isAuthority) or (self.isForAuthorities and not c.isAuthority)) { return false; }
+        if (now < secondsOfDate(self.from_) or (self.until != "" and now > secondsOfDate(self.until))) { return false; }
+        if (by.usage >= 0 and (by.usage >> 6) & 1 == 0) { return false; }
+        if (self.places.length() > 0) {
+            var isThere = false;
+            for (p in self.places) { if (c.lists.contains(p)) { isThere = true; } }
+            if (not isThere) { return false; }
+        }
+        let data = derSlice(self.der, self.signed.start, self.signed.end);
+        return isSignedBy(by, self.scheme, data, self.signature);
+    }
+    pub func has(c: Certificate): bool { return self.gone.contains_key(c.serial); }
+}
+## Adds what is in a file or came from a server, as PEM or DER. What is no such list is left out.
+pub safe func addLists(to: Revocations, text: string, data: list[int]): void {
+    let all = to;
+    if (text.contains("-----BEGIN ")) {
+        let reader = PemReader(text);
+        while (true) {
+            match reader.take() {
+                Some(b) => { if (b.label == "X509 CRL" or b.label == "CRL") { all.read(b.data); } }
+                None => { return; }
+            }
+        }
+    }
+    if (data.length() > 0) { all.read(data); }
+}
+
+pub const NOT_REVOKED: string = "";
+pub const REVOKED: string = "certificate_revoked";
+pub const NOBODY_KNOWS: string = "revocation_status_undetermined";
+
+## Lists, and how they are gone by: `true` for the whole chain, `peer` for the first certificate only, `best_effort` for the whole
+## chain, where it does no harm if there is no list.
+pub class Revocations {
+    pub let check: string;
+    ## Whether lists are fetched from where certificates say they are.
+    pub let fetches: bool;
+    pub var all: list[RevocationList];
+    pub func constructor(check: string, fetches: bool) {
+        self.check = check;
+        self.fetches = fetches;
+        self.all = [];
+    }
+    pub safe modifier func read(der: list[int]): void {
+        try {
+            let l = RevocationList(der);
+            self.all.push(l);
+        } catch (Exception as e) {}
+    }
+    func _statusOf(c: Certificate, by: Certificate, more: list[RevocationList], now: int): string {
+        var out = NOBODY_KNOWS;
+        for (l in more) { if (l.speaksOf(c, by, now)) { if (l.has(c)) { return REVOKED; } out = NOT_REVOKED; } }
+        for (l in self.all) { if (l.speaksOf(c, by, now)) { if (l.has(c)) { return REVOKED; } out = NOT_REVOKED; } }
+        return out;
+    }
+    ## What they and `more` say of a chain that is good otherwise.
+    pub func problemOf(path: ChainPath, more: list[RevocationList], now: int): string {
+        var out = NOT_REVOKED;
+        for ((i, c) in path.of.enumerate()) {
+            if (i > 0 and self.check == "peer") { continue; }
+            let status = self._statusOf(c, path.by[i], more, now);
+            if (status == REVOKED) { return REVOKED; }
+            if (status == NOBODY_KNOWS and self.check != "best_effort") { out = NOBODY_KNOWS; }
+        }
+        return out;
+    }
+    ## Where lists are that could help.
+    pub func placesFor(path: ChainPath, now: int): list[string] {
+        var out: list[string] = [];
+        if (not self.fetches) { return out; }
+        let none: list[RevocationList] = [];
+        for ((i, c) in path.of.enumerate()) {
+            if (i > 0 and self.check == "peer") { continue; }
+            if (self._statusOf(c, path.by[i], none, now) != NOBODY_KNOWS) { continue; }
+            for (p in c.lists) { if (p.startsWith("http://") and not out.contains(p)) { out.push(p); } }
+        }
+        return out;
+    }
+}

@@ -12,7 +12,8 @@ from net.tcp import (Endpoint, ListenOptions, Listener, Stream, listenAt);
 from rabbit.node_facts import (Machinery);
 from rabbit.node_streams import (FIRST_ROOM, KEPT, TaskWaker);
 from rabbit.protocol_connection import (Protocol);
-from rabbit.protocol_serving import (ProtocolBox, Sockets, callerOf, peerOf, serveAs);
+from rabbit.protocol_serving import (ProtocolBox, Sockets, callerOf, callerThrough, peerOf, serveAs);
+from rabbit.proxy_header import (Passage);
 from rabbit.rabbit import (Broker);
 from rabbit.rabbit_reader import (Connection);
 from rabbit.rabbit_cuttlefish import (ListenAddress);
@@ -20,7 +21,7 @@ from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.rabbit_writer import (ConnOutput);
 from rabbit.signal import (Signal, nextCall);
-from rabbit.socket_options import (sendAtOnce);
+from rabbit.socket_options import (tuneAccepted, tuneListener);
 from rabbit.tls_desk import (TlsGate, factsOf, passGate, plainGate);
 from loup_tls.tls_stream import (Wire);
 from rabbit_common.lent import (Lent);
@@ -36,6 +37,7 @@ safe func takeFrom(of: ConnOutput, spare: Buffer): Buffer {
 
 # Sends what gathers for a client, and closes the socket when the connection is done.
 async func sendAll(w: Wire, of: Connection, signal: Signal): Task[void] {
+    let watch = w;
     let s = w.stream;
     let c = of;
     var spare = Buffer.allocate(4096);
@@ -49,7 +51,9 @@ async func sendAll(w: Wire, of: Connection, signal: Signal): Task[void] {
                 # (bound first: a list literal of a new object given straight to a call leaks in Loup 1.36.1)
                 let whole = full.filled();
                 let parts = [whole];
+                safe { watch.sends(); }
                 if (w.isPlain) { await s.writeAll(parts); } else { await w.writeAll(parts); }
+                safe { watch.hasSent(); }
                 if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
                 safe { c.drained(); }
             }
@@ -61,11 +65,15 @@ async func sendAll(w: Wire, of: Connection, signal: Signal): Task[void] {
     try { s.shutdownRead(); } catch (IoError as e) {}
 }
 
-async func serve(w: Wire, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
+async func serve(w: Wire, gate: TlsGate, passage: Passage, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
     let s = w.stream;
     let signal = Signal();
     let waker = TaskWaker(signal);
-    let who = callerOf(s, port, factsOf(w));
+    let direct = callerOf(s, port, factsOf(w));
+    let who = callerThrough(direct, passage);
+    let watcher = gate;
+    var watched = 0;
+    safe { watched = watcher.watches(w); }
     let b = broker;
     var made: Connection? = None;
     safe { made = Some(b.connect(who, waker)); }
@@ -85,16 +93,20 @@ async func serve(w: Wire, broker: Broker, sockets: Sockets, port: int, newer: Pr
         let first = Buffer.allocate(FIRST_ROOM);
         first.append(rest.data.filled());
         await serveAs(w, newer, broker, sockets, who, first);
+        safe { watcher.forgets(watched); }
         return;
     }
+    safe { watcher.forgets(watched); }
     try { await w.close(); } catch (IoError as e) {}
 }
-async func serveWithTls(s: Stream, gate: TlsGate, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
+# (what comes before the client's own bytes takes time: TLS, or a proxy's header)
+async func servePassed(s: Stream, gate: TlsGate, broker: Broker, sockets: Sockets, port: int, newer: ProtocolBox): Task[void] {
     let g = gate;
     var made: Wire? = None;
     safe { made = Some(g.wireFor(s)); }
     let w: Wire = made!;
-    if (await passGate(gate, w, peerOf(s))) { await serve(w, broker, sockets, port, newer); }
+    let passage = Passage();
+    if (await passGate(gate, w, peerOf(s), passage)) { await serve(w, gate, passage, broker, sockets, port, newer); }
 }
 # What a client sent that its connection did not take.
 class Unread {
@@ -180,23 +192,28 @@ async func acceptAll(l: Listener, gate: TlsGate, broker: Broker, sockets: Socket
         try {
             while (true) {
                 let s = await l.accept();
-                sendAtOnce(s);
-                if (gate.isOn) { spawn serveWithTls(s, gate, broker, sockets, port, newer); } else {
+                tuneAccepted(s, gate.way);
+                if (gate.isOn or gate.way.isProxied) { spawn servePassed(s, gate, broker, sockets, port, newer); } else {
                     let w = Wire(s, None);
-                    spawn serve(w, broker, sockets, port, newer);
+                    let passage = Passage();
+                    spawn serve(w, gate, passage, broker, sockets, port, newer);
                 }
             }
         } catch (IoError as e) {}
     }
 }
-async func closeWhenTold(listeners: list[Listener], gate: TlsGate, door: FrontDoor, of: Machinery, host: BrokerHost,
+async func closeWhenTold(listeners: list[Listener], gate: TlsGate, plain: TlsGate, door: FrontDoor, of: Machinery, host: BrokerHost,
         shutter: Shutter): Task[void] {
     let facts = of;
     let s = shutter;
     let g = gate;
+    let o = plain;
     while (door.isOpen() and not door.isOver()) {
         await sleep(Duration.milliseconds(LOOK_MS));
-        safe { g.passes(LOOK_MS); }
+        safe {
+            g.passes(LOOK_MS);
+            o.passes(LOOK_MS);
+        }
     }
     for (l in listeners) { l.close(); }
     safe {
@@ -211,7 +228,7 @@ pub async func letClientsIn(door: FrontDoor, broker: Broker, sockets: Sockets, s
         of: Machinery, newer: Protocol, gate: TlsGate): Task[void] {
     let facts = of;
     let newest = ProtocolBox(newer);
-    let open_ = plainGate("amqp", host);
+    let open_ = plainGate("amqp", host, gate.way);
     # (a connection may stay while the node is under maintenance, and the ports are opened again for others: all are of one group)
     await group {
         while (not door.isOver()) {
@@ -235,7 +252,9 @@ pub async func letClientsIn(door: FrontDoor, broker: Broker, sockets: Sockets, s
                     }
                     try {
                         let at = addressOf(a);
-                        listeners.push(listenAt(Endpoint.Tcp(at), ListenOptions()));
+                        let l = listenAt(Endpoint.Tcp(at), ListenOptions(backlog = gate.way.backlog));
+                        tuneListener(l, gate.way);
+                        listeners.push(l);
                         ports.push(a.port);
                         var where_ = at.ip.toString();
                         if (where_.indexOf(":") >= 0) { where_ = "[" + where_ + "]"; }
@@ -263,7 +282,7 @@ pub async func letClientsIn(door: FrontDoor, broker: Broker, sockets: Sockets, s
                         spawn acceptAll(l, gate, broker, sockets, ports[i], newest);
                     }
                 }
-                spawn closeWhenTold(listeners, gate, door, facts, host, shutter);
+                spawn closeWhenTold(listeners, gate, open_, door, facts, host, shutter);
                 while (not shutter.isDown) { await sleep(Duration.milliseconds(LOOK_MS)); }
             }
             await sleep(Duration.milliseconds(LOOK_MS));

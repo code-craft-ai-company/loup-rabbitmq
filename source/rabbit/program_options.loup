@@ -5,19 +5,21 @@
 
 # What the program is told when it starts: its arguments, its environment and its configuration.
 
-from io.fs import (DirRights, directory, exists, isDir, readText);
+from io.fs import (createDir, exists, isDir, readText, writeText);
 from rabbit_common.lent import (Lent);
 from rabbit_common.numbers import (parseInt);
-from rabbit_common.rabbit_misc import (AdminError, textLess);
+from rabbit_common.rabbit_misc import (AdminError);
 from rabbit.advanced_config import (advancedTerm, applyTerm);
+from rabbit.config_files import (configFiles, filesLike, settingsIn);
 from rabbit.encrypted_config import (ConfigDecoder, decoderIn, needsDecoder, openedSettings);
 from rabbit.terminal import (hideTyping, showTyping);
 from rabbit_common.erlang_terms import (Term);
 from rabbit.log_files import (LogFiles);
 from rabbit.node_facts import (hostHere, ownNumber);
 from rabbit.node_names import (KnownHosts);
-from rabbit.rabbit_cuttlefish import (Environment, Setting, parseSettings);
-from rabbit.rabbit_definitions import (INVALID_FILE, ORPHANS, importDefinitions);
+from rabbit.rabbit_cuttlefish import (Environment, Setting);
+from rabbit.definitions_sources import (DefinitionsSettings);
+from rabbit.rabbit_definitions import (importTexts);
 from rabbit.readable_file import (textOfFile);
 from rabbit.rabbit_plugins import (missingOf, parseEnabled, pluginsFor, pluginsIn);
 from rabbit.rabbit_realm import (AdminWork, Realm);
@@ -31,6 +33,9 @@ pub const USAGE: string = "usage: loup-rabbitmq [--config FILE] [--port N] [--da
 
 pub const DEFAULT_PLUGINS_FILE: string = "/etc/rabbitmq/enabled_plugins";
 
+pub const DEFAULT_CONFIG_FILE: string = "/etc/rabbitmq/rabbitmq.conf";
+pub const DEFAULT_MORE_FILES: string = "/etc/rabbitmq/conf.d/*.conf";
+
 pub const DEFAULT_ADVANCED_FILE: string = "/etc/rabbitmq/advanced.config";
 
 pub class Options {
@@ -39,6 +44,8 @@ pub class Options {
     pub var data: string;
     ## A file, or a directory of them; "" for none.
     pub var config: string;
+    ## More files: a directory, or a pattern.
+    pub var more: string;
     pub var pluginsFile: string;
     ## Those to be on whatever that file says, "" for none.
     pub var plugins: string;
@@ -54,6 +61,12 @@ pub class Options {
         self.port = 0;
         self.data = "rabbitmq-data";
         self.config = "";
+        if (exists(DEFAULT_CONFIG_FILE)) { self.config = DEFAULT_CONFIG_FILE; }
+        self.more = DEFAULT_MORE_FILES;
+        match env("RABBITMQ_CONFIG_FILES") {
+            Some(pattern) => { if (pattern != "") { self.more = pattern; } }
+            None => {}
+        }
         self.problem = "";
         self.pluginsFile = DEFAULT_PLUGINS_FILE;
         self.plugins = "";
@@ -108,27 +121,8 @@ class ProcessEnvironment implements Environment {
     pub func lookup(name: string): string? { return env(name); }
 }
 
-# The file `path`, or those in the directory `path` that end with `ending`, by name.
-pub func filesAt(path: string, ending: string): list[string] {
-    if (not exists(path)) { throw AdminError(path + ": file does not exist or cannot be read by the node"); }
-    if (not isDir(path)) { return [path]; }
-    var out: list[string] = [];
-    let d = directory(path, DirRights.Read);
-    for (e in d.list(".")) {
-        if (e.name.endsWith(ending)) {
-            var at = out.length();
-            out.push(e.name);
-            while (at > 0 and textLess(e.name, out[at - 1])) {
-                out[at] = out[at - 1];
-                at = at - 1;
-            }
-            out[at] = e.name;
-        }
-    }
-    var paths: list[string] = [];
-    for (n in out) { paths.push(path + "/" + n); }
-    return paths;
-}
+## The files with settings: the one that was named or the usual one, and those beside it.
+pub func filesOf(o: Options): list[string] { return configFiles(o.config, o.more); }
 
 func readAdvanced(path: string): string {
     if (not exists(path) or isDir(path)) { return ""; }
@@ -180,15 +174,8 @@ pub func nodeNameHere(): string {
 pub safe func settingsFor(o: Options): Settings {
     let s = Settings();
     var all: list[Setting] = [];
-    if (o.config != "") {
-        for (f in filesAt(o.config, ".conf")) {
-            try {
-                for (x in parseSettings(readText(f), ProcessEnvironment())) { all.push(x); }
-            } catch (AdminError as e) {
-                throw AdminError(f + ": " + e.message);
-            }
-        }
-    }
+    let sources = filesOf(o);
+    if (sources.length() > 0) { all = settingsIn(sources, ProcessEnvironment()); }
     let text = readAdvanced(o.advanced);
     var read: list[Term] = [];
     var how: list[ConfigDecoder] = [];
@@ -223,9 +210,32 @@ pub safe func settingsFor(o: Options): Settings {
         # (only to see whether something is wrong with them)
         try { let some = staticShovels(s.shovel); } catch (AdminError as e) { throw AdminError(o.advanced + ": " + e.message); }
     }
+    let g = s.general;
+    let p = g.product;
+    match env("RABBITMQ_PRODUCT_NAME") {
+        Some(name) => { if (name != "") { p.call(name); } }
+        None => {}
+    }
+    match env("RABBITMQ_PRODUCT_VERSION") {
+        Some(version) => { if (version != "") { p.is_(version); } }
+        None => {}
+    }
+    match env("RABBITMQ_MOTD_FILE") {
+        Some(file) => { if (file != "") { p.saysFrom(file); } }
+        None => {}
+    }
+    if (p.motdFile == "") { p.saysFrom("/etc/rabbitmq/motd"); }
+    if (g.guardsReset) {
+        let marker = o.data + "/node_initialized.marker";
+        g.wasStarted = exists(marker);
+        if (not g.wasStarted) {
+            if (not isDir(o.data)) { createDir(o.data); }
+            writeText(marker, "");
+        }
+    }
     let l = s.logging;
     let process = ownNumber();
-    l.settle(nodeNameHere(), o.data + "/log", o.config != "", ProcessEnvironment(), hostHere(), process);
+    l.settle(nodeNameHere(), o.data + "/log", sources.length() > 0, ProcessEnvironment(), hostHere(), process);
     let files = LogFiles(process);
     files.open(l);
     l.writesTo(files);
@@ -246,25 +256,45 @@ pub func pluginsOf(file: string): list[string] {
     return parseEnabled(readText(file), file);
 }
 
-# The definitions in the files that the configuration names.
+# The definitions in the files that the configuration names, and what came from a web server.
 pub class Import implements AdminWork {
-    let path: string;
+    let settings: DefinitionsSettings;
+    let fetched: string;
     let host: BrokerHost;
     pub var done: bool;
     pub var why: string;
-    pub func constructor(path: string, host: BrokerHost) {
-        self.path = path;
+    pub func constructor(settings: DefinitionsSettings, fetched: string, host: BrokerHost) {
+        self.settings = settings;
+        self.fetched = fetched;
         self.host = host;
         self.done = false;
         self.why = "";
     }
+    func _say(text: string): void { self.host.log("info", text); }
     pub safe modifier func work(on: Realm): void {
-        for (f in filesAt(self.path, ".json")) {
-            try { importDefinitions(on, readText(f), f); } catch (AdminError as e) {
-                if (e.message == INVALID_FILE) { self.host.log("error", ORPHANS); }
-                throw AdminError(e.message);
+        let s = self.settings;
+        s.check();
+        let paths = s.paths();
+        for (path in paths) {
+            if (isDir(path)) { self._say(Lent("Applying definitions from directory " + path).text); }
+            var names: list[string] = [path];
+            if (isDir(path)) { names = filesLike(path + "/*"); }
+            var texts: list[string] = [];
+            for (f in names) {
+                self._say(Lent("Applying definitions from file at '" + f + "'").text);
+                match textOfFile(f) {
+                    Some(text) => { texts.push(text); }
+                    None => { throw AdminError("{could_not_read_defs,\"local definition file '" + f
+                        + "' does not exist or cannot be read by the node\"}"); }
+                }
             }
-            self.host.log("info", Lent("imported definitions from " + f).text);
+            importTexts(on, texts, names);
+        }
+        if (s.isFromWeb()) {
+            self._say("Applying definitions from a remote URL");
+            let texts = [self.fetched];
+            let names = [s.shownUrl()];
+            importTexts(on, texts, names);
         }
     }
     pub modifier func finished(why: string): void {

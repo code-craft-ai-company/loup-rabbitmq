@@ -1,0 +1,114 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# How many runtime parameters there may be, and how large they and policies may be.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY, TAG_BOOL, TAG_DOUBLE, TAG_LONG, TAG_LONGSTR, TAG_TABLE,
+    TAG_VOID);
+from rabbit_common.rabbit_misc import (AdminError, lookupField);
+from rabbit.rabbit_cuttlefish import (Setting, bytesOf, integerOf);
+
+func atomSize(length: int): int { return 2 + length; }
+
+# Without the byte that says which format it is.
+func termSize(v: FieldValue): int {
+    if (v.tag == TAG_BOOL) {
+        if (v.num != 0) { return atomSize(4); }
+        return atomSize(5);
+    }
+    if (v.tag == TAG_VOID) { return atomSize(4); }
+    if (v.tag == TAG_DOUBLE) { return 9; }
+    if (v.tag == TAG_LONGSTR) { return 5 + v.text.byteLength(); }
+    if (v.tag == TAG_TABLE or v.tag == TAG_ARRAY) {
+        # a map, or a list with its end
+        var size = 5;
+        if (v.tag == TAG_ARRAY) { if (v.items.length() == 0) { return 1; } else { size = 6; } }
+        for (e in v.items) {
+            if (v.tag == TAG_TABLE) { size = size + 5 + e.key.byteLength(); }
+            size = size + termSize(e.value);
+        }
+        return size;
+    }
+    if (v.num >= 0 and v.num < 256) { return 2; }
+    if (v.num >= -2147483648 and v.num < 2147483648) { return 5; }
+    return 11;
+}
+## How many bytes this takes in Erlang's external term format, by which upstream measures.
+pub func externalSize(v: FieldValue): int { return 1 + termSize(v); }
+# What is a dictionary is a list of pairs there.
+func pairsSize(v: FieldValue): int {
+    if (v.tag != TAG_TABLE) { return externalSize(v); }
+    if (v.items.length() == 0) { return 2; }
+    return externalSize(v) + 1 + 2 * v.items.length();
+}
+
+func atLeastOne(s: Setting, n: int): int {
+    if (n < 1) { throw AdminError(s.key + ": non_zero_positive_integer invalid, should be greater than zero"); }
+    return n;
+}
+
+pub class ParameterLimits {
+    var policyName: int;
+    var policyDefinition: int;
+    var globalName: int;
+    var globalValue: int;
+    # By component; those that are not here have none.
+    var counts: dict[string, int];
+    pub func constructor() {
+        self.policyName = 1024;
+        self.policyDefinition = 65536;
+        self.globalName = 1024;
+        self.globalValue = 131072;
+        self.counts = {};
+    }
+    ## Whether the setting is one of these; `w` are its words.
+    pub modifier func set(s: Setting, w: list[string]): bool {
+        let k = s.key;
+        if (k == "policies.max_name_length") {
+            self.policyName = atLeastOne(s, integerOf(s));
+        } else if (k == "policies.max_definition_size") {
+            self.policyDefinition = atLeastOne(s, bytesOf(s));
+        } else if (k == "runtime_parameters.global.max_name_length") {
+            self.globalName = atLeastOne(s, integerOf(s));
+        } else if (k == "runtime_parameters.global.max_value_size") {
+            self.globalValue = atLeastOne(s, bytesOf(s));
+        } else if (w.length() == 3 and w[0] == "runtime_parameters" and w[1] == "limits") {
+            let most = integerOf(s);
+            if (most < 0) { throw AdminError(k + " must not be negative"); }
+            self.counts[w[2]] = most;
+        } else { return false; }
+        return true;
+    }
+    ## What is wrong with a policy, "" for nothing.
+    pub func policyProblem(name: string, value: FieldValue): string {
+        if (name.byteLength() > self.policyName) {
+            return "policy name exceeds the maximum length of " + self.policyName.to_string() + " bytes";
+        }
+        match lookupField(value.items, "definition") {
+            Some(d) => {
+                if (pairsSize(d) > self.policyDefinition) {
+                    return "policy definition exceeds the maximum size of " + self.policyDefinition.to_string() + " bytes";
+                }
+            }
+            None => {}
+        }
+        return "";
+    }
+    pub func globalProblem(name: string, value: FieldValue): string {
+        if (name.byteLength() > self.globalName) {
+            return "global parameter name exceeds the maximum length of " + self.globalName.to_string() + " bytes";
+        }
+        if (externalSize(value) > self.globalValue) {
+            return "global parameter value exceeds the maximum size of " + self.globalValue.to_string() + " bytes";
+        }
+        return "";
+    }
+    ## How many there may be; -1 for as many as one likes.
+    pub func mostOf(component: string): int {
+        match self.counts.get(component) {
+            Some(n) => { return n; }
+            None => { return -1; }
+        }
+    }
+}

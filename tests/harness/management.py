@@ -1271,6 +1271,46 @@ def test_login_and_default_queue_types(b):
         b.delete("/vhosts/" + name)
 
 
+def test_encrypted_logins(b):
+    def login(code=200, password="my:p\u00e4ss"):
+        got = b.raw("POST", "/login", urllib.parse.urlencode({"username": "myuser", "password": password}), None,
+                    {"content-type": "application/x-www-form-urlencoded"})
+        assert got[0] == code, got
+        return json.loads(got[2])
+
+    def who(token, code):
+        got = b.raw("GET", "/whoami", None, None, {"authorization": "Bearer " + token})
+        assert got[0] == code, got
+        return json.loads(got[2])
+    b.put("/users/myuser", {"password": "my:p\u00e4ss", "tags": "management"}, 201)
+    token = login()["token"]
+    assert token["type"] == "bearer" and token["value"].startswith("rmqe."), token
+    token = token["value"]
+    assert token != login()["token"]["value"]
+    assert who(token, 200)["name"] == "myuser"
+    login(401, "wrong")
+    changed = token[:-8] + ("A" if token[-8] != "A" else "B") + token[-7:]
+    assert who(changed, 401) == {"error": "not_authorised", "reason": "Invalid token"}
+    who("something.else.entirely", 401)
+    # others may still say their password
+    assert b.get("/whoami", user="guest:guest")["name"] == "guest"
+    b.put("/users/myuser", {"password": "another", "tags": "management"}, 204)
+    who(token, 401)
+
+
+test_encrypted_logins.config = "management.credential_encryption_secret = test-secret\nmanagement.login_session_timeout = 100\n"
+
+
+def test_encrypted_logins_that_end_at_once(b):
+    got = b.raw("POST", "/login", "username=guest&password=guest", None, {"content-type": "application/x-www-form-urlencoded"})
+    token = json.loads(got[2])["token"]["value"]
+    got = b.raw("GET", "/whoami", None, None, {"authorization": "Bearer " + token})
+    assert got[0] == 401 and json.loads(got[2])["reason"] == "Invalid token: expired", got
+
+
+test_encrypted_logins_that_end_at_once.config = "management.credential_encryption_secret = s\nmanagement.login_session_timeout = 0\n"
+
+
 if __name__ == "__main__":
     only = sys.argv[1] if len(sys.argv) > 1 else "all"
     LOGS = sys.argv[2] if len(sys.argv) > 2 else None

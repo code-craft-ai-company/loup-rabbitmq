@@ -7,6 +7,7 @@
 
 from core.time import (Duration, sleep);
 from io.buffer import (Buffer);
+from net.addressing import (IpAddr);
 from net.tcp import (Endpoint, Stream);
 from loup_tls.tls_stream import (Wire);
 from rabbit.node_streams import (KEPT, TaskWaker);
@@ -16,6 +17,7 @@ from rabbit.rabbit_writer import (ConnOutput);
 from rabbit.signal import (Signal, nextCall);
 from rabbit.socket_options import (addressText, localEnd);
 from rabbit.rabbit_ssl import (Caller, TlsFacts);
+from rabbit.proxy_header import (Passage, ProxyInfo, protocolCalled, suiteParts);
 from rabbit_common.lent import (Lent);
 from rabbit_common.rabbit_binary_generator import (roomierBuffer);
 
@@ -62,6 +64,7 @@ pub class Sockets {
 
 # Sends what gathers for a client, and closes the socket when the connection is done.
 async func sendToClient(w: Wire, its: ProtocolEntry, of: ConnOutput, signal: Signal): Task[void] {
+    let watch = w;
     let s = w.stream;
     let c = its.connection;
     let o = of;
@@ -74,7 +77,9 @@ async func sendToClient(w: Wire, its: ProtocolEntry, of: ConnOutput, signal: Sig
                 let full = takeWhole(o, spare);
                 let whole = full.filled();
                 let parts = [whole];
+                safe { watch.sends(); }
                 if (w.isPlain) { await s.writeAll(parts); } else { await w.writeAll(parts); }
+                safe { watch.hasSent(); }
                 if (full.capacity() > KEPT) { spare = Buffer.allocate(4096); } else { spare = full; }
                 safe { c.drained(); }
             }
@@ -151,6 +156,42 @@ pub async func serveAs(w: Wire, of: ProtocolBox, broker: Broker, sockets: Socket
     try { await w.close(); } catch (IoError as e) {}
 }
 
+func boundTo(address: list[int], port: int): string {
+    if (address.length() == 4) { return addressText(IpAddr.v4(address[0], address[1], address[2], address[3]), port); }
+    var groups: list[int] = [];
+    for (var i = 0; i + 1 < address.length(); i = i + 2) { groups.push(address[i] * 256 + address[i + 1]); }
+    return addressText(IpAddr(true, groups), port);
+}
+func isLocalAddress(a: list[int]): bool {
+    if (a.length() == 4) { return a[0] == 127; }
+    if (a.length() != 16) { return false; }
+    for (i in 0..10) { if (a[i] != 0) { return false; } }
+    if (a[10] == 255 and a[11] == 255) { return a[12] == 127; }
+    return a[10] == 0 and a[11] == 0 and a[12] == 0 and a[13] == 0 and a[14] == 0 and a[15] == 1;
+}
+# The client's TLS connection ended at the proxy, which says enough of it; otherwise it is the one to this node, if any.
+func factsThrough(info: ProxyInfo, own: TlsFacts): TlsFacts {
+    let protocol = protocolCalled(info.tlsVersion);
+    if (protocol == "" or info.cipher == "") { return own; }
+    match suiteParts(info.cipher) {
+        Some(suite) => { return TlsFacts(true, protocol, suite.exchange, suite.cipher, suite.hash, own.peer); }
+        None => { return own; }
+    }
+}
+## The same as its proxy tells it. (A client can write such a header itself: one that says it comes from this machine is
+## believed only on a connection from this machine.)
+pub func callerThrough(who: Caller, passage: Passage): Caller {
+    match passage.proxy {
+        Some(info) => {
+            let tls = factsThrough(info, who.tls);
+            if (info.isSilent) { return Caller(who.name, who.loopback, tls); }
+            let isLocal = isLocalAddress(info.from_);
+            if (isLocal and not who.loopback) { return Caller(who.name, false, tls); }
+            return Caller(boundTo(info.from_, info.fromPort) + " -> " + boundTo(info.to, info.toPort), isLocal, tls);
+        }
+        None => { return who; }
+    }
+}
 ## Where a client comes from.
 pub func callerOf(s: Stream, port: int, tls: TlsFacts): Caller {
     var peer = "?";

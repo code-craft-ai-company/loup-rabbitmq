@@ -23,7 +23,7 @@ from amqp10_common.amqp10_framing import (ACCEPTED, ATTACH, ATTACH_DESIRED, ATTA
     FLOW_HANDLE, FLOW_INCOMING_WINDOW, FLOW_LINK_CREDIT, FLOW_NEXT_INCOMING_ID, FLOW_NEXT_OUTGOING_ID, FLOW_OUTGOING_WINDOW,
     FLOW_PROPERTIES, MODIFIED, MODIFIED_ANNOTATIONS, MODIFIED_FAILED, MODIFIED_NOT_HERE, Performative, RECEIVER, REJECTED, RELEASED, SENDER,
     SOURCE, SOURCE_CAPABILITIES, SOURCE_DEFAULT_OUTCOME, SOURCE_DISTRIBUTION_MODE, SOURCE_FILTER, SOURCE_OUTCOMES, TARGET,
-    TARGET_CAPABILITIES, TERMINUS_ADDRESS, TERMINUS_DYNAMIC, TRANSFER, TRANSFER_DELIVERY_ID, TRANSFER_DELIVERY_TAG, TRANSFER_HANDLE,
+    TARGET_CAPABILITIES, TERMINUS_ADDRESS, TERMINUS_DURABLE, TERMINUS_DYNAMIC, TRANSFER, TRANSFER_DELIVERY_ID, TRANSFER_DELIVERY_TAG, TRANSFER_HANDLE,
     TRANSFER_MORE, TRANSFER_RCV_SETTLE_MODE, TRANSFER_SETTLED, composite10, compositeOf, error10, namesOf, readPerformative, symbols10, uint10,
     writePerformative, writeTransfer);
 from amqp10_common.serial_number import (linkCredit, serialAdd, serialRanges, serialSize);
@@ -32,9 +32,12 @@ from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireError);
 from rabbit_common.rabbit_global_counters import (ACKNOWLEDGED, CONFIRMED, DELIVERED, ProtocolCounts, ROUTED, UNROUTABLE_DROPPED,
     UNROUTABLE_RETURNED, VOLATILE);
-from rabbit_common.rabbit_misc import (AmqpError, lookupField, rsExchange, rsQueue);
+from rabbit_common.rabbit_misc import (AmqpError, guidName, lookupField, rsExchange, rsQueue);
 from rabbit_common.terms import (ListOf, MapOf);
 from rabbit.amqqueue import (AmqQueue, CLASSIC, QUORUM, STREAM);
+from rabbit.declare_checks import (mayUseDeprecated);
+from rabbit.rabbit_deprecated_features import (ADDRESS_V1, FILTER_SET_BUG);
+from rabbit.rabbit_exchange import (Binding);
 from rabbit.mc import (Message);
 from rabbit.mc_amqp import (Message10, P_SUBJECT, P_TO, annotation, readMessage10);
 from rabbit.mc_convert import (message10, newMessage10);
@@ -48,14 +51,14 @@ from rabbit.rabbit_amqp_links import (AN_ANSWER, A_CREDIT_REPLY, A_FLOW, A_MESSA
     FROM_STREAM, LinkPair, MIXED, Outgoing, OutgoingList, RefusedMessage, SETTLED, SourceLink, TargetLink, UNSETTLED, Unsettled, answerOut, creditOut, messageOut);
 from rabbit.rabbit_amqp_management import (Management10, ManagementSession);
 from rabbit.rabbit_amqp_terminus import (LinkError10, MANAGEMENT_ADDRESS, TEMPORARY_QUEUE, VOLATILE_QUEUE, attachArguments, chooseFilters,
-    distributionMode, dynamicProperties, dynamicQueueName, isTopic, linkCapabilities, outcomesOf, parseTarget, queueAddress, refusedAttach,
-    releasedOutcome, sourceQueue, targetOf, term10, unsupported10, wantsVolatile);
+    distributionMode, dynamicProperties, dynamicQueueName, isOldSource, isOldTarget, isTopic, linkCapabilities, oldAddress, outcomesOf,
+    parseTarget, queueAddress, refusedAttach, releasedOutcome, V1_AMQQUEUE, V1_EXCHANGE, V1_QUEUE, sourceQueue, targetOf, term10, unsupported10, wantsVolatile);
 from rabbit.rabbit_amqqueue import (checkConsumeArguments, deliveryTime);
 from rabbit.rabbit_amqqueue_process import (ClassicQueue, Consumer, QueueClient, QueuedMessage);
 from rabbit.rabbit_fifo_client import (FULL, FifoClient, FifoSubscription, FifoUser, NODE_DOWN, Unconfirmed);
 from rabbit.rabbit_fifo_msg import (ConsumerSpec, CreditReply, DONE, FAILED, FifoDelivery, FifoEvent, Modification);
 from rabbit.rabbit_fifo_notes import (letterOf, writeNotes);
-from rabbit.rabbit_khepri import (OpWaiter, queueAddOp);
+from rabbit.rabbit_khepri import (OpWaiter, bindOp, queueAddOp);
 from rabbit.rabbit_quorum_queue import (consumerTimeout, rejectsWhenFull);
 from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_stream_client import (MessageFilter, StreamConsumer, StreamUser, streamMatcher, streamStart);
@@ -417,7 +420,8 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         var why = "";
         try {
             self._handle(p, body);
-            self.wish.nextName = "";
+            # (a frame that waits for a queue or a binding is handled again, and is to find the queue it made)
+            if (self.wish.waitsFor == WAITS_FOR_NOTHING) { self.wish.nextName = ""; }
         } catch (NotYet as e) {
             self.again = apart(body);
             self.wish.waitsFor = FOR_PERMISSION;
@@ -536,6 +540,17 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
             throw Error10(E_UNAUTHORIZED, e.explanation);
         }
     }
+    func _allowTopic(what: int, exchange: string, key: string): void {
+        match self.vhost.exchange(exchange) {
+            Some(x) => {
+                if (x.kind != "topic") { return; }
+                try { checkTopicAccess(self.user, what, self.vhost.name, exchange, key); } catch (AmqpError as e) {
+                    throw Error10(E_UNAUTHORIZED, e.explanation);
+                }
+            }
+            None => {}
+        }
+    }
     func _allowTopics(exchange: string, keys: list[string]): void {
         match self.vhost.exchange(exchange) {
             Some(x) => {
@@ -612,6 +627,7 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         var key = "";
         var queue = "";
         var queueId = 0;
+        var bySubject = false;
         let isDynamic = wanted.flag(TERMINUS_DYNAMIC);
         let isAnonymous = not isDynamic and not wanted.has(TERMINUS_ADDRESS);
         if (self.isJms and isTopic(wanted.at(TARGET_CAPABILITIES))) { throw unsupported10("JMS topic target requires rabbitmq_jms plugin"); }
@@ -628,6 +644,20 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
             key = queue;
             fields = [utf810(queueAddress(queue)), uint10(0), symbol10("link-detach"), uint10(0), bool10(true), dynamicProperties(),
                 symbols10([TEMPORARY_QUEUE])];
+        } else if (not isAnonymous and isOldTarget(wanted.at(TERMINUS_ADDRESS)) and self._takesOld()) {
+            let to = oldAddress(wanted.at(TERMINUS_ADDRESS), true);
+            exchange = to.exchange();
+            key = to.key();
+            bySubject = key == "";
+            if (to.kind == V1_EXCHANGE) { self._checkThere(exchange); }
+            if (to.isOfQueue()) { queue = to.name; }
+            if (to.kind == V1_QUEUE and queue != "") {
+                self._allow(CONFIGURE, "queue", queue);
+                if (self.vhost.queue(queue) == None) {
+                    self._declareAs(queue, "", wanted.number(TERMINUS_DURABLE) > 0, body);
+                    return;
+                }
+            }
         } else if (not isAnonymous) {
             let to = targetOf(wanted.at(TERMINUS_ADDRESS));
             exchange = to.exchange;
@@ -653,8 +683,10 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         if (count < 0) { count = 0; }
         self.linksMade = self.linksMade + 1;
         let most = self.settings.maxMessageSize;
-        self.targets[handle] = TargetLink(handle, name, self.linksMade, mode, fields[0].text, isAnonymous, exchange, key, queue, queueId,
-            isDynamic, most, count, LINK_CREDIT);
+        let l = TargetLink(handle, name, self.linksMade, mode, fields[0].text, isAnonymous, exchange, key, queue, queueId, isDynamic, most,
+            count, LINK_CREDIT);
+        l.bySubject = bySubject;
+        self.targets[handle] = l;
         self._send(ATTACH, [p.at(ATTACH_NAME), p.at(ATTACH_HANDLE), bool10(RECEIVER), p.at(ATTACH_SND_SETTLE_MODE), number10(V_UBYTE, 0),
             p.at(ATTACH_SOURCE), composite10(TARGET, fields), null10(), null10(), null10(), number10(V_ULONG, most)]);
         self._flow(handle, count, LINK_CREDIT, -1, false, null10());
@@ -668,9 +700,53 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
 
     # A queue that lives as long as the link; the attach goes on when it is there.
     safe modifier func _declare(link: string, body: BufferView): void {
-        let v = self.vhost;
         if (self.wish.nextName == "") { self.wish.nextName = dynamicQueueName(self.container, link, self.host.randomBytes(16).all); }
         let name = self.wish.nextName;
+        self._declareAs(name, self.key, false, body);
+    }
+    func _takesOld(): bool { return mayUseDeprecated(self.settings, ADDRESS_V1, self.host); }
+    func _checkThere(exchange: string): void {
+        if (self.vhost.exchange(exchange) == None) { throw LinkError10(E_NOT_FOUND, "no " + rsExchange(self.vhost.name, exchange)); }
+    }
+    # The queue that an address of version 1 stands for; "" when the attach has to wait until that is there and is bound.
+    safe modifier func _oldSource(address: Value10, isDurable: bool, body: BufferView): string {
+        let from_ = oldAddress(address, false);
+        if (from_.name == "") { throw refusedAttach("{bad_address," + term10(address) + "}"); }
+        if (from_.kind == V1_AMQQUEUE) { return from_.name; }
+        let v = self.vhost;
+        var name = from_.name;
+        if (from_.kind != V1_QUEUE) {
+            if (from_.kind == V1_EXCHANGE) { self._checkThere(from_.name); }
+            if (self.wish.nextName == "") { self.wish.nextName = guidName("amq.gen", self.host.randomBytes(16).all); }
+            name = self.wish.nextName;
+        }
+        self._allow(CONFIGURE, "queue", name);
+        if (v.queue(name) == None) {
+            self._declareAs(name, "", isDurable, body);
+            return "";
+        }
+        if (from_.kind == V1_QUEUE) { return name; }
+        let exchange = from_.exchange();
+        let key = from_.key();
+        self._allow(WRITE, "queue", name);
+        self._allow(READ, "exchange", exchange);
+        self._allowTopic(READ, exchange, key);
+        let none: list[TableEntry] = [];
+        let b = Binding(exchange, true, name, key, none);
+        if (v.hasBinding(b)) { return name; }
+        v.checkBinding(b, self.key);
+        self._waitFor(name, body);
+        let h = self.home;
+        self.wish.askedFor = h.submit(bindOp(true, v.name, b, self.key), self);
+        return "";
+    }
+    safe modifier func _waitFor(queue: string, body: BufferView): void {
+        self.again = apart(body);
+        self.wish.declared = queue;
+        self.wish.waitsFor = FOR_DECLARE;
+    }
+    safe modifier func _declareAs(name: string, owner: string, isDurable: bool, body: BufferView): void {
+        let v = self.vhost;
         self._allow(CONFIGURE, "queue", name);
         if (self.settings.most.queueMax >= 0 and v.queueCount() >= self.settings.most.queueMax) {
             throw LinkError10(E_LIMIT, "cannot declare queue '" + name + "': queue limit in cluster (" + self.settings.most.queueMax.to_string()
@@ -678,11 +754,9 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         }
         let args: list[TableEntry] = [];
         let here = [self.home.homeNode()];
-        let q = AmqQueue(v.name, name, false, false, self.key, args, CLASSIC, 0, here);
+        let q = AmqQueue(v.name, name, isDurable, false, owner, args, CLASSIC, 0, here);
         q.by(self.user.name);
-        self.again = apart(body);
-        self.wish.declared = name;
-        self.wish.waitsFor = FOR_DECLARE;
+        self._waitFor(name, body);
         let h = self.home;
         self.wish.askedFor = h.submit(queueAddOp(v.name, name, q.value()), self);
     }
@@ -737,17 +811,23 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
             fields[SOURCE_DEFAULT_OUTCOME] = releasedOutcome();
             fields[SOURCE_OUTCOMES] = outcomesOf(p.at(ATTACH_SOURCE));
             fields[SOURCE_CAPABILITIES] = null10();
-            queue = sourceQueue(wanted.at(TERMINUS_ADDRESS));
+            if (isOldSource(wanted.at(TERMINUS_ADDRESS)) and self._takesOld()) {
+                queue = self._oldSource(wanted.at(TERMINUS_ADDRESS), wanted.number(TERMINUS_DURABLE) > 0, body);
+                if (queue == "") { return; }
+            } else {
+                queue = sourceQueue(wanted.at(TERMINUS_ADDRESS));
+            }
         }
         var found: AmqQueue? = self.vhost.queue(queue);
         if (found == None) { throw LinkError10(E_NOT_FOUND, "no " + rsQueue(self.vhost.name, queue)); }
         let q: AmqQueue = found!;
         self._allow(READ, "queue", queue);
-        if (isDynamic) { self.wish.declared = ""; }
+        self.wish.declared = "";
         if (q.owner != "" and q.owner != self.key) {
             throw LinkError10(E_RESOURCE_LOCKED, "cannot obtain exclusive access to locked " + q.rs());
         }
-        let chosen = chooseFilters(fields[SOURCE_FILTER], HostClock(self.host));
+        let isLax = self.settings.general.deprecated.isPermitted(FILTER_SET_BUG);
+        let chosen = chooseFilters(fields[SOURCE_FILTER], HostClock(self.host), isLax);
         for (w in chosen.warnings) { self.host.log("connection warning", Lent(w).text); }
         fields[SOURCE_FILTER] = chosen.effective;
         fields[SOURCE_DISTRIBUTION_MODE] = distributionMode(q.kind);
@@ -1347,7 +1427,7 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
     pub safe modifier func fifoDelivers(c: FifoClient, to: FifoSubscription, d: FifoDelivery): void {
         match self.byTag.get(to.tag) {
             Some(l) => {
-                let more = noValues();
+                let more = self._marks();
                 if (c.queue.kind == QUORUM) {
                     if (d.acquired > 0) {
                         more.push(symbol10("x-acquired-count"));
@@ -1370,7 +1450,8 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
         match self.byTag.get(c.tag) {
             Some(l) => {
                 self._traced(l, m, false);
-                self._queue(l, message10(m, true, 0, noValues()), offset, None, STREAM, false);
+                let marks = self._marks();
+                self._queue(l, message10(m, true, 0, marks), offset, None, STREAM, false);
             }
             None => {}
         }
@@ -1383,7 +1464,8 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
                 if (l.ownCredit > 0) {
                     l.ownIsAt(serialAdd(l.ownCount, 1), l.ownCredit - 1);
                     self._traced(l, m, false);
-                    self._queue(l, message10(m, true, 0, noValues()), -1, None, VOLATILE, false);
+                    let marks = self._marks();
+                    self._queue(l, message10(m, true, 0, marks), -1, None, VOLATILE, false);
                 }
             }
         }
@@ -1429,6 +1511,12 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
             }
         }
     }
+    # What the broker adds to messages that go to a client.
+    func _marks(): list[Value10] {
+        let more = noValues();
+        self.settings.general.interceptors.outgoing10(edits: more, self.host.wallMs());
+        return more;
+    }
     # A frame of a message; whether that was the last.
     safe modifier func _sendPart(one: Outgoing): bool {
         let x = one;
@@ -1442,7 +1530,8 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
                     match x.item {
                         Some(m) => {
                             let isFirst = not m.redelivered and m.failed == 0 and m.message.deaths.length() == 0;
-                            x.encoded(message10(m.message, isFirst, m.failed, noValues()));
+                            let marks = self._marks();
+                            x.encoded(message10(m.message, isFirst, m.failed, marks));
                         }
                         None => {}
                     }
@@ -1720,7 +1809,10 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
             return null10();
         }
         let keys = to.keys;
-        self._publish(l, newMessage10(ten, to.exchange, keys), id, isSettled);
+        var m10 = newMessage10(ten, to.exchange, keys);
+        let marks = self.settings.general.interceptors;
+        if (marks.changesIncoming()) { m10 = marks.incoming(m10, self.host.wallMs(), ""); }
+        self._publish(l, m10, id, isSettled);
         self._took(l);
         return null10();
     }
@@ -1763,6 +1855,10 @@ pub class Session10 implements AnswerWaiter, QueueClient, ReplyClient, OpWaiter,
                 Some(x) => { if (x.internal) { throw LinkError10(E_UNAUTHORIZED, "forbidden to publish to internal " + x.rs()); } }
                 None => {}
             }
+        }
+        if (l.bySubject) {
+            let subject = m.property(P_SUBJECT);
+            if (subject.kind == V_UTF8) { key = subject.text; }
         }
         if (self.vhost.exchange(exchange) == None) { return badDestination(E_NOT_FOUND, "no " + rsExchange(self.vhost.name, exchange)); }
         let keys = [key];
