@@ -1,0 +1,122 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# Which routing keys of a topic exchange a user may use. After upstream's topic_permission_SUITE.
+
+from debug.assert import (expect, expectEq);
+from rabbit.rabbit_access_control import (AccessControl, READ, User, WRITE);
+from rabbit.rabbit_db import (Definitions);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit_common.lent import (SomeBytes);
+from rabbit_common.rabbit_binary_generator import (bytesFromInts);
+from rabbit_common.rabbit_misc import (AdminError);
+
+const X: string = "amq.topic";
+
+class StillHost implements BrokerHost {
+    pub func constructor() {}
+    pub func randomBytes(n: int): SomeBytes {
+        var xs: list[int] = [];
+        for (i in 0..n) { xs.push(i); }
+        return SomeBytes(bytesFromInts(xs));
+    }
+    pub func nowMs(): int { return 0; }
+    pub func wallMs(): int { return 0; }
+    pub func log(level: string, text: string): void {}
+    pub func wake(): void {}
+    pub func hasPlugin(name: string): bool { return true; }
+}
+
+safe func access(names: list[string]): AccessControl {
+    let s = Settings();
+    let a = AccessControl(Definitions(), ["guest"], s.auth, StillHost());
+    let none: list[string] = [];
+    for (n in names) { let u = a.addUser(n, "x", "rabbit_password_hashing_sha256", none, bytesFromInts([1, 2, 3, 4])); }
+    return a;
+}
+safe func allows(a: AccessControl, user: string, vhost: string, pattern: string): User {
+    let c = a;
+    let isNew = c.setTopicPermission(user, vhost, X, pattern, pattern);
+    return c.user(user)!;
+}
+
+safe func test_who_has_none_may_do_all() {
+    let a = access(["guest", "dummy"]);
+    let u = allows(a, "guest", "/", "^a");
+    let d = a.user("dummy")!;
+    for (what in [WRITE, READ]) {
+        expect(u.mayTopic(what, "/", X, "a.b.c"), "a key that fits");
+        expect(not u.mayTopic(what, "/", X, "x.y.z"), "one that does not");
+        expect(u.mayTopic(what, "fancyvhost", X, "x.y.z"), "another virtual host");
+        expect(u.mayTopic(what, "/", "other", "x.y.z"), "another exchange");
+        expect(d.mayTopic(what, "/", X, "x.y.z"), "another user");
+    }
+}
+
+safe func test_names_in_patterns() {
+    let a = access(["guest", "*", "#.example", "u"]);
+    let u = allows(a, "guest", "other-vhost", "services.{vhost}.accounts.{username}.notifications");
+    for (what in [WRITE, READ]) {
+        expect(u.mayTopic(what, "other-vhost", X, "services.other-vhost.accounts.guest.notifications"), "the user's own");
+        expect(not u.mayTopic(what, "other-vhost", X, "services.default.accounts.dummy.notifications"), "of somebody else");
+    }
+    let own = "^{vhost}\\.{username}\\.";
+    let x = allows(a, "u", "v", own);
+    expect(x.mayTopic(WRITE, "v", X, "v.u.x") and x.mayTopic(READ, "v", X, "v.u.x"), "plain names");
+    # names that are wildcards may not read, as that would be more than their own
+    let star = allows(a, "*", "v", own);
+    expect(star.mayTopic(WRITE, "v", X, "v.*.x"), "a star writes");
+    expect(not star.mayTopic(READ, "v", X, "v.*.x"), "a star reads");
+    let hash = allows(a, "#.example", "v", own);
+    expect(not hash.mayTopic(READ, "v", X, "v.#.example.x"), "a hash reads");
+    let y = allows(a, "u", "*", own);
+    expect(not y.mayTopic(READ, "*", X, "*.u.x"), "a virtual host that is a star");
+}
+
+safe func test_clients_in_patterns() {
+    let a = access(["guest"]);
+    let v = "other-vhost";
+    let u = allows(a, "guest", v, "^[{client_id}]-sensors$");
+    for (what in [WRITE, READ]) {
+        expect(u.mayTopicFor(what, v, X, "a-sensors", "a-z"), "what is escaped is no range: a");
+        expect(not u.mayTopicFor(what, v, X, "b-sensors", "a-z"), "what is escaped is no range: b");
+        expect(u.mayTopicFor(what, v, X, "a-sensors", "a"), "one letter: a");
+        expect(not u.mayTopicFor(what, v, X, "b-sensors", "a"), "one letter: b");
+    }
+    let w = allows(a, "guest", v, "^dev\\.{client_id}(\\.|$)");
+    for (what in [WRITE, READ]) {
+        expect(w.mayTopicFor(what, v, X, "dev.abc.x", "abc"), "its own");
+        expect(w.mayTopicFor(what, v, X, "dev.a.b.x", "a.b"), "with a dot");
+        expect(not w.mayTopicFor(what, v, X, "dev.*.x", "abc"), "all of them");
+    }
+    expect(w.mayTopicFor(WRITE, v, X, "dev.*.x", "*"), "a star writes");
+    expect(not w.mayTopicFor(READ, v, X, "dev.*.x", "*"), "a star reads");
+    expect(not w.mayTopicFor(READ, v, X, "dev.#", "#"), "a hash reads");
+    expect(not w.mayTopicFor(READ, v, X, "dev.a.*", "a.*"), "a word that is a star");
+    expect(w.mayTopicFor(READ, v, X, "dev.dev*1.x", "dev*1"), "a star within a word");
+    let p = allows(a, "guest", v, "^public\\.");
+    for (what in [WRITE, READ]) { expect(p.mayTopicFor(what, v, X, "public.*", "*"), "a pattern without the client"); }
+}
+
+safe func test_they_change_and_go() {
+    let a = access(["guest"]);
+    var u = allows(a, "guest", "/", "^a");
+    expect(u.mayTopic(WRITE, "/", X, "a.b") and not u.mayTopic(WRITE, "/", X, "x.y"), "first");
+    u = allows(a, "guest", "/", "^x");
+    expect(not u.mayTopic(WRITE, "/", X, "a.b") and u.mayTopic(WRITE, "/", X, "x.y"), "changed");
+    a.clearTopicPermissions("guest", "/");
+    expect(a.user("guest")!.mayTopic(WRITE, "/", X, "a.b"), "gone");
+    # nothing is what the empty pattern covers
+    u = allows(a, "guest", "/", "");
+    expect(not u.mayTopic(WRITE, "/", X, "a.b"), "empty: a key");
+    expect(u.mayTopic(WRITE, "/", X, ""), "empty: no key");
+    var said = "";
+    try { let x = a.setTopicPermission("nobody", "/", X, ".*", ".*"); } catch (AdminError as e) { said = e.message; }
+    expect(said != "", "nobody");
+    said = "";
+    try { let x = a.setTopicPermission("guest", "/", X, "[", "^a"); } catch (AdminError as e) { said = e.message; }
+    expect(said != "", "no pattern");
+}

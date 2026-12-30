@@ -10,6 +10,8 @@ class Broker:
         self.port, self.node_port = free_port(), free_port()
         self.home = tempfile.mkdtemp(prefix="loup-rabbitmq-")
         self.data = os.path.join(self.home, "data")
+        if log and os.path.dirname(log):
+            os.makedirs(os.path.dirname(log), exist_ok=True)
         self.log = open(log or os.devnull, "w")
         self.process = None
         self.options = list(options)

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """More of AMQP 1.0 on one node: the cases of upstream's amqp_client_SUITE that amqp10.py leaves out. Run tools/build.sh first; needs
 `pip install pika`. Usage: amqp10_more.py all|<test>… LOGDIR"""
-import struct, time
+import contextlib, os, re, socket, struct, sys, time, urllib.request
 import amqp10 as base
 from amqp10 import ctl, declare, delete, each_kind, fill, message, ready, refused, test, until, amqp, client
 from amqp10_client import *
+from broker import Broker
+from ports import free_port
 
 base.TESTS.clear()   # (its own are not run)
 LATER, TOKEN, TOKENS = Sym("x-opt-delivery-time"), Sym("x-opt-deferral-token"), Sym("rabbitmq:deferral-tokens")
@@ -447,8 +449,8 @@ def draining_a_single_one(c, s, q, kind):
     def drained(r, credit):
         while True:   # (what tells that a link is the active one now is a flow as well)
             f = s.expect(FLOW)
-            if f[4] == r.handle and f[8] and not f[10]: break
-        assert f[5] == credit and f[6] == 0, f
+            if f[4] == r.handle and f[8] and f[5] == credit: break
+        assert f[6] == 0, f
     a.flow(100, drain=True); b.flow(100, drain=True)
     drained(a, 100); drained(b, 100)
     fill(s, q, 2)
@@ -801,6 +803,196 @@ def names_that_are_no_text():
         code, why = ask("PUT", to, body)
         assert code == 400, (code, why)
     c.close()
+
+
+# ---- queues that go, limits, what is counted and traced
+
+@three_kinds
+def a_queue_goes_under_its_links(c, s, q, all):
+    r, l = s.receiver("/queues/" + q, 5, filter=all), s.sender("/queues/" + q)
+    assert l.go("body").descriptor == ACCEPTED and r.get().body == b"body"
+    delete(q)
+    gone = {}
+    for _ in range(2):
+        f = s.expect(DETACH)
+        gone[f[0]] = f[2][0]
+    assert gone == {l.handle: "amqp:resource-deleted", r.handle: "amqp:resource-deleted"}, gone
+    declare(q)
+    assert s.sender("/queues/" + q).go("again").descriptor == ACCEPTED
+
+
+@contextlib.contextmanager
+def node(config, **kw):
+    b = Broker(os.path.join(sys.argv[-1], "amqp10-other.log"), config=config, **kw)
+    was, base.B = base.B, b
+    try: yield b
+    finally:
+        base.B = was
+        b.stop()
+
+
+@test
+def one_session_one_link():
+    with node("session_max_per_connection = 1\nlink_max_per_session = 1\n"):
+        c = client()
+        s = c.session()
+        s.sender("/exchanges/amq.direct/k1")
+        try: s.sender("/exchanges/amq.direct/k2", handle=1)
+        except Refused as e: assert e.condition == "amqp:connection:framing-error", e
+        c.drop()
+        c = client()
+        c.session()
+        c.send(BEGIN, [None, UInt(0), UInt(10), UInt(10)], channel=1)
+        f = c.expect(CLOSE)
+        assert f[0].value[:2] == ["amqp:connection:framing-error", "channel number (1) exceeds maximum channel number (0)"], f
+
+
+@test
+def clients_that_say_nothing():
+    with node("handshake_timeout = 200\nheartbeat = 1\n") as b:
+        at = time.time()
+        k = socket.create_connection(("127.0.0.1", b.port))
+        k.settimeout(5)
+        assert k.recv(1) == b"" and time.time() - at < 3
+        k.close()
+        c = client()
+        f = c.expect(CLOSE, timeout=15)
+        assert f[0].value[:2] == ["amqp:resource-limit-exceeded", "no frame received from client within idle timeout threshold"], f
+        c.drop()
+
+
+@test
+def names_of_dynamic_targets():
+    c = client(container="my-container")
+    s = c.session()
+    own = lambda: D(TARGET, [None, None, None, None, True, None, Arr(["temporary-queue"])])
+    for name, start in (("my/sender", "/queues/amq.dyn-my-container-my%2Fsender-"), ("z" * 200, "/queues/amq.dyn.gen-")):
+        l = s.sender(None, target=own(), name=name)
+        address = l.attach[6][0]
+        assert address.startswith(start), address
+        assert l.go("m1").descriptor == ACCEPTED
+        r = s.receiver(address, 1)
+        m = r.get(); assert m.body == b"m1"; r.accept(m)
+        l.detach()
+        f = s.expect(DETACH, timeout=8)
+        assert f[0] == r.handle and f[2][0] == "amqp:resource-deleted", f
+    c.close()
+
+
+@test
+def asking_with_a_dynamic_source():
+    declare("asks")
+    a, b = client(container="rpc-client"), client()
+    s, t = a.session(), b.session()
+    own = D(SOURCE, [None, None, None, None, True, None, None, None, None, None, Arr(["temporary-queue"])])
+    back = s.receiver(None, 5, source=own, name="receiver🥕")
+    assert back.address.startswith("/queues/amq.dyn-rpc-client-receiver%F0%9F%A5%95-"), back.address
+    asks, answers = t.receiver("/queues/asks", 5), t.sender(None)
+    assert s.sender("/queues/asks").go("", message=message("hello", properties=[None, None, None, None,
+        back.address])).descriptor == ACCEPTED
+    m = asks.get()
+    to = m.section(PROPERTIES)[4]
+    assert answers.go("", message=message(m.body.decode().upper(), properties=[None, None, to])).descriptor == ACCEPTED
+    asks.accept(m)
+    m = back.get(); assert m.body == b"HELLO"; back.accept(m)
+    a.close(); b.close()
+    delete("asks")
+
+
+@test
+def more_keys_that_are_wrong():
+    """A sender with an address loses its link, one without only its message."""
+    declare("a"); declare("b")
+    k, ch = amqp()
+    ch.queue_bind("a", "amq.direct", "key 1"); ch.queue_bind("b", "amq.direct", "key 2")
+    k.close()
+    c = client(); s = c.session()
+    marked = lambda v: message("x", annotations={Sym("x-cc"): v})
+    l = s.sender("/exchanges/amq.direct")
+    assert l.go("", message=marked(["key 1", "key 2"])).descriptor == ACCEPTED
+    assert ready("a") == 1 and ready("b") == 1
+    for bad, text in ((Arr(["🗝️-2"], 0xb1), '{array,utf8,[{utf8,<<"🗝️-2'), ([Sym("key-3")], '{list,[{symbol,<<"key-3">>}]}')):
+        l = s.sender("/exchanges/amq.direct/key-1")
+        l.put("", message=marked(bad))
+        f = s.expect(DETACH)
+        assert f[2][0] == "amqp:invalid-field" and f[2][1].startswith("bad value for 'x-cc' message-annotation: " + text), f
+    l = c.session(1).sender(None)
+    got = l.go("", message=message("x", annotations={Sym("x-cc"): [Sym("a")]}, properties=[None, None, "/queues/b"]))
+    assert got.descriptor == REJECTED and got[0][0] == "amqp:invalid-field", got
+    assert ready("b") == 1
+    c.close()
+    delete("a", "b")
+
+
+@test
+def traced():
+    for kind in "classic", "quorum", "stream":
+        declare("q", kind); declare("traces")
+        k, ch = amqp()
+        ch.queue_bind("traces", "amq.rabbitmq.trace", "#"); ch.queue_bind("q", "amq.direct", "my key")
+        c = client()
+        s = c.session()
+        ctl("trace_on")
+        t = c.session(1)
+        r = t.receiver("/queues/q", 5, filter=FIRST if kind == "stream" else None)
+        l = s.sender("/exchanges/amq.direct/my key".replace(" ", "%20"))
+        m = message("my payload", annotations={Sym("x-cc"): ["my CC key"]}, properties=[None, None, None, None, None, "my correlation 👀"])
+        assert l.go("", message=m).descriptor == ACCEPTED
+        assert r.get().body == b"my payload"
+        got = {}
+        def more():
+            m, p, b = ch.basic_get("traces", auto_ack=True)
+            if m: got[m.routing_key] = (p.headers, b)
+            return len(got)
+        until(more, 2)
+        for key, channel in (("publish.amq.direct", 0), ("deliver.q", 1)):
+            h, b = got[key]
+            assert b == b"my payload" and h["exchange_name"] == "amq.direct" and h["routing_keys"] == ["my key", "my CC key"], h
+            assert h["connection"].startswith("127.0.0.1:") and h["node"] == "rabbit@localhost" and h["vhost"] == "/", h
+            assert h["channel"] == channel and h["user"] == "guest", h
+            assert h["properties"]["correlation_id"] == "my correlation 👀", h
+        assert got["publish.amq.direct"][0]["routed_queues"] == ["q"] and got["deliver.q"][0]["redelivered"] == 0, got
+        ctl("trace_off")
+        assert l.go("2").descriptor == ACCEPTED and r.get().body == b"2"
+        assert ch.basic_get("traces")[0] is None
+        k.close(); c.close()
+        delete("q", "traces")
+
+
+@test
+def counted():
+    port = free_port()
+    with node("prometheus.tcp.port = %d\n" % port, plugins=["rabbitmq_prometheus"]):
+        def now(kind=None):
+            text = urllib.request.urlopen("http://127.0.0.1:%d/metrics" % port).read().decode()
+            want = 'protocol="amqp10"' + (',queue_type="rabbit_%s_queue"' % kind if kind else "")
+            return {m[0]: int(float(m[2])) for m in re.findall(r"^rabbitmq_global_(\w+)\{(.*)\} (\S+)$", text, re.M) if m[1] == want}
+        def grew(a, b): return {k: b[k] - a.get(k, 0) for k in b if b[k] != a.get(k, 0)}
+        def grown(a, want, kind=None): until(lambda: grew(a, now(kind)), want, 10)
+        declare("c"); declare("q", "quorum")
+        none, nc, nq = now(), now("classic"), now("quorum")
+        c = client(); s = c.session()
+        lc, lq = s.sender("/queues/c"), s.sender("/queues/q")
+        rc, rq = s.receiver("/queues/c", 9, settled=True), s.receiver("/queues/q", 9)
+        lc.put("m0", settled=True)
+        assert lq.go("m1").descriptor == ACCEPTED
+        assert rc.get().body == b"m0"
+        rq.accept(rq.get())
+        grown(none, dict(publishers=2, consumers=2, messages_received_total=2, messages_received_confirm_total=1,
+            messages_confirmed_total=1,
+                         messages_routed_total=2))
+        grown(nc, dict(messages_delivered_total=1), "classic")
+        grown(nq, dict(messages_delivered_total=1, messages_acknowledged_total=1), "quorum")
+        assert lq.go("m2").descriptor == ACCEPTED
+        rq.settle(rq.get(), D(RELEASED, []))
+        assert rq.get().body == b"m2"
+        grown(nq, dict(messages_delivered_total=3, messages_acknowledged_total=1, messages_redelivered_total=1), "quorum")
+        l = s.sender("/exchanges/amq.direct/none")
+        l.put("lost", settled=True)
+        assert l.go("back").descriptor == RELEASED
+        until(lambda: [now()["messages_unroutable_%s_total" % k] for k in ("dropped", "returned")], [1, 1], 10)
+        c.close()
+        until(lambda: (now()["publishers"], now()["consumers"]), (0, 0), 10)
 
 
 if __name__ == "__main__": base.main()

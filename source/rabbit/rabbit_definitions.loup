@@ -146,6 +146,8 @@ func itemsOf(all: list[TableEntry], key: string): list[Item] {
 }
 
 pub const INVALID_FILE: string = "invalid_definitions_file";
+## The source of definitions that somebody sends.
+pub const SENT: string = "definitions";
 const ORPHANS: string = "Definitions import: some queues, exchanges or bindings in the definition file are missing the virtual "
     + "host field. Such files are produced when definitions of a single virtual host are exported. They cannot be used to import "
     + "definitions at boot time";
@@ -272,14 +274,23 @@ func vhostOf(b: Realm, x: Item): VHost {
     }
 }
 
-safe func addExchange(into: Realm, x: Item): void {
+safe func warnSkipped(b: Realm, what: string, rest: string, by: string): void {
+    let host = b.host;
+    host.log("warning", Lent("Skipping import of " + what + " name begins with 'amq.', " + rest + ", acting user: " + by).text);
+}
+
+safe func addExchange(into: Realm, x: Item, by: string): void {
     let v = vhostOf(into, x);
     let name = x.text("name");
-    if (name == "" or name.startsWith("amq.") or v.hasExchange(name)) { return; }
-    let kind = x.text("type");
-    if (not v.hasExchangeType(kind)) {
-        throw AdminError(rsExchange(v.name, name) + ": unknown exchange type '" + kind + "'");
+    if (name == "") {
+        let host = into.host;
+        host.log("warning", Lent("Not importing the default exchange, acting user: " + by).text);
+        return;
     }
+    if (name.startsWith("amq.")) { warnSkipped(into, "an exchange whose", "name: " + name, by); return; }
+    if (v.hasExchange(name)) { return; }
+    let kind = x.text("type");
+    if (not v.hasExchangeType(kind)) { throw AmqpError("precondition_failed", "unknown exchange type '" + kind + "'"); }
     let no = exchangeProblem(into.settings, kind);
     if (no != "") { throw AdminError(no); }
     let given = x.arguments();
@@ -287,11 +298,43 @@ safe func addExchange(into: Realm, x: Item): void {
         x.flagOr("internal", false), given);
 }
 
-safe func addQueue(into: Realm, x: Item): void {
+# Queues that would be too many for their virtual host are refused before anything is made of them.
+safe func checkQueueCounts(b: Realm, all: list[TableEntry]): void {
+    let queues = itemsOf(all, "queues");
+    if (queues.length() == 0) { return; }
+    var more: dict[string, int] = {};
+    for (x in queues) {
+        let vhost = x.textOr("vhost", "");
+        match b.vhostNamed(vhost) {
+            Some(v) => {
+                if (v.maxQueues < 0 or v.queue(x.textOr("name", "")) != None) { continue; }
+                match more.get(vhost) {
+                    Some(n) => { more[vhost] = n + 1; }
+                    None => { more[vhost] = 1; }
+                }
+            }
+            None => {}
+        }
+    }
+    let names = more.keys();
+    for (vhost in names) {
+        let v = b.vhostNamed(vhost)!;
+        let n = more[vhost];
+        var there = v.queueCount();
+        if (n + there <= v.maxQueues) { continue; }
+        if (v.maxQueues == 0) { there = 0; }
+        throw AdminError("Adding " + n.to_string() + " queue(s) to virtual host \"" + vhost + "\" would exceed the limit of "
+            + v.maxQueues.to_string() + " queue(s).\n\nThis virtual host currently has " + there.to_string()
+            + " queue(s) defined.\n\nImport aborted!");
+    }
+}
+
+safe func addQueue(into: Realm, x: Item, by: string): void {
     let b = into;
     let v = vhostOf(b, x);
     let name = x.text("name");
-    if (name.startsWith("amq.") or v.queue(name) != None) { return; }
+    if (name.startsWith("amq.")) { warnSkipped(b, "a queue whose", "name: " + name, by); return; }
+    if (v.queue(name) != None) { return; }
     let durable = x.flagOr("durable", true);
     let autoDelete = x.flagOr("auto_delete", false);
     var queueType = v.metadata.queueType;
@@ -309,21 +352,44 @@ safe func addQueue(into: Realm, x: Item): void {
     v.addQueue(AmqQueue(v.name, name, durable, autoDelete, "", args, kind, b.newId(), nodes.all));
 }
 
-safe func addBinding(into: Realm, x: Item): void {
+func missing(vhost: string, kind: string, name: string): string {
+    return "{not_found,{resource," + formatFieldTerm(FieldValue.longstr(vhost)) + "," + kind + ","
+        + formatFieldTerm(FieldValue.longstr(name)) + "}}";
+}
+
+safe func addBinding(into: Realm, x: Item, by: string): void {
     let v = vhostOf(into, x);
     let source = x.text("source");
     let destination = x.text("destination");
     let kind = x.text("destination_type");
-    if (kind != "queue" and kind != "exchange") { throw AdminError("bindings: there is no destination type " + kind); }
+    if (kind != "queue" and kind != "exchange") { throw AdminError(formatFieldTerm(FieldValue.longstr(kind))
+        + " is not a valid binding destination_type"); }
     let toQueue = kind == "queue";
-    # the default exchange's bindings are not real ones, and queues that the broker named are not in the file
-    if (source == "" or (toQueue and destination.startsWith("amq.") and v.queue(destination) == None)) { return; }
+    # the default exchange's bindings are not real ones
+    if (source == "") { return; }
+    var lost = "";
+    if (not v.hasExchange(source)) { lost = missing(v.name, "exchange", source); }
+    var isThere = false;
+    if (toQueue) { isThere = v.queue(destination) != None; } else { isThere = v.hasExchange(destination); }
+    if (not isThere) {
+        if (lost != "") { lost = lost + ","; }
+        else if (toQueue and destination.startsWith("amq.")) {
+            # (queues that the broker named are not in the file)
+            warnSkipped(into, "a binding whose destination queue", "source: " + source + ", destination: " + destination, by);
+            return;
+        }
+        lost = lost + missing(v.name, kind, destination);
+    }
+    if (lost != "") { throw AdminError("{resources_missing,[" + lost + "]}"); }
     v.bind(Binding(source, toQueue, destination, x.text("routing_key"), x.arguments()), "");
 }
 
 safe func setParameter(into: Realm, x: Item, component: string, by: string): void {
     let v = vhostOf(into, x);
-    setRuntimeParameter(into, v, component, x.text("name"), x.value("value"), askedBy(into, by));
+    let name = x.text("name");
+    try { setRuntimeParameter(into, v, component, name, x.value("value"), askedBy(into, by)); } catch (AdminError as e) {
+        throw AdminError(e.message + " (vhost: \"" + v.name + "\" / component: \"" + component + "\" / key: \"" + name + "\")");
+    }
 }
 
 # Policies are kept as they came, less what is not a policy's.
@@ -336,10 +402,15 @@ safe func setPolicy(into: Realm, x: Item): void {
             None => {}
         }
     }
+    if (x.get("name") == None) {
+        throw AdminError("\"policy in virtual host '" + v.name + "' has undefined name\"");
+    }
     let name = x.text("name");
     let value = FieldValue.table(out);
-    into.checkParameter(POLICY, name, value);
-    v.setParameter(POLICY, name, value);
+    try {
+        into.checkParameter(POLICY, name, value);
+        v.setParameter(POLICY, name, value);
+    } catch (AdminError as e) { throw AdminError(e.message + " (vhost: \"" + v.name + "\" key: \"" + name + "\")"); }
 }
 
 ## What the text of a file says; `from_` is its name.
@@ -366,6 +437,13 @@ safe func itemsToTake(host: BrokerHost, all: list[TableEntry], key: string): lis
 }
 ## Whether as many nodes are in the cluster as there are to be.
 pub safe func hasAllNodes(b: Realm): bool { return b.clusterNodes().length() >= b.settings.nodes.targetClusterSize; }
+
+# What a node says of its own files; somebody who sends definitions gets the error by itself.
+func whereabouts(from_: string, what: string): string {
+    if (from_ == SENT) { return ""; }
+    if (what == "") { return from_ + ": "; }
+    return from_ + ": " + what + ": ";
+}
 
 ## Takes definitions; `from_` is where they are from, `by` who wants it ("": the broker). Stops at the first thing that cannot be.
 pub safe func importDefinitions(into: Realm, top: FieldValue, from_: string, by: string = ""): void {
@@ -397,13 +475,15 @@ pub safe func importDefinitions(into: Realm, top: FieldValue, from_: string, by:
             what = "vhost " + x.textOr("name", "?");
             addVhost(b, x);
         }
+        what = "";
+        checkQueueCounts(b, all);
         for (x in itemsToTake(host, all, "permissions")) {
             what = "permissions of " + x.textOr("user", "?");
             b.setPermission(x.text("user"), vhostOf(b, x).name, x.text("configure"), x.text("write"), x.text("read"));
         }
         for (x in itemsToTake(host, all, "exchanges")) {
             what = "exchange " + x.textOr("name", "?");
-            addExchange(b, x);
+            addExchange(b, x, who);
         }
         for (x in itemsToTake(host, all, "topic_permissions")) {
             what = "topic permissions of " + x.textOr("user", "?");
@@ -411,7 +491,10 @@ pub safe func importDefinitions(into: Realm, top: FieldValue, from_: string, by:
         }
         for (x in itemsToTake(host, all, "global_parameters")) {
             what = "global parameter " + x.textOr("name", "?");
-            b.setGlobal(x.text("name"), x.value("value"));
+            let global_ = x.text("name");
+            try { b.setGlobal(global_, x.value("value")); } catch (AdminError as e) {
+                throw AdminError("global parameter '" + global_ + "': " + e.message);
+            }
         }
         for (x in itemsToTake(host, all, "policies")) {
             what = "policy " + x.textOr("name", "?");
@@ -432,16 +515,16 @@ pub safe func importDefinitions(into: Realm, top: FieldValue, from_: string, by:
         }
         for (x in queues) {
             what = "queue " + x.textOr("name", "?");
-            addQueue(b, x);
+            addQueue(b, x, who);
         }
         for (x in bindings) {
             what = "binding of " + x.textOr("source", "?") + " to " + x.textOr("destination", "?");
-            addBinding(b, x);
+            addBinding(b, x, who);
         }
     } catch (AdminError as e) {
-        throw AdminError(from_ + ": " + what + ": " + e.message);
+        throw AdminError(whereabouts(from_, what) + e.message);
     } catch (AmqpError as e) {
-        throw AdminError(from_ + ": " + what + ": " + e.name + ": " + e.explanation);
+        throw AdminError(whereabouts(from_, what) + e.name + ": " + e.explanation);
     }
 }
 
@@ -460,7 +543,7 @@ safe func skipsSame(b: Realm): bool { return b.settings.general.definitions.skip
 ## Takes what an administrator sends, but not if it is what was taken last and the configuration has that skipped.
 pub safe func importUnlessSame(into: Realm, top: FieldValue, by: string): void {
     let b = into;
-    if (not skipsSame(b)) { importDefinitions(b, top, "definitions", by); return; }
+    if (not skipsSame(b)) { importDefinitions(b, top, SENT, by); return; }
     let before = hashBefore(b);
     let hash = documentHash(b.settings.general.definitions.algorithm, top);
     if (hash == before) {
@@ -468,7 +551,7 @@ pub safe func importUnlessSame(into: Realm, top: FieldValue, by: string): void {
         return;
     }
     b.host.log("debug", Lent("Submitted definition content hash: " + shortHash(before) + ", stored one: " + shortHash(hash)).text);
-    importDefinitions(b, top, "definitions", by);
+    importDefinitions(b, top, SENT, by);
     b.setGlobal(HASH_PARAMETER, FieldValue.longstr(hash));
 }
 ## Takes the texts of one source, whose names come with them, unless they are what was taken last and the configuration has that

@@ -294,6 +294,9 @@ const SAYS_PLUGINS: int = 31;
 const SAYS_TALLY: int = 34;
 # Whether the client of a SAYS_CLIENT is still there, and the answer.
 const SAYS_STILL: int = 35;
+const SAYS_REPLIES_END: int = 36;
+# So long a node that stops tries to let another one lead.
+const LEAVE_LEAD_MS: int = 2000;
 const IS_IT: int = 0;
 const IS_THERE: int = 1;
 const IS_GONE: int = 2;
@@ -451,6 +454,25 @@ class BrokerQuorum {
 }
 
 # The streams here, and the clients of streams.
+# How many names of readers of answers on other nodes are kept after they are gone: that many at least, twice as many at most.
+const GONE_READERS: int = 4096;
+class GoneReaders {
+    var young: dict[string, bool];
+    var old: dict[string, bool];
+    pub func constructor() {
+        self.young = {};
+        self.old = {};
+    }
+    pub safe modifier func add(name: string): void {
+        if (self.young.length() >= GONE_READERS) {
+            self.old = self.young;
+            self.young = {};
+        }
+        self.young[name] = true;
+    }
+    pub func contains(name: string): bool { return self.young.contains(name) or self.old.contains(name); }
+}
+
 class BrokerFlows {
     pub var streamClients: dict[string, StreamClientEntry];
     ## Where nodes take clients of the stream protocol.
@@ -460,7 +482,10 @@ class BrokerFlows {
     pub var streams: dict[int, StreamMember];
     pub var busy: dict[int, StreamMember];
     pub var mail: list[Mail];
+    ## Those that had a name here for answers and do not any more, on other nodes.
+    pub let goneReaders: GoneReaders;
     pub func constructor() {
+        self.goneReaders = GoneReaders();
         self.streamClients = {};
         self.endpoints = {};
         self.streamQueues = {};
@@ -532,6 +557,8 @@ class BrokerDoing {
     pub var later: list[BufferView];
     pub var lastId: int;
     pub var isQuiet: bool;
+    ## A node that stops waits so long for another one to lead; -1: it does not stop.
+    pub var leaveUntil: int;
     pub var awaitsPorts: bool;
     ## An operation is being carried out: others have to wait.
     pub var isApplying: bool;
@@ -544,6 +571,7 @@ class BrokerDoing {
         self.later = [];
         self.lastId = 0;
         self.isQuiet = false;
+        self.leaveUntil = -1;
         self.awaitsPorts = false;
         self.isApplying = false;
         self.tally = Tally();
@@ -919,6 +947,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         while (on) {
             ra.run();
             meta.sendPending();
+            self._sayWhoseDefinitions();
             if (self.doing.later.length() > 0) {
                 for (op in self.doing.later) { let n = self.submit(op, NoWaiter()); }
                 self.doing.later.clear();
@@ -2056,6 +2085,18 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             l.forget(node);
         }
     }
+    ## A node that is to be forgotten may be the one that a majority lacks: then the metadata store loses it first.
+    pub safe modifier func outvote(node: string): void {
+        match self.meta.server {
+            Some(s) => {
+                if (s.leader != self.nodeName or self.links.isUp(node)) { return; }
+                let up = self.links.upNodes().length() + 1;
+                let all = s.members.length();
+                if (up * 2 <= all and up * 2 > all - 1) { let done = s.removeMember(node); }
+            }
+            None => {}
+        }
+    }
     ## How many queues have members there.
     pub safe func queuesOn(node: string): int {
         var n = 0;
@@ -2142,6 +2183,34 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         if (up.length() == 0) { return ""; }
         return up[number % up.length()];
     }
+    # This node's definitions are all that there is if it leads, and has caught up.
+    safe modifier func _sayWhoseDefinitions(): void {
+        match self.meta.server {
+            Some(s) => {
+                let d = self.realm.definitions;
+                d.setFollow(s.leader != self.nodeName or not s.isReady);
+            }
+            None => {}
+        }
+    }
+    # A node that stops lets another lead the metadata store: two nodes would have no majority to elect one, and the one that is
+    # left could not even forget the other. True when that is so, or cannot be.
+    safe modifier func _leavesLead(): bool {
+        let now = self.nowMs();
+        if (self.doing.leaveUntil < 0) { self.doing.leaveUntil = now + LEAVE_LEAD_MS; }
+        if (now >= self.doing.leaveUntil) { return true; }
+        match self.meta.server {
+            Some(s) => {
+                if (s.members.length() < 2 or s.isLedByOther()) { return true; }
+                let others = self.clusterMembers();
+                let heir = self._heir(others, 0);
+                if (heir == "") { return true; }
+                if (s.leader == self.nodeName) { let asked = s.handOverTo(heir); }
+                return false;
+            }
+            None => { return true; }
+        }
+    }
     ## Asks others to lead what this node leads; how much of that there is left.
     pub safe modifier func handOn(): int {
         var left = 0;
@@ -2223,8 +2292,16 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     }
     pub safe func replyClientFor(vhost: string, name: string): Replier? {
         let node = replyNode(name);
-        if (node == "" or node == self.nodeName or not self.isUp(node)) { return None; }
+        if (node == "" or node == self.nodeName or not self.isUp(node) or self.flows.goneReaders.contains(name)) { return None; }
         return Some(Replier(RemoteReply(self, node, vhost, name)));
+    }
+    pub safe func replyClientGone(name: string): void {
+        let l = self.links;
+        for (n in l.upNodes()) {
+            let w = l.frame(SAYS_REPLIES_END);
+            w.longstr(name);
+            l.post(n);
+        }
     }
 
     pub func randomText(): string {
@@ -2381,6 +2458,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             there.hear(node, t);
         } else if (kind == SAYS_PLUGINS) {
             self.extras.pluginsOf[node] = r.longstr();
+        } else if (kind == SAYS_REPLIES_END) {
+            let readers = self.flows.goneReaders;
+            readers.add(r.longstr());
         } else if (kind == SAYS_GONE) {
             self._wasForgotten(node, r.u64());
         } else if (kind == SAYS_JOIN) {
@@ -2571,7 +2651,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     # ---- parts
 
     pub safe modifier func sayGoodbye(): bool {
-        var isDone = true;
+        var isDone = self._leavesLead();
         for (p in self.parts) { if (not p.of.goodbye(self.nowMs())) { isDone = false; } }
         return isDone;
     }

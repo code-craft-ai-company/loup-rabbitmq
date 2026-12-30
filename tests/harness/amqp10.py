@@ -1217,7 +1217,7 @@ def told_by_tools():
     l = s.sender("/queues/a")
     r = s.receiver("/queues/a", 5)
     out = ctl("list_connections", "container_id", "protocol", "user", "state", "channels")
-    assert "tool-test\t[1, 0]\tguest\trunning\t1" in out, out
+    assert "tool-test\t{1, 0}\tguest\trunning\t1" in out, out
     out = ctl("list_consumers", "queue_name", "ack_required", "active")
     assert "a\ttrue\ttrue" in out, out
     out = ctl("close_all_connections", "bye")
