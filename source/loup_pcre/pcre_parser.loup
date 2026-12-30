@@ -2,10 +2,10 @@
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-# Regular expressions as PCRE2 writes them, read into a tree. What is not ported is refused: recursion, conditions, \C, \K, \X and
-# the verbs that say how to go back.
+# Regular expressions as PCRE2 writes them, read into a tree. What is not ported is refused: \C among characters of UTF-8, runs of
+# one script, and ends of lines that are not "\n".
 
-from loup_pcre.char_set import (CharSet, LAST_CODE, categorySet, rangesOf);
+from loup_pcre.char_set import (CharSet, LAST_CODE, SameLetters, categorySet, propertySet, rangesOf);
 from rabbit_common.rabbit_misc import (textOfCodes);
 
 pub const NODE_EMPTY: int = 0;
@@ -21,10 +21,38 @@ pub const NODE_REPEAT: int = 6;
 pub const NODE_PLACE: int = 7;
 ## `value`: the number of the group; `how` 1 for letters of any case; `more`: how many characters, if that is needed and fixed, or -1.
 pub const NODE_SAME: int = 8;
-## `value` 1 for behind, `how` 1 for not.
+## `value` 1 for behind; `how` 1 for not, 2 if it may be tried in another way later. `numbers`: how many characters each of the choices
+## behind takes at least and at most.
 pub const NODE_LOOK: int = 9;
 pub const NODE_ATOMIC: int = 10;
 pub const NODE_FAIL: int = 11;
+## `value`: one of IF_…. What is to be there for IF_LOOK, then what follows if it is so, and if not. `numbers`: the groups.
+pub const NODE_IF: int = 12;
+## Another group, `value`, once more; 0 for all of the pattern.
+pub const NODE_CALL: int = 13;
+## What is found begins here.
+pub const NODE_KEEP: int = 14;
+## A character with all that belongs to it.
+pub const NODE_CLUSTER: int = 15;
+## `value`: one of VERB_…; `more`: the number of the name.
+pub const NODE_VERB: int = 16;
+
+pub const IF_GROUP: int = 0;
+pub const IF_CALLED: int = 1;
+pub const IF_CALLED_AS: int = 2;
+pub const IF_LOOK: int = 3;
+pub const IF_NEVER: int = 4;
+pub const IF_ALWAYS: int = 5;
+## As IF_NEVER, which is only for groups that are used elsewhere.
+pub const IF_NOT: int = 6;
+
+pub const VERB_ACCEPT: int = 1;
+pub const VERB_COMMIT: int = 2;
+pub const VERB_PRUNE: int = 3;
+pub const VERB_SKIP: int = 4;
+pub const VERB_THEN: int = 5;
+pub const VERB_MARK: int = 6;
+pub const VERB_SKIP_TO: int = 7;
 
 pub const GREEDY: int = 0;
 pub const LAZY: int = 1;
@@ -38,9 +66,16 @@ pub const AT_LINE_END: int = 4;
 pub const AT_WORD_EDGE: int = 5;
 pub const AT_NO_WORD_EDGE: int = 6;
 
+# (what \h is)
+const BLANKS: list[int] = [9, 9, 32, 32, 160, 160, 5760, 5760, 6158, 6158, 8192, 8202, 8239, 8239, 8287, 8287, 12288, 12288];
 const MOST_REPEATS: int = 65535;
 const DEEPEST: int = 250;
-const NOT_FIXED: string = "lookbehind assertion is not fixed length";
+const NOT_FIXED: string = "length of lookbehind assertion is not limited";
+const TOO_FAR_BEHIND: string = "branch too long in variable-length lookbehind assertion";
+const NO_SUCH_ESCAPE: string = "PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u";
+const TOO_MANY: string = "|";
+const MOST_BEHIND: int = 255;
+const BAD_CALL: string = "(?R (recursive pattern call) must be followed by a closing parenthesis";
 const NO_GROUP: string = "reference to non-existent subpattern";
 const NOTHING_TO_REPEAT: string = "quantifier does not follow a repeatable item";
 const MOST_REFERENCES: int = 5;
@@ -61,10 +96,12 @@ pub class PcreNode {
     pub var how: int;
     pub var kids: list[PcreNode];
     pub let set: CharSet;
+    pub var numbers: list[int];
     ## Where in the pattern, if something may be wrong with it later.
     pub var place: int;
     pub safe func constructor(kind: int, value: int, more: int, how: int, set: CharSet) {
         self.place = 0;
+        self.numbers = [];
         self.kind = kind;
         self.value = value;
         self.more = more;
@@ -74,6 +111,9 @@ pub class PcreNode {
     }
     pub safe modifier func add(kid: PcreNode): void { self.kids.push(kid); }
     safe modifier func refers(to: int): void { self.value = to; }
+    safe modifier func isMany(): void { self.how = 1; }
+    safe modifier func counts(n: int): void { self.numbers.push(n); }
+    safe modifier func becomes(value: int): void { self.value = value; }
     safe modifier func isLong(n: int): void { self.more = n; }
     safe modifier func isAt(place: int): void { self.place = place; }
 }
@@ -88,7 +128,13 @@ class Modes {
     pub var extended: bool;
     ## No groups without a name.
     pub var plain: bool;
+    ## Blanks do not count in classes either.
+    pub var extendedMore: bool;
+    ## Names may be given twice.
+    pub var twice: bool;
     pub safe func constructor() {
+        self.extendedMore = false;
+        self.twice = false;
         self.caseless = false;
         self.multiline = false;
         self.dotall = false;
@@ -102,13 +148,24 @@ class Modes {
         m.dotall = self.dotall;
         m.extended = self.extended;
         m.plain = self.plain;
+        m.extendedMore = self.extendedMore;
+        m.twice = self.twice;
         return m;
     }
+    safe modifier func turnMore(): void { self.extendedMore = true; }
     safe modifier func turn(c: int, isOn: bool): bool {
         if (c == 105) { self.caseless = isOn; } else if (c == 109) { self.multiline = isOn; } else if (c == 115) { self.dotall = isOn; }
-        else if (c == 120) { self.extended = isOn; } else if (c == 110) { self.plain = isOn; } else { return false; }
+        else if (c == 120) {
+            self.extended = isOn;
+            self.extendedMore = false;
+        } else if (c == 74) { self.twice = isOn; } else if (c == 110) { self.plain = isOn; } else { return false; }
         return true;
     }
+}
+class Numbers {
+    pub var all: list[int];
+    pub safe func constructor() { self.all = []; }
+    safe modifier func add(n: int): void { self.all.push(n); }
 }
 class NamedRef {
     pub let node: PcreNode;
@@ -186,13 +243,17 @@ pub safe func widthOf(n: PcreNode): Width {
         if (n.more != n.value) { return Width(w.least * n.value, NO_END); }
         return Width(w.least * n.value, w.most * n.value);
     }
-    if (n.kind == NODE_SAME) {
-        if (n.more < 0) { return Width(0, NO_END); }
-        return Width(n.more, n.more);
-    }
+    if (n.kind == NODE_SAME or n.kind == NODE_CALL or n.kind == NODE_IF) { return Width(0, NO_END); }
+    if (n.kind == NODE_CLUSTER) { return Width(1, NO_END); }
     return Width(0, 0);
 }
 
+# A name to compare with others, in which every character may be.
+func letterName(codes: list[int]): string {
+    var out: list[string] = [];
+    for (c in codes) { if (c < 128) { out.push(textOfCodes([c])); } else { out.push("<" + c.to_string() + ">"); } }
+    return out.join("");
+}
 # As it is written here, whatever the case of the letters is.
 func categoryNamed(codes: list[int]): string {
     let text = textOfCodes(codes).to_lowercase();
@@ -208,7 +269,20 @@ pub class PcreParser {
     var depth: int;
     pub var groups: int;
     pub var isUnicode: bool;
-    var names: dict[string, int];
+    var names: dict[string, Numbers];
+    # The names of groups by their numbers.
+    var called: dict[int, string];
+    ## How many names there are of places to go back to.
+    pub var marks: list[string];
+    pub var hasThen: bool;
+    pub var notEmpty: bool;
+    pub var notEmptyFirst: bool;
+    ## How many tries the pattern itself allows, -1 if it says nothing.
+    pub var limit: int;
+    # How many of what looks around it is in.
+    var looks: int;
+    var isAnyEnd: bool;
+    var same: list[SameLetters];
     var refs: list[NamedRef];
     var numbers: list[NamedRef];
     var byNumber: dict[int, PcreNode];
@@ -222,6 +296,15 @@ pub class PcreParser {
         self.groups = 0;
         self.isUnicode = isUnicode;
         self.names = {};
+        self.called = {};
+        self.marks = [];
+        self.hasThen = false;
+        self.notEmpty = false;
+        self.notEmptyFirst = false;
+        self.limit = -1;
+        self.looks = 0;
+        self.isAnyEnd = true;
+        self.same = [];
         self.refs = [];
         self.numbers = [];
         self.byNumber = {};
@@ -257,13 +340,28 @@ pub class PcreParser {
         for (r in self.refs) {
             let node = r.node;
             match self.names.get(r.name) {
-                Some(n) => { node.refers(n); }
-                None => { node.refers(-1); }
+                Some(n) => {
+                    if (node.kind == NODE_IF) { if (node.value != IF_CALLED_AS or node.more > 0) { node.becomes(IF_GROUP); } } else { node.refers(n.all[0]); }
+                    for (k in n.all) { node.counts(k); }
+                }
+                None => {
+                    if (node.kind != NODE_IF) { node.refers(-1); } else if (node.value == IF_CALLED_AS and node.more > 0) { node.counts(node.more); }
+                    else if (node.value != IF_CALLED) { node.counts(-1); }
+                }
             }
         }
         self._checkBehind(out);
         for (r in self.numbers) {
-            if (r.node.value < 1 or r.node.value > self.groups) {
+            if (r.node.kind == NODE_KEEP) {
+                throw PcreError("\\K is not allowed in lookarounds (but see PCRE2_EXTRA_ALLOW_LOOKAROUND_BSK)", self.codes.length());
+            }
+            if (r.node.kind == NODE_IF) {
+                if (r.node.how == 1 and r.name == TOO_MANY) {
+                    if (r.node.value == IF_NEVER) { throw PcreError("DEFINE subpattern contains more than one branch", r.node.place); }
+                    throw PcreError("conditional subpattern contains more than two branches", r.node.place);
+                }
+                for (k in r.node.numbers) { if (k < 1 or k > self.groups) { throw PcreError(NO_GROUP, r.node.place); } }
+            } else if ((r.node.value < 1 and (r.node.kind != NODE_CALL or r.node.value < 0)) or r.node.value > self.groups) {
                 throw PcreError(NO_GROUP, r.node.place);
             }
         }
@@ -277,50 +375,76 @@ pub class PcreParser {
             look.isLong(1);
             let inside = n.kids[0];
             if (inside.kind == NODE_ONE_OF) {
-                for (k in inside.kids) { let w = self._lengthOf(k, n.place, 0); }
-            } else { let w = self._lengthOf(inside, n.place, 0); }
+                for (k in inside.kids) { self._measure(look, k); }
+            } else { self._measure(look, inside); }
         }
         for (k in n.kids) { self._checkBehind(k); }
     }
-    # How many characters it takes, always. Read from the left, for the first that is wrong is what is said.
-    safe func _lengthOf(n: PcreNode, place: int, depth: int): int {
-        if (n.kind == NODE_CHAR or n.kind == NODE_SET) { return 1; }
+    safe func _measure(look: PcreNode, what: PcreNode): void {
+        let to = look;
+        let w = self._lengthOf(what, look.place, 0);
+        if (w.most > MOST_BEHIND and w.most != w.least) { throw PcreError(TOO_FAR_BEHIND, look.place); }
+        if (w.most > MOST_REPEATS) { throw PcreError("lookbehind assertion is too long", look.place); }
+        to.counts(w.least);
+        to.counts(w.most);
+    }
+    # How many characters it takes, if there is an end to it. Read from the left, for the first that is wrong is what is said.
+    safe func _lengthOf(n: PcreNode, place: int, depth: int): Width {
+        if (n.kind == NODE_CHAR or n.kind == NODE_SET) { return Width(1, 1); }
         if (n.kind == NODE_LOOK) {
             if (n.value == 1) { self._checkBehind(n); }
-            return 0;
+            return Width(0, 0);
         }
+        if (n.kind == NODE_CLUSTER) { throw PcreError(NOT_FIXED, place); }
         if (n.kind == NODE_ALL_OF or n.kind == NODE_GROUP or n.kind == NODE_ATOMIC) {
-            var all = 0;
-            for (k in n.kids) { all = all + self._lengthOf(k, place, depth); }
-            return all;
+            var least = 0;
+            var most = 0;
+            for (k in n.kids) {
+                if (k.kind == NODE_VERB and k.value == VERB_ACCEPT) { return Width(least, most); }
+                let w = self._lengthOf(k, place, depth);
+                least = least + w.least;
+                most = most + w.most;
+            }
+            return Width(least, most);
         }
-        if (n.kind == NODE_ONE_OF) {
-            var one = -1;
+        if (n.kind == NODE_ONE_OF or n.kind == NODE_IF) {
+            var least = NO_END;
+            var most = 0;
             for (k in n.kids) {
                 let w = self._lengthOf(k, place, depth);
-                if (one >= 0 and w != one) { throw PcreError(NOT_FIXED, place); }
-                one = w;
+                if (k.kind != NODE_LOOK) {
+                    if (w.least < least) { least = w.least; }
+                    if (w.most > most) { most = w.most; }
+                }
             }
-            return one;
+            if (n.kind == NODE_IF and n.value == IF_NEVER) { return Width(0, 0); }
+            return Width(least, most);
         }
         if (n.kind == NODE_REPEAT) {
             let only = n.kids[0];
             let w = self._lengthOf(only, place, depth);
-            if (only.kind == NODE_LOOK) { return 0; }
-            # (as in PCRE2, more or fewer of nothing are not the same)
-            if (n.more != n.value) { throw PcreError(NOT_FIXED, place); }
-            return w * n.value;
+            if (only.kind == NODE_LOOK) { return w; }
+            if (n.more < 0) { throw PcreError(NOT_FIXED, place); }
+            return Width(w.least * n.value, w.most * n.more);
         }
-        if (n.kind == NODE_SAME) {
+        if (n.kind == NODE_SAME or n.kind == NODE_CALL) {
+            if (n.kind == NODE_CALL and n.value == 0) { throw PcreError(NOT_FIXED, place); }
             if (n.value < 1 or n.value > self.groups) { throw PcreError(NO_GROUP, self._firstPlace(n)); }
             # (one that is in itself has no length)
             if (depth > MOST_REFERENCES or not self.byNumber.contains(n.value)) { throw PcreError(NOT_FIXED, place); }
-            let w = self._lengthOf(self.byNumber[n.value], place, depth + 1);
-            let same = n;
-            same.isLong(w);
-            return w;
+            var least = NO_END;
+            var most = 0;
+            var all = n.numbers;
+            if (all.length() == 0) { all = [n.value]; }
+            for (k in all) {
+                let group = self.byNumber[k];
+                let w = self._lengthOf(group, place, depth + 1);
+                if (w.least < least) { least = w.least; }
+                if (w.most > most) { most = w.most; }
+            }
+            return Width(least, most);
         }
-        return 0;
+        return Width(0, 0);
     }
     # Where the same number was first.
     safe func _firstPlace(n: PcreNode): int {
@@ -333,21 +457,39 @@ pub class PcreParser {
             while (self._peek(end) >= 0 and self._peek(end) != 41) { end = end + 1; }
             var name: list[int] = [];
             for (i in 2..end) { name.push(self._peek(i)); }
-            let word = textOfCodes(name);
-            if (word == "UCP" or word == "UTF") { self.isUnicode = self.isUnicode or word == "UCP"; } else if (
-                not (["NO_AUTO_POSSESS", "NO_START_OPT", "NO_JIT", "NO_DOTSTAR_ANCHOR", "NOTEMPTY", "LF"].contains(word)
-                    or word.startsWith("LIMIT_MATCH=") or word.startsWith("LIMIT_DEPTH=") or word.startsWith("LIMIT_RECURSION="))) {
+            let word = letterName(name);
+            if (word == "UCP") { self.isUnicode = true; } else if (word == "UTF") {
+                if (not self.isUnicode) { throw PcreError("(*UTF) in regular expressions is not ported to loup-rabbitmq yet", self.at); }
+            } else if (word == "NOTEMPTY") { self.notEmpty = true; } else if (word == "NOTEMPTY_ATSTART") {
+                self.notEmptyFirst = true;
+            } else if (word == "BSR_ANYCRLF") { self.isAnyEnd = false; } else if (word == "BSR_UNICODE") { self.isAnyEnd = true; } else if (
+                word.startsWith("LIMIT_MATCH=")) { self._limitAt(12); } else if (
+                not (["NO_AUTO_POSSESS", "NO_START_OPT", "NO_JIT", "NO_DOTSTAR_ANCHOR", "LF"].contains(word)
+                    or word.startsWith("LIMIT_DEPTH=") or word.startsWith("LIMIT_RECURSION="))) {
                 return;
             }
             self._skip(end + 1);
         }
     }
-    safe modifier func _choices(): PcreNode {
+    safe modifier func _limitAt(from_: int): void {
+        var n = 0;
+        var i = from_ + 2;
+        while (isDigitCode(self._peek(i)) and n < NO_END) {
+            n = n * 10 + self._peek(i) - 48;
+            i = i + 1;
+        }
+        self.limit = n;
+    }
+    safe modifier func _choices(): PcreNode { return self._choicesOf(false); }
+    # `isAgain`: the groups of each choice have the same numbers.
+    safe modifier func _choicesOf(isAgain: bool): PcreNode {
         self.depth = self.depth + 1;
         if (self.depth > DEEPEST) { throw PcreError("parentheses are too deeply nested", self.at); }
         let outer = self.m;
         self.m = outer.copy();
+        let before = self.groups;
         let first = self._sequence();
+        var most = self.groups;
         if (self._peek(0) != 124) {
             self.m = outer;
             self.depth = self.depth - 1;
@@ -357,9 +499,12 @@ pub class PcreParser {
         out.add(first);
         while (self._peek(0) == 124) {
             self._skip(1);
+            if (isAgain) { self.groups = before; }
             let next = self._sequence();
+            if (self.groups > most) { most = self.groups; }
             out.add(next);
         }
+        self.groups = most;
         self.m = outer;
         self.depth = self.depth - 1;
         return out;
@@ -370,7 +515,8 @@ pub class PcreParser {
         while (more) {
             more = false;
             let c = self._peek(0);
-            if (self.m.extended and (c == 32 or (c >= 9 and c <= 13))) {
+            if (self.m.extended and (c == 32 or (c >= 9 and c <= 13)
+                or (self.isUnicode and (c == 133 or c == 8206 or c == 8207 or c == 8232 or c == 8233)))) {
                 self._skip(1);
                 more = true;
             } else if (self.m.extended and c == 35) {
@@ -439,7 +585,8 @@ pub class PcreParser {
                     place = self.at - 1;
                 }
             }
-            if (least >= 0 and (node.kind == NODE_PLACE or node.kind == NODE_FAIL)) {
+            if (least >= 0 and (node.kind == NODE_PLACE or node.kind == NODE_FAIL or node.kind == NODE_KEEP
+                or (node.kind == NODE_VERB and node.value != VERB_ACCEPT))) {
                 throw PcreError(NOTHING_TO_REPEAT, place);
             }
             if (least < 0) { more = false; } else {
@@ -516,23 +663,25 @@ pub class PcreParser {
         out.push(n);
         return out;
     }
-    safe func _checkCase(c: int): void {
-        if (self.m.caseless and self.isUnicode and c >= 128) {
-            throw PcreError("letters beyond ASCII of any case in regular expressions are not ported to loup-rabbitmq yet", self.at);
-        }
+    # With all that are the same if the case does not count.
+    safe modifier func _anyCase(set: CharSet): CharSet {
+        if (not self.isUnicode) { return set.caseless(); }
+        if (self.same.length() == 0) { self.same.push(SameLetters()); }
+        let same = self.same[0];
+        return same.andSame(set);
     }
-    safe func _charNode(c: int): PcreNode {
-        self._checkCase(c);
+    safe modifier func _charNode(c: int): PcreNode {
+        if (self.m.caseless and self.isUnicode and (c >= 128 or c == 75 or c == 83 or c == 107 or c == 115)) {
+            let one = CharSet();
+            one.add(c, c);
+            return setNode(self._anyCase(one));
+        }
         if (self.m.caseless and ((c >= 65 and c <= 90) or (c >= 97 and c <= 122))) {
             let set = CharSet();
             set.add(c, c);
             return setNode(set.caseless());
         }
         return plainNode(NODE_CHAR, c);
-    }
-    safe func _setNode(set: CharSet): PcreNode {
-        if (self.m.caseless) { return setNode(set.caseless()); }
-        return setNode(set);
     }
     # None if it is only something that changes how the rest is read.
     safe modifier func _atom(): PcreNode? {
@@ -592,7 +741,7 @@ pub class PcreParser {
             both.add(plainNode(NODE_CHAR, 13));
             both.add(plainNode(NODE_CHAR, 10));
             which.add(both);
-            which.add(setNode(rangesOf([10, 13, 133, 133, 8232, 8233])));
+            if (self.isAnyEnd) { which.add(setNode(rangesOf([10, 13, 133, 133, 8232, 8233]))); } else { which.add(setNode(rangesOf([10, 10, 13, 13]))); }
             out.add(which);
             return Some(out);
         }
@@ -609,16 +758,29 @@ pub class PcreParser {
             }
         }
         if (c == 107 or c == 103) { return self._reference(c); }
-        if (c == 67 or c == 75 or c == 88) {
-            throw PcreError("\\" + textOfCodes([c]) + " in regular expressions is not ported to loup-rabbitmq yet", self.at + 1);
+        if (c == 67) {
+            if (self.isUnicode) { throw PcreError("\\C in regular expressions is not ported to loup-rabbitmq yet", self.at + 1); }
+            self._skip(1);
+            return Some(setNode(rangesOf([0, LAST_CODE])));
+        }
+        if (c == 75) {
+            self._skip(1);
+            let keep = plainNode(NODE_KEEP, 0);
+            # (that is said only if nothing before it is wrong)
+            if (self.looks > 0) { self.numbers.push(NamedRef(keep, "")); }
+            return Some(keep);
+        }
+        if (c == 88) {
+            self._skip(1);
+            return Some(plainNode(NODE_CLUSTER, 0));
         }
         let e = self._escape(false);
-        if (e.kind == 1) { return Some(self._setNode(e.set)); }
+        if (e.kind == 1) { return Some(setNode(e.set)); }
         return Some(self._charNode(e.code));
     }
     safe func _same(n: int): PcreNode {
         var how = 0;
-        if (self.m.caseless) { how = 1; }
+        if (self.m.caseless) { if (self.isUnicode) { how = 2; } else { how = 1; } }
         let out = PcreNode(NODE_SAME, n, -1, how, CharSet());
         out.isAt(self.at - 1);
         self.numbers.push(NamedRef(out, ""));
@@ -630,9 +792,15 @@ pub class PcreParser {
         let start = self.at;
         var isNegative = false;
         var isBraced = false;
+        var isAhead = false;
         if (c == 103) {
             if (self._peek(0) == 60 or self._peek(0) == 39) {
-                throw PcreError("recursion in regular expressions is not ported to loup-rabbitmq yet", self.at);
+                var end = 39;
+                if (self._peek(0) == 60) { end = 62; }
+                self._skip(1);
+                let sign = self._peek(0);
+                if (isDigitCode(sign) or sign == 43 or sign == 45) { return Some(self._callNumbered(end)); }
+                return Some(self._callNamed(end));
             }
             if (self._peek(0) == 123) {
                 self._skip(1);
@@ -641,6 +809,9 @@ pub class PcreParser {
             if (self._peek(0) == 45) {
                 self._skip(1);
                 isNegative = true;
+            } else if (self._peek(0) == 43) {
+                self._skip(1);
+                isAhead = true;
             }
             if (isDigitCode(self._peek(0))) {
                 var n = 0;
@@ -654,10 +825,11 @@ pub class PcreParser {
                 if (isBraced) { self._skip(1); }
                 if (n == 0) { throw PcreError("a numbered reference must not be zero", self.at); }
                 if (isNegative) { n = self.groups + 1 - n; }
+                if (isAhead) { n = self.groups + n; }
                 if (n <= 0) { throw PcreError(NO_GROUP, start); }
                 return Some(self._same(n));
             }
-            if (not isBraced or isNegative) {
+            if (not isBraced or isNegative or isAhead) {
                 throw PcreError("\\g is not followed by a braced, angle-bracketed, or quoted name/number or by a plain number", self.at);
             }
             return Some(self._sameNamed(125));
@@ -677,6 +849,46 @@ pub class PcreParser {
         let out = self._same(0);
         out.isAt(place);
         self.refs.push(NamedRef(out, name));
+        return out;
+    }
+    # A number, perhaps from here on; -1 if there is none.
+    safe modifier func _numberHere(): int {
+        let sign = self._peek(0);
+        if (sign == 43 or sign == 45) {
+            self._skip(1);
+            if (not isDigitCode(self._peek(0))) { throw PcreError("digit expected after (?+ or (?-", self.at); }
+        }
+        if (not isDigitCode(self._peek(0))) { return -1; }
+        var n = 0;
+        while (isDigitCode(self._peek(0))) {
+            n = n * 10 + self._peek(0) - 48;
+            if (n > MOST_REPEATS) { throw PcreError("subpattern number is too big", self.at); }
+            self._skip(1);
+        }
+        if ((sign == 43 or sign == 45) and n == 0) { throw PcreError("a relative value of zero is not allowed", self.at); }
+        if (sign == 43) { n = self.groups + n; }
+        if (sign == 45) { n = self.groups + 1 - n; }
+        if (sign == 45 and n < 1) { throw PcreError(NO_GROUP, self.at); }
+        return n;
+    }
+    safe modifier func _callNumbered(end: int): PcreNode {
+        let out = plainNode(NODE_CALL, self._numberHere());
+        out.isAt(self.at);
+        if (self._peek(0) != end) {
+            if (end == 41) { throw PcreError(BAD_CALL, self.at); }
+            throw PcreError("\\g is not followed by a braced, angle-bracketed, or quoted name/number or by a plain number", self.at);
+        }
+        self._skip(1);
+        self.numbers.push(NamedRef(out, ""));
+        return out;
+    }
+    safe modifier func _callNamed(end: int): PcreNode {
+        let place = self.at;
+        let name = self._name(end);
+        let out = plainNode(NODE_CALL, 0);
+        out.isAt(place);
+        self.refs.push(NamedRef(out, name));
+        self.numbers.push(NamedRef(out, ""));
         return out;
     }
     # Up to and with what ends it.
@@ -706,6 +918,9 @@ pub class PcreParser {
     }
     safe modifier func _spaceSet(): CharSet {
         if (not self.isUnicode) { return rangesOf([9, 13, 32, 32]); }
+        return self._spacesOfAll();
+    }
+    safe func _spacesOfAll(): CharSet {
         let out = rangesOf([9, 13, 133, 133, 6158, 6158]);
         out.addAll(categorySet("Z"));
         return out;
@@ -723,10 +938,17 @@ pub class PcreParser {
         if (c == 119 or c == 87) { return setEscape(self._wordSet(), c == 87); }
         if (c == 115 or c == 83) { return setEscape(self._spaceSet(), c == 83); }
         if (c == 104 or c == 72) {
-            return setEscape(rangesOf([9, 9, 32, 32, 160, 160, 5760, 5760, 6158, 6158, 8192, 8202, 8239, 8239, 8287, 8287, 12288, 12288]),
-                c == 72);
+            return setEscape(rangesOf(BLANKS), c == 72);
         }
         if (c == 118 or c == 86) { return setEscape(rangesOf([10, 13, 133, 133, 8232, 8233]), c == 86); }
+        let isNumbered = self._peek(0) == 123 and self._peek(1) == 85 and self._peek(2) == 43;
+        if (c == 78 and (isNumbered or (not isInClass and self._peek(0) == 123 and not isDigitCode(self._peek(1))
+            and self._peek(1) != 44 and self._peek(1) != 32))) {
+            if (not isNumbered) { throw PcreError(NO_SUCH_ESCAPE, self.at); }
+            if (not self.isUnicode) { throw PcreError("\\N{U+dddd} is supported only in Unicode (UTF) mode", self.at); }
+            self._skip(2);
+            return charEscape(self._braced(16));
+        }
         if (c == 78 and not isInClass) { return setEscape(rangesOf([10, 10]), true); }
         if (c == 112 or c == 80) { return self._property(c == 80); }
         if (c == 97) { return charEscape(7); }
@@ -770,10 +992,13 @@ pub class PcreParser {
             }
             return charEscape(n);
         }
-        if (isInClass and (c == 66 or c == 78 or c == 82 or c == 88)) {
-            throw PcreError("escape sequence is invalid in character class", self.at);
+        if (c == 70 or c == 76 or c == 108 or c == 85 or c == 117) { throw PcreError(NO_SUCH_ESCAPE, self.at); }
+        if (isInClass and c == 103) { return charEscape(c); }
+        if (isInClass and c == 78) { throw PcreError("\\N is not supported in a class", self.at); }
+        if (isInClass and (c == 65 or c == 66 or c == 67 or c == 71 or c == 75 or c == 82 or c == 88 or c == 90 or c == 107 or c == 122)) {
+            throw PcreError("escape sequence is invalid in character class", self.at - 1);
         }
-        throw PcreError("unrecognized character follows \\", self.at);
+        throw PcreError("unrecognized character follows \\", self.at - 1);
     }
     # {…} with the number of a character in it.
     safe modifier func _braced(base: int): int {
@@ -786,7 +1011,7 @@ pub class PcreParser {
             self._skip(1);
             if (n > LAST_CODE) { throw PcreError("character code point value in \\x{} or \\o{} is too large", self.at); }
         }
-        if (digits == 0) { throw PcreError("digits missing after \\x or in \\x{} or \\o{} or \\N{U+}", self.at); }
+        if (digits == 0 and (self._peek(0) == 125 or self._peek(0) < 0)) { throw PcreError("digits missing after \\x or in \\x{} or \\o{} or \\N{U+}", self.at); }
         if (self._peek(0) != 125) {
             if (base == 8) { throw PcreError("non-octal character in \\o{} (closing brace missing?)", self.at); }
             throw PcreError("non-hex character in \\x{} (closing brace missing?)", self.at);
@@ -804,8 +1029,9 @@ pub class PcreParser {
                 opposite = not opposite;
                 self._skip(1);
             }
-            while (isWordCode(self._peek(0)) or self._peek(0) == 38) {
-                name.push(self._peek(0));
+            while (isWordCode(self._peek(0)) or [32, 38, 45, 58, 61].contains(self._peek(0))) {
+                let c = self._peek(0);
+                if (c == 61) { name.push(58); } else if (c != 32 and c != 45 and c != 95) { name.push(c); }
                 self._skip(1);
             }
             if (self._peek(0) != 125) { throw PcreError("malformed \\P or \\p sequence", self.at); }
@@ -816,9 +1042,34 @@ pub class PcreParser {
             self._skip(1);
             if (not isWordCode(name[0])) { throw PcreError("malformed \\P or \\p sequence", self.at); }
         }
-        let set = self._category(categoryNamed(name));
+        let set = self._propertyNamed(name);
         if (set.isEmpty()) { throw PcreError("unknown property after \\P or \\p", self.at); }
         return setEscape(set, opposite);
+    }
+    safe modifier func _propertyNamed(codes: list[int]): CharSet {
+        if (codes.length() == 0) { return CharSet(); }
+        var name = textOfCodes(codes).to_lowercase();
+        if (name == "xan") { return unionOf(["L", "N"]); }
+        if (name == "xsp" or name == "xps") { return self._spacesOfAll(); }
+        if (name == "xwd") { return unionOf(["L", "N", "Mn", "Pc"]); }
+        if (name == "xuc") { return rangesOf([36, 36, 64, 64, 96, 96, 160, 55295, 57344, LAST_CODE]); }
+        if (name.contains(":")) {
+            let parts = name.split(":");
+            if (parts.length() != 2) { return CharSet(); }
+            var kind = parts[0];
+            if (kind == "script") { kind = "sc"; }
+            if (kind == "scriptextensions") { kind = "scx"; }
+            if (kind == "bidiclass") { kind = "bc"; }
+            if (not ["sc", "scx", "bc"].contains(kind)) { return CharSet(); }
+            return propertySet(kind + ":" + parts[1]);
+        }
+        var category = categoryNamed(codes);
+        if (self.m.caseless and ["Lu", "Ll", "Lt"].contains(category)) { category = "L&"; }
+        let set = self._category(category);
+        if (not set.isEmpty()) { return set; }
+        let ofScript = propertySet("scx:" + name);
+        if (not ofScript.isEmpty()) { return ofScript; }
+        return propertySet(name);
     }
     # Whether there is [: … :] here.
     safe func _isPosix(from_: int): bool {
@@ -851,8 +1102,23 @@ pub class PcreParser {
     safe modifier func _posixSet(name: string): CharSet {
         if (self.isUnicode) {
             if (name == "alpha") { return self._category("L"); }
+            if (self.m.caseless and (name == "lower" or name == "upper")) { return self._category("L"); }
             if (name == "lower") { return self._category("Ll"); }
             if (name == "upper") { return self._category("Lu"); }
+            if (name == "blank") { return rangesOf(BLANKS); }
+            if (name == "cntrl") { return self._category("Cc"); }
+            if (name == "punct") {
+                let out = categorySet("P");
+                for (c in [36, 43, 60, 61, 62, 94, 96, 124, 126]) { out.add(c, c); }
+                return out;
+            }
+            if (name == "graph" or name == "print") {
+                # (what is not to be seen, but for most of what says how to write)
+                let not_ = unionOf(["Cc", "Cn", "Co", "Cs", "Zl", "Zp"]);
+                not_.addAll(rangesOf([1564, 1564, 6158, 6158, 8294, 8297]));
+                if (name == "graph") { not_.addAll(categorySet("Zs")); }
+                return not_.opposite();
+            }
             if (name == "alnum") { return unionOf(["L", "N"]); }
             if (name == "digit") { return self._category("Nd"); }
             if (name == "space") { return self._spaceSet(); }
@@ -882,6 +1148,8 @@ pub class PcreParser {
             self._skip(1);
         }
         let out = CharSet();
+        # Those that have a case.
+        let letters = CharSet();
         var isFirst = true;
         var isQuoted = false;
         # What a range may begin with, -1 if nothing.
@@ -903,7 +1171,9 @@ pub class PcreParser {
             } else if (self._isNext("\\Q")) {
                 self._skip(2);
                 isQuoted = true;
-            } else if (self._isNext("\\E")) { self._skip(2); } else {
+            } else if (self._isNext("\\E") or (self.m.extendedMore and (c == 32 or c == 9))) {
+                if (c == 92) { self._skip(2); } else { self._skip(1); }
+            } else {
                 isFirst = false;
                 if (self._isPosix(0)) {
                     let set = self._posix();
@@ -933,24 +1203,18 @@ pub class PcreParser {
             }
             if (code >= 0) {
                 if (isRange) {
-                    self._checkCase(code);
                     if (code < last) { throw PcreError("range out of order in character class", self.at - 1); }
-                    out.add(last, code);
+                    letters.add(last, code);
                     isRange = false;
                     last = -1;
                 } else {
-                    self._checkCase(code);
-                    out.add(code, code);
+                    letters.add(code, code);
                     last = code;
                 }
             }
         }
         self._skip(1);
-        if (self.m.caseless) {
-            let both = out.caseless();
-            if (isNot) { return both.opposite(); }
-            return both;
-        }
+        if (self.m.caseless) { out.addAll(self._anyCase(letters)); } else { out.addAll(letters); }
         if (isNot) { return out.opposite(); }
         return out;
     }
@@ -961,8 +1225,10 @@ pub class PcreParser {
     safe modifier func _inner(kind: int, value: int, how: int): PcreNode? {
         let out = PcreNode(kind, value, 0, how, CharSet());
         out.isAt(self.at - 3 - value);
-        if (kind == NODE_GROUP) { self.byNumber[value] = out; }
+        if (kind == NODE_GROUP and not self.byNumber.contains(value)) { self.byNumber[value] = out; }
+        if (kind == NODE_LOOK) { self.looks = self.looks + 1; }
         let inside = self._choices();
+        if (kind == NODE_LOOK) { self.looks = self.looks - 1; }
         self._closed();
         out.add(inside);
         return Some(out);
@@ -974,15 +1240,37 @@ pub class PcreParser {
     safe modifier func _named(end: int): PcreNode? {
         let place = self.at;
         let name = self._name(end);
-        if (self.names.contains(name)) {
-            throw PcreError("two named subpatterns have the same name (PCRE2_DUPNAMES not set)", self.at);
+        let number = self.groups + 1;
+        match self.called.get(number) {
+            Some(other) => {
+                if (other != name) { throw PcreError("different names for subpatterns of the same number are not allowed", self.at); }
+                return self._numbered();
+            }
+            None => {}
         }
-        self.names[name] = self.groups + 1;
+        self.called[number] = name;
+        match self.names.get(name) {
+            Some(known) => {
+                if (not self.m.twice) {
+                    throw PcreError("two named subpatterns have the same name (PCRE2_DUPNAMES not set)", self.at);
+                }
+                let to = known;
+                to.add(number);
+            }
+            None => {
+                let to = Numbers();
+                to.add(number);
+                self.names[name] = to;
+            }
+        }
         return self._numbered();
     }
     safe modifier func _group(): PcreNode? {
         self._skip(1);
-        if (self._peek(0) == 42) { return self._verb(); }
+        let after = self._peek(1);
+        if (self._peek(0) == 42 and (after == 58 or isWordCode(after))) {
+            return self._verb();
+        }
         if (self._peek(0) != 63) {
             if (self.m.plain) { return self._inner(NODE_ALL_OF, 0, 0); }
             return self._numbered();
@@ -1006,7 +1294,7 @@ pub class PcreParser {
             self._skip(2);
             return self._inner(NODE_LOOK, 1, how);
         }
-        if (c == 60) {
+        if (c == 60 and self._peek(1) != 42) {
             self._skip(1);
             return self._named(62);
         }
@@ -1020,17 +1308,177 @@ pub class PcreParser {
             self._skip(1);
             if (p == 60) { return self._named(62); }
             if (p == 61) { return Some(self._sameNamed(41)); }
-            if (p == 62) { throw PcreError("recursion in regular expressions is not ported to loup-rabbitmq yet", self.at); }
+            if (p == 62) { return Some(self._callNamed(41)); }
             if (p < 0) { throw PcreError("missing closing parenthesis", self.at - 1); }
             throw PcreError("unrecognized character after (?P", self.at);
         }
-        if (c == 82 or c == 38 or c == 43 or isDigitCode(c) or (c == 45 and isDigitCode(self._peek(1)))) {
-            throw PcreError("recursion in regular expressions is not ported to loup-rabbitmq yet", self.at);
+        if (c == 82) {
+            self._skip(1);
+            if (self._peek(0) != 41) { throw PcreError(BAD_CALL, self.at); }
+            self._skip(1);
+            return Some(plainNode(NODE_CALL, 0));
         }
-        if (c == 40 or c == 124 or c == 67) {
-            throw PcreError("(?" + textOfCodes([c]) + " in regular expressions is not ported to loup-rabbitmq yet", self.at);
+        if (c == 38) {
+            self._skip(1);
+            return Some(self._callNamed(41));
+        }
+        if (c == 43 or isDigitCode(c) or (c == 45 and isDigitCode(self._peek(1)))) { return Some(self._callNumbered(41)); }
+        if (c == 42 or (c == 60 and self._peek(1) == 42)) {
+            if (c == 42) { self._skip(1); } else { self._skip(2); }
+            return self._inner(NODE_LOOK, (c - 42) / 18, 2);
+        }
+        if (c == 124) {
+            self._skip(1);
+            let out = self._choicesOf(true);
+            self._closed();
+            return Some(out);
+        }
+        if (c == 40) { return self._condition(); }
+        if (c == 67) {
+            self._callout();
+            return None;
         }
         return self._modes();
+    }
+    # (?C), (?C1) or (?C"…"): nobody here asks to be called.
+    safe modifier func _callout(): void {
+        self._skip(1);
+        let c = self._peek(0);
+        if (isDigitCode(c)) {
+            var n = 0;
+            while (isDigitCode(self._peek(0))) {
+                n = n * 10 + self._peek(0) - 48;
+                if (n > 255) { throw PcreError("number after (?C is greater than 255", self.at); }
+                self._skip(1);
+            }
+        } else if (c != 41) {
+            if (not [96, 39, 34, 94, 37, 35, 36, 123].contains(c)) {
+                throw PcreError("closing parenthesis for (?C expected", self.at);
+            }
+            var end = c;
+            if (c == 123) { end = 125; }
+            self._skip(1);
+            var isOpen = true;
+            while (isOpen) {
+                if (self._peek(0) < 0) { throw PcreError("missing terminating delimiter for callout with string argument", self.at); }
+                if (self._peek(0) == end) {
+                    if (self._peek(1) == end) { self._skip(1); } else { isOpen = false; }
+                }
+                self._skip(1);
+            }
+        }
+        if (self._peek(0) != 41) { throw PcreError("closing parenthesis for (?C expected", self.at); }
+        self._skip(1);
+    }
+    # (?(…)…|…), at the second parenthesis.
+    safe modifier func _condition(): PcreNode? {
+        let start = self.at;
+        let out = plainNode(NODE_IF, IF_GROUP);
+        out.isAt(self.at);
+        let c = self._peek(1);
+        if (c == 63 or c == 42) {
+            let what = self._atom();
+            var isLook = false;
+            match what {
+                Some(look) => {
+                    if (look.kind == NODE_LOOK) {
+                        isLook = true;
+                        out.add(look);
+                    }
+                }
+                None => {}
+            }
+            if (not isLook) { throw PcreError("assertion expected after (?( or (?(?C)", start + 2); }
+            out.becomes(IF_LOOK);
+        } else {
+            self._skip(1);
+            let n = self._numberHere();
+            if (n >= 0) {
+                out.counts(n);
+                if (n == 0) { throw PcreError("invalid condition (?(0)", self.at); }
+                self.numbers.push(NamedRef(out, ""));
+                self._closed();
+            } else if (self._isNext("VERSION")) { self._version(out); } else if (self._isNext("R&")) {
+                self._skip(2);
+                out.becomes(IF_CALLED_AS);
+                self._conditionNamed(out, 41);
+            } else if (c == 60 or c == 39) {
+                self._skip(1);
+                if (c == 60) { self._conditionNamed(out, 62); } else { self._conditionNamed(out, 39); }
+                self._closed();
+            } else {
+                out.isAt(self.at);
+                let name = self._name(41);
+                var number = 0;
+                var isNumber = name.length() > 1 and name.startsWith("R");
+                for (i in 1..name.length()) {
+                    let d = name.byteAt(i) as int;
+                    if (isDigitCode(d) and number <= MOST_REPEATS) { number = number * 10 + d - 48; } else { isNumber = false; }
+                }
+                if (name == "DEFINE") { out.becomes(IF_NEVER); } else {
+                    if (name == "R") { out.becomes(IF_CALLED); }
+                    if (isNumber) {
+                        out.becomes(IF_CALLED_AS);
+                        out.isLong(number);
+                    }
+                    self.refs.push(NamedRef(out, name));
+                    self.numbers.push(NamedRef(out, ""));
+                }
+            }
+        }
+        let inside = self._choices();
+        self._closed();
+        if (inside.kind == NODE_ONE_OF) {
+            for (k in inside.kids) { out.add(k); }
+            if (out.value == IF_NEVER or inside.kids.length() > 2) {
+                # (said only if nothing before it is wrong)
+                out.isMany();
+                self.numbers.push(NamedRef(out, TOO_MANY));
+            }
+        } else {
+            out.add(inside);
+            out.add(plainNode(NODE_EMPTY, 0));
+        }
+        return Some(out);
+    }
+    safe modifier func _conditionNamed(to: PcreNode, end: int): void {
+        let node = to;
+        node.isAt(self.at);
+        let name = self._name(end);
+        self.refs.push(NamedRef(to, name));
+        self.numbers.push(NamedRef(to, ""));
+    }
+    # VERSION=10.4 or VERSION>=10.4: this is after 10.45.
+    safe modifier func _version(to: PcreNode): void {
+        let wrong = "syntax error or number too big in (?(VERSION condition";
+        self._skip(7);
+        let isAtLeast = self._peek(0) == 62;
+        if (isAtLeast) { self._skip(1); }
+        if (self._peek(0) != 61) { throw PcreError(wrong, self.at); }
+        self._skip(1);
+        var major = 0;
+        var minor = 0;
+        if (not isDigitCode(self._peek(0))) { throw PcreError(wrong, self.at); }
+        while (isDigitCode(self._peek(0)) and major < 1000) {
+            major = major * 10 + self._peek(0) - 48;
+            self._skip(1);
+        }
+        if (self._peek(0) == 46) {
+            self._skip(1);
+            if (not isDigitCode(self._peek(0))) { throw PcreError(wrong, self.at); }
+            minor = (self._peek(0) - 48) * 10;
+            self._skip(1);
+            if (isDigitCode(self._peek(0))) {
+                minor = minor + self._peek(0) - 48;
+                self._skip(1);
+            }
+        }
+        if (self._peek(0) != 41) { throw PcreError(wrong, self.at); }
+        self._skip(1);
+        let own = 1045;
+        let asked = major * 100 + minor;
+        let node = to;
+        if (own == asked or (isAtLeast and own > asked)) { node.becomes(IF_ALWAYS); } else { node.becomes(IF_NOT); }
     }
     # (?i) for the rest of the group, or (?i:…).
     safe modifier func _modes(): PcreNode? {
@@ -1055,11 +1503,20 @@ pub class PcreParser {
                 return inside;
             }
             if (c < 0) { throw PcreError("missing closing parenthesis", self.at - 1); }
-            if (c == 45 and isOn) { isOn = false; } else if (not next.turn(c, isOn)) {
+            if (c == 45 and isOn) { isOn = false; } else if (c == 120 and isOn and self._peek(0) == 120) {
+                self._skip(1);
+                let known = next.turn(c, true);
+                next.turnMore();
+            } else if (not next.turn(c, isOn)) {
                 throw PcreError("unrecognized character after (? or (?-", self.at - 1);
             }
         }
         return None;
+    }
+    safe modifier func _markNumber(name: string): int {
+        for (i in 0..self.marks.length()) { if (self.marks[i] == name) { return i; } }
+        self.marks.push(name);
+        return self.marks.length() - 1;
     }
     safe modifier func _verb(): PcreNode? {
         self._skip(1);
@@ -1069,15 +1526,57 @@ pub class PcreParser {
             self._skip(1);
         }
         let word = textOfCodes(name);
-        if ((word == "FAIL" or word == "F") and self._peek(0) == 41) {
+        let hasName = self._peek(0) == 58;
+        if (word != "" and word.to_lowercase() == word) {
+            if (not hasName) { throw PcreError("(*alpha_assertion) not recognized", self.at); }
             self._skip(1);
-            return Some(plainNode(NODE_FAIL, 0));
+            if (word == "atomic") { return self._inner(NODE_ATOMIC, 0, 0); }
+            if (word == "pla" or word == "positive_lookahead") { return self._inner(NODE_LOOK, 0, 0); }
+            if (word == "nla" or word == "negative_lookahead") { return self._inner(NODE_LOOK, 0, 1); }
+            if (word == "plb" or word == "positive_lookbehind") { return self._inner(NODE_LOOK, 1, 0); }
+            if (word == "nlb" or word == "negative_lookbehind") { return self._inner(NODE_LOOK, 1, 1); }
+            if (word == "napla" or word == "non_atomic_positive_lookahead") { return self._inner(NODE_LOOK, 0, 2); }
+            if (word == "naplb" or word == "non_atomic_positive_lookbehind") { return self._inner(NODE_LOOK, 1, 2); }
+            if (["sr", "asr", "script_run", "atomic_script_run", "scs", "scan_substring"].contains(word)) {
+                throw PcreError("(*" + word + " in regular expressions is not ported to loup-rabbitmq yet", self.at);
+            }
+            throw PcreError("(*alpha_assertion) not recognized", self.at);
         }
-        if (["ACCEPT", "COMMIT", "PRUNE", "SKIP", "THEN", "MARK", "", "CR", "CRLF", "ANY", "ANYCRLF", "NUL", "BSR_ANYCRLF",
-            "BSR_UNICODE", "LIMIT_HEAP"].contains(word) or word.to_lowercase() == word) {
+        if (["CR", "CRLF", "ANY", "ANYCRLF", "NUL"].contains(word)) {
             throw PcreError("(*" + word + " in regular expressions is not ported to loup-rabbitmq yet", self.at);
         }
-        throw PcreError("(*VERB) not recognized or malformed", self.at);
+        let known = ["", "MARK", "ACCEPT", "F", "FAIL", "COMMIT", "PRUNE", "SKIP", "THEN"];
+        if ((self._peek(0) != 41 and not hasName) or not known.contains(word)) {
+            throw PcreError("(*VERB) not recognized or malformed", self.at);
+        }
+        var mark: list[int] = [];
+        if (hasName) {
+            self._skip(1);
+            while (self._peek(0) != 41) {
+                if (self._peek(0) < 0) { throw PcreError("(*VERB) not recognized or malformed", self.at); }
+                mark.push(self._peek(0));
+                self._skip(1);
+            }
+        }
+        if ((word == "" or word == "MARK") and mark.length() == 0) { throw PcreError("(*MARK) must have an argument", self.at); }
+        self._skip(1);
+        if (word == "F" or word == "FAIL") { return Some(plainNode(NODE_FAIL, 0)); }
+        var which = VERB_MARK;
+        if (word == "ACCEPT") { which = VERB_ACCEPT; }
+        if (word == "COMMIT") { which = VERB_COMMIT; }
+        if (word == "PRUNE") { which = VERB_PRUNE; }
+        if (word == "SKIP") { which = VERB_SKIP; }
+        if (word == "THEN") {
+            which = VERB_THEN;
+            self.hasThen = true;
+        }
+        let out = plainNode(NODE_VERB, which);
+        if (word == "SKIP" and mark.length() > 0) { out.becomes(VERB_SKIP_TO); }
+        if (out.value == VERB_MARK or out.value == VERB_SKIP_TO) {
+            let n = self._markNumber(letterName(mark));
+            out.isLong(n);
+        }
+        return Some(out);
     }
 }
 safe func setEscape(set: CharSet, isNot: bool): Escape {
