@@ -85,6 +85,8 @@ def taken_over_by_another_node():
             keep = {"session_expiry": 100} if version == 5 else {}
             x = client(a, "one", version, clean=False, **keep)
             x.subscribe(("t", 1))
+            # (a node looks for the session among what it has heard so far, as upstream does)
+            until(lambda: len(queues(b)), 1)
             for i, n in enumerate([b, d, a, b]):
                 y = client(n, "one", version, clean=False, **keep)
                 assert y.present

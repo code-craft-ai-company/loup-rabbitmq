@@ -39,4 +39,27 @@ cp s_rsa.key forged.key
 # keys that a password protects
 for c in aes-128-cbc aes-192-cbc aes-256-cbc; do for h in hmacWithSHA1 hmacWithSHA256 hmacWithSHA512; do openssl pkcs8 -topk8 -in s_rsa.key -v2 $c -v2prf $h -passout pass:open-me -out locked_${c}_$h.key; done; openssl rsa -in s_rsa.key -traditional -$c -passout pass:open-me -out locked_${c}_old.key 2>/dev/null; done
 openssl ec -in s_p256.key -aes256 -passout pass:open-me -out locked_ec_old.key 2>/dev/null
+openssl pkcs8 -topk8 -in s_rsa.key -v2 des3 -passout pass:open-me -out locked_des3.key; openssl pkcs8 -topk8 -in s_rsa.key -v2 des3 -v2prf hmacWithSHA1 -passout pass:open-me -out locked_des3_sha1.key
+openssl rsa -in s_rsa.key -traditional -des3 -passout pass:open-me -out locked_des3_old.key 2>/dev/null
+old="-provider legacy -provider default"
+openssl pkcs8 -topk8 -in s_rsa.key $old -v1 PBE-MD5-DES -passout pass:open-me -out locked_md5_des.key; openssl pkcs8 -topk8 -in s_rsa.key $old -v1 PBE-SHA1-DES -passout pass:open-me -out locked_sha1_des.key
+openssl rsa -in s_rsa.key $old -traditional -des -passout pass:open-me -out locked_des_old.key 2>/dev/null
+# authorities that may only vouch for some names: limit NAME CONSTRAINTS; who NAME AUTHORITY SUBJECT NAMES
+limit() { newkey $1 p256; openssl req -new -key $1.key -subj "/CN=$1 CA" -out $1.csr 2>/dev/null; printf "basicConstraints=critical,CA:TRUE\nkeyUsage=keyCertSign\nnameConstraints=critical,@n\n[n]\n$2\n[dn]\nO=Loup\n[dn2]\nO=Other\n" > $1.ext
+ openssl x509 -req -in $1.csr -CA ${3:-ca}.pem -CAkey ${3:-ca}.key -CAcreateserial -days 365 -extfile $1.ext -out $1.pem 2>/dev/null; }
+who() { newkey $1 p256; openssl req -new -key $1.key -subj "$3" -out $1.csr 2>/dev/null; { [ -z "$4" ] && echo "keyUsage=digitalSignature" || echo "subjectAltName=$4"; } > $1.ext
+ openssl x509 -req -in $1.csr -CA $2.pem -CAkey $2.key -CAcreateserial -days 365 -extfile $1.ext -out $1.crt 2>/dev/null; cat $2.pem >> $1.crt; [ -z "$5" ] || cat $5.pem >> $1.crt; }
+limit onlyhosts "permitted;DNS.1=example.org\npermitted;DNS.2=localhost\nexcluded;DNS.1=secret.example.org"
+who l_in onlyhosts "/CN=x" "DNS:localhost,DNS:a.example.org"; who l_out onlyhosts "/CN=x" "DNS:localhost,DNS:badexample.org"; who l_ex onlyhosts "/CN=x" "DNS:localhost,DNS:b.secret.example.org"
+who l_star onlyhosts "/CN=x" "DNS:localhost,DNS:*.example.org"; who l_common onlyhosts "/CN=www.elsewhere.com" ""; who l_ip onlyhosts "/CN=x" "DNS:localhost,IP:9.9.9.9"
+limit onlynet "permitted;IP.1=127.0.0.0/255.0.0.0\npermitted;IP.2=::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+who l_net onlynet "/CN=x" "DNS:localhost,IP:127.0.0.1,IP:::1"; who l_nonet onlynet "/CN=x" "DNS:localhost,IP:128.0.0.1"; who l_no6 onlynet "/CN=x" "DNS:localhost,IP:::2"
+limit onlydir "permitted;dirName.1=dn\nexcluded;dirName.1=dn2"
+who l_dir onlydir "/O=loup/CN=x" "DNS:localhost"; who l_nodir onlydir "/CN=x" "DNS:localhost"; who l_exdir onlydir "/O=Other/CN=x" "DNS:localhost"
+limit onlymail "permitted;email.1=example.org\npermitted;email.2=me@other.org\npermitted;URI.1=.example.org"
+who l_mail onlymail "/CN=x/emailAddress=a@example.org" "DNS:localhost,email:me@other.org,URI:amqp://u:p@h.example.org:5672/x"; who l_nomail onlymail "/CN=x" "DNS:localhost,email:you@other.org"
+who l_nomail2 onlymail "/CN=x/emailAddress=a@b.example.org" "DNS:localhost"; who l_nouri onlymail "/CN=x" "DNS:localhost,URI:amqp://example.org/x"
+# and one step further down
+newkey below p256; openssl req -new -key below.key -subj "/CN=Below CA" -out below.csr 2>/dev/null; printf "basicConstraints=critical,CA:TRUE\nkeyUsage=keyCertSign" > below.ext; openssl x509 -req -in below.csr -CA onlyhosts.pem -CAkey onlyhosts.key -CAcreateserial -days 365 -extfile below.ext -out below.pem 2>/dev/null
+who l_deep below "/CN=x" "DNS:localhost" onlyhosts; who l_nodeep below "/CN=x" "DNS:localhost,DNS:elsewhere.com" onlyhosts
 rm -f *.csr *.ext *.srl; ls | wc -l

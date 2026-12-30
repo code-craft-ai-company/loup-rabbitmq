@@ -5,7 +5,7 @@
 
 PROBE is the program built from tests/harness/tls_probe, DIRECTORY has what tls_pki.sh made; `word` picks the cases with it in their name.
 """
-import random, socket, ssl, subprocess, sys, threading, time
+import os, random, socket, ssl, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from ports import free_port
 
@@ -276,6 +276,87 @@ def server_locked(name, password, *want):
     p.kill()
 
 
+def s_client(port, *options, session=None, save=None):
+    """One connection, which says something and hears it."""
+    more = (["-sess_in", session] if session else []) + (["-sess_out", save] if save else [])
+    return openssl(port, [b"hello there\n"], "-tls1_2", *options, *more, wait=0.3)
+
+
+@case
+def server_resumes(suite):
+    """OpenSSL's client goes on with its session, twice, and the server says so."""
+    s = Server(*cert("s_rsa"), "times=3"); f = tempfile.mktemp(dir=PKI)
+    options = ["-cipher", "ECDHE-RSA-" + suite, "-no_ticket"]
+    outs = [s_client(s.port, *options, save=f)] + [s_client(s.port, *options, session=f) for _ in range(2)]
+    said = s.said(); os.remove(f)
+    assert ["Reused, TLSv1.2" in o for o in outs] == [False, True, True] and all("hello there" in o for o in outs), (said, outs[1][-900:])
+    assert [x.endswith(" again") for x in said if x.startswith("agreed")] == [False, True, True] and said.count("ended") == 3, said
+
+
+@case
+def server_resumes_certified(how):
+    """The client's certificate is known again; with resumption off nothing is."""
+    s = Server(*cert("s_rsa"), f"trust={PKI}/ca.pem", "need=1", "times=2", *(["resumes=0"] if how == "off" else [])); f = tempfile.mktemp(dir=PKI)
+    mine = ["-cert", f"{PKI}/c_rsa.crt", "-key", f"{PKI}/c_rsa.key", "-no_ticket"]
+    s_client(s.port, *mine, save=f); out = s_client(s.port, *mine, **({"session": f} if how == "good" else {}))
+    said = [x for x in s.said() if x.startswith("agreed")]
+    if os.path.exists(f): os.remove(f)
+    assert "hello there" in out and [x.split()[3] for x in said] == ["2", "2"], said
+    assert said[1].endswith(" again") == (how == "good"), said
+
+
+@case
+def server_resumes_by_secret(first, then):
+    """Whether the secret comes from the whole handshake ("extended") has to be the same both times."""
+    s = Server(*cert("s_rsa"), "times=2"); kept = None; seen = []
+    c = context(False, version=12); c.options |= ssl.OP_NO_TICKET; usual = c.options
+    for how in first, then:
+        c.options = usual | (how == "plain")  # (1 is SSL_OP_NO_EXTENDED_MASTER_SECRET)
+        try:
+            with c.wrap_socket(socket.create_connection(("127.0.0.1", s.port)), server_hostname="localhost", session=kept) as k:
+                k.sendall(b"hey"); assert k.recv(9) == b"hey"
+                kept = k.session; seen.append(k.session_reused)
+        except ssl.SSLError: seen.append("refused")
+    said = s.said(); assert seen == [False, {"plain plain": True, "plain extended": False, "extended plain": "refused"}[first + " " + then]], (seen, said)
+
+
+@case
+def server_resumes_not(why):
+    """A session of another server, or with a suite that the client does not offer any more: a whole handshake."""
+    a, b = Server(*cert("s_rsa"), "times=2"), Server(*cert("s_rsa")); f = tempfile.mktemp(dir=PKI)
+    s_client(a.port, "-no_ticket", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384", save=f)
+    suite = "AES128-GCM-SHA256" if why == "suite" else "AES256-GCM-SHA384"
+    out = s_client((b if why == "another" else a).port, "-no_ticket", "-cipher", "ECDHE-RSA-" + suite, session=f); os.remove(f)
+    for s in a, b: s.p.kill()
+    assert "New, TLSv1.2" in out and "hello there" in out, out[-900:]
+
+
+@case
+def client_resumes(suite, whose):
+    if whose == "openssl":
+        c = context(True, "s_rsa", 12, suites="ECDHE-RSA-" + suite); c.options |= ssl.OP_NO_TICKET
+        l = socket.create_server(("127.0.0.1", 0)); reused = []
+
+        def serve():
+            for _ in range(3):
+                s, _a = l.accept()
+                with c.wrap_socket(s, server_side=True) as k:
+                    reused.append(k.session_reused)
+                    while d := k.recv(65536): k.sendall(d)
+        t = threading.Thread(target=serve, daemon=True); t.start()
+        said = client(l.getsockname()[1], "times=3"); t.join(10)
+        assert reused == [False, True, True], (reused, said)
+    else:
+        s = Server(*cert("s_rsa"), "times=3"); said = client(s.port, "times=3", "version=12", f"suite=ECDHE-RSA-{suite}"); s.said()
+    assert [x.endswith(" again") for x in said if x.startswith("agreed")] == [False, True, True] and said.count("got 1000") == 3, said
+
+
+@case
+def client_resumes_off():
+    s = Server(*cert("s_rsa"), "times=2"); said = client(s.port, "times=2", "version=12", "resumes=0"); s.said()
+    assert len(said) == 4 and "again" not in str(said), said
+
+
 def first_flight(version):
     """What a client says first."""
     i, o = ssl.MemoryBIO(), ssl.MemoryBIO()
@@ -380,6 +461,15 @@ for n, t, h, w in [("s_rsa", "ca", "localhost", ""), ("s_rsa", "ca", "127.0.0.1"
                    ("far", "ca", "localhost", "path_len_constraint_violated"), ("close", "ca", "localhost", ""),
                    ("forged", "ca", "localhost", "invalid_signature")]:
     client_judges(n, t, h, w)
+for n in "l_in l_ip l_net l_dir l_mail l_deep".split(): client_judges(n, "ca", "localhost", "")
+for n in "l_out l_ex l_star l_nonet l_no6 l_nodir l_exdir l_nomail l_nomail2 l_nouri l_nodeep".split(): client_judges(n, "ca", "localhost", "name_not_permitted")
+client_judges("l_common", "ca", "www.elsewhere.com", "name_not_permitted")
+for suite in SUITES12:
+    server_resumes(suite)
+    client_resumes(suite, "openssl"); client_resumes(suite, "loup")
+for a, b in ("plain", "plain"), ("plain", "extended"), ("extended", "plain"): server_resumes_by_secret(a, b)
+server_resumes_certified("good"); server_resumes_certified("off"); server_resumes_not("another"); server_resumes_not("suite"); client_resumes_off()
+for n in "des3 des3_sha1 des3_old md5_des sha1_des des_old".split(): server_locked("locked_" + n, "open-me"); server_locked("locked_" + n, "wrong", "DerError")
 client_openssl_update()
 server_nonsense("http", b"GET / HTTP/1.1\r\n\r\n".hex()); server_nonsense("short", "160301"); server_nonsense("long", "1603034900")
 server_nonsense("hello", "160301000401000000"); server_nonsense("data", "1703030001ff"); server_nonsense("large", "160301000501ffffff00")

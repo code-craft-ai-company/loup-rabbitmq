@@ -1,0 +1,156 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Which names an authority may vouch for (RFC 5280, section 4.2.1.10).
+
+from loup_tls.tls_certificate import (AltName, Certificate, NameLimit);
+from loup_tls.tls_der import (DER_LIST, DER_NAME, derAscii, derName, derNeeded, derPart);
+from loup_tls.tls_names import (isNamed, plainNames);
+
+const EMAIL: string = "1.2.840.113549.1.9.1";
+const COMMON: string = "2.5.4.3";
+
+# Whether the attributes in two parts of a name are the same, whatever kind of text they are.
+func sameStep(a: list[int], from_: int, end: int, b: list[int], from2: int, end2: int): bool {
+    var i = from_;
+    var k = from2;
+    while (i < end and k < end2) {
+        let one = derNeeded(a, i, end, DER_LIST);
+        let two = derNeeded(b, k, end2, DER_LIST);
+        let kind = derNeeded(a, one.from_, one.end, DER_NAME);
+        let kind2 = derNeeded(b, two.from_, two.end, DER_NAME);
+        if (derName(a, kind) != derName(b, kind2)) { return false; }
+        let value = derPart(a, kind.end, one.end);
+        let value2 = derPart(b, kind2.end, two.end);
+        var same = value.length() == value2.length();
+        if (same) { for (x in 0..value.length()) { if (a[value.from_ + x] != b[value2.from_ + x]) { same = false; } } }
+        if (not same) {
+            try {
+                if (derAscii(a, value).to_lowercase() != derAscii(b, value2).to_lowercase()) { return false; }
+            } catch (Exception as e) { return false; }
+        }
+        i = one.end;
+        k = two.end;
+    }
+    return i == end and k == end2;
+}
+# Whether the name that is in `a` from `from_` to `end` begins with the one that `b` is.
+func isBelow(a: list[int], from_: int, end: int, b: list[int]): bool {
+    let top = derNeeded(b, 0, b.length(), DER_LIST);
+    var i = from_;
+    var k = top.from_;
+    while (k < top.end) {
+        if (i >= end) { return false; }
+        let step = derPart(a, i, end);
+        let want = derPart(b, k, top.end);
+        if (not sameStep(a, step.from_, step.end, b, want.from_, want.end)) { return false; }
+        i = step.end;
+        k = want.end;
+    }
+    return true;
+}
+func isHostIn(host: string, limit: string): bool {
+    if (limit.startsWith(".")) { return host.endsWith(limit); }
+    return host == limit;
+}
+func hostOfUri(uri: string): string {
+    let at = uri.indexOf("://");
+    if (at < 0) { return ""; }
+    var rest = uri.substring(at + 3, uri.length());
+    for (end in ["/", "?", "#"]) { let n = rest.indexOf(end); if (n >= 0) { rest = rest.substring(0, n); } }
+    let user = rest.lastIndexOf("@");
+    if (user >= 0) { rest = rest.substring(user + 1, rest.length()); }
+    let port = rest.lastIndexOf(":");
+    if (port >= 0 and not rest.endsWith("]")) { rest = rest.substring(0, port); }
+    return rest;
+}
+## Whether a name that is of the limit's kind is within it.
+pub func isWithin(n: AltName, limit: NameLimit): bool {
+    let name = n.text.to_lowercase();
+    let l = limit.name.text.to_lowercase();
+    if (n.kind == "dNSName") {
+        if (l == "" or name == l) { return true; }
+        if (l.startsWith(".")) { return name.endsWith(l); }
+        if (name.endsWith("." + l)) { return true; }
+        # (one with an asterisk may be of a host that is excluded)
+        return not limit.isPermitted and isNamed(name, l);
+    }
+    if (n.kind == "rfc822Name") {
+        let at = n.text.lastIndexOf("@");
+        if (at < 0) { return not limit.isPermitted; }
+        let host = name.substring(at + 1, name.length());
+        let want = limit.name.text.lastIndexOf("@");
+        if (want < 0) { return isHostIn(host, l); }
+        # (what is before the @ counts as it is written)
+        return n.text.substring(0, at) == limit.name.text.substring(0, want) and host == l.substring(want + 1, l.length());
+    }
+    if (n.kind == "uniformResourceIdentifier") {
+        let host = hostOfUri(name);
+        if (host == "") { return not limit.isPermitted; }
+        return isHostIn(host, l);
+    }
+    if (n.kind == "iPAddress") {
+        let size = n.data.length();
+        if (limit.name.data.length() != size * 2) { return false; }
+        for (i in 0..size) {
+            let mask = limit.name.data[size + i];
+            if (n.data[i] & mask != limit.name.data[i] & mask) { return false; }
+        }
+        return true;
+    }
+    if (n.kind == "directoryName") {
+        let whole = derNeeded(n.data, 0, n.data.length(), DER_LIST);
+        return isBelow(n.data, whole.from_, whole.end, limit.name.data);
+    }
+    # what cannot be told counts against it
+    return not limit.isPermitted;
+}
+func mayBe(n: AltName, limits: list[NameLimit]): bool {
+    var isLimited = false;
+    var isIn = false;
+    for (l in limits) {
+        if (l.name.kind != n.kind) { continue; }
+        let within = isWithin(n, l);
+        if (not l.isPermitted) { if (within) { return false; } } else {
+            isLimited = true;
+            if (within) { isIn = true; }
+        }
+    }
+    return isIn or not isLimited;
+}
+## Whether `by` may vouch for the names in `c`. `isServers`: `c` is a server's own certificate.
+pub func mayVouchFor(by: Certificate, c: Certificate, isServers: bool): bool {
+    let limits = by.limits;
+    if (limits.length() == 0) { return true; }
+    var hasHosts = false;
+    for (n in c.names) {
+        if (n.kind == "dNSName") { hasHosts = true; }
+        if (not mayBe(n, limits)) { return false; }
+    }
+    let nothing: list[int] = [];
+    for (mail in plainNames(c, EMAIL)) {
+        let n = AltName("rfc822Name", mail, nothing);
+        if (not mayBe(n, limits)) { return false; }
+    }
+    # (the subject's name is a host's if there are no others)
+    if (isServers and not hasHosts) {
+        for (host in plainNames(c, COMMON)) {
+            if (not host.contains(".")) { continue; }
+            let n = AltName("dNSName", host, nothing);
+            if (not mayBe(n, limits)) { return false; }
+        }
+    }
+    if (c.subject.length() == 0) { return true; }
+    var isIn = false;
+    var isLimited = false;
+    for (l in limits) {
+        if (l.name.kind != "directoryName") { continue; }
+        let within = isBelow(c.der, c.subject.from_, c.subject.end, l.name.data);
+        if (not l.isPermitted) { if (within) { return false; } } else {
+            isLimited = true;
+            if (within) { isIn = true; }
+        }
+    }
+    return isIn or not isLimited;
+}

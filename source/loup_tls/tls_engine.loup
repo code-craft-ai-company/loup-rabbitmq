@@ -5,7 +5,8 @@
 # One connection of TLS 1.3 (RFC 8446) or 1.2 (RFC 5246, with ECDHE and AEAD ciphers only), as either side, without the socket:
 # what comes goes into `raw`, `work` makes of it what the other side said, in `clear`, and what there is to send is in `out`.
 #
-# Not here: resumed sessions, early data, keys agreed before, and what is older than TLS 1.2. Nobody needs them to connect.
+# Sessions are taken up again in TLS 1.2, by their identifiers, as Erlang's `ssl` does. Not here: tickets (it gives none out unless it is
+# told to), early data, keys agreed before, and what is older than TLS 1.2. Nobody needs them to connect.
 
 from io.buffer import (Buffer, BufferView);
 from loup_tls.tls_aead import (RecordKey, TAG, hasAes);
@@ -21,6 +22,7 @@ from loup_tls.tls_messages import (ALERT_BAD_CERTIFICATE, ALERT_BAD_RECORD, ALER
 from loup_tls.tls_names import (goesByName);
 from loup_tls.tls_numbers import (curve25519, curveBytes, curvePublic, curveShared, isScalar);
 from loup_tls.tls_revocation import (REVOKED, Revocations);
+from loup_tls.tls_sessions import (SavedSession, TlsSessions, sessionName);
 from loup_tls.tls_signatures import (ChainPath, FOR_CLIENTS, FOR_SERVERS, chainProblem, goesWith, isSignedBy, randomOctets,
     signWith);
 
@@ -100,6 +102,9 @@ pub class TlsContext {
     pub var schemes: list[int];
     ## Whether this side's order of them counts, or the client's.
     pub var ownOrder: bool;
+    ## Whether sessions of TLS 1.2 are taken up again, and those there are.
+    pub var resumes: bool;
+    pub var sessions: TlsSessions;
     ## What a client says it speaks (ALPN), "" for nothing.
     pub var protocol: string;
     pub func constructor(isServer: bool) {
@@ -118,8 +123,18 @@ pub class TlsContext {
         self.groups = [X25519, 23, 24, 25];
         self.schemes = [1027, 1283, 1539, 2055, 2052, 2053, 2054, 2057, 2058, 2059, 1025, 1281, 1537];
         self.ownOrder = true;
+        self.resumes = true;
+        self.sessions = TlsSessions();
         self.protocol = "";
     }
+    ## Goes on with the sessions of `before`, which had the same files and options, if they are the same still.
+    pub modifier func follows(before: TlsContext): void {
+        if (sameCertificates(self.chain, before.chain) and sameCertificates(self.trusted, before.trusted)) {
+            self.sessions = before.sessions;
+        }
+    }
+    ## Whether somebody has a say in each certificate that may have changed their mind since.
+    pub func asksAround(): bool { return self.judge != None or self.revoked != None; }
     pub modifier func own(key: PrivateKey): void { self.key = Some(KeyBox(key)); }
     pub modifier func judgedBy(judge: TlsJudge): void { self.judge = Some(JudgeBox(judge)); }
     pub modifier func looksInto(lists: Revocations): void { self.revoked = Some(ListsBox(lists)); }
@@ -143,6 +158,11 @@ pub class TlsContext {
     }
 }
 
+func sameCertificates(a: Certificates, b: Certificates): bool {
+    if (a.items.length() != b.items.length()) { return false; }
+    for (i in 0..a.items.length()) { if (not a.items[i].isSame(b.items[i])) { return false; } }
+    return true;
+}
 func reversedNumber(n: int): int {
     var out: wrapping int = 0;
     for (i in 0..8) { out = (out << 8) | (((n >> (i * 8)) & 255) as wrapping int); }
@@ -172,6 +192,9 @@ class TlsSecrets {
     pub let master: Octets;
     pub let peerPoint: Octets;
     pub let transcript: Octets;
+    ## What a client would go on with, and whether this connection does go on with something.
+    pub var offered: SavedSession?;
+    pub var isResumed: bool;
     pub func constructor() {
         self.mine = Octets();
         self.random = Octets();
@@ -182,6 +205,8 @@ class TlsSecrets {
         self.master = Octets();
         self.peerPoint = Octets();
         self.transcript = Octets();
+        self.offered = None;
+        self.isResumed = false;
     }
 }
 
@@ -261,8 +286,11 @@ pub class TlsEngine {
         self.secrets.random.add(random);
         if (not context.isServer) {
             self.group = context.groups[0];
-            let session = randomOctets(32);
-            self.secrets.session.add(session);
+            if (context.resumes and context.has12) { self.secrets.offered = context.sessions.find(name, clock); }
+            match self.secrets.offered {
+                Some(s) => { let id = s.idBytes(); self.secrets.session.add(id); }
+                None => { let session = randomOctets(32); self.secrets.session.add(session); }
+            }
             self._makeKey();
             self._sendHello([]);
             self.state = C_HELLO;
@@ -271,6 +299,8 @@ pub class TlsEngine {
     pub func isOpen(): bool { return self.state == OPEN; }
     ## Nothing more can be read or written.
     pub func isOver(): bool { return self.state == OVER; }
+    ## Whether it goes on with an earlier session.
+    pub func isResumed(): bool { return self.secrets.isResumed; }
     pub func facts(): SuiteFacts { return suiteNumbered(self.suite)!; }
 
     # ---- Records that go out ----
@@ -389,6 +419,8 @@ pub class TlsEngine {
         self._end();
     }
     safe modifier func _end(): void {
+        # (what did not work out this time is not tried again)
+        if (self.secrets.isResumed and self.state != OPEN) { self.context.sessions.forget(self._sessionName()); }
         self.state = OVER;
         self.secrets.mine.wipe();
         self.secrets.readSecret.wipe();
@@ -907,6 +939,7 @@ pub class TlsEngine {
         if (not isNew) {
             self.version = TLS12;
             self.secrets.transcript.add(whole);
+            if (self._goesOn(h)) { return; }
             self._serve12(h, scheme);
             return;
         }
@@ -1029,13 +1062,8 @@ pub class TlsEngine {
     }
 
     # ---- TLS 1.2 ----
-    safe modifier func _serve12(h: TlsHello, scheme: int): void {
+    safe modifier func _serverHello12(): void {
         let c = self.context;
-        self.group = 0;
-        for (g in c.groups) { if (self.group == 0 and h.groups.contains(g)) { self.group = g; } }
-        # (one that names no groups takes P-256)
-        if (h.groups.length() == 0) { self.group = 23; }
-        if (self.group == 0) { throw TlsTrouble(ALERT_HANDSHAKE, "no_suitable_groups"); }
         if (c.has13) {
             # tells a client that could do better that somebody meddled
             let mark = lowerRandom();
@@ -1046,7 +1074,8 @@ pub class TlsEngine {
         let whole = m.open_(3);
         m.u16(TLS12);
         m.add(self.secrets.random.items);
-        m.u8(0);
+        m.u8(self.secrets.session.length());
+        m.add(self.secrets.session.items);
         m.u16(self.suite);
         m.u8(0);
         let all = m.open_(2);
@@ -1055,6 +1084,74 @@ pub class TlsEngine {
         m.close(all, 2);
         m.close(whole, 3);
         self._send(m);
+    }
+    # What the session is kept under.
+    func _sessionName(): string {
+        if (self.context.isServer) { return sessionName(self.secrets.session.items); }
+        return self.name;
+    }
+    # Whether what was agreed on then would be agreed on now.
+    func _holds(s: SavedSession): bool {
+        let c = self.context;
+        if (s.certificates() == 0) { return c.isServer and not (c.verifies and c.needsPeer); }
+        if (not c.verifies) { return true; }
+        if (c.asksAround()) { return false; }
+        let der = s.certificate(0);
+        return Certificate(der).inTime(self.clock) == 0;
+    }
+    safe modifier func _takeUp(s: SavedSession): void {
+        self.secrets.isResumed = true;
+        self._choose(s.suite);
+        self.isExtended = s.isExtended;
+        let master = s.master();
+        self.secrets.master.become(master);
+        for (i in 0..s.certificates()) {
+            let der = s.certificate(i);
+            let c = Certificate(der);
+            self.peer.add(c);
+        }
+        self._expand12();
+    }
+    # Goes on with the session that a client names, if there is one; the server's word is the first then.
+    safe modifier func _goesOn(h: TlsHello): bool {
+        let c = self.context;
+        if (not c.resumes or h.session.length() == 0) { return false; }
+        match c.sessions.find(sessionName(h.session), self.clock) {
+            Some(s) => {
+                if (not h.suites.contains(s.suite) or not c.suites.contains(s.suite) or not self._holds(s)) { return false; }
+                if (s.isExtended and not h.isExtended) { throw TlsTrouble(ALERT_HANDSHAKE, "no extended master secret this time"); }
+                if (h.isExtended and not s.isExtended) { return false; }
+                self.secrets.session.become(h.session);
+                self.suite = s.suite;
+                self._serverHello12();
+                self._takeUp(s);
+                self._sendFinished12();
+                self.state = T_FINISHED;
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    safe modifier func _keepSession(): void {
+        let c = self.context;
+        if (not c.resumes or self.secrets.session.length() == 0) { return; }
+        let s = SavedSession(self.secrets.session.items, self.suite, self.secrets.master.items, self.isExtended, self.clock);
+        for (p in self.peer.items) { s.showed(p.der); }
+        c.sessions.keep(self._sessionName(), s);
+    }
+    safe modifier func _serve12(h: TlsHello, scheme: int): void {
+        let c = self.context;
+        self.group = 0;
+        for (g in c.groups) { if (self.group == 0 and h.groups.contains(g)) { self.group = g; } }
+        # (one that names no groups takes P-256)
+        if (h.groups.length() == 0) { self.group = 23; }
+        if (self.group == 0) { throw TlsTrouble(ALERT_HANDSHAKE, "no_suitable_groups"); }
+        self.secrets.session.wipe();
+        if (c.resumes) {
+            let session = randomOctets(32);
+            self.secrets.session.add(session);
+        }
+        self._serverHello12();
         self._sendCertificate(false);
         self._makeKey();
         let own = self._ownPoint();
@@ -1117,6 +1214,11 @@ pub class TlsEngine {
             let master = prf12(h, agreed, "master secret", seed.items, 48);
             self.secrets.master.become(master);
         }
+        self._expand12();
+    }
+    safe modifier func _expand12(): void {
+        let h = self.hash;
+        let isServer = self.context.isServer;
         let seed2 = Octets();
         if (isServer) { seed2.add(self.secrets.random.items); seed2.add(self.secrets.theirRandom.items); }
         if (not isServer) { seed2.add(self.secrets.theirRandom.items); seed2.add(self.secrets.random.items); }
@@ -1165,7 +1267,9 @@ pub class TlsEngine {
         let want = self._code12(not self.context.isServer);
         if (not sameBytes(want, body)) { throw TlsTrouble(ALERT_DECRYPT, "decrypt_error"); }
         self.secrets.transcript.add(whole);
-        if (self.context.isServer) { self._sendFinished12(); }
+        # (who takes up a session again ends the other way around)
+        if (self.context.isServer != self.secrets.isResumed) { self._sendFinished12(); }
+        if (not self.secrets.isResumed) { self._keepSession(); }
         self._opened();
     }
 
@@ -1246,6 +1350,7 @@ pub class TlsEngine {
         if ((isNew and not c.has13) or (not isNew and (not c.has12 or h.version != TLS12))) {
             throw TlsTrouble(ALERT_VERSION, "protocol_version");
         }
+        if (isNew and not sameBytes(h.session, self.secrets.session.items)) { throw TlsTrouble(ALERT_ILLEGAL, "another session"); }
         let suite = h.suites[0];
         if (not c.suites.contains(suite) or suiteNumbered(suite)!.isNew != isNew) { throw TlsTrouble(ALERT_ILLEGAL,
             "another cipher suite"); }
@@ -1263,6 +1368,20 @@ pub class TlsEngine {
             self.version = TLS12;
             self.isExtended = h.isExtended;
             self.secrets.transcript.add(whole);
+            match self.secrets.offered {
+                Some(s) => {
+                    if (sameBytes(h.session, self.secrets.session.items)) {
+                        if (s.suite != suite or s.isExtended != h.isExtended) { throw TlsTrouble(ALERT_ILLEGAL,
+                            "another session than the one it is called"); }
+                        if (not self._holds(s)) { throw TlsTrouble(ALERT_HANDSHAKE, "the session is over"); }
+                        self._takeUp(s);
+                        self.state = D_FINISHED;
+                        return;
+                    }
+                }
+                None => {}
+            }
+            self.secrets.session.become(h.session);
             self.state = D_CERT;
             return;
         }

@@ -241,10 +241,10 @@ def backlog(k, mode="on-confirm"):
             q.publish("src", *[body] * 500)
             sent += 500
             until(lambda: q.count("src") < 4000, 20)
-            if sent == 8000: before = B.rss_kb()
-        more = B.rss_kb() - before
+            if sent == 8000: before = B.own_kb()
+        more = B.own_kb() - before
         until(lambda: status()["forwarded"] == sent, 20)
-        assert more < 30000, "%d KB more" % more
+        assert more < 8000, "%d KB more" % more
 
 
 for k_ in "net", "ten", "net_ten", "ten_net", "local_ten": TESTS.append(("backlog_" + k_, lambda k=k_: backlog(k)))

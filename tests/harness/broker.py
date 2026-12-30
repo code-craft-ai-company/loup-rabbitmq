@@ -103,6 +103,11 @@ class Broker:
         with open("/proc/%d/statm" % self.process.pid) as f:
             return int(f.read().split()[1]) * 4
 
+    def own_kb(self):
+        """Without the files that are looked at through memory, whose pages the kernel takes back when it needs them."""
+        with open("/proc/%d/status" % self.process.pid) as f:
+            return next(int(x.split()[1]) for x in f if x.startswith("RssAnon"))
+
     def open_files(self):
         return len(os.listdir("/proc/%d/fd" % self.process.pid))
 

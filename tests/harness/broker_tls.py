@@ -432,6 +432,25 @@ def configurations():
 
 
 @test
+def sessions_go_on():
+    """TLS 1.2: a client that comes again needs no whole handshake, is known by its certificate all the same, and `reuse_sessions` ends that."""
+    base = options("ssl_options", more="verify = verify_peer\nfail_if_no_peer_cert = true") + "listeners.ssl.1 = %(tls)d\n"
+    for more, want in ("", [False, True, True]), ("ssl_options.reuse_sessions = false\n", [False] * 3):
+        b, p = own(base + more)
+        with b:
+            c = context(cert="c_rsa", version=ssl.TLSVersion.TLSv1_2)
+            c.options |= ssl.OP_NO_TICKET
+            seen, kept = [], None
+            for _ in range(3):
+                with c.wrap_socket(socket.create_connection(("127.0.0.1", p["tls"])), server_hostname="localhost", session=kept) as s:
+                    s.sendall(b"AMQP\0\0\x09\x01")
+                    assert s.recv(1) == b"\1"
+                    kept = s.session
+                    seen.append(s.session_reused)
+            assert seen == want, (more, seen)
+
+
+@test
 def management_listeners():
     o = options("ssl_options")
     # only TLS; nothing listens without it

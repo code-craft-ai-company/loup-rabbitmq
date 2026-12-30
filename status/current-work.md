@@ -280,8 +280,13 @@ than in the rest. `tests/harness/broker_tls.py` checks the broker with it.
   `amqp_client.ssl_options.*` and `amqp10_client.ssl_options.*`, and the parameters of `amqps://` URIs. Certificate files are read again every two minutes.
 - Suites: AES-GCM and ChaCha20-Poly1305, with ECDHE over X25519, P-256, P-384 and P-521; certificates with RSA, ECDSA and Ed25519 keys. AES is only offered on
   processors with instructions for it, as anything else would tell of the key by its time.
-- Not there, and refused if it is configured: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman, pre-shared keys. Also not
-  there: resumed sessions (every connection makes a whole handshake), name constraints, keys that 3DES protects.
+- Not there, and refused if it is configured: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman, pre-shared keys.
+- Sessions of TLS 1.2 are taken up again by their identifiers, for listeners and for connections that the broker opens, unless
+  `reuse_sessions = false`: up to 1000 of them per listener's settings, for a day, in memory. If the trust store or lists of revoked certificates have a
+  say in a certificate, there is always a whole handshake (Erlang's `ssl` would not ask again). Tickets there are none, nor does Erlang give any out unless it is told to,
+  which `rabbitmq.conf` cannot.
+- Name constraints of authorities count, as in Erlang not those of a root itself. A name with an asterisk that would cover an excluded host is refused.
+- Key files may be locked with AES, 3DES or DES (PBES2, PBES1 with DES, and `DEK-Info`); the way of PKCS#12 (`-v1 PBE-SHA1-3DES`) is refused.
 - TLS between nodes: see "A cluster".
 - Certificates that were taken back: `crl_check` (`true`, `peer` or `best_effort`) wherever upstream has it, and `ssl_options.crl_sources.*`.
   With an `http` source each handshake fetches the lists that the client's certificates name, as upstream does, once the client is
