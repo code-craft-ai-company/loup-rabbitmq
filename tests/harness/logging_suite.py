@@ -238,6 +238,9 @@ def syslog_over(transport, context, more=""):
         time.sleep(1.5)
         assert b.tool("add_vhost", "again")[0] == 0
         until(lambda: any("'again'" in g for g in s.got))
+        # the last words get there, too
+        assert b.tool("stop")[0] == 0
+        until(lambda: any("RabbitMQ is stopped" in g for g in s.got))
     finally:
         b.stop()
         s.listener.close()

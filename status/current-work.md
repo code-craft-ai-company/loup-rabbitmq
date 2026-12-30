@@ -25,6 +25,8 @@ it listens on port 5672, keeps its data in `./rabbitmq-data`, and has the user `
   as it may be. Messages that need not survive a restart go to the log, too, when 2048 others wait before them in a classic queue. What
   publishers send faster than the disk takes it is in memory until then. The memory that the alarm goes by is without what of the log is
   looked at that way (`tests/harness/backlog.py`).
+- Queues and bindings go at a cost that does not depend on how many there are: a connection that ends with 30,000 bound exclusive queues
+  holds the node up for 0.6 seconds (`tests/harness/many_queues.py`).
 - Virtual hosts with metadata, users (SHA-256, SHA-512 and MD5 password hashes), permissions, topic permissions, limits of
   users, virtual hosts and the node.
 - Policies and operator policies for queues and exchanges.
@@ -60,6 +62,11 @@ one node against a follower of three.
 - Settings come from `/etc/rabbitmq/rabbitmq.conf` or `RABBITMQ_CONFIG_FILE`, and from `/etc/rabbitmq/conf.d/*.conf` or `RABBITMQ_CONFIG_FILES` (a
   directory or a pattern; `*` and `?` only in the name of the file); `include FILES` and `$(<FILE)` work as in upstream, relative to the file they are in. The last word
   on a key counts. A main file that is named but missing stops the node, where upstream goes on without it.
+- `advanced.config` can say what `rabbitmq.conf` can, with the applications' own names (`{rabbit, [{tcp_listeners, [5672]}]}`), and takes the
+  place of the whole setting as in upstream. The names come from upstream's schemas (`tools/gen_schema_keys.py`). Still refused there:
+  log formatters, `default_users`, `default_limits`, `default_policies`, message interceptors, keys and certificates
+  written into the file, and what only Erlang applications know (`kernel`, `ra`, ...).
+  `tests/harness/advanced_config.py` checks it.
 - `policies.max_*`, `runtime_parameters.*` and the limits for each kind of parameter; `classic_queues.enabled` and its like;
   `product.name`, `product.version` and `motd_file`; `initial_frame_max`; `prevent_startup_if_node_was_reset`.
 - `deprecated_features.permit.*`: those that upstream 4.4.2 has, with their warnings, and `rabbitmqctl list_deprecated_features`. With
@@ -168,7 +175,6 @@ TLS), `log.journald.*`, the levels and files of categories (`log.connection.leve
 - Times, and the hours of rotation dates, are those of UTC.
 - `$pid` is always `<0.0.0>`.
 - What does not fit into one datagram does not get to the journal or to a syslog server by UDP.
-- The last lines before the node ends do not get to a syslog server by TCP or TLS.
 - What the broker writes has our own words in many places.
 
 ## Plugins and the management interface
@@ -262,8 +268,7 @@ played with names. Different from upstream:
   value), as there is no epmd to ask.
 - Locks: `aws`, `dns` and `k8s` need none, since the metadata store takes nodes in one after the other. `internal_lock_retries`
   is read and does nothing. `lock_acquisition_failure_mode` is refused.
-- `{rabbit, [{cluster_formation, ...}]}` in `advanced.config` is refused: `rabbitmq.conf` has all of it.
-- Of AWS's configuration files, settings within settings (those that are indented) are not read.
+- Of AWS's configuration files, settings within settings (those that are indented) are passed over: upstream reads them and uses none.
 - `cluster_formation.registration.enabled = false`, `cluster_formation.target_cluster_size_hint` and `discovery_retry_*` are as there.
 
 `distribution.listener.interface` and `distribution.listener.port_range.*` say where a node listens for others: at the first free port
@@ -320,6 +325,7 @@ links inside the broker. There are `internal`, `http`, `ldap`, `oauth2`, `cache`
   checked against OpenLDAP (`tests/harness/ldap.py`), not against Active Directory. Names of hosts in certificates may always have
   wildcards (`hostname_verification`), what `log = network` writes has its own words, referrals are not followed, and `anon_auth` stays off.
   Queries can also be written in `advanced.config`.
+- `{Backend, [Another, YetAnother]}` in `auth_backends` of `advanced.config`: each of the latter has to allow what is done.
 - A user that only another server knows and who changes something with the management API is logged in once more on the node that makes the
   change, if that is another one: their password goes there over the connection between the nodes, which has TLS only if it is set up (see "A cluster").
 - A login that another server is asked about leaves 1 to 4 KB behind, with LDAP 6 KB, and one with a certificate about 1 KB.
@@ -335,16 +341,17 @@ resource servers and providers, scope aliases, rich authorization requests, scop
   and `SaslAuthenticate`; consumers that it does not allow any longer are cancelled.
 - The management interface logs in at the provider (`management.oauth_*`), takes tokens as `Authorization: Bearer`, and with a client secret stands between
   the browser and the provider's token endpoint.
-- Signatures: RS, PS, ES and HS with SHA-256, 384 and 512, and Ed25519; not ES256K and Ed448, whose tokens are refused.
+- Signatures: RS, PS, ES and HS with SHA-256, 384 and 512, ES256K, Ed25519 and Ed448, and the two last ones of a hash (`Ed25519ph`, `Ed448ph`).
 - Upstream looks at the keys that it has fetched again only when a token names one it does not know, and so does this.
 - `tests/harness/oauth2.py` has the cases of upstream's suites, with an identity provider of its own (`identity_provider.py`) and a login in a browser.
 
 ## Regular expressions
 
 `source/loup_pcre/` is a library of our own after PCRE, as RabbitMQ has it from Erlang (Loup's own knows another kind): permissions, policies, scopes and
-filters mean the same as there, and one that would take too long is stopped. It was compared with PCRE on 45,000 made up patterns. Refused with an error, where
-PCRE has them: recursion, conditions, `(?|`, callouts, `\C`, `\K`, `\X`, verbs, names of scripts in `\p{...}`, lookbehind of several lengths, and letters
-outside ASCII in any case.
+filters mean the same as there, and one that would take too long is stopped. It was compared with PCRE2 10.42 on some 150,000 made up patterns and texts, also
+with recursion, conditions, `(?|`, `\K`, `\X`, verbs, scripts and other properties in `\p{...}`, and letters outside ASCII in any case. As in PCRE2 since 10.43,
+lookbehind may have several lengths. Callouts are read and do nothing. Refused with an error, where PCRE has them: `\C` in Unicode, `(*UTF)` for what is not, script
+runs, `(*scs:`, `(*CR)` and the other line ends, and the options `(?a` and `(?r)`. Where a pattern has several errors, another of them may be named than PCRE does.
 
 ## Shovels
 
@@ -369,8 +376,7 @@ a source that is a stream: a stream takes every answer for `done`. That is so up
 What comes after the storm has to arrive once and in order.
 
 Static shovels are written in `advanced.config` (`/etc/rabbitmq/advanced.config` or `RABBITMQ_ADVANCED_CONFIG_FILE`), as upstream has them
-now and as before 3.7. One of the nodes that have a shovel of that name runs it. Of that file only `rabbitmq_shovel` (`shovels` and
-`topology.predeclared`) the queries of `rabbitmq_auth_backend_ldap` and `rabbitmq_auth_backend_oauth2` are ported, and `config_entry_decoder` of `rabbit`; a node does not start with anything else in it.
+now and as before 3.7. One of the nodes that have a shovel of that name runs it.
 
 Values in `advanced.config` can be encrypted, `{encrypted, <<"...">>}`, such as the URIs of shovels, and so can the passwords in
 `rabbitmq.conf`, `encrypted:...`. As upstream has it, `config_entry_decoder` says how to open them and where the passphrase is: there, in a
@@ -432,7 +438,6 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
 - Only Linux on x86-64: syncing directories and locking the data directory use its system calls.
 - Upstream's own test suites cannot run here yet: they need Erlang.
-- Deleting a queue or an exchange looks through all bindings of the exchanges it is bound to.
 
 ## AMQP 1.0
 
@@ -453,6 +458,11 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 Each of these leaks memory; the code works around them. They were found with Loup 1.36.1. The toolchain is now Loup's `main` of 2026-12-29;
 most were not tried again with it.
 
+- Not a leak, but slow: `dict.remove` moves all that came later, so it takes 80 µs with 10,000 entries and most of a millisecond with 100,000.
+  What may be large and is taken out of often is in a `Table` or `NumberTable` (`source/rabbit_common/tables.loup`). A `dict` whose keys are
+  of a type parameter (`dict[K, T]` in a generic class) even looks through all entries to find one: hence the two classes.
+- In a generic class, going through a `dict[string, T?]` by its keys and collecting the values never releases them: go through `.values()`.
+  A plain `bool` or `int` in such an optional leaves 40 bytes.
 - `list[SomeClass].contains(a string)` compiles and crashes the program when it runs: compare a field in a loop instead.
 - (New with 1.36.2.) An enum that holds an object or a list and is given to an `async` function: `await connectTo(Endpoint.Tcp(address))` left
   256 bytes for each connection, so for each start of a shovel. Out of a list it is released (`reach` in `source/rabbit/socket_options.loup`;

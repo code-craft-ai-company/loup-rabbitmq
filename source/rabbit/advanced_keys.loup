@@ -1,0 +1,337 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# What `advanced.config` says with the applications' own names (`{rabbit, [{tcp_listeners, [5672]}]}`) and `rabbitmq.conf` can say
+# too (`listeners.tcp.1 = 5672`) is made into the latter. The names come from upstream's schemas (`applicationKeys`); where a
+# setting is made up of several keys, how it looks in the application is written here. Anything else is an error.
+
+from rabbit.auth_settings import (AND_ALSO);
+from rabbit.rabbit_cuttlefish import (Setting);
+from rabbit.rabbit_schema import (applicationKeys);
+from rabbit_common.erlang_terms import (ATOM, LIST, MAP, NUMBER, TUPLE, Term);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_misc import (AdminError);
+
+## What belongs to it is named by the application, and settings of `rabbitmq.conf` that begin so make way.
+class AppKeys {
+    # By the names of the applications, with those of their settings (`rabbit.tcp_listeners`).
+    var keys: dict[string, list[string]];
+    var parents: dict[string, bool];
+    # The same by the first two words.
+    var tops: dict[string, list[string]];
+    pub func constructor() {
+        self.keys = {};
+        self.parents = {};
+        self.tops = {};
+        for (x in applicationKeys().split(" ")) {
+            let two = x.split("=");
+            let name = two[0];
+            if (not self.keys.contains(name)) { self.keys[name] = []; }
+            self.keys[name].push(two[1]);
+            let words = name.split(".");
+            let top = words[0] + "." + words[1];
+            if (not self.tops.contains(top)) { self.tops[top] = []; }
+            self.tops[top].push(two[1]);
+            var parent = words[0];
+            for (i in 1..words.length()) {
+                self.parents[parent] = true;
+                parent = parent + "." + words[i];
+            }
+        }
+    }
+    pub func of(name: string): list[string] {
+        match self.keys.get(name) {
+            Some(all) => {
+                let out = all;
+                return out;
+            }
+            None => { return []; }
+        }
+    }
+    pub func below(top: string): list[string] {
+        match self.tops.get(top) {
+            Some(all) => {
+                let out = all;
+                return out;
+            }
+            None => { return []; }
+        }
+    }
+    pub func isParent(name: string): bool { return self.parents.contains(name); }
+}
+
+func isLike(pattern: string, words: list[string]): bool {
+    let ws = pattern.split(".");
+    if (ws.length() != words.length()) { return false; }
+    for (i in 0..ws.length()) { if (not ws[i].startsWith("$") and ws[i] != words[i]) { return false; } }
+    return true;
+}
+func oneText(where_: string, t: Term): string {
+    if (t.kind == LIST and t.length() == 0) { return ""; }
+    if (t.kind == LIST or t.kind == TUPLE or t.kind == MAP) {
+        throw AdminError(where_ + ": one value is expected instead of " + t.shown());
+    }
+    return t.text;
+}
+func isUndefined(t: Term): bool { return t.kind == ATOM and t.text == "undefined"; }
+# So that the order is the same whether the numbers are read as such or as text.
+func placeName(i: int): string { return (1001 + i).to_string(); }
+
+const SETS_OF_NAMES: list[string] = ["rabbit.loopback_users", "rabbit.default_user_tags"];
+# Those that `rabbitmq.conf` has two names for.
+const TWO_NAMES: list[string] = ["lock_wait_time", "idle_timeout", "dest_host"];
+
+pub class AdvancedKeys {
+    let known: AppKeys;
+    ## What is said, as `rabbitmq.conf` would.
+    pub var all: list[Setting];
+    # What of `rabbitmq.conf` no longer counts.
+    var over: list[string];
+    pub func constructor() {
+        self.known = AppKeys();
+        self.all = [];
+        self.over = [];
+    }
+    modifier func _say(key: string, value: string): void { self.all.push(Setting(key, value, 0)); }
+
+    ## Whether this is a setting of this application at all. `t` is `{key, value}`.
+    pub safe modifier func take(app: string, t: Term): bool {
+        let k = t.at(0);
+        let name = app + "." + k.text;
+        let patterns = self.known.below(name);
+        if (patterns.length() == 0) { return false; }
+        for (p in patterns) { self.over.push(p); }
+        self._take(name, t.at(1));
+        return true;
+    }
+    ## Without what `advanced.config` says anew. It takes the place of the whole setting, as upstream has it: of all listeners, or
+    ## all of `ssl_options`.
+    pub func notReplaced(settings: list[Setting]): list[Setting] {
+        var out: list[Setting] = [];
+        for (s in settings) {
+            let words = s.words();
+            var stays = true;
+            for (p in self.over) { if (isLike(p, words)) { stays = false; } }
+            if (stays) { out.push(s); }
+        }
+        return out;
+    }
+
+    safe modifier func _take(name: string, v: Term): void {
+        if (isUndefined(v)) { return; }
+        if (self._special(name, v)) { return; }
+        let keys = self.known.of(name);
+        if (self.known.isParent(name) and (v.isList() or v.kind == MAP)) {
+            if (keys.length() == 1 and v.length() == 0) { return; }
+            for (x in v.items) { self._takeInside(name, x); }
+            return;
+        }
+        var plain: list[string] = [];
+        var open: list[string] = [];
+        for (k in keys) {
+            let at = k.indexOf("$");
+            if (at < 0) { plain.push(k); } else {
+                open.push(k.substring(0, at - 1));
+                if (k.substring(at, k.length()).contains(".")) { throw self._refused(name); }
+            }
+        }
+        if (open.length() == 1 and plain.length() <= 1) {
+            var none = "";
+            if (plain.length() == 1) { none = plain[0]; }
+            self._many(name, open[0], none, v);
+            return;
+        }
+        let words = name.split(".");
+        if (open.length() > 0 or plain.length() == 0
+            or (plain.length() > 1 and not TWO_NAMES.contains(words[words.length() - 1]))) {
+            throw self._refused(name);
+        }
+        self._say(plain[0], oneText(name, v));
+    }
+    func _refused(name: string): AdminError {
+        return AdminError(name + " is not ported to loup-rabbitmq in this file; rabbitmq.conf can say it");
+    }
+    safe modifier func _takeInside(name: string, x: Term): void {
+        if (name.endsWith(".tcp_listen_options")) {
+            # (what a listener always does)
+            let said = x.shown();
+            if (said == "binary" or said == "{packet,raw}" or said == "{reuseaddr,true}") { return; }
+        }
+        # (`compress` alone is `{compress, true}`)
+        if (x.kind == ATOM) {
+            let yes = Term(ATOM, "true");
+            self._inside(name + "." + x.text, yes);
+            return;
+        }
+        if (x.kind != TUPLE or x.length() != 2) { throw AdminError(name + ": {key, value} is expected instead of " + x.shown()); }
+        let first = x.at(0);
+        self._inside(name + "." + first.text, x.at(1));
+    }
+    safe modifier func _inside(name: string, v: Term): void {
+        if (self.known.of(name).length() == 0 and not self.known.isParent(name)) { throw self._refused(name); }
+        self._take(name, v);
+    }
+    # Some of a kind, which `rabbitmq.conf` has one by one: names with numbers, or pairs.
+    safe modifier func _many(name: string, key: string, none: string, v: Term): void {
+        if (not v.isList() and v.kind != MAP) { throw AdminError(name + ": a list is expected instead of " + v.shown()); }
+        if (v.length() == 0) {
+            if (none != "") { self._say(none, "none"); }
+            return;
+        }
+        for ((i, x) in v.items.enumerate()) {
+            if (x.kind == TUPLE and x.length() == 2) {
+                let first = x.at(0);
+                self._say(key + "." + oneText(name, first).replace(".", "\\."), oneText(name, x.at(1)));
+            } else if (SETS_OF_NAMES.contains(name)) {
+                self._say(key + "." + oneText(name, x).replace(".", "\\."), "true");
+            } else { self._say(key + "." + placeName(i), oneText(name, x)); }
+        }
+    }
+
+    # Those that look different in the application.
+    safe modifier func _special(name: string, v: Term): bool {
+        if (name.endsWith(".tcp_listeners") or name.endsWith(".ssl_listeners")) { self._listeners(name, v); } else if (name
+            == "rabbit.vm_memory_high_watermark") {
+            var how = "relative";
+            var much = v;
+            if (v.kind == TUPLE and v.length() == 2) {
+                how = v.tag();
+                much = v.at(1);
+            }
+            if (how != "relative" and how != "absolute") { throw AdminError(name + ": there is no " + v.shown()); }
+            self._say("vm_memory_high_watermark." + how, oneText(name, much));
+        } else if (name == "rabbit.disk_free_limit") {
+            if (v.tag() == "mem_relative" and v.length() == 2) {
+                self._say("disk_free_limit.relative", oneText(name, v.at(1)));
+            } else {
+                self._say("disk_free_limit.absolute", oneText(name, v));
+            }
+        } else if (name == "rabbit.default_permissions") {
+            if (v.kind != LIST or v.length() != 3) {
+                throw AdminError(name + ": [configure, write, read] is expected instead of " + v.shown());
+            }
+            for ((i, what) in ["configure", "write", "read"].enumerate()) {
+                self._say("default_permissions." + what, oneText(name, v.at(i)));
+            }
+        } else if (name == "rabbit.auth_backends") { self._backends(name, "auth_backends.", v); } else if (name
+            == "rabbitmq_web_dispatch.auth_backends") { self._backends(name, "http_dispatch.auth_backends.", v); } else if (name
+            == "rabbit.cluster_nodes") {
+            var nodes = v;
+            if (v.kind == TUPLE and v.length() == 2) { nodes = v.at(0); }
+            self._many(name, "cluster_formation.classic_config.nodes", "", nodes);
+        } else if (name == "rabbit.cluster_partition_handling") { self._partitions(name, v); } else if (name
+            .endsWith("listen_options.linger")) {
+            if (v.kind != TUPLE or v.length() != 2) {
+                throw AdminError(name + ": {on, seconds} is expected instead of " + v.shown());
+            }
+            let both = self.known.of(name);
+            let key = both[0].replace("linger.on", "").replace("linger.timeout", "");
+            self._say(key + "linger.on", oneText(name, v.at(0)));
+            self._say(key + "linger.timeout", oneText(name, v.at(1)));
+        } else if (name == "rabbitmq_auth_backend_ldap.dn_lookup_bind" or name == "rabbitmq_auth_backend_ldap.other_bind") {
+            let key = name.replace("rabbitmq_auth_backend_ldap", "auth_ldap");
+            if (v.kind == TUPLE and v.length() == 2) {
+                self._say(key + ".user_dn", oneText(name, v.at(0)));
+                self._say(key + ".password", oneText(name, v.at(1)));
+            } else { self._say(key, oneText(name, v)); }
+        } else if (name == "rabbitmq_auth_backend_cache.cached_backend") {
+            if (v.kind == TUPLE and v.length() == 2) {
+                self._say("auth_cache.cached_backend.authn", oneText(name, v.at(0)));
+                self._say("auth_cache.cached_backend.authz", oneText(name, v.at(1)));
+            } else { self._say("auth_cache.cached_backend", oneText(name, v)); }
+        } else if (name == "osiris.port_range") {
+            if (v.kind != TUPLE or v.length() != 2) {
+                throw AdminError(name + ": {first, last} is expected instead of " + v.shown());
+            }
+            self._say("stream.replication.port_range.min", oneText(name, v.at(0)));
+            self._say("stream.replication.port_range.max", oneText(name, v.at(1)));
+        } else if (name == "rabbitmq_management.sample_retention_policies") {
+            if (not v.isList()) { throw AdminError(name + ": a list is expected instead of " + v.shown()); }
+            for (section in v.items) {
+                if (section.kind != TUPLE or section.length() != 2) { throw AdminError(name + ": there is no " + section.shown()); }
+                self._many(name, "management.sample_retention_policies." + section.tag(), "", section.at(1));
+            }
+        } else { return false; }
+        return true;
+    }
+    # 5672, {"127.0.0.1", 5672}, or {{127,0,0,1}, 5672}.
+    safe modifier func _listeners(name: string, v: Term): void {
+        if (not v.isList()) { throw AdminError(name + ": a list is expected instead of " + v.shown()); }
+        var key = "";
+        var none = "";
+        for (k in self.known.of(name)) { if (k.endsWith(".$name")) { key = k.replace("$name", ""); } else { none = k; } }
+        if (v.length() == 0) {
+            if (none != "") { self._say(none, "none"); }
+            return;
+        }
+        for ((i, x) in v.items.enumerate()) {
+            var place = "";
+            if (x.kind == NUMBER) { place = x.text; } else if (x.kind == TUPLE and x.length() == 2 and x.at(1).kind == NUMBER) {
+                let host = x.at(0);
+                if (host.tag() == "local" and host.length() == 2) { place = "local:" + oneText(name, host.at(1)); } else {
+                    place = listenHost(name, host);
+                }
+                place = place + ":" + x.at(1).text;
+            } else { throw AdminError(name + ": a port or {address, port} is expected instead of " + x.shown()); }
+            self._say(key + placeName(i), place);
+        }
+    }
+    # `[a, {b, c}, {d, [e]}]`: who says who it is, and what they may do.
+    safe modifier func _backends(name: string, under: string, v: Term): void {
+        if (v.kind != LIST or v.length() == 0) { throw AdminError(name + ": a list is expected instead of " + v.shown()); }
+        for ((i, x) in v.items.enumerate()) {
+            let key = under + (i + 1).to_string();
+            if (x.kind == ATOM) { self._say(key, x.text); } else if (x.kind == TUPLE and x.length() == 2) {
+                let may = x.at(1);
+                var all: list[string] = [];
+                if (may.kind == LIST) { for (m in may.items) { all.push(oneText(name, m)); } } else { all.push(oneText(name, may)); }
+                if (all.length() == 0) { throw AdminError(name + ": there is no " + x.shown()); }
+                self._say(key + ".authn", oneText(name, x.at(0)));
+                self._say(key + ".authz", all.join(AND_ALSO));
+            } else { throw AdminError(name + ": there is no " + x.shown()); }
+        }
+    }
+    safe modifier func _partitions(name: string, v: Term): void {
+        if (v.kind == ATOM) {
+            self._say("cluster_partition_handling", v.text);
+            return;
+        }
+        if (v.tag() != "pause_if_all_down" or v.length() != 3) { throw AdminError(name + ": there is no " + v.shown()); }
+        self._say("cluster_partition_handling", "pause_if_all_down");
+        self._many(name, "cluster_partition_handling.pause_if_all_down.nodes", "", v.at(1));
+        self._say("cluster_partition_handling.pause_if_all_down.recover", oneText(name, v.at(2)));
+    }
+}
+
+func listenHost(name: string, t: Term): string {
+    if (t.kind != TUPLE) {
+        let text = oneText(name, t);
+        return text;
+    }
+    var parts: list[string] = [];
+    for (x in t.items) {
+        if (x.kind != NUMBER) { throw AdminError(name + ": there is no address " + t.shown()); }
+        if (t.length() == 8) { parts.push(hexOf16(x.text)); } else { parts.push(x.text); }
+    }
+    if (parts.length() == 4) { return parts.join("."); }
+    if (parts.length() == 8) { return parts.join(":"); }
+    throw AdminError(name + ": there is no address " + t.shown());
+}
+func hexOf16(number: string): string {
+    match parseInt(number) {
+        Ok(n) => {
+            var out: list[string] = [];
+            var left = n;
+            while (left > 0) {
+                out.push("0123456789abcdef".substring(left % 16, left % 16 + 1));
+                left = left / 16;
+            }
+            if (out.length() == 0) { return "0"; }
+            var text: list[string] = [];
+            for (var i = out.length() - 1; i >= 0; i = i - 1) { text.push(out[i]); }
+            return text.join("");
+        }
+        Err(e) => { return number; }
+    }
+}

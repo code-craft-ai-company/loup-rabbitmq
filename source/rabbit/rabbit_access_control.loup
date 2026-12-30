@@ -10,7 +10,7 @@
 
 from rabbit_common.lent import (Lent);
 from rabbit.auth_questions import (AskBook, OutsideAnswer, QuestionDesk);
-from rabbit.auth_settings import (AuthSettings, BackendChain, ChainLink, DUMMY_BACKEND, INTERNAL_BACKEND, LOOPBACK_BACKEND,
+from rabbit.auth_settings import (AND_ALSO, AuthSettings, BackendChain, ChainLink, DUMMY_BACKEND, INTERNAL_BACKEND, LOOPBACK_BACKEND,
     OAUTH2_BACKEND, pluginOfBackend);
 from rabbit.patterns import (BadPattern, Pattern, Patterns, escapedPattern);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64, base64Decode);
@@ -606,7 +606,7 @@ pub class AccessControl {
             let v = self._authenticate(l.authn, t, book);
             if (v.isYes) {
                 var w = v;
-                if (l.authn != OAUTH2_BACKEND or l.authz != OAUTH2_BACKEND) { w = self._authorise(l.authz, v.name, t, book); }
+                if (l.authn != OAUTH2_BACKEND or l.authz != OAUTH2_BACKEND) { w = self._authoriseAll(l.authz, v.name, t, book); }
                 if (w.isYes) { return self._welcome(l, v, w, t, book); }
                 refusal = w.why;
             } else { refusal = v.why; }
@@ -658,6 +658,30 @@ pub class AccessControl {
             return v;
         }
         return failedWithin(t.name);
+    }
+    # By each of them, the last one first.
+    safe func _authoriseAll(modules: string, name: string, t: LoginTry, book: AskBook): AuthVerdict {
+        if (not modules.contains(AND_ALSO)) { return self._authorise(modules, name, t, book); }
+        let all = modules.split(AND_ALSO);
+        var tags: list[string] = [];
+        let out = AuthVerdict(true, name, [], "", false);
+        for (var i = all.length() - 1; i >= 0; i = i - 1) {
+            let v = self._authorise(all[i], name, t, book);
+            if (not v.isYes) { return v; }
+            for (x in v.tags) { tags.push(x); }
+            if (v.dn != "") { out.knownAs(v.dn); }
+            match v.token {
+                Some(x) => { out.brings(x); }
+                None => {}
+            }
+        }
+        let whole = AuthVerdict(true, name, tags, "", false);
+        whole.knownAs(out.dn);
+        match out.token {
+            Some(x) => { whole.brings(x); }
+            None => {}
+        }
+        return whole;
     }
     safe func _authorise(module: string, name: string, t: LoginTry, book: AskBook): AuthVerdict {
         if (not self._isThere(module)) { return failedWithin(name); }
@@ -1006,7 +1030,8 @@ func intsOf(b: bytes): list[int] {
 pub class Rights {
     let access: list[AccessControl];
     pub let isUsed: bool;
-    let module: string;
+    # All of them have to allow it.
+    let modules: list[string];
     let name: string;
     var tags: list[string];
     let address: string;
@@ -1028,7 +1053,7 @@ pub class Rights {
             book: AskBook) {
         self.access = access;
         self.isUsed = access.length() > 0;
-        self.module = module;
+        self.modules = module.split(AND_ALSO);
         self.name = name;
         self.tags = tags;
         self.address = t.address;
@@ -1092,9 +1117,8 @@ pub class Rights {
     }
     pub safe modifier func mayEnter(vhost: string): bool {
         let q = AccessQuestion("vhost", 0, "", vhost, "", "");
-        let module = self.module;
         if (self._isLapsed()) { return false; }
-        return self._settled(self._ask(module, q));
+        return self._allAllow(q);
     }
     modifier func _isLapsed(): bool {
         let why = self._lapsed();
@@ -1115,16 +1139,27 @@ pub class Rights {
         let key = q.key();
         let end = self.expiresAt();
         if (b.isGranted(key) and (end < 0 or end > self.access[0].wallSeconds())) { return true; }
-        let module = self.module;
-        if (not self._settled(self._ask(module, q))) { return false; }
+        if (not self._allAllow(q)) { return false; }
         b.grant(key);
         return true;
     }
-    modifier func _settled(v: AuthVerdict): bool {
+    safe modifier func _allAllow(q: AccessQuestion): bool {
+        for (m in self.modules) {
+            let v = self._ask(m, q);
+            if (not self._settled(m, v)) { return false; }
+        }
+        return true;
+    }
+    # What a token allows is asked of the backend that knows it, or of a cache before it.
+    func _isByToken(module: string): bool {
+        if (module == CACHE_BACKEND) { let a = self.access[0]; return a.auth.cache.authz == OAUTH2_BACKEND; }
+        return module == OAUTH2_BACKEND;
+    }
+    modifier func _settled(module: string, v: AuthVerdict): bool {
         self.why = "";
         if (v.isYes) { return true; }
-        if (v.isError) { self.why = ", backend " + self.module + " returned an error: " + v.why; } else if (v.why != "") {
-            self.why = " by backend " + self.module + ": " + v.why;
+        if (v.isError) { self.why = ", backend " + module + " returned an error: " + v.why; } else if (v.why != "") {
+            self.why = " by backend " + module + ": " + v.why;
         }
         return false;
     }
@@ -1133,7 +1168,7 @@ pub class Rights {
         if (not a._isThere(module)) { return AuthVerdict(false, "", [], "undef", true); }
         match self.token {
             # (what a token allows is in it: there is nothing to keep in the cache)
-            Some(t) => { return a.tokenMay(t, q); }
+            Some(t) => { if (self._isByToken(module)) { return a.tokenMay(t, q); } }
             None => {}
         }
         if (module == CACHE_BACKEND) { return self._cached(q); }

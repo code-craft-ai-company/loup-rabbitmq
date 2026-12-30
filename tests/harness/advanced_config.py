@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""A node whose settings stand in `advanced.config`, as RabbitMQ's applications call them.
+python tests/harness/advanced_config.py [test[,test]|all] [log dir]"""
+import base64, contextlib, json, os, sys, traceback, urllib.error, urllib.request
+import pika
+from broker import Broker, free_port
+
+LOGS = None
+
+
+@contextlib.contextmanager
+def running(name, advanced, config="", plugins=(), fails=None):
+    b = Broker(os.path.join(LOGS, "advanced-%s.log" % name), config=config, plugins=plugins, start=False)
+    with open(os.path.join(b.home, "advanced.config"), "w") as f: f.write(advanced)
+    try:
+        if fails is None:
+            b.start()
+        else:
+            try:
+                b.start()
+            except RuntimeError:
+                with open(b.log.name) as f: text = f.read()
+                assert fails in text, text[-3000:]
+            else:
+                raise AssertionError("it started")
+        yield b
+    finally:
+        b.stop()
+
+
+def ctl(b, *args, **how):
+    code, out, err = b.tool(*args, **how)
+    assert code == 0, (args, code, out, err)
+    return out
+
+
+def test_broker():
+    """What `rabbitmq.conf` says of the same settings no longer counts, all else does."""
+    log = os.path.join(LOGS, "advanced-its-own.log")
+    if os.path.exists(log): os.remove(log)
+    advanced = """%% as in RabbitMQ's guides
+[
+  {rabbit, [
+    {heartbeat, 17},
+    {default_user, <<"ann">>}, {default_pass, <<"secret">>}, {default_vhost, <<"there">>},
+    {default_user_tags, [monitoring]},
+    {default_permissions, [<<"^a">>, <<".*">>, <<".*">>]},
+    {loopback_users, []},
+    {auth_mechanisms, ['PLAIN']},
+    {vm_memory_high_watermark, {absolute, "3GB"}},
+    {disk_free_limit, 12345678},
+    {channel_max, 33},
+    {tcp_listen_options, [{backlog, 128}, {nodelay, true}, {linger, {true, 0}}]},
+    {log, [{file, [{file, "%s"}, {level, warning}]}]}
+  ]}
+].
+""" % log
+    with running("broker", advanced, "heartbeat = 5\nloopback_users.ann = true\nframe_max = 70000\nauth_mechanisms.1 = AMQPLAIN\n") as b:
+        c = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", b.port, "there", pika.PlainCredentials("ann", "secret")))
+        tuned = c._impl.params
+        assert (tuned.heartbeat, tuned.channel_max, tuned.frame_max) == (17, 33, 70000), tuned
+        ch = c.channel()
+        ch.queue_declare("a1", exclusive=True)
+        try:
+            ch.queue_declare("b1", exclusive=True)
+        except pika.exceptions.ChannelClosedByBroker as e:
+            assert e.reply_code == 403
+        else:
+            raise AssertionError("allowed")
+        c.close()
+        assert json.loads(ctl(b, "list_users", "--formatter", "json")) == [{"user": "ann", "tags": ["monitoring"]}]
+        status = json.loads(ctl(b, "status", "--formatter", "json"))
+        assert status["disk_free_limit"] == 12345678 and status["vm_memory_high_watermark_limit"] == 3 * 10 ** 9, status
+        assert ctl(b, "log_location", script="rabbitmq-diagnostics").split()[-1] == log
+        with open(log) as f: assert "[info]" not in f.read()
+
+
+def test_plugins():
+    http, other = free_port(), free_port()
+    advanced = """[{rabbitmq_management, [{tcp_config, [{port, %d}, {ip, "127.0.0.1"}]}, {path_prefix, "/rabbit"}, {cors_allow_origins, ["http://a"]}]},
+ {rabbitmq_mqtt, [{tcp_listeners, [{"127.0.0.1", %d}]}]}].""" % (http, other)
+    with running("plugins", advanced, plugins=["rabbitmq_management", "rabbitmq_mqtt"]) as b:
+        r = urllib.request.Request("http://127.0.0.1:%d/rabbit/api/overview" % http, headers={
+            "Authorization": "Basic " + base64.b64encode(b"guest:guest").decode(), "Origin": "http://a"})
+        with urllib.request.urlopen(r) as got:
+            assert got.headers["access-control-allow-origin"] == "http://a", got.headers
+            on = {(x["protocol"], x["port"]) for x in json.load(got)["listeners"]}
+        assert ("http", http) in on and ("mqtt", other) in on, on
+
+
+def test_what_stops_it():
+    with running("unknown", "[{rabbit, [{colour, red}]}].", fails="rabbit: colour is not ported to loup-rabbitmq in this file"): pass
+    with running("wrong", "[{rabbit, [{heartbeat, 70000}]}].", fails="heartbeat must be from 0 to 65535"): pass
+    with running("broken", "[{rabbit, [{heartbeat, 7}]}", fails="advanced.config"): pass
+
+
+if __name__ == "__main__":
+    only = sys.argv[1] if len(sys.argv) > 1 else "all"
+    LOGS = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("TMPDIR", "/tmp")
+    bad = 0
+    tests = [(n, f) for n, f in list(globals().items()) if n.startswith("test_") and (only == "all" or n[5:] in only.split(","))]
+    for n, f in tests:
+        try:
+            f()
+            print("ok", n[5:], flush=True)
+        except BaseException:
+            bad += 1
+            print("FAILED", n[5:] + "\n" + traceback.format_exc(), flush=True)
+    print(len(tests), "tests,", bad, "failed")
+    sys.exit(1 if bad or not tests else 0)
