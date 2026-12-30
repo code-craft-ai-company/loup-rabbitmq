@@ -132,10 +132,10 @@ def forgetting_in_a_minority():
         else:
             assert code == 75 and "timed out" in err and "minority" in err, (code, out, err)
         assert b.alive()
-        for n in (a, d):
-            n.launch()
-        for n in (a, d):
-            n.wait()
+        # (as with upstream, the request stands in the log: it takes effect when there is a majority again)
+        d.launch()
+        d.wait()
+        until(lambda: a.name in disk_nodes(b), False, 60)
 
 
 @test
@@ -164,8 +164,10 @@ def forgetting_removes_queues():
 
 @test
 def resetting():
-    with Cluster(2) as c:
+    with Cluster(2, apart=True) as c:
         a, b = c.nodes
+        joins(b, a)
+        clustered(a, b)
         confirmed(a).queue_declare("on-a", durable=True)
         ch = confirmed(b)
         ch.queue_declare("on-b", durable=True)

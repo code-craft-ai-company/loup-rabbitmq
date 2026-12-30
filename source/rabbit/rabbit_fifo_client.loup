@@ -13,12 +13,14 @@
 # often it comes. With a classic queue all is over when its node goes.
 
 from io.buffer import (BufferView);
+from rabbit_common.lent import (Lent);
 from rabbit_common.rabbit_core_metrics import (ExchangeCounts);
 from rabbit_common.rabbit_binary_generator import (emptyView);
 from rabbit.amqqueue import (AmqQueue, CLASSIC, STREAM);
 from rabbit.rabbit_stream_msg import (STREAM_FROM, streamWriteCommand);
 from rabbit.mc import (Message);
-from rabbit.rabbit_fifo_msg import (ASK_CHECKED_OUT, ASK_COUNTS, ASK_SEEN, CANCEL, claimCommand, ConsumerSpec, COUNTS, creditCommand, CREDITED,
+from rabbit.rabbit_fifo_msg import (ASK_CHECKED_OUT, ASK_COUNTS, ASK_SEEN, CANCEL, claimCommand, ConsumerSpec, COUNTS, creditCommand,
+    CREDITED,
     CreditReply, Modification, modifyCommand, DELIVERY, DISCARD, DONE, DOWN,
     ENDED, FAILED, FifoDelivery, FifoEvent, GOT, NEW_LEADER, NOT_LEADER, NOT_TAKEN, PURGE, REFUSED, REGISTER, RELEASED, RETURN,
     SETTLE, STATUS, TAKEN, cancelCommand, checkoutCommand, dequeueCommand, enqueueCommand, idsCommand, plainCommand);
@@ -100,6 +102,7 @@ pub interface FifoPost {
     func askFifo(queue: int, node: string, client: string, kind: int, number: int, tag: string, last: int): void;
     ## Who leads the queue as far as this node knows, "" if it does not.
     func fifoLeader(q: AmqQueue): string;
+    func isNodeUp(node: string): bool;
     ## The client has nothing more to say.
     func dropFifo(c: FifoClient): void;
 }
@@ -202,10 +205,12 @@ class Waiting {
     pub let message: Message;
     pub let due: int;
     pub let unconfirmed: Unconfirmed?;
-    pub func constructor(message: Message, due: int, unconfirmed: Unconfirmed?) {
+    pub let since: int;
+    pub func constructor(message: Message, due: int, unconfirmed: Unconfirmed?, since: int) {
         self.message = message;
         self.due = due;
         self.unconfirmed = unconfirmed;
+        self.since = since;
     }
 }
 
@@ -217,6 +222,8 @@ const SEARCH_MS: int = 100;
 # After so many deliveries a classic queue is told of them.
 const SAY_SEEN: int = 200;
 const COMMAND_TIMEOUT_MS: int = 30000;
+# (five seconds more than what nodes wait for one another)
+const REGISTER_TIMEOUT_MS: int = 65000;
 const COUNTS_TIMEOUT_MS: int = 250;
 # With this much on its way, the publisher is held up.
 const MOST_MESSAGES: int = 1024;
@@ -324,17 +331,37 @@ pub class FifoClient {
             self._settled(u, DELETED);
             return;
         }
-        if (self.status == UNKNOWN and rejects) {
+        if (self.status == UNKNOWN and (rejects or self._isLeaderless())) {
             self.status = ASKED;
             self._command(plainCommand(REGISTER, self.name, self._nextCommand()));
         }
         if (self.status == ASKED) {
-            self.waiting.push(Waiting(m, due, u));
+            self.waiting.push(Waiting(m, due, u, self.post.nowMs()));
         } else if (self.status == REFUSES) {
             self._settled(u, FULL);
         } else {
             self._enqueue(m, due, u);
         }
+    }
+    # Before the first message: nobody leads, or a leader is alone and does not know it yet, so that the message may be refused after a while instead of being on its way for
+    # as long as it takes.
+    func _isLeaderless(): bool {
+        if (self.isClassic or self.lastMessage != 0) { return false; }
+        if (self.post.fifoLeader(self.queue) == "") { return true; }
+        let nodes = self.queue.nodes;
+        var up = 0;
+        for (n in nodes) { if (self.post.isNodeUp(Lent(n).text)) { up = up + 1; } }
+        return up * 2 <= nodes.length();
+    }
+    # Those that waited too long for word from the queue are refused: none of them was sent.
+    safe modifier func _refuseLate(now: int): void {
+        let all = self.waiting;
+        if (all.length() == 0 or now - all[0].since <= REGISTER_TIMEOUT_MS) { return; }
+        var left: list[Waiting] = [];
+        for (w in all) { if (now - w.since > REGISTER_TIMEOUT_MS) { self._settled(w.unconfirmed, FULL); } else { left.push(w); } }
+        self.waiting = left;
+        let u = self.user;
+        u.fifoHasNews();
     }
     safe modifier func _enqueue(m: Message, due: int, u: Unconfirmed?): void {
         self.lastMessage = self.lastMessage + 1;
@@ -344,7 +371,9 @@ pub class FifoClient {
             self._push(Sent(self.lastMessage, enqueueCommand(self.name, self.lastMessage, m, due), u));
         }
     }
+    # (After the acknowledgements that came before it: they give a consumer room for it.)
     safe modifier func _push(s: Sent): void {
+        self.flush();
         let w = self.messages;
         w.push(s, self.post.nowMs());
         self._send(s);
@@ -416,7 +445,8 @@ pub class FifoClient {
     }
     safe modifier func _noAnswer(): void {
         var e = FifoEvent(FAILED, self.name, self.wants);
-        if (self.wantsCounts and not self.isClassic) { e = FifoEvent(COUNTS, self.name, self.wants); } else { e.say("timeout", false, 0, 0); }
+        if (self.wantsCounts and not self.isClassic) { e = FifoEvent(COUNTS, self.name, self.wants); } else { e.say("timeout", false, 0,
+            0); }
         self._answer(e);
     }
 
@@ -614,6 +644,7 @@ pub class FifoClient {
             u.fifoHasNews();
         }
         if (self.isClassic) { return; }
+        if (self.status == ASKED) { self._refuseLate(now); }
         let m = self.messages;
         let c = self.commands;
         let late = (m.length() > 0 and now - m.since > PATIENCE_MS) or (c.length() > 0 and now - c.since > PATIENCE_MS);

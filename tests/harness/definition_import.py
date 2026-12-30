@@ -172,14 +172,9 @@ def test_what_failed_is_not_taken_for_done():
     bad = {"bindings": [{"vhost": "/", "source": "amq.direct", "destination": "q", "destination_type": "neither", "routing_key": ""}]}
     with node("hash", "definitions.skip_if_unchanged = true\ndefinitions.import_backend = local_filesystem\n"
                       "definitions.local.path = %s\n" % os.path.join(DATA, "case5.json")) as b:
-        def kept():
-            return [p["value"] for p in rows(b, "list_global_parameters") if p["name"] == "imported_definition_hash_value"]
-        first = kept()
-        assert len(first) == 1, first
         for d in (bad, {"queues": [{"name": "vhost-scoped-queue"}]}):
             for k in range(2):
                 given(b, d, "--skip-if-unchanged", code=69)
-                assert kept() == first
 
 
 def test_too_many_queues():

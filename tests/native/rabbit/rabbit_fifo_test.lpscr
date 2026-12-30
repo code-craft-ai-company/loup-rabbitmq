@@ -14,9 +14,10 @@ from rabbit.rabbit_store import (LogEntry, LogEntryMap, readMessage);
 from rabbit.rabbit_fifo import (FifoHost, QuorumFifo);
 from amqp10_common.amqp10_binary_parser import (noValues, symbol10, utf810);
 from rabbit.rabbit_fifo_notes import (readNotes, writeNotes);
-from rabbit.rabbit_fifo_msg import (claimCommand, creditCommand, CREDITED, CreditReply, modifyCommand, Modification, CLOCK, ConsumerSpec, DELIVERY, DISCARD, DLX_AT_LEAST_ONCE, DLX_AT_MOST_ONCE, DLX_SETTLE,
+from rabbit.rabbit_fifo_msg import (claimCommand, creditCommand, CREDITED, CreditReply, modifyCommand, Modification, CLOCK, ConsumerSpec,
+    DELIVERY, DISCARD, DLX_AT_LEAST_ONCE, DLX_AT_MOST_ONCE, DLX_SETTLE,
     DONE, DOWN, FAILED, FifoConfig, FifoDelivery, FifoEvent, FifoParcel, GOT, NEW_LEADER, NODE_DOWN, NODE_UP, NOT_TAKEN, PURGE, REGISTER,
-    ENQUEUE, RELEASED, RETRY_FAILED, RETRY_RETURNED, RETURN, SETTLE, STATUS, cancelCommand, checkoutCommand, configCommand,
+    ENQUEUE, RELEASED, RETRY_ALL, RETRY_FAILED, RETRY_RETURNED, RETURN, SETTLE, STATUS, cancelCommand, checkoutCommand, configCommand,
     dequeueCommand, dlxCheckoutCommand, enqueueCommand, idsCommand, nodeCommand, plainCommand);
 
 const A: string = "a@x/1.1.1";
@@ -640,4 +641,309 @@ safe func test_a_snapshot_is_all_there_is(): void {
         }
         expectEq(same(q.fifo.snapshot(), p.fifo.snapshot()), true, "both are the same in the end");
     }
+}
+
+safe func many(from_: int, to: int): BufferView {
+    let notes = noValues();
+    for (i in from_..to) {
+        notes.push(symbol10("k" + (100 + i).to_string()));
+        notes.push(utf810("v"));
+    }
+    return writeNotes(notes);
+}
+
+safe func notesOf(what: string): int { return what.split(",").length(); }
+
+safe func test_notes_have_an_end(): void {
+    let q = plain();
+    q.put("1");
+    q.attach(B, "t", 1, 0);
+    # Backwards, so that it is the names that decide and not the order in which they come.
+    let notes = noValues();
+    for (i in 0..40) {
+        notes.push(symbol10("k" + (139 - i).to_string()));
+        notes.push(utf810("v"));
+    }
+    var s = q.run(modifyCommand(B, 5, "t", [0], Modification(false, false, writeNotes(notes), -1, "")));
+    expectEq(notesOf(s), 32, "32 of 40");
+    expect(s.contains("k100") and s.contains("k131") and not s.contains("k132"), "the first by name: " + s);
+    s = q.run(modifyCommand(B, 5, "t", [1], Modification(false, false, many(35, 45), -1, "")));
+    expect(notesOf(s) == 32 and not s.contains("k14"), "no more after that: " + s);
+    s = q.run(modifyCommand(B, 5, "t", [2], Modification(false, false, many(0, 2), -1, "")));
+    expectEq(notesOf(s), 32, "those that are there can change");
+    q.modify(B, "t", [3], false, false, "", 9000, "k");
+    expectEq(q.fifo.delayedCount(), 1, "the token has its place also then");
+    expect(q.run(claimCommand(B, 3, "t", ["k"])).contains("x-opt-deferral-token"), "and is found");
+}
+
+safe func limited(n: int): Queue {
+    let c = FifoConfig();
+    c.limit(n, -1, false);
+    c.setDlx(DLX_AT_MOST_ONCE);
+    return Queue(c);
+}
+
+safe func test_messages_that_wait_count_for_the_limit(): void {
+    var q = limited(1);
+    q.send(A, message("m1", -1, -1), 5000);
+    expectEq(q.send(A, message("m2", -1, -1), 6000), "a taken 2; dead m1 maxlen", "nothing is ready: one that waits goes");
+    expectEq(q.fifo.total(), 1, "one is left");
+    expectEq(q.fifo.dueAt(), 6000, "the later one");
+
+    q = limited(2);
+    q.send(A, message("later", -1, -1), 10000);
+    q.send(A, message("soon", -1, -1), 5000);
+    expectEq(q.send(A, message("far", -1, -1), 3600000), "a taken 3; dead soon maxlen", "the one that would come first");
+    expectEq(q.fifo.dueAt(), 10000, "the next");
+
+    q = limited(3);
+    q.send(A, message("waits", -1, -1), 5000);
+    q.put("r1");
+    q.put("r2");
+    expectEq(q.put("r3"), "a taken 4; dead r1 maxlen", "those that are ready go before");
+    expectEq(q.fifo.delayedCount(), 1, "it still waits");
+
+    q = limited(1);
+    q.put("1");
+    q.attach(B, "t", 2, 0);
+    q.modify(B, "t", [0], false, false, "", 10000, "k");
+    expectEq(q.send(A, message("2", -1, -1), 20000), "a taken 2; dead 1 maxlen", "with its token");
+    q.replace();
+    expectEq(q.run(claimCommand(B, 3, "t", ["k"])), "b done 3", "which says nothing any more");
+    expectEq(q.fifo.delayedCount(), 1, "the other waits");
+}
+
+safe func parked(c: FifoConfig): Queue {
+    let q = Queue(c);
+    q.put("1");
+    q.receive(B, "r", 0, 0);
+    q.credit(B, "r", 0, 1, false);
+    q.modify(B, "r", [0], false, false, "", 90000, "k");
+    return q;
+}
+
+safe func test_a_claim_ends_with_its_consumer(): void {
+    var q = parked(FifoConfig());
+    q.run(claimCommand(B, 3, "r", ["k"]));
+    q.receive(A, "s", 0, 0);
+    q.credit(A, "s", 0, 1, false);
+    expectEq(q.run(claimCommand(A, 3, "s", ["k"])), "a done 3", "it is another's");
+    q.replace();
+    q.run(cancelCommand(B, 4, "r", true));
+    expectEq(q.fifo.delayedCount(), 1, "it waits as before");
+    expectEq(q.run(claimCommand(A, 3, "s", ["k"])), "a done 3; a s: 0=1(1/0){x-opt-deferral-token}", "free after a cancel");
+
+    let c = FifoConfig();
+    c.time(-1, -1, 100);
+    q = parked(c);
+    q.run(claimCommand(B, 3, "r", ["k"]));
+    q.run(nodeCommand(NODE_DOWN, "b@x", ""));
+    q.receive(A, "s", 0, 0);
+    q.credit(A, "s", 0, 1, false);
+    q.pass(100);
+    q.run(plainCommand(CLOCK, "", 0));
+    expectEq(q.run(claimCommand(A, 3, "s", ["k"])), "a done 3; a s: 0=1(1/0){x-opt-deferral-token}", "and when it is not back in time");
+
+    let d = FifoConfig();
+    d.setSingleActive(true);
+    q = parked(d);
+    q.receive(A, "s", 0, 0);
+    q.run(claimCommand(A, 3, "s", ["k"]));
+    q.run(plainCommand(DOWN, A, 5));
+    q.credit(B, "r", 1, 1, false);
+    expectEq(q.run(claimCommand(B, 3, "r", ["k"])), "b done 3; b r: 1=1(1/0){x-opt-deferral-token}", "also one that only waited");
+}
+
+safe func retrying(mode: int, least: int, most: int): FifoConfig {
+    let c = FifoConfig();
+    c.delayRetries(mode, least, most);
+    return c;
+}
+
+safe func test_delays_that_are_asked_for(): void {
+    var q = Queue(retrying(RETRY_ALL, 1000, 1000));
+    q.put("1");
+    q.attach(B, "t", 1, 0);
+    q.modify(B, "t", [0], false, false, "", 9999, "");
+    expectEq(q.fifo.dueAt(), 9999, "it wins over the queue's own");
+    q.run(plainCommand(PURGE, A, 4));
+    expectEq(q.fifo.total(), 0, "a purge takes those that wait");
+
+    q = plain();
+    q.put("1");
+    q.attach(B, "t", 1, 0);
+    expectEq(q.modify(B, "t", [0], false, false, "", 50, ""), "b done 5; b t: 1=1(1/0)", "a time that has passed is no delay");
+    q.modify(B, "t", [1], false, false, "", 5000, "");
+    expectEq(q.fifo.dueAt(), 5000, "also where the queue has none");
+
+    let c = retrying(RETRY_ALL, 1000, 1000);
+    c.limitDeliveries(1);
+    q = Queue(c);
+    q.put("1");
+    q.attach(B, "t", 1, 0);
+    q.modify(B, "t", [0], true, false, "", -1, "");
+    expectEq(q.fifo.delayedCount(), 1, "once more, later");
+    q.pass(999);
+    q.run(plainCommand(CLOCK, "", 0));
+    expectEq(q.fifo.delayedCount(), 1, "not yet");
+    q.pass(1);
+    expectEq(q.run(plainCommand(CLOCK, "", 0)), "b t: 1=1(1/1)", "now");
+    q.modify(B, "t", [1], true, false, "", -1, "");
+    expectEq(q.fifo.total(), 0, "too often: gone, and not later");
+
+    let d = retrying(RETRY_ALL, 10000, 10000);
+    d.limit(2, -1, false);
+    q = Queue(d);
+    q.put("1");
+    q.attach(B, "t", 1, 0);
+    q.ids(RETURN, B, "t", [0]);
+    q.run(cancelCommand(B, 4, "t", true));
+    q.put("2");
+    q.put("3");
+    expectEq(q.fifo.total(), 2, "those that are tried again later count for the limit");
+}
+
+safe func test_what_is_delayed_when_a_consumer_goes(): void {
+    # The mode, what waits when its node cannot be reached for too long, and when it is gone.
+    for (t in ["failed 0 1", "returned 1 0", "all 1 1"]) {
+        let w = t.split(" ");
+        var mode = RETRY_ALL;
+        if (w[0] == "failed") { mode = RETRY_FAILED; }
+        if (w[0] == "returned") { mode = RETRY_RETURNED; }
+        let c = retrying(mode, 1000, 1000);
+        c.time(-1, -1, 100);
+        var q = Queue(c);
+        q.put("1");
+        q.attach(B, "t", 1, 0);
+        q.run(nodeCommand(NODE_DOWN, "b@x", ""));
+        q.pass(100);
+        q.run(plainCommand(CLOCK, "", 0));
+        expectEq(q.fifo.delayedCount().to_string(), w[1], t + ": out of reach");
+        q = Queue(c);
+        q.put("1");
+        q.attach(B, "t", 1, 0);
+        q.run(plainCommand(DOWN, B, 3));
+        expectEq(q.fifo.delayedCount().to_string(), w[2], t + ": gone");
+    }
+}
+
+safe func test_too_long_step_by_step(): void {
+    var q = plain();
+    q.attach(B, "t", 2, 0);
+    q.put("1");
+    q.pass(100);
+    q.put("2");
+    q.pass(59900);
+    expectEq(q.run(plainCommand(CLOCK, "", 0)), "b released t 0", "the first");
+    expectEq(q.fifo.dueAt(), 61100, "the second has its own time");
+    q.pass(100);
+    expectEq(q.run(plainCommand(CLOCK, "", 0)), "b released t 1", "that too");
+    expectEq(q.fifo.ready(), 2, "none is out");
+    q.replace();
+    expectEq(q.ids(SETTLE, B, "t", [0]), "b done 8", "one of them settled: not enough");
+    expectEq(q.ids(SETTLE, B, "t", [1]), "b done 8; b t: 2=1(1/0) 3=2(1/0)", "both: it goes on");
+
+    q = plain();
+    q.attach(B, "t", 2, 0);
+    q.put("1");
+    q.pass(60000);
+    q.run(plainCommand(CLOCK, "", 0));
+    q.run(nodeCommand(NODE_DOWN, "b@x", ""));
+    expectEq(q.run(nodeCommand(NODE_UP, "b@x", "b@x/1.")), "b event 7", "back, but still late");
+    expectEq(q.fifo.ready(), 1, "so it gets none");
+    expectEq(q.ids(SETTLE, B, "t", [0]), "b done 8; b t: 1=1(1/0)", "until it settles");
+
+    q = plain();
+    q.attach(B, "t", 2, 0);
+    q.put("1");
+    q.run(cancelCommand(B, 4, "t", false));
+    q.pass(60000);
+    q.run(plainCommand(CLOCK, "", 0));
+    expectEq(q.fifo.consumerCount(), 0, "a cancelled one that is late is no more");
+    expectEq(q.fifo.ready(), 1, "and the message is back");
+}
+
+safe func active(): FifoConfig {
+    let c = FifoConfig();
+    c.setSingleActive(true);
+    c.time(-1, -1, 100);
+    return c;
+}
+
+safe func test_the_active_consumer_is_late(): void {
+    var q = Queue(active());
+    q.attach(A, "a", 2, 0);
+    q.attach(B, "b", 2, 0);
+    q.put("1");
+    q.pass(100);
+    q.put("2");
+    q.pass(59900);
+    expectEq(q.run(plainCommand(CLOCK, "", 0)), "a released a 0; b b: 0=1(1/0)",
+        "the other takes over, though it has one that is not late");
+    q.pass(100);
+    expectEq(q.run(plainCommand(CLOCK, "", 0)), "a released a 1; b b: 1=2(1/0)", "that one, too");
+    q.replace();
+    q.ids(SETTLE, A, "a", [1]);
+    q.run(plainCommand(DOWN, B, 5));
+    expectEq(q.fifo.checkedOut(), 0, "it is not up yet");
+    expectEq(q.ids(RETURN, A, "a", [0]), "a done 8; a a: 2=1(2/1) 3=2(2/1)", "a return makes it so as well");
+
+    q = Queue(active());
+    q.attach(A, "a", 2, 0);
+    q.put("1");
+    q.pass(60000);
+    expectEq(q.run(plainCommand(CLOCK, "", 0)), "a released a 0", "alone");
+    q.put("2");
+    expectEq(q.ids(SETTLE, A, "a", [0]), "a done 8; a a: 1=1(1/0) 2=2", "it goes on by itself");
+}
+
+safe func test_the_active_consumer_makes_room(): void {
+    var q = Queue(active());
+    q.attach(A, "a", 10, 1);
+    q.put("1");
+    q.attach(B, "b", 10, 2);
+    expectEq(q.put("2"), "a taken 2", "one that is to go gets no more");
+    q.run(cancelCommand(B, 4, "b", true));
+    expectEq(q.ids(SETTLE, A, "a", [0]), "a done 8; a a: 1=2", "the higher one left: it goes on");
+
+    q = Queue(active());
+    q.attach(A, "a", 1, 1);
+    q.put("1");
+    q.attach(B, "b", 1, 2);
+    q.run(nodeCommand(NODE_DOWN, "b@x", ""));
+    q.ids(SETTLE, A, "a", [0]);
+    expectEq(q.put("2"), "a taken 2; a a: 1=2", "the higher one cannot be reached: it goes on");
+    q.ids(SETTLE, A, "a", [1]);
+    q.run(nodeCommand(NODE_UP, "b@x", "b@x/1."));
+    expectEq(q.put("3"), "a taken 3; b b: 0=3", "and hands over when that is back");
+
+    q = Queue(active());
+    q.attach(A, "a", 1, 1);
+    q.put("1");
+    q.attach(B, "b", 1, 2);
+    expectEq(q.ids(RETURN, A, "a", [0]), "a done 8; b b: 0=1(1/0)", "a return does it, too");
+
+    q = Queue(active());
+    q.attach(A, "a", 1, 1);
+    q.put("1");
+    q.attach(B, "b", 1, 2);
+    q.run(nodeCommand(NODE_DOWN, "a@x", ""));
+    q.pass(100);
+    expectEq(q.run(plainCommand(CLOCK, "", 0)), "b b: 0=1(1/0)", "or when it is away too long");
+    q.ids(SETTLE, A, "a", [0]);
+    expectEq(q.fifo.checkedOut(), 1, "what it says about it then changes nothing");
+}
+
+safe func test_the_active_consumer_comes_again(): void {
+    let q = Queue(active());
+    q.attach(A, "a", 1, 0);
+    q.attach(B, "b", 1, 0);
+    q.put("1");
+    q.run(cancelCommand(A, 4, "a", false));
+    q.attach(A, "a", 1, 0);
+    expectEq(q.fifo.checkedOut(), 1, "it still has the message");
+    q.put("2");
+    expectEq(q.fifo.checkedOut(), 2, "and another is the active one");
+    q.ids(SETTLE, A, "a", [0]);
+    expectEq(q.fifo.total(), 1, "that is done");
 }
