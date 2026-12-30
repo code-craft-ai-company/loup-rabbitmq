@@ -6,15 +6,22 @@
 # Addresses of host names, what Erlang/OTP's `inet` is for: from /etc/hosts, or else from the name servers in
 # /etc/resolv.conf, asked over TCP, as Loup 1.36.1 has no UDP. IPv4 only.
 
-from io.buffer import (Buffer);
+from io.buffer import (Buffer, BufferView);
 from net.addressing import (IpAddr, SocketAddr);
 from loup_tls.tls_names import (addressBytes);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbit.rabbit_vhost import (BrokerHost);
 from rabbit.readable_file import (textOfFile);
+from rabbit.signal import (Signal, nextCall);
 from rabbit.socket_options import (reach);
+from rabbit_common.lent import (Lent);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_backend import (HostsFound);
 
-const A: int = 1;
+pub const A: int = 1;
+pub const PTR: int = 12;
+pub const AAAA: int = 28;
+const HEX_DIGITS: string = "0123456789abcdef";
 const MOST_ANSWER: int = 65535;
 const HOSTS_MS: int = 10000;
 
@@ -106,7 +113,7 @@ pub class KnownHosts {
     }
 }
 
-safe func question(name: string): WireWriter {
+safe func question(name: string, kind: int): WireWriter {
     let q = WireWriter(300);
     q.u16(1);
     # recursion is wanted; one question
@@ -123,7 +130,7 @@ safe func question(name: string): WireWriter {
         if (i + 1 >= rest.length()) { rest = ""; } else { rest = rest.substring(i + 1, rest.length()); }
     }
     q.u8(0);
-    q.u16(A);
+    q.u16(kind);
     q.u16(1);
     let w = WireWriter(302);
     w.u16(q.length());
@@ -141,35 +148,82 @@ func skipName(r: WireReader): void {
         let part = r.slice(n);
     }
 }
-func answerIn(r: WireReader): string {
+# A name, which may go on elsewhere in the message.
+func nameAt(all: BufferView, at: int): string {
+    var i = at;
+    var parts: list[string] = [];
+    var jumps = 0;
+    while (jumps < 20) {
+        let n = all.byteAt(i);
+        if (n == 0) { return parts.join("."); }
+        if (n >= 192) {
+            i = (n - 192) * 256 + all.byteAt(i + 1);
+            jumps = jumps + 1;
+        } else {
+            parts.push(all.sliceText(i + 1, i + 1 + n));
+            i = i + 1 + n;
+        }
+    }
+    throw Exception("the name server's answer has no end");
+}
+func addressWord(high: int, low: int): string {
+    var n = high * 256 + low;
+    var out = "";
+    while (n > 0 or out == "") {
+        out = HEX_DIGITS.substring(n % 16, n % 16 + 1) + out;
+        n = n / 16;
+    }
+    return out;
+}
+# (without `::`: that is for people)
+func ipv6At(all: BufferView, at: int): string {
+    var words: list[string] = [];
+    for (i in 0..8) { words.push(addressWord(all.byteAt(at + 2 * i), all.byteAt(at + 2 * i + 1))); }
+    return words.join(":");
+}
+## What the name servers have under a name: addresses as text, or names.
+pub class NameAnswers {
+    pub var all: list[string];
+    pub var problem: string;
+    pub func constructor() { self.all = []; self.problem = ""; }
+    pub modifier func add(s: string): void { if (s != "") { self.all.push(s); } }
+    pub modifier func fails(why: string): void { self.problem = why; }
+}
+safe func answersIn(data: BufferView, kind: int, into: NameAnswers): void {
+    let out = into;
+    let r = WireReader(data);
     let head = r.slice(4);
+    let code = data.byteAt(3) & 15;
+    if (code == 3) { out.fails("nxdomain"); } else if (code == 2) { out.fails("servfail"); } else if (code == 5) { out.fails("refused"); }
     let questions = r.u16();
     let answers = r.u16();
     let others = r.u32();
     for (var i = 0; i < questions; i = i + 1) {
         skipName(r);
-        let kind = r.u32();
+        let asked = r.u32();
     }
     for (var i = 0; i < answers; i = i + 1) {
         skipName(r);
-        let kind = r.u16();
+        let is_ = r.u16();
         let class_ = r.u16();
         let ttl = r.u32();
-        let data = r.slice(r.u16());
-        if (kind == A and data.length() == 4) {
-            return data.byteAt(0).to_string() + "." + data.byteAt(1).to_string() + "." + data.byteAt(2).to_string() + "."
-                + data.byteAt(3).to_string();
+        let size = r.u16();
+        let at = r.position();
+        let own = r.slice(size);
+        if (is_ == kind) {
+            if (kind == A and size == 4) {
+                out.add(own.byteAt(0).to_string() + "." + own.byteAt(1).to_string() + "." + own.byteAt(2).to_string() + "."
+                    + own.byteAt(3).to_string());
+            } else if (kind == AAAA and size == 16) { out.add(ipv6At(data, at)); } else if (kind == PTR) { out.add(nameAt(data, at)); }
         }
     }
-    return "";
 }
 
-async func ask(server: IpAddr, name: string): Task[string] {
+async func ask(server: IpAddr, name: string, kind: int, into: NameAnswers): Task[void] {
     let s = await reach(SocketAddr(server, 53));
-    var found = "";
     try {
         var said: WireWriter? = None;
-        safe { said = Some(question(name)); }
+        safe { said = Some(question(name, kind)); }
         let q: WireWriter = said!;
         let view = q.view();
         let parts = [view];
@@ -184,13 +238,13 @@ async func ask(server: IpAddr, name: string): Task[string] {
                 wanted = 2 + v.byteAt(0) * 256 + v.byteAt(1);
             }
         }
-        found = answerIn(WireReader(room.filled().slice(2, wanted)));
+        let whole = room.filled().slice(2, wanted);
+        safe { answersIn(whole, kind, into); }
     } catch (Exception as e) {
         try { s.close(); } catch (IoError as x) {}
         throw e;
     }
     try { s.close(); } catch (IoError as x) {}
-    return found;
 }
 
 ## The address of a host, as text, from the name servers; throws if they have none.
@@ -211,7 +265,13 @@ pub async func askedAddress(name: string): Task[string] {
             match parsed(l.all[1]) {
                 Some(server) => {
                     try {
-                        for (t in tried) { if (found == "") { found = await ask(server, t); } }
+                        for (t in tried) {
+                            if (found == "") {
+                                let n = NameAnswers();
+                                await ask(server, t, A, n);
+                                if (n.all.length() > 0) { found = n.all[0]; }
+                            }
+                        }
                     } catch (Exception as e) { why = " (" + e.message + ")"; }
                 }
                 None => {}
@@ -220,4 +280,158 @@ pub async func askedAddress(name: string): Task[string] {
     }
     if (found == "") { throw Exception("there is no address for host " + name + why); }
     return found;
+}
+
+## All addresses of a host that are of that family.
+pub async func hostAddresses(name: string, is6: bool): Task[NameAnswers] {
+    let out = NameAnswers();
+    match parsed(name) {
+        Some(a) => {
+            if (a.isV6() == is6) { safe { out.add(name); } }
+            return out;
+        }
+        None => {}
+    }
+    let wanted = name.to_lowercase();
+    let hosts = Lines("/etc/hosts");
+    for (l in hosts.all) {
+        for (var i = 1; i < l.all.length(); i = i + 1) {
+            if (l.all[i].to_lowercase() == wanted and l.all[0].contains(":") == is6 and not out.all.contains(l.all[0])) {
+                safe { out.add(l.all[0]); }
+            }
+        }
+    }
+    if (out.all.length() > 0) { return out; }
+    var kind = A;
+    if (is6) { kind = AAAA; }
+    var tried = [name];
+    let config = Lines("/etc/resolv.conf");
+    for (l in config.all) {
+        if (l.all[0] == "search" or l.all[0] == "domain") {
+            for (var i = 1; i < l.all.length(); i = i + 1) { tried.push(name + "." + l.all[i]); }
+        }
+    }
+    for (t in tried) {
+        if (out.all.length() == 0 and out.problem == "") { await askedServers(t, kind, out); }
+    }
+    return out;
+}
+
+# What the first name server that answers has.
+async func askedServers(name: string, kind: int, into: NameAnswers): Task[void] {
+    let out = into;
+    let config = Lines("/etc/resolv.conf");
+    var isAnswered = false;
+    var why = "timeout";
+    for (l in config.all) {
+        if (not isAnswered and l.all[0] == "nameserver" and l.all.length() > 1) {
+            match parsed(l.all[1]) {
+                Some(server) => {
+                    try {
+                        await ask(server, name, kind, out);
+                        isAnswered = true;
+                    } catch (Exception as e) { why = e.message; }
+                }
+                None => {}
+            }
+        }
+    }
+    if (not isAnswered) { safe { out.fails(why); } }
+}
+# The name that the DNS has for an address: `4.3.2.1.in-addr.arpa`.
+func reverseName(address: string): string {
+    var out: list[string] = [];
+    if (address.contains(":")) {
+        let words = address.split(":");
+        for (var i = words.length() - 1; i >= 0; i = i - 1) {
+            let w = words[i];
+            for (var j = 3; j >= 0; j = j - 1) {
+                let from_ = w.length() - 1 - (3 - j);
+                if (from_ >= 0) { out.push(w.substring(from_, from_ + 1)); } else { out.push("0"); }
+            }
+        }
+        return out.join(".") + ".ip6.arpa";
+    }
+    let words = address.split(".");
+    for (var i = words.length() - 1; i >= 0; i = i - 1) { out.push(words[i]); }
+    return out.join(".") + ".in-addr.arpa";
+}
+func nameHere(address: string): string {
+    let lines = Lines("/etc/hosts");
+    for (l in lines.all) { if (l.all[0] == address and l.all.length() > 1) { return l.all[1]; } }
+    return "";
+}
+
+## Finds out which hosts have the addresses of a name, for those who cannot wait.
+pub class SeedLooks {
+    pub let signal: Signal;
+    var wanted: string;
+    var found: HostsFound?;
+    let host: BrokerHost;
+    pub func constructor(host: BrokerHost) {
+        self.host = host;
+        self.signal = Signal();
+        self.wanted = "";
+        self.found = None;
+    }
+    pub modifier func look(name: string): void {
+        self.wanted = name;
+        self.signal.call();
+    }
+    pub func close(): void { self.signal.close(); }
+    modifier func _wanted(): string {
+        let one = self.wanted;
+        self.wanted = "";
+        return one;
+    }
+    modifier func _came(all: HostsFound): void {
+        self.found = Some(all);
+        self.host.wake();
+    }
+    func _log(level: string, text: string): void { self.host.log(level, Lent(text).text); }
+    pub func hasFound(): bool { return self.found != None; }
+    pub modifier func takeFound(): HostsFound? {
+        let f = self.found;
+        self.found = None;
+        return f;
+    }
+}
+async func seedHosts(of: SeedLooks, seed: string, kind: int, into: HostsFound): Task[void] {
+    let looks = of;
+    let out = into;
+    let addresses = NameAnswers();
+    await askedServers(seed, kind, addresses);
+    var called = "A";
+    if (kind == AAAA) { called = "AAAA"; }
+    safe { looks._log("info", "Addresses discovered via " + called + " records of " + seed + ": " + addresses.all.join(", ")); }
+    let each = addresses.all;
+    for (a in each) {
+        let name = nameHere(a);
+        if (name != "") { safe { out.add(name); } } else {
+            let names = NameAnswers();
+            await askedServers(reverseName(a), PTR, names);
+            var why = names.problem;
+            if (why == "") { why = "nxdomain"; }
+            safe {
+                if (names.all.length() > 0) { out.add(names.all[0]); } else {
+                    looks._log("error", "Reverse DNS lookup for address " + a + " failed: " + why);
+                }
+            }
+        }
+    }
+}
+pub async func lookForSeeds(of: SeedLooks): Task[void] {
+    let looks = of;
+    var on = true;
+    while (on) {
+        on = await nextCall(looks.signal);
+        var seed = "";
+        safe { seed = looks._wanted(); }
+        if (seed != "") {
+            let found = HostsFound();
+            await seedHosts(looks, seed, A, found);
+            await seedHosts(looks, seed, AAAA, found);
+            safe { looks._came(found); }
+        }
+    }
 }

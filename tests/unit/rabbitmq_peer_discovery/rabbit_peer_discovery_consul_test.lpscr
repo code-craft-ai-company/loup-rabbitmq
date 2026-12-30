@@ -1,0 +1,337 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_peer_discovery_consul/test/rabbitmq_peer_discovery_consul_SUITE.erl
+
+# What Consul is asked and told, and what is made of its answers.
+
+from debug.assert import (expect, expectEq);
+from rabbit.rabbit_cuttlefish import (Environment, Setting);
+from rabbit.rabbit_peer_discovery import (Listing);
+from rabbit_common.rabbit_httpc import (HttpHeader, WebAnswer);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_backend import (BackendDesk, WebWish);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (DiscoverySettings, NamedValues);
+from rabbitmq_peer_discovery_consul.rabbit_peer_discovery_consul import (ConsulBackend);
+
+const NOTES: string = "RabbitMQ Consul-based peer discovery plugin TTL check";
+const META: string = "\"Meta\":{\"erlang-node-name\":\"rabbit@here\"}";
+
+class EnvOf implements Environment {
+    let all: NamedValues;
+    pub func constructor(text: string) {
+        self.all = NamedValues();
+        let a = self.all;
+        let lines = text.split("|");
+        for (l in lines) {
+            let at = l.indexOf("=");
+            safe { if (at > 0) { a.put(l.substring(0, at), l.substring(at + 1, l.length())); } }
+        }
+    }
+    pub func lookup(name: string): string? { return self.all.value(name); }
+}
+## A backend, with a configuration and an environment, and what stands between it and Consul.
+class Tried {
+    pub let desk: BackendDesk;
+    pub let backend: ConsulBackend;
+    pub var wish: list[WebWish];
+    pub safe func constructor(settings: string, environment: string, node: string = "rabbit@here", port: int = 25672) {
+        let s = DiscoverySettings();
+        let lines = settings.split("|");
+        for (l in lines) {
+            let at = l.indexOf("=");
+            if (at > 0) {
+                let one = Setting("cluster_formation.consul." + l.substring(0, at), l.substring(at + 1, l.length()), 1);
+                let w = one.words();
+                expect(s.set(one, w), "a setting that there is: " + l);
+            }
+        }
+        s.within(EnvOf(environment));
+        self.desk = BackendDesk(node, port);
+        self.backend = ConsulBackend(self.desk, s);
+        self.wish = [];
+    }
+    ## What is asked next, as `GET http://host:port/path`.
+    pub safe modifier func asks(): string {
+        let d = self.desk;
+        let all = d.takeWishes();
+        expectEq(all.length(), 1, "one question at a time");
+        self.wish = all;
+        let a = all[0].asks;
+        var scheme = "http";
+        if (a.target.isTls) { scheme = "https"; }
+        return a.method + " " + scheme + "://" + a.target.host + ":" + a.target.port.to_string() + a.target.path;
+    }
+    pub func token(): string {
+        for (h in self.wish[0].asks.headers) { if (h.name == "X-Consul-Token") { return h.value; } }
+        return "";
+    }
+    pub func body(): string { return self.wish[0].asks.body; }
+    pub safe modifier func hears(status: int, body: string): void {
+        let a = WebAnswer();
+        a.status = status;
+        a.body = body;
+        if (status == 0) { a.problem = body; a.body = ""; }
+        a.headers = [HttpHeader("content-type", "application/json")];
+        let b = self.backend;
+        b.webSays(self.wish[0].id, a);
+    }
+    ## The nodes that it found, or why it found none.
+    pub safe modifier func found(): string {
+        let d = self.desk;
+        let all = d.takeOutcomes();
+        expectEq(all.length(), 1, "one answer");
+        match all[0].listing {
+            Some(l) => { return said(l); }
+            None => { return "told " + all[0].what.to_string() + " " + all[0].problem; }
+        }
+    }
+    pub safe modifier func logged(): string {
+        let d = self.desk;
+        let all = d.takeSaid();
+        var out: list[string] = [];
+        for (s in all) { if (s.level != "debug") { out.push(s.level + " " + s.text); } }
+        return out.join("\n");
+    }
+}
+func said(l: Listing): string {
+    if (l.problem != "") { return "problem " + l.problem; }
+    var out: list[string] = [];
+    for (n in l.nodes) { out.push(n.host + ":" + n.port.to_string()); }
+    return out.join(" ");
+}
+safe func body(settings: string, environment: string): string {
+    let t = Tried(settings, environment);
+    let b = t.backend;
+    let v = b.registration();
+    return jsonOf(v);
+}
+func check(ttl: string): string { return "\"Check\":{\"Notes\":\"" + NOTES + "\",\"TTL\":\"" + ttl + "\",\"Status\":\"passing\"}"; }
+
+safe func test_registration_bodies(): void {
+    expectEq(body("", ""), "{\"ID\":\"rabbitmq\",\"Name\":\"rabbitmq\",\"Port\":5672," + check("30s") + "," + META + "}", "simple");
+    expectEq(body("", "CONSUL_SVC_ADDR=mercurio"), "{\"ID\":\"rabbitmq:mercurio\",\"Name\":\"rabbitmq\",\"Address\":\"mercurio\","
+        + "\"Port\":5672," + check("30s") + "," + META + "}", "an address");
+    expectEq(body("", "CONSUL_SVC_TTL=257"), "{\"ID\":\"rabbitmq\",\"Name\":\"rabbitmq\",\"Port\":5672," + check("257s") + "," + META
+        + "}", "a TTL");
+    expectEq(body("", "CONSUL_SVC_TAGS=urlprefix-:5672 proto=tcp, mq, mq server"), "{\"ID\":\"rabbitmq\",\"Name\":\"rabbitmq\","
+        + "\"Port\":5672," + check("30s") + ",\"Tags\":[\"urlprefix-:5672 proto=tcp\",\"mq\",\"mq server\"]," + META + "}", "tags");
+    expectEq(body("", "CONSUL_DEREGISTER_AFTER=520"), "{\"ID\":\"rabbitmq\",\"Name\":\"rabbitmq\",\"Port\":5672,\"Check\":{\"Notes\":\""
+        + NOTES + "\",\"TTL\":\"30s\",\"Status\":\"passing\",\"DeregisterCriticalServiceAfter\":\"520s\"}," + META + "}", "after");
+    let none = "{\"ID\":\"rabbitmq\",\"Name\":\"rabbitmq\",\"Port\":5672," + META + "}";
+    expectEq(body("", "CONSUL_DEREGISTER_AFTER=|CONSUL_SVC_TTL="), none, "both left empty");
+    expectEq(body("", "CONSUL_DEREGISTER_AFTER=120|CONSUL_SVC_TTL="), none, "none is dropped without a check");
+    expectEq(body("", "CLUSTER_NAME=test-rabbit"), "{\"ID\":\"rabbitmq\",\"Name\":\"rabbitmq\",\"Port\":5672," + check("30s")
+        + ",\"Tags\":[\"test-rabbit\"],\"Meta\":{\"erlang-node-name\":\"rabbit@here\",\"cluster\":\"test-rabbit\"}}", "a cluster");
+    expect(body("svc_id=mine|svc_meta.owner=me", "CONSUL_SVC_ADDR=a").contains("\"ID\":\"mine\""), "an ID of its own");
+    expect(body("svc_meta.owner=me", "").contains("\"Meta\":{\"owner\":\"me\",\"erlang-node-name\":\"rabbit@here\"}"), "more facts");
+    expect(body("", "CONSUL_SVC=rmq|CONSUL_SVC_ADDR=mercurio.local|CONSUL_SVC_ADDR_AUTO=false|CONSUL_SVC_ADDR_NODENAME=")
+        .contains("\"ID\":\"rmq:mercurio.local\""), "the ID of another service");
+}
+safe func addressOf(environment: string): string {
+    let t = Tried("", environment, "rabbit@bob.consul.node");
+    let m = t.desk.machine;
+    m.put("hostname", "bob");
+    m.put("nic", "172.16.4.50");
+    let b = t.backend;
+    let v = b.registration();
+    let all = jsonOf(v);
+    let at = all.indexOf("\"Address\":\"") + 11;
+    let rest = all.substring(at, all.length());
+    let address = rest.substring(0, rest.indexOf("\""));
+    expect(all.startsWith("{\"ID\":\"rabbitmq:" + address + "\""), "the ID has it too");
+    return address;
+}
+safe func test_addresses_by_itself(): void {
+    expectEq(addressOf("CONSUL_SVC_ADDR_AUTO=true"), "bob", "the host");
+    expectEq(addressOf("CONSUL_SVC_ADDR_AUTO=true|CONSUL_SVC_ADDR_NODENAME=true"), "bob.consul.node", "that of the node");
+    expectEq(addressOf("CONSUL_SVC_ADDR_AUTO=true|CONSUL_SVC_ADDR_NIC=en0"), "172.16.4.50", "that of an interface");
+    expectEq(addressOf("CONSUL_SVC_ADDR_AUTO=false|CONSUL_SVC_ADDR_NIC=en0"), "172.16.4.50", "the same without the first");
+}
+safe func test_another_node_port_is_told(): void {
+    let t = Tried("", "", "rabbit@here", 25680);
+    let b = t.backend;
+    let v = b.registration();
+    expect(jsonOf(v).contains("\"loup-rabbitmq-node-port\":\"25680\""), "the port");
+}
+
+# Goes on until the instances are asked for; gives that question.
+safe func upToInstances(t: Tried): string {
+    let x = t;
+    let b = x.backend;
+    b.lists();
+    expect(x.asks().endsWith("/v1/session/create"), "a session first");
+    expectEq(x.body(), "{\"Name\":\"rabbit@here\",\"TTL\":\"30s\"}", "what it is called");
+    x.hears(200, "{\"ID\":\"some-session-id\"}");
+    expect(x.asks().contains("/startup_lock?acquire=some-session-id"), "then the lock");
+    x.hears(200, "true");
+    return x.asks();
+}
+safe func test_where_it_asks(): void {
+    let t = Tried("host=localhost", "");
+    expectEq(upToInstances(t), "GET http://localhost:8500/v1/health/service/rabbitmq?passing", "by default");
+    expectEq(t.token(), "", "no token");
+    let u = Tried("host=x", "CONSUL_SCHEME=https|CONSUL_HOST=consul.service.consul|CONSUL_PORT=8501|CONSUL_SVC=rabbit");
+    expectEq(upToInstances(u), "GET https://consul.service.consul:8501/v1/health/service/rabbit?passing", "from outside");
+    let v = Tried("host=x", "CLUSTER_NAME=qa|CONSUL_ACL_TOKEN=token-value|CONSUL_PORT=tcp://10.0.0.1:8502");
+    expectEq(upToInstances(v), "GET http://x:8502/v1/health/service/rabbitmq?passing&tag=qa", "a cluster");
+    expectEq(v.token(), "token-value", "a token");
+    let w = Tried("host=x|include_nodes_with_warnings=true", "");
+    expectEq(upToInstances(w), "GET http://x:8500/v1/health/service/rabbitmq", "with those that are not well");
+    let n = Tried("", "");
+    let b = n.backend;
+    b.lists();
+    expectEq(n.found(), "", "nothing is configured");
+    expect(n.logged().contains("because Consul cluster details are not configured!"), "it says so");
+}
+safe func listedAs(t: Tried, instances: string): string {
+    let x = t;
+    let q = upToInstances(x);
+    x.hears(200, instances);
+    expect(x.asks().contains("/startup_lock?release=some-session-id"), "the lock is let go");
+    x.hears(200, "true");
+    return x.found();
+}
+func instance(node: string, address: string, status: string, more: string = ""): string {
+    return "{\"Node\": {\"Node\": \"" + node + "\", \"Address\": \"10.20.16.160\"}, \"Checks\": [{\"CheckID\": \"service:rabbitmq\", "
+        + "\"Status\": \"" + status + "\"}, {\"CheckID\": \"serfHealth\", \"Status\": \"passing\"}], \"Service\": {\"Address\": \""
+        + address + "\", \"Port\": 5672, \"Service\": \"rabbitmq\"" + more + "}}";
+}
+safe func test_what_nodes_are_called(): void {
+    let far = Tried("host=x", "");
+    expectEq(listedAs(far, "[" + instance("rabbit2.internal.domain", "", "passing") + "]"), "rabbit@rabbit2:0", "a short name");
+    let addressed = Tried("host=x", "");
+    expectEq(listedAs(addressed, "[" + instance("rabbit2.internal.domain", "172.16.4.51", "passing") + "]"), "rabbit@172.16.4.51:0",
+        "by its address");
+    let meta = ", \"CreateIndex\": 7, \"Meta\": {\"erlang-node-name\": \"hare@there\", \"loup-rabbitmq-node-port\": \"25680\"}";
+    let told = Tried("host=x", "");
+    expectEq(listedAs(told, "[" + instance("a", "", "passing", ", \"CreateIndex\": 9") + "," + instance("b", "", "passing", meta) + "]"),
+        "hare@there:25680", "the first that came, as it says itself");
+    let none = Tried("host=x", "");
+    expectEq(listedAs(none, "[]"), "", "nobody");
+}
+safe func longName(settings: string): string {
+    let t = Tried(settings, "", "rabbit@here.internal");
+    let b = t.backend;
+    b.lists();
+    let q = t.asks();
+    t.hears(200, "{\"ID\":\"s\"}");
+    let q2 = t.asks();
+    t.hears(200, "true");
+    let q3 = t.asks();
+    t.hears(200, "[" + instance("rabbit2", "", "passing") + "]");
+    let q4 = t.asks();
+    t.hears(200, "true");
+    return t.found();
+}
+safe func test_long_names(): void {
+    expectEq(longName("host=x"), "rabbit@rabbit2.node.consul:0", "of Consul's domain");
+    expectEq(longName("host=x|domain_suffix=internal"), "rabbit@rabbit2.node.internal:0", "of another domain");
+}
+safe func test_nodes_with_warnings(): void {
+    let t = Tried("host=x", "CONSUL_INCLUDE_NODES_WITH_WARNINGS=true");
+    expectEq(listedAs(t, "[" + instance("rabbit1", "172.172.16.51", "critical") + "," + instance("rabbit2", "172.16.4.51", "warning")
+        + "]"), "rabbit@172.16.4.51:0", "not those that are in trouble");
+}
+safe func test_a_lock_that_is_held(): void {
+    let t = Tried("host=x|lock_timeout=5", "CONSUL_LOCK_PREFIX=mine|CLUSTER_NAME=qa");
+    let b = t.backend;
+    b.ticks(1000);
+    b.lists();
+    let q = t.asks();
+    t.hears(200, "{\"ID\":\"s\"}");
+    expectEq(t.asks(), "PUT http://x:8500/v1/kv/mine/qa/startup_lock?acquire=s", "the lock");
+    t.hears(200, "false");
+    expectEq(t.asks(), "GET http://x:8500/v1/kv/mine/qa/startup_lock", "who has it");
+    t.hears(200, "[{\"Session\":\"other\",\"ModifyIndex\":42}]");
+    expectEq(t.asks(), "GET http://x:8500/v1/kv/mine/qa/startup_lock?index=42&wait=1s", "waits");
+    t.hears(200, "[{\"ModifyIndex\":43}]");
+    expectEq(t.asks(), "PUT http://x:8500/v1/kv/mine/qa/startup_lock?acquire=s", "again");
+    t.hears(200, "false");
+    let q2 = t.asks();
+    b.ticks(7000);
+    t.hears(200, "[{\"LockIndex\":1}]");
+    expectEq(t.found(), "problem Acquiring lock taking too long, bailing out", "not for ever");
+}
+safe func test_what_fails(): void {
+    let t = Tried("host=x", "");
+    let b = t.backend;
+    b.lists();
+    let q = t.asks();
+    t.hears(0, "timeout");
+    expectEq(t.found(), "problem Error while creating a session, reason: \"timeout\"", "no session");
+    b.lists();
+    let q2 = t.asks();
+    t.hears(200, "{\"ID\":\"s\"}");
+    let q3 = t.asks();
+    t.hears(500, "x");
+    expectEq(t.found(), "problem Error while acquiring lock, reason: 500", "no lock");
+    let u = Tried("host=x", "");
+    let q4 = upToInstances(u);
+    u.hears(500, "");
+    expect(u.asks().contains("release="), "it is let go all the same");
+    u.hears(200, "true");
+    expectEq(u.found(), "problem 500", "no list");
+}
+safe func test_session_renewal(): void {
+    let t = Tried("host=x", "");
+    let b = t.backend;
+    b.ticks(1000);
+    let q = upToInstances(t);
+    let d = t.desk;
+    b.ticks(15999);
+    expectEq(d.takeWishes().length(), 0, "not yet");
+    b.ticks(16000);
+    expectEq(t.asks(), "PUT http://x:8500/v1/session/renew/some-session-id", "half the time later");
+}
+safe func test_registration_and_health(): void {
+    let t = Tried("host=x", "CONSUL_SVC=rabbit");
+    let b = t.backend;
+    b.ticks(1000);
+    b.registers();
+    expectEq(t.asks(), "PUT http://x:8500/v1/agent/service/register", "registers");
+    expect(t.body().startsWith("{\"ID\":\"rabbit\","), "its body");
+    t.hears(200, "");
+    expectEq(t.found(), "told 2 ", "it is there");
+    expectEq(t.asks(), "PUT http://x:8500/v1/agent/check/pass/service:rabbit", "it is well");
+    t.hears(200, "");
+    b.ticks(16000);
+    expectEq(t.asks(), "PUT http://x:8500/v1/agent/check/pass/service:rabbit", "and still");
+    t.hears(429, "");
+    expect(t.logged().contains("429 Too Many Requests"), "too often");
+    b.unregisters();
+    expectEq(t.asks(), "PUT http://x:8500/v1/agent/service/deregister/rabbit", "leaves");
+    t.hears(200, "");
+    expectEq(t.found(), "told 3 ", "it is gone");
+    let u = Tried("host=x", "");
+    let c = u.backend;
+    c.registers();
+    let q = u.asks();
+    u.hears(0, "testing");
+    expectEq(u.found(), "told 2 testing", "it does not work");
+}
+safe func test_registers_again_when_forgotten(): void {
+    let t = Tried("host=x", "");
+    let b = t.backend;
+    b.ticks(1000);
+    b.registers();
+    let q = t.asks();
+    t.hears(200, "");
+    let f = t.found();
+    let q2 = t.asks();
+    t.hears(404, "");
+    expect(t.logged().contains("with a 404 status, will wait and try re-registering"), "it says so");
+    expect(t.asks().endsWith("/v1/session/create"), "looks who is there");
+    t.hears(200, "{\"ID\":\"s\"}");
+    let q3 = t.asks();
+    t.hears(200, "true");
+    let q4 = t.asks();
+    t.hears(200, "[]");
+    let q5 = t.asks();
+    t.hears(200, "true");
+    expectEq(t.asks(), "PUT http://x:8500/v1/agent/service/register", "registers");
+    t.hears(200, "");
+    let d = t.desk;
+    expectEq(d.takeOutcomes().length(), 0, "nobody is told");
+}

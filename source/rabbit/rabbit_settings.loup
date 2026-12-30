@@ -23,6 +23,7 @@ from rabbit.rabbit_password import (MD5, SHA256, SHA512, isHashingAlgorithm);
 from rabbitmq_management.management_settings import (ManagementSettings);
 from rabbitmq_event_exchange.event_settings import (EventSettings);
 from rabbitmq_tracing.rabbit_tracing_util import (TracingSettings);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (CLASSIC_CONFIG, DiscoverySettings, isIpv4);
 from rabbitmq_prometheus.prometheus_settings import (PrometheusSettings);
 from rabbitmq_mqtt.mqtt_settings import (MqttSettings);
 from rabbitmq_federation_common.rabbit_federation_settings import (FederationSettings);
@@ -40,7 +41,7 @@ const ACCEPT_EVERYTHING: string = "rabbit_credential_validator_accept_everything
 const MIN_LENGTH: string = "rabbit_credential_validator_min_password_length";
 const PASSWORD_REGEXP: string = "rabbit_credential_validator_password_regexp";
 const LARGEST_MESSAGE: int = 536870912;
-const LEVELS: list[string] = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency", "none"];
+pub const LEVELS: list[string] = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency", "none"];
 
 func levelOf(name: string): int {
     for (var i = 0; i < LEVELS.length(); i = i + 1) { if (LEVELS[i] == name) { return i; } }
@@ -256,21 +257,46 @@ pub class ClusterSettings {
     pub var clusterTags: list[TableEntry];
     pub var nodeTags: list[TableEntry];
     pub var clusterName: string;
+    ## Who knows the nodes to form a cluster with, if not the configuration.
+    pub let discovery: DiscoverySettings;
     ## The nodes to form a cluster with; a port of 0 stands for the usual one.
     pub var clusterNodes: list[ListenAddress];
     ## How often to look for them (-1 for no end), and in how many milliseconds again.
     pub var discoveryLimit: int;
+    ## Whether the configuration has that limit.
+    pub var limitsDiscovery: bool;
     pub var discoveryInterval: int;
     ## How many nodes the cluster is meant to have.
     pub var targetClusterSize: int;
+    ## Where to listen for other nodes: an address ("" for all), and the first and the last port to try (0 if nothing is said).
+    pub var listenHost: string;
+    pub var firstPort: int;
+    pub var lastPort: int;
     pub func constructor() {
+        self.listenHost = "";
+        self.firstPort = 0;
+        self.lastPort = 0;
         self.clusterTags = [];
         self.nodeTags = [];
         self.clusterName = "";
         self.clusterNodes = [];
+        self.discovery = DiscoverySettings();
+        self.limitsDiscovery = false;
         self.discoveryLimit = 30;
         self.discoveryInterval = 1000;
         self.targetClusterSize = 1;
+    }
+    pub safe modifier func listens(s: Setting, what: string): bool {
+        if (what == "interface") {
+            if (not isAddress(s.value)) { throw AdminError(s.key + " should be a valid IP address"); }
+            self.listenHost = s.value;
+            return true;
+        }
+        if (what != "port_range.min" and what != "port_range.max") { return false; }
+        let n = integerOf(s);
+        if (n < 1 or n > 65535) { throw AdminError(s.key + ": there is no port " + s.value); }
+        if (what == "port_range.min") { self.firstPort = n; } else { self.lastPort = n; }
+        return true;
     }
 }
 
@@ -410,6 +436,10 @@ pub class Settings {
         self._mechanisms = [];
     }
 
+    safe modifier func _listensForNodes(s: Setting): bool {
+        let n = self.nodes;
+        return s.key.startsWith("distribution.listener.") and n.listens(s, s.key.substring(22, s.key.length()));
+    }
     pub modifier func link(port: int, cookie: string): void {
         self.nodePort = port;
         self.cookie = cookie;
@@ -419,6 +449,8 @@ pub class Settings {
     pub safe modifier func joinOnly(target: ListenAddress): void {
         self.nodes.clusterNodes = [target];
         self.nodes.discoveryLimit = -1;
+        let d = self.nodes.discovery;
+        d.asks(CLASSIC_CONFIG);
     }
 
     ## Somebody looks at what the broker counts.
@@ -650,6 +682,7 @@ pub class Settings {
             self._group(self.defaults.vhostPolicies, s, w[2], w[4]);
         } else if (first == "default_limits" and w.length() == 4) {
             self._group(self.defaults.vhostLimits, s, w[2], w[3]);
+        } else if (first == "distribution" and self._listensForNodes(s)) {
         } else if (k == "cluster_name") {
             self.nodes.clusterName = s.value;
         } else if (k == "deprecated_features.permit.transient_nonexcl_queues") {
@@ -678,14 +711,11 @@ pub class Settings {
             if (s.value != "local_filesystem" and s.value != "local") {
                 throw AdminError(k + ": definitions can only come from files in loup-rabbitmq yet");
             }
-        } else if (k == "cluster_formation.peer_discovery_backend") {
-            if (s.value != "classic_config" and s.value != "rabbit_peer_discovery_classic_config") {
-                throw AdminError(k + ": only classic_config is ported to loup-rabbitmq yet");
-            }
         } else if (k.startsWith("cluster_formation.classic_config.nodes.")) {
             self.nodes.clusterNodes.push(nodeAddress(s));
         } else if (k == "cluster_formation.discovery_retry_limit") {
             self.nodes.discoveryLimit = -1;
+            self.nodes.limitsDiscovery = true;
             if (s.value != "unlimited") {
                 self.nodes.discoveryLimit = integerOf(s);
                 if (self.nodes.discoveryLimit <= 0) { throw AdminError(k + " should be positive integer or 'unlimited'"); }
@@ -750,6 +780,8 @@ pub class Settings {
         } else if (first == "event_exchange" and isAmong(pluginKeys(), w)) {
             let m = self.more.eventExchange;
             let done = m.set(s, w);
+        } else if ((first == "cluster_formation" or k == "aws.prefer_imdsv2") and self._discovers(s, w)) {
+            # (it is)
         } else if (k == "tracing.dir") {
             let t = self.more.tracing;
             t.inDirectory(s.value);
@@ -768,6 +800,11 @@ pub class Settings {
         }
     }
 
+    safe modifier func _discovers(s: Setting, w: list[string]): bool {
+        if (not isAmong(coreKeys(), w) and not isAmong(pluginKeys(), w)) { return false; }
+        let d = self.nodes.discovery;
+        return d.set(s, w);
+    }
     safe func _group(groups: Groups, s: Setting, name: string, key: string): void {
         if (not isAmong(coreKeys(), s.words())) {
             throw AdminError("You've tried to set " + s.key + ", but there is no setting with that name.");
@@ -872,6 +909,17 @@ pub func nodeNameProblem(name: string): string {
 func nodeAddress(s: Setting): ListenAddress { return addressFrom(s.key, s.value); }
 ## `name@host`, or `name@host:port` for a node that others reach at another port than usual.
 pub func joinTarget(name: string): ListenAddress { return addressFrom("the node to join", name); }
+# Four numbers, or words of hexadecimal digits between colons.
+func isAddress(text: string): bool {
+    if (isIpv4(text)) { return true; }
+    let words = text.split(":");
+    if (words.length() < 3 or words.length() > 8) { return false; }
+    for (w in words) {
+        if (w.length() > 4) { return false; }
+        for (i in 0..w.length()) { if (not "0123456789abcdefABCDEF".contains(w.substring(i, i + 1))) { return false; } }
+    }
+    return true;
+}
 func addressFrom(what: string, given: string): ListenAddress {
     var name = given;
     var port = 0;

@@ -1,0 +1,420 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_peer_discovery_etcd/src/rabbit_peer_discovery_etcd.erl
+# Ports: deps/rabbitmq_peer_discovery_etcd/src/rabbitmq_peer_discovery_etcd.erl
+# Ports: deps/rabbitmq_peer_discovery_etcd/src/rabbitmq_peer_discovery_etcd_v3_client.erl
+# Ports: deps/rabbitmq_peer_discovery_etcd/src/rabbitmq_peer_discovery_etcd_app.erl
+# Ports: deps/rabbitmq_peer_discovery_etcd/src/rabbitmq_peer_discovery_etcd_sup.erl
+
+# etcd knows the nodes: each has a key there that lasts as long as its lease, which the node renews. All nodes join the one whose
+# key is the oldest, one after the other, by a lock that etcd has too.
+#
+# Three things are better than upstream: `etcd_prefix` and `lock_wait_time` count (upstream forgets them on the way), and a node
+# whose connection was gone for longer than its lease registers again.
+
+from rabbit.rabbit_peer_discovery import (Listing);
+from rabbit_common.lent import (Lent);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_httpc import (WebAnswer);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.terms import (MapOf, numberAt, textAt);
+from loup_tls.tls_signatures import (randomOctets);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_backend import (BackendDesk, HostsFound, LOCKED, PeerBackend, REGISTERED,
+    UNREGISTERED);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (DiscoverySettings, ETCD);
+from rabbitmq_peer_discovery_etcd.grpc_client import (GrpcAnswer, GrpcClient, GrpcMaker, GrpcUser);
+from rabbitmq_peer_discovery_etcd.protobuf import (ProtoReader, numberIn, putNumber, putText, protoText);
+
+const CALL_MS: int = 15000;
+const RECONNECT_MS: int = 3000;
+const ETCD_CONNECT_MS: int = 10000;
+const LEAST_NODE_TTL: int = 15;
+const LEAST_LOCK_TTL: int = 30;
+const USUAL_PORT: int = 2379;
+
+# What an answer is about.
+const TOKEN: int = 1;
+const NODE_LEASE: int = 2;
+const RENEWED: int = 3;
+const KEY_PUT: int = 4;
+const KEYS: int = 5;
+const LOCK_LEASE: int = 6;
+const LOCK_KEY: int = 7;
+const LOCK_GONE: int = 8;
+
+class EtcdKey {
+    pub let revision: int;
+    pub let node: string;
+    pub let port: int;
+    pub func constructor(revision: int, node: string, port: int) {
+        self.revision = revision;
+        self.node = node;
+        self.port = port;
+    }
+}
+
+pub class EtcdBackend implements PeerBackend, GrpcUser {
+    let desk: BackendDesk;
+    let s: DiscoverySettings;
+    let maker: GrpcMaker;
+    let endpoints: list[string];
+    var client: GrpcClient?;
+    var endpoint: string;
+    var asked: dict[int, int];
+    var now: int;
+    var isOn: bool;
+    # The node's lease is there, so that all else can be asked.
+    var isReady: bool;
+    var connectAt: int;
+    var lease: int;
+    var renewAt: int;
+    var wantsKey: bool;
+    var isTold: bool;
+    var wantsList: bool;
+    var wantsLock: bool;
+    var lockLease: int;
+    var lockKey: string;
+    pub func constructor(desk: BackendDesk, settings: DiscoverySettings, maker: GrpcMaker) {
+        self.desk = desk;
+        self.s = settings;
+        self.maker = maker;
+        self.endpoints = [];
+        self.client = None;
+        self.endpoint = "";
+        self.asked = {};
+        self.now = 0;
+        self.isOn = settings.hasAny("etcd");
+        self.isReady = false;
+        self.connectAt = -1;
+        self.lease = 0;
+        self.renewAt = -1;
+        self.wantsKey = false;
+        self.isTold = true;
+        self.wantsList = false;
+        self.wantsLock = false;
+        self.lockLease = 0;
+        self.lockKey = "";
+    }
+    safe modifier func _log(level: string, text: string): void {
+        let d = self.desk;
+        d.log(level, text);
+    }
+    pub safe modifier func letGo(): void { self.client = None; self.connectAt = -1; }
+    func _nodeTtl(): int {
+        let n = self.s.number("etcd.node_ttl", "", 61);
+        if (n < LEAST_NODE_TTL) { return LEAST_NODE_TTL; }
+        return n;
+    }
+    func _lockTtl(): int {
+        let n = self.s.number("etcd.lock_wait_time", "", self.s.number("etcd.lock_timeout", "", 70));
+        if (n < LEAST_LOCK_TTL) { return LEAST_LOCK_TTL; }
+        return n;
+    }
+    func _prefix(): string { return self.s.text("etcd.key_prefix", "", "rabbitmq"); }
+    func _cluster(): string { return self.s.text("etcd.cluster_name", "", "default"); }
+    func _keyBase(): string { return "/rabbitmq/discovery/" + self._prefix() + "/clusters/" + self._cluster() + "/nodes"; }
+    func _lockBase(): string { return "/rabbitmq/locks/" + self._prefix() + "/clusters/" + self._cluster() + "/registration"; }
+
+    # ---- the connection
+
+    pub safe modifier func begins(now: int): void {
+        self.now = now;
+        if (not self.isOn) { return; }
+        let given = self.s.several("etcd.endpoints", "");
+        for (e in given) { self.endpoints.push(e.value); }
+        let host = self.s.text("etcd.host", "", "");
+        if (host != "") { self.endpoints.push(host + ":" + self.s.number("etcd.port", "", USUAL_PORT).to_string()); }
+        self._connect();
+    }
+    safe modifier func _connect(): void {
+        self._log("debug", "etcd v3 API client will attempt to connect, endpoints: " + self.endpoints.join(","));
+        if (self.endpoints.length() == 0) { self._fails("no endpoints"); return; }
+        let any = randomOctets(2);
+        let whole = self.endpoints[(any[0] * 256 + any[1]) % self.endpoints.length()];
+        self.endpoint = whole;
+        var at = whole;
+        for (scheme in ["http://", "https://"]) { if (at.startsWith(scheme)) { at = at.substring(scheme.length(), at.length()); } }
+        var port = USUAL_PORT;
+        let colon = at.lastIndexOf(":");
+        if (colon > at.lastIndexOf("]")) {
+            match parseInt(at.substring(colon + 1, at.length())) {
+                Ok(n) => { port = n; }
+                Err(e) => { self._fails("no port in " + whole); return; }
+            }
+            at = at.substring(0, colon);
+        }
+        if (at.startsWith("[") and at.endsWith("]")) { at = at.substring(1, at.length() - 1); }
+        let isTls = self.s.etcdTls.isGiven;
+        if (isTls) { self._log("info", "etcd v3 API client is configured to use TLS"); } else {
+            self._log("info", "etcd v3 API client is configured to use plain TCP (without TLS)");
+        }
+        let user = self.s.text("etcd.username", "", "");
+        if (user == "") {
+            self._log("info", "etcd peer discovery: will connect to etcd without authentication (no credentials configured)");
+        } else { self._log("info", "etcd peer discovery: will connect to etcd as user '" + user + "'"); }
+        let m = self.maker;
+        let host = at;
+        self.client = Some(m.openGrpc(Lent(host).text, port, self.s.etcdTls, isTls, ETCD_CONNECT_MS, self));
+    }
+    safe modifier func _fails(why: string): void {
+        self._log("error", "etcd peer discovery: failed to connect to endpoint " + self.endpoint + ": " + why);
+        self._isDown(why);
+    }
+    # What is waited for fails too, but this node's key: that is put once there is a connection.
+    safe modifier func _isDown(why: string): void {
+        self.client = None;
+        self.isReady = false;
+        self.asked = {};
+        self.renewAt = -1;
+        self.connectAt = self.now + RECONNECT_MS;
+        self._tellRegistered(why);
+        if (self.wantsList) { self._found(Listing(true, why)); }
+        if (self.wantsLock) { self._locked(why); }
+        self.lockKey = "";
+        self.lockLease = 0;
+    }
+    pub safe modifier func grpcUp(): void {
+        self._log("info", "etcd peer discovery: successfully connected to etcd");
+        let user = self.s.text("etcd.username", "", "");
+        let password = self.s.text("etcd.password", "", "");
+        if (user == "" or password == "") { self._leaseNode(); return; }
+        let m = WireWriter(64);
+        putText(m, 1, user);
+        putText(m, 2, password);
+        self._call(TOKEN, "/etcdserverpb.Auth/Authenticate", m, CALL_MS);
+    }
+    pub safe modifier func grpcDown(why: string): void {
+        if (self.client == None) { return; }
+        if (self.isReady) {
+            self._log("debug", "etcd peer discovery: connection to etcd " + self.endpoint + " is down: " + why);
+            self._isDown(why);
+        } else { self._fails(why); }
+    }
+    safe modifier func _call(what: int, path: string, message: WireWriter, timeout: int): void {
+        match self.client {
+            Some(c) => {
+                let n = c.call(path, message.view(), timeout);
+                self.asked[n] = what;
+            }
+            None => {}
+        }
+    }
+    # It does not go on like this: another one is made after a while.
+    safe modifier func _hangUp(why: string): void {
+        match self.client {
+            Some(c) => { c.close(); }
+            None => {}
+        }
+        self._fails(why);
+    }
+    safe modifier func _grant(what: int, ttl: int): void {
+        let m = WireWriter(16);
+        putNumber(m, 1, ttl);
+        self._call(what, "/etcdserverpb.Lease/LeaseGrant", m, CALL_MS);
+    }
+    safe modifier func _leaseNode(): void { self._grant(NODE_LEASE, self._nodeTtl()); }
+    pub safe modifier func ticks(now: int): void {
+        self.now = now;
+        if (self.connectAt >= 0 and now >= self.connectAt) {
+            self.connectAt = -1;
+            self._connect();
+        }
+        if (self.renewAt >= 0 and now >= self.renewAt) {
+            self.renewAt = now + self._nodeTtl() * 1000 / 3;
+            let m = WireWriter(16);
+            putNumber(m, 1, self.lease);
+            self._call(RENEWED, "/etcdserverpb.Lease/LeaseKeepAlive", m, CALL_MS);
+        }
+    }
+
+    # ---- what is wanted
+
+    pub safe modifier func registers(): void {
+        self.isTold = false;
+        self.wantsKey = true;
+        if (not self.isOn) { self._tellRegistered("not configured"); return; }
+        if (self.isReady) { self._put(); }
+    }
+    safe modifier func _tellRegistered(why: string): void {
+        if (self.isTold) { return; }
+        self.isTold = true;
+        let d = self.desk;
+        d.tell(REGISTERED, why);
+    }
+    ## What stands under this node's key.
+    pub safe func registration(): string {
+        let m = MapOf();
+        m.text("node", self.desk.node);
+        m.number("lease_id", self.lease);
+        m.number("ttl", self._nodeTtl());
+        # (which Erlang has epmd for)
+        m.number("port", self.desk.port);
+        let v = m.value();
+        return jsonOf(v);
+    }
+    safe modifier func _put(): void {
+        let m = WireWriter(256);
+        putText(m, 1, self._keyBase() + "/" + self.desk.node);
+        putText(m, 2, self.registration());
+        putNumber(m, 3, self.lease);
+        self._call(KEY_PUT, "/etcdserverpb.KV/Put", m, CALL_MS);
+    }
+    ## (as upstream: a node that stops is there until its lease is over)
+    pub safe modifier func unregisters(): void {
+        let d = self.desk;
+        d.tell(UNREGISTERED, "");
+    }
+    pub safe modifier func lists(): void {
+        if (not self.isOn) {
+            self._log("warning", "Peer discovery backend is set to " + ETCD + " but final config does not contain "
+                + "rabbit.cluster_formation.peer_discovery_etcd. Cannot discover any nodes because etcd cluster details are not "
+                + "configured!");
+            self._found(Listing(true, ""));
+            return;
+        }
+        if (not self.isReady and self.connectAt >= 0) { self._found(Listing(true, "not_connected")); return; }
+        self.wantsList = true;
+        if (self.isReady) { self._range(); }
+    }
+    safe modifier func _range(): void {
+        let base = self._keyBase();
+        self._log("debug", "etcd peer discovery: will use prefix " + base + " to query for node keys");
+        let m = WireWriter(128);
+        putText(m, 1, base);
+        # (all that begin with it: up to the next text of that length)
+        putText(m, 2, base.substring(0, base.length() - 1) + "t");
+        self._call(KEYS, "/etcdserverpb.KV/Range", m, CALL_MS);
+    }
+    safe modifier func _found(l: Listing): void {
+        self.wantsList = false;
+        let d = self.desk;
+        d.finds(l);
+    }
+    pub safe modifier func locks(): void {
+        if (not self.isReady) { self._locked("not_connected"); return; }
+        self.wantsLock = true;
+        self._grant(LOCK_LEASE, self._lockTtl());
+    }
+    safe modifier func _locked(why: string): void {
+        self.wantsLock = false;
+        let d = self.desk;
+        d.tell(LOCKED, why);
+    }
+    pub safe modifier func unlocks(): void {
+        if (not self.isReady or self.lockKey == "") { return; }
+        let m = WireWriter(128);
+        putText(m, 1, self.lockKey);
+        self._call(LOCK_GONE, "/v3lockpb.Lock/Unlock", m, self._lockTtl() * 1000);
+    }
+
+    # ---- what comes
+
+    pub func webSays(id: int, answer: WebAnswer): void {}
+    pub func namesCame(found: HostsFound): void {}
+    pub safe modifier func grpcSays(call: int, answer: GrpcAnswer): void {
+        match self.asked.get(call) {
+            Some(what) => {
+                let gone = self.asked.remove(call);
+                var why = "";
+                if (answer.status != 0) {
+                    why = answer.problem;
+                    if (why == "") { why = "grpc status " + answer.status.to_string(); }
+                }
+                self._heard(what, why, answer.message);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _heard(what: int, why: string, m: WireWriter): void {
+        if (what == TOKEN) {
+            if (why != "") { self._hangUp(why); return; }
+            let token = protoText(m.view(), 2);
+            match self.client {
+                Some(c) => { c.knownBy(token); }
+                None => {}
+            }
+            self._leaseNode();
+        } else if (what == NODE_LEASE) {
+            if (why != "") { self._hangUp(why); return; }
+            self.lease = numberIn(m.view(), 2);
+            self.renewAt = self.now + self._nodeTtl() * 1000 / 3;
+            self.isReady = true;
+            self._log("debug", "etcd peer discovery: acquired a lease " + self.lease.to_string() + " for node key "
+                + self._keyBase()
+                + "/" + self.desk.node + " with TTL = " + self._nodeTtl().to_string());
+            if (self.wantsKey) { self._put(); }
+            if (self.wantsList) { self._range(); }
+        } else if (what == RENEWED) {
+            # (without an answer there is time to try again; a lease that is over is replaced)
+            if (why == "" and numberIn(m.view(), 3) <= 0) { self.isReady = false; self.renewAt = -1; self._leaseNode(); }
+        } else if (what == KEY_PUT) {
+            if (why == "") { self._log("info", "Registered node with etcd"); } else {
+                self._log("error", "etcd peer discovery: put key " + self._keyBase() + "/" + self.desk.node + " failed: " + why);
+            }
+            self._tellRegistered(why);
+        } else if (what == KEYS) {
+            if (why != "") { self._found(Listing(true, why)); return; }
+            self._choose(m);
+        } else if (what == LOCK_LEASE) {
+            if (why != "") {
+                self._log("debug", "etcd peer discovery: failed to get a lease for registration lock: " + why);
+                self._locked(why);
+                return;
+            }
+            self.lockLease = numberIn(m.view(), 2);
+            let q = WireWriter(128);
+            putText(q, 1, self._lockBase());
+            putNumber(q, 2, self.lockLease);
+            self._call(LOCK_KEY, "/v3lockpb.Lock/Lock", q, self._lockTtl() * 1000);
+        } else if (what == LOCK_KEY) {
+            if (why != "") {
+                self._log("debug", "etcd peer discovery: failed to acquire a lock using key " + self._lockBase() + ": " + why);
+            } else {
+                self.lockKey = protoText(m.view(), 2);
+                self._log("debug", "etcd peer discovery: successfully acquired a lock, lock owner key: " + self.lockKey);
+            }
+            self._locked(why);
+        } else if (what == LOCK_GONE) {
+            if (why == "") {
+                self._log("debug", "etcd peer discovery: successfully released lock, lock owner key: " + self.lockKey);
+            } else { self._log("debug", "etcd peer discovery: failed to release registration lock, lock owner key: " + self.lockKey
+                + ", error " + why); }
+            self.lockKey = "";
+        }
+    }
+    safe modifier func _choose(m: WireWriter): void {
+        var names: list[string] = [];
+        var first = EtcdKey(-1, "", 0);
+        let all = ProtoReader(m.view());
+        while (all.next()) {
+            if (all.field == 2) {
+                let part = all.part;
+                let revision = numberIn(part, 2);
+                let text = protoText(part, 5);
+                let k = keyIn(revision, text);
+                if (k.node == "") {
+                    self._log("error", "etcd peer discovery: failed to extract node name from etcd value " + text);
+                } else {
+                    names.push(k.node);
+                    if (first.revision < 0 or k.revision < first.revision) { first = k; }
+                }
+            }
+        }
+        self._log("info", "etcd peer discovery: successfully extracted nodes: [" + names.join(",") + "]");
+        var why = "";
+        if (first.node == "") { why = "no nodes"; }
+        let l = Listing(true, why);
+        if (first.node != "") { l.add(first.node, first.port); }
+        self._found(l);
+    }
+}
+safe func keyIn(revision: int, text: string): EtcdKey {
+    try {
+        let v = parseJson(text);
+        return EtcdKey(revision, textAt(v, "node"), numberAt(v, "port", 0));
+    } catch (Exception as e) {}
+    return EtcdKey(revision, "", 0);
+}

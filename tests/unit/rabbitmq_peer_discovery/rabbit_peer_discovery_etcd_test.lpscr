@@ -1,0 +1,329 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_peer_discovery_etcd/test/unit_SUITE.erl
+
+# The etcd backend, with an etcd that is played here.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer);
+from rabbit.rabbit_cuttlefish import (Environment, Setting);
+from rabbit.rabbit_peer_discovery import (Listing);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit.tls_options import (TlsOptions);
+from rabbit_common.line_client import (ClientWaker);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (WireReader);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_backend import (BackendDesk);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (DiscoverySettings, NamedValues);
+from rabbitmq_peer_discovery_etcd.grpc_client import (GrpcClient, GrpcMaker, GrpcUser);
+from rabbitmq_peer_discovery_etcd.http2_headers import (HeaderOpener, packHeader);
+from rabbitmq_peer_discovery_etcd.protobuf import (ProtoReader, putNumber, putText);
+from rabbitmq_peer_discovery_etcd.rabbit_peer_discovery_etcd import (EtcdBackend);
+
+class EnvOf implements Environment {
+    let all: NamedValues;
+    pub func constructor(text: string) {
+        self.all = NamedValues();
+        let a = self.all;
+        let lines = text.split("|");
+        for (l in lines) {
+            let at = l.indexOf("=");
+            safe { if (at > 0) { a.put(l.substring(0, at), l.substring(at + 1, l.length())); } }
+        }
+    }
+    pub func lookup(name: string): string? { return self.all.value(name); }
+}
+safe func settingsOf(settings: string, environment: string): DiscoverySettings {
+    let s = DiscoverySettings();
+    let lines = settings.split("|");
+    for (l in lines) {
+        let at = l.indexOf("=");
+        if (at > 0) {
+            var key = "cluster_formation." + l.substring(0, at).trim();
+            if (l.startsWith("aws.prefer")) { key = l.substring(0, at).trim(); }
+            let one = Setting(key, l.substring(at + 1, l.length()).trim(), 1);
+            let w = one.words();
+            if (not s.set(one, w)) { throw AdminError("no such setting: " + key); }
+        }
+    }
+    s.within(EnvOf(environment));
+    return s;
+}
+func said(l: Listing): string {
+    if (l.problem != "") { return "problem " + l.problem; }
+    var out: list[string] = [];
+    for (n in l.nodes) { out.push(n.host + ":" + n.port.to_string()); }
+    return out.join(" ");
+}
+## What was found, or what became of it.
+safe func outcome(of: BackendDesk): string {
+    let d = of;
+    let all = d.takeOutcomes();
+    var out: list[string] = [];
+    for (o in all) {
+        match o.listing {
+            Some(l) => { out.push("listed " + said(l)); }
+            None => { out.push("told " + o.what.to_string() + " " + o.problem); }
+        }
+    }
+    return out.join("; ");
+}
+safe func logged(of: BackendDesk): string {
+    let d = of;
+    let all = d.takeSaid();
+    var out: list[string] = [];
+    for (s in all) { if (s.level != "debug") { out.push(s.level + " " + s.text); } }
+    return out.join("\n");
+}
+class QuietBell implements ClientWaker {
+    pub func constructor() {}
+    pub func wakeClient(): void {}
+}
+class Made { pub let of: GrpcClient; pub func constructor(of: GrpcClient) { self.of = of; } }
+class Maker implements GrpcMaker {
+    pub var made: list[Made];
+    pub var to: string;
+    pub func constructor() { self.made = []; self.to = ""; }
+    pub safe modifier func openGrpc(host: string, port: int, tls: TlsOptions, isTls: bool, timeout: int, user: GrpcUser): GrpcClient {
+        let c = GrpcClient(user, QuietBell(), host + ":" + port.to_string(), isTls);
+        self.to = host + ":" + port.to_string() + " " + isTls.to_string();
+        self.made = [Made(c)];
+        return c;
+    }
+}
+class Etcd {
+    pub let desk: BackendDesk;
+    pub let maker: Maker;
+    pub let backend: EtcdBackend;
+    var opener: HeaderOpener;
+    var isNew: bool;
+    # The number of the last call.
+    var stream: int;
+    pub var now: int;
+    pub safe func constructor(settings: string, port: int = 25672) {
+        self.desk = BackendDesk("rabbit@here", port);
+        self.maker = Maker();
+        self.backend = EtcdBackend(self.desk, settingsOf(settings, ""), self.maker);
+        self.opener = HeaderOpener();
+        self.isNew = true;
+        self.stream = 0;
+        self.now = 1000;
+        let b = self.backend;
+        b.begins(1000);
+    }
+    pub safe modifier func up(): void {
+        self.opener = HeaderOpener();
+        self.isNew = true;
+        let c = self.maker.made[0].of;
+        c.tick(self.now);
+        c.connected();
+        self.sends(4, 0, 0, WireWriter(1));
+    }
+    pub safe modifier func sends(kind: int, flags: int, stream: int, payload: WireWriter): void {
+        let w = WireWriter(64);
+        w.u8(0);
+        w.u16(payload.length());
+        w.u8(kind);
+        w.u8(flags);
+        w.u32(stream);
+        w.bytesOf(payload.view());
+        let c = self.maker.made[0].of;
+        let n = c.feed(w.view());
+    }
+    ## Answers the last call.
+    pub safe modifier func answers(message: WireWriter): void {
+        let h = WireWriter(32);
+        packHeader(h, ":status", "200");
+        self.sends(1, 4, self.stream, h);
+        let m = WireWriter(32);
+        m.u8(0);
+        m.u32(message.length());
+        m.bytesOf(message.view());
+        self.sends(0, 0, self.stream, m);
+        let t = WireWriter(32);
+        packHeader(t, "grpc-status", "0");
+        self.sends(1, 5, self.stream, t);
+    }
+    pub safe modifier func refuses(why: string): void {
+        let h = WireWriter(32);
+        packHeader(h, ":status", "200");
+        packHeader(h, "grpc-status", "14");
+        packHeader(h, "grpc-message", why);
+        self.sends(1, 5, self.stream, h);
+    }
+    ## What is asked: the last part of the path, and the fields.
+    pub safe modifier func asked(): string {
+        let c = self.maker.made[0].of;
+        let all = c.take(Buffer.allocate(16));
+        let r = WireReader(all.filled());
+        if (self.isNew) { self.isNew = false; r.skip(24); }
+        var out: list[string] = [];
+        while (r.left() > 0) {
+            let high = r.u8();
+            let size = high * 65536 + r.u16();
+            let kind = r.u8();
+            let flags = r.u8();
+            let stream = r.u32();
+            let d = r.slice(size);
+            if (kind == 1) {
+                let o = self.opener;
+                let h = o.open_(d);
+                let path = h.value(":path");
+                self.stream = stream;
+                var who = "";
+                if (h.value("authorization") != "") { who = " as " + h.value("authorization"); }
+                out.push(path.substring(path.lastIndexOf("/") + 1, path.length()) + who);
+            } else if (kind == 0) {
+                let p = ProtoReader(d.slice(5, size));
+                while (p.next()) {
+                    if (p.part.length() > 0) { out.push(p.field.to_string() + ":" + p.part.toText()); } else {
+                        out.push(p.field.to_string() + "=" + p.number.to_string());
+                    }
+                }
+            }
+        }
+        return out.join(" ");
+    }
+    pub safe modifier func passes(ms: int): void {
+        self.now = self.now + ms;
+        let c = self.maker.made[0].of;
+        c.tick(self.now);
+        let b = self.backend;
+        b.ticks(self.now);
+    }
+}
+safe func lease(id: int, ttl: int): WireWriter {
+    let m = WireWriter(16);
+    putNumber(m, 2, id);
+    putNumber(m, 3, ttl);
+    return m;
+}
+safe func ready(settings: string, port: int = 25672): Etcd {
+    let e = Etcd(settings, port);
+    e.up();
+    expect(e.asked().startsWith("LeaseGrant 1="), "a lease first");
+    e.answers(lease(8488283859587364900, 61));
+    return e;
+}
+safe func test_registration(): void {
+    let e = Etcd("etcd.host=there|etcd.cluster_name=cluster-a|etcd.key_prefix=prefffix");
+    expectEq(e.maker.to, "there:2379 false", "where it connects to");
+    let b = e.backend;
+    b.registers();
+    e.up();
+    expectEq(e.asked(), "LeaseGrant 1=61", "a lease");
+    e.answers(lease(8488283859587364900, 61));
+    expectEq(e.asked(), "Put 1:/rabbitmq/discovery/prefffix/clusters/cluster-a/nodes/rabbit@here "
+        + "2:{\"node\":\"rabbit@here\",\"lease_id\":8488283859587364900,\"ttl\":61,\"port\":25672} 3=8488283859587364900", "a key");
+    expectEq(outcome(e.desk), "", "not yet");
+    e.answers(WireWriter(1));
+    expectEq(outcome(e.desk), "told 2 ", "it is there");
+    e.passes(20333);
+    expect(e.asked().startsWith("LeaseKeepAlive 1=8488283859587364900"), "it stays");
+    e.answers(lease(8488283859587364900, 0));
+    expectEq(e.asked(), "LeaseGrant 1=61", "the lease was over");
+    e.answers(lease(5, 61));
+    expect(e.asked().startsWith("Put 1:"), "the key again");
+    b.unregisters();
+    expectEq(outcome(e.desk), "told 3 ", "leaves");
+}
+safe func entry(to: WireWriter, revision: int, value: string): void {
+    let kv = WireWriter(64);
+    putText(kv, 1, "/a/key");
+    putNumber(kv, 2, revision);
+    putText(kv, 5, value);
+    putText(to, 2, kv.view().toText());
+}
+safe func test_the_first_is_joined(): void {
+    let e = ready("etcd.endpoints.1=http://one:2380");
+    expectEq(e.maker.to, "one:2380 false", "an endpoint");
+    let b = e.backend;
+    b.lists();
+    expectEq(e.asked(), "Range 1:/rabbitmq/discovery/rabbitmq/clusters/default/nodes 2:/rabbitmq/discovery/rabbitmq/clusters/default/nodet",
+        "all of them");
+    let m = WireWriter(64);
+    entry(m, 90, "{\"node\":\"rabbit@later\"}");
+    entry(m, 41, "{\"node\":\"rabbit@first\",\"port\":25680}");
+    entry(m, 12, "{}");
+    e.answers(m);
+    expectEq(outcome(e.desk), "listed rabbit@first:25680", "the one that came first");
+    expect(logged(e.desk).contains("failed to extract node name from etcd value {}"), "what is none");
+    b.lists();
+    let q = e.asked();
+    e.answers(WireWriter(1));
+    expectEq(outcome(e.desk), "listed problem no nodes", "nobody");
+    b.lists();
+    let q2 = e.asked();
+    e.refuses("testing");
+    expectEq(outcome(e.desk), "listed problem testing", "an error");
+}
+safe func test_lock(): void {
+    let e = ready("etcd.host=x|etcd.cluster_name=cluster-b|etcd.key_prefix=prefffix|etcd.lock_wait_time=5");
+    let b = e.backend;
+    b.locks();
+    expectEq(e.asked(), "LeaseGrant 1=30", "a lease of its own, not shorter than that");
+    e.answers(lease(77, 30));
+    expectEq(e.asked(), "Lock 1:/rabbitmq/locks/prefffix/clusters/cluster-b/registration 2=77", "the lock");
+    let m = WireWriter(32);
+    putText(m, 2, "owner-key");
+    e.answers(m);
+    expectEq(outcome(e.desk), "told 4 ", "it has it");
+    b.unlocks();
+    expectEq(e.asked(), "Unlock 1:owner-key", "lets it go");
+    e.answers(WireWriter(1));
+    b.locks();
+    let q = e.asked();
+    e.refuses("no room");
+    expectEq(outcome(e.desk), "told 4 no room", "refused");
+}
+safe func test_user(): void {
+    let e = Etcd("etcd.host=x|etcd.username=me|etcd.password=secret");
+    e.up();
+    expectEq(e.asked(), "Authenticate 1:me 2:secret", "says who it is");
+    let m = WireWriter(32);
+    putText(m, 2, "a-token");
+    e.answers(m);
+    expectEq(e.asked(), "LeaseGrant as a-token 1=61", "from then on with a token");
+    let all = logged(e.desk);
+    expect(all.contains("will connect to etcd as user 'me'") and not all.contains("secret"), "what the log has");
+}
+safe func test_connections_that_end(): void {
+    let e = Etcd("etcd.host=x|etcd.port=1");
+    let b = e.backend;
+    b.registers();
+    b.lists();
+    let c = e.maker.made[0].of;
+    c.failed("econnrefused");
+    expectEq(outcome(e.desk), "told 2 econnrefused; listed problem econnrefused", "both hear of it");
+    expect(logged(e.desk).contains("failed to connect to endpoint x:1: econnrefused"), "the log");
+    let m = e.maker;
+    m.to = "";
+    b.lists();
+    b.locks();
+    expectEq(outcome(e.desk), "listed problem not_connected; told 4 not_connected", "at once");
+    b.ticks(1100);
+    b.ticks(3999);
+    expectEq(e.maker.to, "", "not yet");
+    b.ticks(4000);
+    expectEq(e.maker.to, "x:1 false", "tries again");
+    e.up();
+    let q = e.asked();
+    e.answers(lease(6, 61));
+    expect(e.asked().startsWith("Put 1:"), "the key all the same");
+}
+safe func test_what_is_not_configured(): void {
+    let e = EtcdBackend(BackendDesk("rabbit@here", 1), settingsOf("consul.host=x", ""), Maker());
+    let d = BackendDesk("rabbit@here", 1);
+    let b = EtcdBackend(d, settingsOf("", ""), Maker());
+    b.begins(1);
+    b.lists();
+    expectEq(outcome(d), "listed ", "nobody");
+    expect(logged(d).contains("because etcd cluster details are not configured!"), "the log");
+}
+safe func test_tls(): void {
+    let e = Etcd("etcd.host=x|etcd.ssl_options.verify=verify_none");
+    expectEq(e.maker.to, "x:2379 true", "over TLS");
+    expect(logged(e.desk).contains("etcd v3 API client is configured to use TLS"), "the log");
+}

@@ -26,7 +26,7 @@ from rabbitmq_cli.help_command import (Commands);
 from rabbitmq_cli.node_commands import (nodeEnded);
 from rabbitmq_cli.oauth2_commands import (addsSigningKey, signingFileProblem, signingKeyProblem);
 from rabbitmq_cli.plugins_commands import (pluginsBanner, pluginsEnded, pluginsNeed, pluginsProblem);
-from rabbitmq_cli.outcome import (EXIT_DATAERR, EXIT_UNAVAILABLE, EXIT_USAGE, Got, Outcome, Step, isJson, timedOut);
+from rabbitmq_cli.outcome import (EXIT_DATAERR, EXIT_UNAVAILABLE, EXIT_USAGE, Got, Outcome, Step, isJson, isQuiet, timedOut);
 
 ## What the tool knows of where it runs.
 pub class Surroundings {
@@ -89,6 +89,29 @@ pub func wholeNodeName(name: string, otherwise: string): string {
 }
 func hostPart(node: string): string { return node.substring(node.indexOf("@") + 1, node.length()); }
 
+# One of the commands that `report` is made of.
+class ReportPart {
+    pub let command: string;
+    pub let vhost: string;
+    pub func constructor(command: string, vhost: string) {
+        self.command = command;
+        self.vhost = vhost;
+    }
+}
+const OF_REPORT: list[string] = ["status", "cluster_status", "environment", "list_connections", "list_channels", "os_env"];
+const OF_REPORT_BY_VHOST: list[string] = ["list_queues", "list_exchanges", "list_bindings", "list_permissions", "list_policies",
+    "list_global_parameters", "list_parameters"];
+
+# The lines of an outcome that is no error.
+safe func formatted(x: Outcome, o: Given): list[string] {
+    let formatter = o.text("formatter");
+    var lines: list[string] = [];
+    if (x.kind == "value") { lines = formatOutput(formatter, x.value, o); }
+    if (x.kind == "shown") { lines.push(x.value.text); }
+    if (x.kind == "list") { lines = formatStream(formatter, x.value.items, o); }
+    return lines;
+}
+
 pub class Tool {
     let where_: Surroundings;
     let words: list[string];
@@ -108,6 +131,11 @@ pub class Tool {
     # What the node has to be: "", "up", "running" or "stopped".
     var need: string;
     var step: Step;
+    # Of a report: what is still to come, and the options of what is on.
+    var parts: list[ReportPart];
+    var at: int;
+    var partOptions: Given;
+    var partArgs: list[string];
 
     pub safe func constructor(where_: Surroundings, words: list[string]) {
         self.where_ = where_;
@@ -123,6 +151,10 @@ pub class Tool {
         self.phase = "";
         self.need = "";
         self.step = Step.sleep(0);
+        self.parts = [];
+        self.at = -1;
+        self.partOptions = Given();
+        self.partArgs = [];
         let p = parseGlobal(words);
         self.o = p.options;
         var script = where_.script;
@@ -335,6 +367,11 @@ pub class Tool {
         if (o.on("dry_run")) { return self._end(Outcome.ok()); }
         if (self.command == "help") { return self._help(); }
         if (self.command == "version") { return self._version(); }
+        if (self.command == "report") {
+            self.phase = "report";
+            let names = ["name"];
+            return self._next(askNode("list_vhosts", names, o));
+        }
         return self._next(ctlBegin(self.command, self.args, o, self.where_.salt));
     }
     safe modifier func _next(s: Step): Step {
@@ -371,6 +408,7 @@ pub class Tool {
         }
         if (got.kind == "down") { return self._over(EXIT_UNAVAILABLE, self._nodeDown(got.text)); }
         if (got.kind == "timeout") { return self._end(timedOut(self.command, self.o)); }
+        if (self.phase == "report") { return self._report(got); }
         if (self.phase == "state") {
             let state = textAt(got.value, "result");
             if (self.need == "running" and state != "running") {
@@ -386,13 +424,50 @@ pub class Tool {
         return self._next(ctlCarryOn(self.command, self.args, self.o, self.step, got, self.where_.salt));
     }
 
+    # ---- a report
+
+    # An answer for the part that is on, or the virtual hosts at first.
+    safe modifier func _report(got: Got): Step {
+        if (self.at < 0) {
+            for (c in OF_REPORT) { self.parts.push(ReportPart(c, "")); }
+            match fieldNamed(got.value, "result") {
+                Some(rows) => {
+                    for (r in rows.items) { for (c in OF_REPORT_BY_VHOST) { self.parts.push(ReportPart(c, textAt(r.value, "name"))); } }
+                }
+                None => { return self._end(Outcome.failed("the virtual hosts cannot be listed")); }
+            }
+        } else {
+            let done = ctlCarryOn(self.parts[self.at].command, self.partArgs, self.partOptions, self.step, got, self.where_.salt);
+            if (done.kind != "end") { return self._next(done); }
+            if (done.outcome.kind == "error") { return self._end(done.outcome); }
+            let lines = formatted(done.outcome, self.partOptions);
+            for (l in lines) { self.out = self.out + l + "\n"; }
+        }
+        self.at = self.at + 1;
+        if (self.at >= self.parts.length()) { return self._over(0, ""); }
+        let part = self.parts[self.at];
+        let c = self.commands.named(part.command)!;
+        let o = Given();
+        for (n in self.o.names()) { if (n != "formatter" and n != "printer") { o.put(n, self.o.text(n)); } }
+        if (part.vhost != "") { o.put("vhost", part.vhost); }
+        o.put("formatter", c.formatter);
+        var given: list[string] = [];
+        if (part.command.startsWith("list_")) { for (k in c.keys) { given.push(k); } }
+        self.partArgs = mergeDefaults(part.command, given, o);
+        self.partOptions = o;
+        self.out = self.out + "\n";
+        if (not isQuiet(o)) {
+            match c.banner(self.partArgs, o) {
+                Some(b) => { self.out = self.out + b + "\n"; }
+                None => {}
+            }
+        }
+        return self._next(ctlBegin(part.command, self.partArgs, o, self.where_.salt));
+    }
+
     safe modifier func _end(x: Outcome): Step {
         if (x.kind == "error") { return self._over(x.code, x.value.text); }
-        var lines: list[string] = [];
-        let formatter = self.o.text("formatter");
-        if (x.kind == "value") { lines = formatOutput(formatter, x.value, self.o); }
-        if (x.kind == "shown") { lines = [x.value.text]; }
-        if (x.kind == "list") { lines = formatStream(formatter, x.value.items, self.o); }
+        let lines = formatted(x, self.o);
         for (l in lines) {
             self.out = self.out + l;
             if (self.o.text("printer") != "std_io_raw") { self.out = self.out + "\n"; }

@@ -1,0 +1,305 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_peer_discovery_common/src/rabbit_peer_discovery_config.erl
+# Ports: deps/rabbitmq_peer_discovery_common/src/rabbit_peer_discovery_util.erl
+# Ports: deps/rabbitmq_peer_discovery_common/priv/schema/rabbitmq_peer_discovery_common.schema
+# Ports: deps/rabbitmq_peer_discovery_k8s/priv/schema/rabbitmq_peer_discovery_k8s.schema
+# Ports: deps/rabbitmq_peer_discovery_consul/priv/schema/rabbitmq_peer_discovery_consul.schema
+# Ports: deps/rabbitmq_peer_discovery_etcd/priv/schema/rabbitmq_peer_discovery_etcd.schema
+# Ports: deps/rabbitmq_peer_discovery_aws/priv/schema/rabbitmq_peer_discovery_aws.schema
+
+# What the configuration says of how nodes find each other: which backend is asked, and what each of them goes by. For most keys
+# there is an environment variable that wins over the configuration.
+
+from rabbit.rabbit_cuttlefish import (Environment, Setting, flagOf, integerOf);
+from rabbit.tls_options import (TlsOptions);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_misc import (AdminError);
+
+pub const CLASSIC_CONFIG: string = "rabbit_peer_discovery_classic_config";
+pub const DNS: string = "rabbit_peer_discovery_dns";
+pub const AWS: string = "rabbit_peer_discovery_aws";
+pub const CONSUL: string = "rabbit_peer_discovery_consul";
+pub const ETCD: string = "rabbit_peer_discovery_etcd";
+pub const K8S: string = "rabbit_peer_discovery_k8s";
+pub const COMMON_PLUGIN: string = "rabbitmq_peer_discovery_common";
+
+# Each with its names.
+const BACKENDS: list[list[string]] = [
+    ["rabbit_peer_discovery_classic_config", "classic_config", "classic", "config"],
+    ["rabbit_peer_discovery_dns", "dns"],
+    ["rabbit_peer_discovery_aws", "aws", "rabbitmq_peer_discovery_aws"],
+    ["rabbit_peer_discovery_consul", "consul", "rabbitmq_peer_discovery_consul"],
+    ["rabbit_peer_discovery_etcd", "etcd", "rabbitmq_peer_discovery_etcd"],
+    ["rabbit_peer_discovery_k8s", "k8s", "kubernetes", "rabbitmq_peer_discovery_k8s"]];
+## The module of a backend, "" if there is none of that name.
+pub func backendNamed(name: string): string {
+    for (b in BACKENDS) { if (b.contains(name)) { return b[0]; } }
+    return "";
+}
+## The plugin that has it, "" for what is a part of the server.
+pub func discoveryPlugin(module: string): string {
+    if (module == CLASSIC_CONFIG or module == DNS) { return ""; }
+    return module.replace("rabbit_", "rabbitmq_");
+}
+
+# What there is an environment variable for.
+const VARIABLES: list[string] = ["HTTP_PROXY", "HTTPS_PROXY", "PROXY_EXCLUSIONS", "CLEANUP_INTERVAL", "CLEANUP_ONLY_LOG_WARNING",
+    "CLUSTER_NAME", "CONSUL_ACL_TOKEN", "CONSUL_INCLUDE_NODES_WITH_WARNINGS", "CONSUL_SCHEME", "CONSUL_HOST", "CONSUL_PORT",
+    "CONSUL_DOMAIN", "CONSUL_SVC", "CONSUL_SVC_ADDR", "CONSUL_SVC_ADDR_AUTO", "CONSUL_SVC_ADDR_NIC", "CONSUL_SVC_ADDR_NODENAME",
+    "CONSUL_SVC_ID", "CONSUL_SVC_PORT", "CONSUL_SVC_TTL", "CONSUL_SVC_TAGS", "CONSUL_SVC_META", "CONSUL_DEREGISTER_AFTER",
+    "CONSUL_USE_LONGNAME", "CONSUL_LOCK_PREFIX", "LOCK_WAIT_TIME", "AWS_AUTOSCALING", "AWS_EC2_TAGS", "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY", "AWS_EC2_REGION", "AWS_HOSTNAME_PATH", "AWS_HOSTNAME_PATHS", "AWS_USE_PRIVATE_IP",
+    "AWS_EC2_INSTANCE_STATES"];
+
+# Those that are to be a number, or true or false.
+const NUMBERS: list[string] = ["node_cleanup.interval", "consul.port", "consul.svc_port", "consul.svc_ttl",
+    "consul.deregister_after", "consul.lock_wait_time", "consul.lock_timeout", "etcd.port", "etcd.node_ttl", "etcd.lock_wait_time",
+    "etcd.lock_timeout", "k8s.ordinal_start", "k8s.port"];
+const FLAGS: list[string] = ["node_cleanup.only_log_warning", "consul.svc_addr_auto", "consul.svc_addr_use_nodename",
+    "consul.include_nodes_with_warnings", "consul.use_longname", "aws.use_private_ip", "aws.use_autoscaling_group",
+    "k8s.tls.fail_if_no_peer_cert"];
+# Those with a name of their own for each value: `aws.instance_tags.$name`. Some may say `none` instead.
+const NAMED: list[string] = ["proxy.proxy_exclusions", "consul.svc_tags", "consul.svc_meta", "etcd.endpoints", "aws.instance_tags",
+    "aws.ec2_instance_states", "aws.hostname_path"];
+const OR_NONE: list[string] = ["consul.svc_tags", "consul.svc_meta", "etcd.endpoints", "aws.instance_tags"];
+
+pub class NamedValue {
+    pub let name: string;
+    pub let value: string;
+    pub func constructor(name: string, value: string) { self.name = name; self.value = value; }
+}
+## Values by name, in the order in which the names came first; what comes later wins.
+pub class NamedValues {
+    pub var all: list[NamedValue];
+    pub func constructor() { self.all = []; }
+    pub safe modifier func put(name: string, value: string): void {
+        let one = NamedValue(name, value);
+        var at = -1;
+        for ((i, x) in self.all.enumerate()) { if (x.name == name) { at = i; } }
+        if (at >= 0) { self.all[at] = one; } else { self.all.push(one); }
+    }
+    pub func value(name: string): string? {
+        for (x in self.all) { if (x.name == name) { return Some(x.value); } }
+        return None;
+    }
+    pub func has(name: string): bool {
+        for (x in self.all) { if (x.name == name) { return true; } }
+        return false;
+    }
+    pub modifier func empty(): void { self.all.clear(); }
+}
+class NamedOnes {
+    pub let values: NamedValues;
+    pub func constructor() { self.values = NamedValues(); }
+}
+
+pub class DiscoverySettings {
+    ## The module that knows of other nodes.
+    pub var backend: string;
+    ## Whether this node says there that it is one, if that can be said.
+    pub var registers: bool;
+    ## The host whose addresses are those of the nodes, "" if nothing is said.
+    pub var seedHost: string;
+    ## Whether the second version of EC2's instance metadata service is asked first.
+    pub var prefersImds2: bool;
+    pub let consulTls: TlsOptions;
+    pub let etcdTls: TlsOptions;
+    # By the keys without `cluster_formation.`; those with names of their own for each value apart.
+    let given: NamedValues;
+    let named: dict[string, NamedOnes];
+    let environment: NamedValues;
+    pub func constructor() {
+        self.backend = CLASSIC_CONFIG;
+        self.registers = true;
+        self.seedHost = "";
+        self.prefersImds2 = true;
+        self.consulTls = TlsOptions("cluster_formation.consul.ssl_options");
+        self.etcdTls = TlsOptions("cluster_formation.etcd.ssl_options");
+        safe {
+            let t = self.etcdTls;
+            t.speaks("h2");
+        }
+        self.given = NamedValues();
+        self.named = {};
+        self.environment = NamedValues();
+    }
+    pub modifier func asks(module: string): void { self.backend = module; }
+    ## Takes a setting whose key begins with `cluster_formation`; false if it is none of these.
+    pub safe modifier func set(s: Setting, w: list[string]): bool {
+        let k = s.key;
+        if (k == "cluster_formation.peer_discovery_backend") {
+            self.backend = backendNamed(s.value);
+            if (self.backend == "") { throw AdminError(k + ": there is no backend " + s.value); }
+            return true;
+        }
+        if (k == "cluster_formation.node_type") {
+            if (s.value != "disc" and s.value != "disk") { throw AdminError(k + " must be one of disc, disk"); }
+            return true;
+        }
+        if (k == "cluster_formation.registration.enabled") { self.registers = flagOf(s); return true; }
+        if (k == "cluster_formation.internal_lock_retries" or k == "cluster_formation.lock_retry_limit"
+            or k == "cluster_formation.lock_retry_timeout") {
+            # (Erlang's locks across nodes, which there are none of here: the metadata store takes nodes in one after the other)
+            if (integerOf(s) < 1) { throw AdminError(k + " must be greater than 0"); }
+            return true;
+        }
+        if (k == "aws.prefer_imdsv2") { self.prefersImds2 = flagOf(s); return true; }
+        if (k == "cluster_formation.dns.hostname") { self.seedHost = s.value; return true; }
+        if (w.length() < 3) { return false; }
+        if (w[1] != "proxy" and w[1] != "node_cleanup" and w[1] != "consul" and w[1] != "etcd" and w[1] != "aws"
+                and w[1] != "k8s") {
+            return false;
+        }
+        if (w[2] == "ssl_options") {
+            if (w.length() < 4) { return true; }
+            if (w[1] == "consul") { return self.consulTls.set(s, w[3]); }
+            return w[1] == "etcd" and self.etcdTls.set(s, w[3]);
+        }
+        let plain = w[1] + "." + w[2];
+        if (NAMED.contains(plain)) {
+            if (not self.named.contains_key(plain)) { self.named[plain] = NamedOnes(); }
+            if (w.length() == 3) {
+                if (plain == "aws.hostname_path") { self.given.put(plain, s.value); return true; }
+                if (not OR_NONE.contains(plain) or s.value != "none") { throw AdminError(k + " must be none"); }
+                self.given.put(plain, "none");
+                return true;
+            }
+            if (plain == "aws.hostname_path") { let good = numbered(w[3], s); }
+            let to = self.named[plain].values;
+            to.put(w[3], s.value);
+            return true;
+        }
+        let name = k.substring(18, k.length());
+        if (NUMBERS.contains(name)) {
+            let n = integerOf(s);
+            if (n < 0 and name != "k8s.ordinal_start") { throw AdminError(k + " must not be negative"); }
+            if (n > 65535 and (name == "consul.port" or name == "consul.svc_port")) { throw AdminError(k + ": there is no port "
+                + s.value); }
+        }
+        if (FLAGS.contains(name)) { let good = flagOf(s); }
+        if (name == "k8s.address_type" and s.value != "hostname" and s.value != "ip") {
+            throw AdminError(k + " must be one of hostname, ip");
+        }
+        self.given.put(name, s.value);
+        return true;
+    }
+    ## What the environment says wins.
+    pub safe modifier func within(e: Environment): void {
+        self.environment.empty();
+        for (v in VARIABLES) {
+            match e.lookup(v) {
+                Some(x) => { self.environment.put(v, x); }
+                None => {}
+            }
+        }
+    }
+
+    ## Whether anything is said of what begins with that.
+    pub func hasAny(section: string): bool {
+        for (x in self.given.all) { if (x.name.startsWith(section + ".")) { return true; } }
+        for (k in self.named.keys()) { if (k.startsWith(section + ".")) { return true; } }
+        return (section == "consul" and self.consulTls.isGiven) or (section == "etcd" and self.etcdTls.isGiven);
+    }
+    ## The names of what is said there, without the section.
+    pub func namesIn(section: string): list[string] {
+        var out: list[string] = [];
+        for (x in self.given.all) {
+            if (x.name.startsWith(section + ".")) { out.push(x.name.substring(section.length() + 1, x.name.length())); }
+        }
+        return out;
+    }
+    ## `variable`: its name in the environment, "" if there is none.
+    pub func text(key: string, variable: string, otherwise: string): string {
+        if (variable != "") {
+            match self.environment.value(variable) {
+                Some(v) => { return v; }
+                None => {}
+            }
+        }
+        match self.given.value(key) {
+            Some(v) => { return v; }
+            None => { return otherwise; }
+        }
+    }
+    pub func number(key: string, variable: string, otherwise: int): int {
+        var t = self.text(key, variable, "");
+        if (t == "") { return otherwise; }
+        # (a port may come as Docker's links have it, `tcp://10.0.0.1:8500`)
+        if (key.endsWith("port") and t.contains(":")) { t = t.substring(t.lastIndexOf(":") + 1, t.length()); }
+        match parseInt(t.trim()) {
+            Ok(n) => { return n; }
+            Err(e) => { throw AdminError(variable + " is no number: " + t); }
+        }
+    }
+    pub func flag(key: string, variable: string, otherwise: bool): bool {
+        let t = self.text(key, variable, "");
+        if (t == "") { return otherwise; }
+        return t == "true" or t == "on";
+    }
+    ## Those with names of their own; those from the environment have none.
+    pub safe func several(key: string, variable: string): list[NamedValue] {
+        match self.environment.value(variable) {
+            Some(v) => {
+                let parts = commaWords(v);
+                var out: list[NamedValue] = [];
+                for (x in parts) { out.push(NamedValue("", x)); }
+                return out;
+            }
+            None => {}
+        }
+        if ((OR_NONE.contains(key) and self.given.has(key)) or not self.named.contains_key(key)) { return []; }
+        return self.named[key].values.all;
+    }
+    ## Whether the environment has it.
+    pub func isOutside(variable: string): bool { return self.environment.has(variable); }
+}
+func numbered(word: string, s: Setting): int {
+    match parseInt(word) {
+        Ok(n) => { return n; }
+        Err(e) => { throw AdminError(s.key + ": Cannot convert \"" + word + "\" to an integer"); }
+    }
+}
+## The words between commas, without blanks around them.
+pub func commaWords(text: string): list[string] {
+    let parts = text.split(",");
+    var out: list[string] = [];
+    for (p in parts) { if (p != "") { out.push(p.trim()); } }
+    return out;
+}
+
+## The part before the `@` of a node's name.
+pub func prefixOf(node: string): string {
+    let at = node.indexOf("@");
+    if (at < 1) { return "rabbit"; }
+    return node.substring(0, at);
+}
+pub func hostIn(node: string): string {
+    let at = node.indexOf("@");
+    return node.substring(at + 1, node.length());
+}
+## Whether nodes are called by whole host names, as Erlang has it with long names.
+pub func hasLongNames(node: string): bool { return hostIn(node).contains("."); }
+pub func isIpv4(text: string): bool {
+    let parts = text.split(".");
+    if (parts.length() != 4) { return false; }
+    for (p in parts) {
+        match parseInt(p) {
+            Ok(n) => { if (n < 0 or n > 255 or n.to_string() != p) { return false; } }
+            Err(e) => { return false; }
+        }
+    }
+    return true;
+}
+## What a node on that host is called, if it is called as this one.
+pub func nodeCalled(value: string, thisNode: string): string {
+    if (value.contains("@")) { return value; }
+    var host = value;
+    if (not isIpv4(value) and not hasLongNames(thisNode)) {
+        let dot = host.indexOf(".");
+        if (dot > 0) { host = host.substring(0, dot); }
+    }
+    return prefixOf(thisNode) + "@" + host;
+}

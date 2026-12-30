@@ -1,0 +1,221 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_peer_discovery_k8s/test/rabbitmq_peer_discovery_k8s_SUITE.erl
+# Ports: deps/rabbitmq_peer_discovery_common/test/peer_discovery_cleanup_SUITE.erl (partial)
+# Ports: deps/rabbitmq_peer_discovery_common/test/rabbit_peer_discovery_httpc_SUITE.erl (partial)
+
+# The settings, the backends that need no server of their own, proxies, and which nodes are to leave.
+
+from debug.assert import (expect, expectEq);
+from rabbit.rabbit_cuttlefish import (Environment, Setting);
+from rabbit.rabbit_peer_discovery import (Listing);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit.rabbit_peer_discovery_dns import (DnsBackend);
+from rabbit_common.rabbit_httpc import (HttpHeader, WebAnswer, httpTarget);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_backend import (BackendDesk, HostsFound);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_cleanup import (NodeCleanup);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (DiscoverySettings, NamedValues, discoveryPlugin, nodeCalled);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_httpc import (WebProxies, pathOf, uriOf, webFinding);
+from rabbitmq_peer_discovery_k8s.rabbit_peer_discovery_k8s import (K8sBackend, seedOf);
+
+class EnvOf implements Environment {
+    let all: NamedValues;
+    pub func constructor(text: string) {
+        self.all = NamedValues();
+        let a = self.all;
+        let lines = text.split("|");
+        for (l in lines) {
+            let at = l.indexOf("=");
+            safe { if (at > 0) { a.put(l.substring(0, at), l.substring(at + 1, l.length())); } }
+        }
+    }
+    pub func lookup(name: string): string? { return self.all.value(name); }
+}
+safe func settingsOf(settings: string, environment: string): DiscoverySettings {
+    let s = DiscoverySettings();
+    let lines = settings.split("|");
+    for (l in lines) {
+        let at = l.indexOf("=");
+        if (at > 0) {
+            var key = "cluster_formation." + l.substring(0, at).trim();
+            if (l.startsWith("aws.prefer")) { key = l.substring(0, at).trim(); }
+            let one = Setting(key, l.substring(at + 1, l.length()).trim(), 1);
+            let w = one.words();
+            if (not s.set(one, w)) { throw AdminError("no such setting: " + key); }
+        }
+    }
+    s.within(EnvOf(environment));
+    return s;
+}
+func said(l: Listing): string {
+    if (l.problem != "") { return "problem " + l.problem; }
+    var out: list[string] = [];
+    for (n in l.nodes) { out.push(n.host + ":" + n.port.to_string()); }
+    return out.join(" ");
+}
+## What was found, or what became of it.
+safe func outcome(of: BackendDesk): string {
+    let d = of;
+    let all = d.takeOutcomes();
+    var out: list[string] = [];
+    for (o in all) {
+        match o.listing {
+            Some(l) => { out.push("listed " + said(l)); }
+            None => { out.push("told " + o.what.to_string() + " " + o.problem); }
+        }
+    }
+    return out.join("; ");
+}
+safe func logged(of: BackendDesk): string {
+    let d = of;
+    let all = d.takeSaid();
+    var out: list[string] = [];
+    for (s in all) { if (s.level != "debug") { out.push(s.level + " " + s.text); } }
+    return out.join("\n");
+}
+safe func refusal(settings: string): string {
+    try { let s = settingsOf(settings, ""); } catch (AdminError as e) { return e.message; }
+    return "";
+}
+safe func test_settings(): void {
+    for (name in ["classic_config", "dns", "aws", "consul", "etcd", "k8s", "kubernetes", "rabbit_peer_discovery_etcd"]) {
+        expectEq(refusal("peer_discovery_backend=" + name), "", name);
+    }
+    expect(refusal("peer_discovery_backend=zookeeper").contains("there is no backend zookeeper"), "another");
+    expect(refusal("consul.port=x") != "", "no number");
+    expect(refusal("consul.port=70000").contains("there is no port 70000"), "no port");
+    expect(refusal("aws.instance_tags=some").contains("must be none"), "tags");
+    expect(refusal("aws.hostname_path.x=a").contains("Cannot convert \"x\" to an integer"), "paths by number");
+    expect(refusal("node_type=ram") != "", "the only type");
+    expectEq(discoveryPlugin(settingsOf("peer_discovery_backend=consul", "").backend), "rabbitmq_peer_discovery_consul", "its plugin");
+    let s = settingsOf("consul.svc_tags.1=a|consul.svc_tags.2=b|consul.svc_ttl=5", "CONSUL_SVC_TTL=7");
+    expectEq(s.several("consul.svc_tags", "CONSUL_SVC_TAGS").length(), 2, "tags");
+    expectEq(s.number("consul.svc_ttl", "CONSUL_SVC_TTL", 30), 7, "the environment wins");
+    let n = settingsOf("consul.svc_tags.1=a|consul.svc_tags=none", "");
+    expectEq(n.several("consul.svc_tags", "CONSUL_SVC_TAGS").length(), 0, "none");
+}
+func test_names(): void {
+    expectEq(nodeCalled("web.internal.domain", "hare@here"), "hare@web", "short");
+    expectEq(nodeCalled("web.internal.domain", "hare@here.there"), "hare@web.internal.domain", "long");
+    expectEq(nodeCalled("10.0.0.1", "hare@here"), "hare@10.0.0.1", "an address");
+    expectEq(nodeCalled("x@web.a", "hare@here"), "x@web.a", "a whole name");
+}
+
+func test_seed_of_a_stateful_set(): void {
+    expectEq(seedOf("rabbit@foo-server-0.foo-nodes.default", 0), "rabbit@foo-server-0.foo-nodes.default", "itself");
+    expectEq(seedOf("rabbit@foo-server-10.foo-nodes.default", 0), "rabbit@foo-server-0.foo-nodes.default", "the tenth");
+    expectEq(seedOf("rabbit@foo-0-bar-1.foo-0-bar-nodes.default", 0), "rabbit@foo-0-bar-0.foo-0-bar-nodes.default", "numbers before");
+    expectEq(seedOf("rabbit@foo--0-bar--1.foo0.default", 0), "rabbit@foo--0-bar--0.foo0.default", "two dashes");
+    expectEq(seedOf("rabbit@foo-server-0.foo-nodes.default", 123), "rabbit@foo-server-123.foo-nodes.default", "another start");
+    expectEq(seedOf("bunny@hop", 0), "", "none");
+}
+safe func k8s(node: string, settings: string): string {
+    let d = BackendDesk(node, 25672);
+    let b = K8sBackend(d, settingsOf(settings, ""), true);
+    b.begins(0);
+    b.lists();
+    return outcome(d) + "\n" + logged(d);
+}
+safe func test_k8s(): void {
+    expect(k8s("rabbit@a-1", "").startsWith("listed rabbit@a-0:0\n"), "the first");
+    expect(k8s("rabbit@a-1", "k8s.ordinal_start=3").startsWith("listed rabbit@a-3:0\n"), "where they begin");
+    expect(k8s("rabbit@a-1", "k8s.seed_node=x@y").startsWith("listed x@y:0\n"), "a node that is named");
+    let none = k8s("bunny@hop", "k8s.host=h|k8s.tls.verify=verify_peer");
+    expect(none.startsWith("listed problem my nodename (bunny@hop) doesn't seem to have the expected -ID suffix like StatefulSet pods "
+        + "should\n"), "none");
+    expect(none.contains("ignoring deprecated configuration options: [k8s_host,ssl_options]"), "what it was asked with before");
+    expect(none.contains("ignoring cluster_formation.discovery_retry_limit option (will retry forever)"), "for ever");
+}
+
+safe func test_dns(): void {
+    let d = BackendDesk("rabbit@here", 1);
+    let b = DnsBackend(d, settingsOf("dns.hostname=seed.internal", ""));
+    b.lists();
+    expectEq(d.takeSeed(), "seed.internal", "what is looked up");
+    let h = HostsFound();
+    h.add("one.internal");
+    h.add("two.internal");
+    b.namesCame(h);
+    expectEq(outcome(d), "listed rabbit@one:0 rabbit@two:0", "short names");
+    let e = BackendDesk("hare@here.internal", 1);
+    let c = DnsBackend(e, settingsOf("dns.hostname=seed.internal", ""));
+    c.namesCame(h);
+    expectEq(outcome(e), "listed hare@one.internal:0 hare@two.internal:0", "long names");
+    let f = BackendDesk("rabbit@here", 1);
+    let g = DnsBackend(f, settingsOf("", ""));
+    g.lists();
+    expectEq(outcome(f), "listed ", "nothing");
+    expect(logged(f).contains("because seed hostname is not configured!"), "the log");
+}
+
+func test_paths(): void {
+    expectEq(pathOf(["v1", "a b", "x/y", "rabbit:10.0.0.1", "a@b"]), "/v1/a%20b/x%2Fy/rabbit:10.0.0.1/a@b", "a path");
+    let u = uriOf("https", "::1", 8501, "v1/x", "passing");
+    expectEq(u.hostLine() + u.path, "[::1]:8501/v1/x?passing", "a URI");
+}
+func answer(status: int, kind: string, body: string): WebAnswer {
+    let a = WebAnswer();
+    safe {
+        a.status = status;
+        a.body = body;
+        a.headers = [HttpHeader("content-type", kind)];
+        if (status == 0) { a.problem = "timeout"; }
+    }
+    return a;
+}
+safe func finding(a: WebAnswer): string {
+    let f = webFinding(a);
+    return jsonOf(f.value) + "|" + f.problem + "|" + (f.unread != "").to_string();
+}
+safe func test_findings(): void {
+    expectEq(finding(answer(200, "application/json; charset=utf-8", "{\"key\": 1}")), "{\"key\":1}||false", "JSON");
+    expectEq(finding(answer(204, "", "")), "[]||false", "nothing");
+    expectEq(finding(answer(200, "application/json", "{")), "[]||true", "broken");
+    expectEq(finding(answer(200, "text/html", "x")), "[]||true", "of another type");
+    expectEq(finding(answer(307, "", "")), "[]|307|false", "sent elsewhere");
+    expectEq(finding(answer(0, "", "")), "[]|timeout|false", "none");
+}
+safe func by(settings: string, environment: string, url: string): string {
+    let p = WebProxies(settingsOf(settings, environment));
+    match p.towards(httpTarget(url)) {
+        Some(a) => { return a.host + ":" + a.port.to_string(); }
+        None => { return "straight" + p.problem; }
+    }
+}
+safe func test_proxies(): void {
+    let both = "proxy.http_proxy=one:3128|proxy.https_proxy=two|proxy.proxy_exclusions.1=near|proxy.proxy_exclusions.2=*.internal";
+    expectEq(by(both, "", "http://far/x"), "one:3128", "plain");
+    expectEq(by(both, "", "https://far/x"), "two:80", "secure");
+    expectEq(by(both, "", "http://near/x"), "straight", "left out");
+    expectEq(by(both, "", "http://a.internal/x"), "straight", "left out with all of its domain");
+    expectEq(by(both, "HTTP_PROXY=http://three:1|PROXY_EXCLUSIONS=far", "http://near/x"), "three:1", "from outside");
+    expectEq(by("", "HTTP_PROXY=http://three:1", "http://near/x"), "straight", "only if the configuration has some");
+}
+
+safe func cleaned(settings: string, namesAll: bool, lost: string, found: Listing): string {
+    let c = NodeCleanup(settingsOf(settings, ""), namesAll, 0);
+    expect(not c.isDue(4999), "not yet");
+    if (not c.isDue(5000)) { return "never"; }
+    let gone = lost.split(",");
+    let all = c.judge(gone, found);
+    var out = all.all.join(",");
+    let said = c.takeSaid();
+    for (s in said) { if (s.level == "warning") { out = out + "\n" + s.text; } }
+    return out;
+}
+safe func test_cleanup(): void {
+    let l = Listing(false, "");
+    l.add("a", 0);
+    l.add("b", 0);
+    let on = "node_cleanup.interval=5|node_cleanup.only_log_warning=false";
+    expect(cleaned(on, true, "c", l).startsWith("c\nPeer discovery: removing unknown node c from the cluster"), "it is gone");
+    expectEq(cleaned(on, true, "b", l), "", "still known");
+    expectEq(cleaned(on, true, "c", Listing(false, "...internal server error...")), "", "no news");
+    let some = cleaned(on, false, "c", l);
+    expect(some.startsWith("\n") and some.contains("does not report the cluster's full membership"), "a backend that names not all");
+    expectEq(cleaned("node_cleanup.interval=5", true, "c", l), "\nPeer discovery: node c is unreachable", "only a warning");
+    expectEq(cleaned("", true, "c", l), "never", "off");
+}

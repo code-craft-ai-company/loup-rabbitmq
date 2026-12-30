@@ -6,18 +6,20 @@
 # The program: a node, which runs the broker as its application, or one of the command line tools if it is called as one.
 
 from io.fs import (createDir, exists);
-from net.addressing import (IpAddr, SocketAddr);
 from net.tcp import (Endpoint, ListenOptions, Listener, listenAt);
 from rabbit_common.numbers import (parseInt);
 from rabbit_common.rabbit_misc import (AdminError);
 from rabbit.application import (Application, linkNodes, runApplication, Machine);
+from rabbit.client_streams import (addressOf);
 from rabbit.cookie import (cookieOrNew);
 from rabbit.node_facts import (Machinery);
 from rabbit.outgoing_streams import (runOutgoing);
 from rabbit.program_options import (Options, USAGE, filesAt, settingsFor);
+from rabbit.rabbit_cuttlefish import (ListenAddress);
 from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, NodeLinks);
-from rabbit.rabbit_settings import (Settings, nodeNameProblem);
+from rabbit.rabbit_settings import (ClusterSettings, Settings, nodeNameProblem);
 from rabbit.rabbit_store_files import (StoreFiles);
+from rabbit.stop_signals import (stopBySignal, takeSignals);
 from rabbit.tool import (TOOLS, calledAs, runTool);
 
 func nodePortFrom(text: string): int {
@@ -28,12 +30,38 @@ func nodePortFrom(text: string): int {
     throw AdminError("RABBITMQ_DIST_PORT: there is no port " + text);
 }
 
+class NodeListener {
+    pub var of: Listener?;
+    pub var port: int;
+    pub var problem: string;
+    pub func constructor(port: int) {
+        self.of = None;
+        self.port = port;
+        self.problem = "";
+    }
+}
+# At the port that is known, or at the first one of the range that is free.
+safe func nodeListener(c: ClusterSettings, usual: int): NodeListener {
+    let out = NodeListener(usual);
+    var last = c.lastPort;
+    if (last < usual) { last = usual; }
+    for (port in usual..last + 1) {
+        out.port = port;
+        try {
+            out.of = Some(listenAt(Endpoint.Tcp(addressOf(ListenAddress(c.listenHost, port))), ListenOptions()));
+            return out;
+        } catch (Exception as e) { out.problem = e.message; }
+    }
+    return out;
+}
+
 async func main(): Task[void] {
     let name = calledAs();
     if (TOOLS.contains(name)) {
         await runTool(name, args());
         return;
     }
+    let signals = takeSignals();
     let o = Options(args());
     if (o.problem != "") {
         println(o.problem);
@@ -55,6 +83,7 @@ async func main(): Task[void] {
         let problem = nodeNameProblem(node);
         if (problem != "") { throw AdminError(problem); }
         var port = DEFAULT_NODE_PORT;
+        if (settings.nodes.firstPort > 0) { port = settings.nodes.firstPort; }
         for (n in settings.nodes.clusterNodes) { if (n.host == node and n.port > 0) { port = n.port; } }
         match env("RABBITMQ_DIST_PORT") {
             Some(text) => { if (text != "") { port = nodePortFrom(text); } }
@@ -74,28 +103,38 @@ async func main(): Task[void] {
     if (o.config != "") { files = filesAt(o.config, ".conf"); }
     if (exists(o.advanced)) { files.push(o.advanced); }
     let facts = Machinery(o.data, files);
+    var nodePort: Listener? = None;
+    if (settings.cookie != "") {
+        var doorOf: NodeListener? = None;
+        safe { doorOf = Some(nodeListener(settings.nodes, settings.nodePort)); }
+        let l = doorOf!;
+        if (l.of == None) {
+            println("[critical] cannot listen for other nodes on port " + settings.nodePort.to_string() + ": " + l.problem);
+            exitNow(1);
+        }
+        nodePort = l.of;
+        var at = settings.nodes.listenHost;
+        if (at == "") { at = "0.0.0.0"; }
+        safe {
+            settings.link(l.port, settings.cookie);
+            facts.listens(at, l.port, "clustering");
+        }
+    }
     let app = Application(o, node, settings, facts, opened!);
     var made: NodeLinks? = None;
     safe { made = Some(app.rest()); }
     let links: NodeLinks = made!;
-    var nodePort: Listener? = None;
     if (settings.cookie != "") {
-        try {
-            nodePort = Some(listenAt(Endpoint.Tcp(SocketAddr(IpAddr.v4(0, 0, 0, 0), settings.nodePort)), ListenOptions()));
-        } catch (Exception as e) {
-            println("[critical] cannot listen for other nodes on port " + settings.nodePort.to_string() + ": " + e.message);
-            exitNow(1);
-        }
-        safe { facts.listens("0.0.0.0", settings.nodePort, "clustering"); }
         app.log("info", "node " + node + " listens for other nodes on port " + settings.nodePort.to_string());
     }
     let machine = Machine(settings);
     await group {
         match nodePort {
-            Some(l) => { spawn linkNodes(l, links); }
+            Some(l) => { spawn linkNodes(l, links, app); }
             None => {}
         }
         spawn runOutgoing(app.outgoing, settings, machine);
         spawn runApplication(app);
+        spawn stopBySignal(signals, app);
     }
 }

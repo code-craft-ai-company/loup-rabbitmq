@@ -1,0 +1,279 @@
+@mode(host.scripted)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_peer_discovery_aws/test/unit_SUITE.erl
+# Ports: deps/rabbitmq_aws/test/rabbitmq_aws_tests.erl (partial)
+
+# The AWS backend, with an AWS that is played here.
+
+from debug.assert import (expect, expectEq);
+from rabbit.rabbit_cuttlefish import (Environment, Setting);
+from rabbit.rabbit_peer_discovery import (Listing);
+from rabbit_common.rabbit_httpc import (WebAnswer);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbitmq_aws.rabbitmq_aws_xml import (parseXml);
+from rabbitmq_peer_discovery_aws.rabbit_peer_discovery_aws import (AwsBackend, HostPath, hostAt);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_backend import (BackendDesk, WebWish);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (DiscoverySettings, NamedValues);
+
+class EnvOf implements Environment {
+    let all: NamedValues;
+    pub func constructor(text: string) {
+        self.all = NamedValues();
+        let a = self.all;
+        let lines = text.split("|");
+        for (l in lines) {
+            let at = l.indexOf("=");
+            safe { if (at > 0) { a.put(l.substring(0, at), l.substring(at + 1, l.length())); } }
+        }
+    }
+    pub func lookup(name: string): string? { return self.all.value(name); }
+}
+safe func settingsOf(settings: string, environment: string): DiscoverySettings {
+    let s = DiscoverySettings();
+    let lines = settings.split("|");
+    for (l in lines) {
+        let at = l.indexOf("=");
+        if (at > 0) {
+            var key = "cluster_formation." + l.substring(0, at).trim();
+            if (l.startsWith("aws.prefer")) { key = l.substring(0, at).trim(); }
+            let one = Setting(key, l.substring(at + 1, l.length()).trim(), 1);
+            let w = one.words();
+            if (not s.set(one, w)) { throw AdminError("no such setting: " + key); }
+        }
+    }
+    s.within(EnvOf(environment));
+    return s;
+}
+func said(l: Listing): string {
+    if (l.problem != "") { return "problem " + l.problem; }
+    var out: list[string] = [];
+    for (n in l.nodes) { out.push(n.host + ":" + n.port.to_string()); }
+    return out.join(" ");
+}
+## What was found, or what became of it.
+safe func outcome(of: BackendDesk): string {
+    let d = of;
+    let all = d.takeOutcomes();
+    var out: list[string] = [];
+    for (o in all) {
+        match o.listing {
+            Some(l) => { out.push("listed " + said(l)); }
+            None => { out.push("told " + o.what.to_string() + " " + o.problem); }
+        }
+    }
+    return out.join("; ");
+}
+safe func logged(of: BackendDesk): string {
+    let d = of;
+    let all = d.takeSaid();
+    var out: list[string] = [];
+    for (s in all) { if (s.level != "debug") { out.push(s.level + " " + s.text); } }
+    return out.join("\n");
+}
+class Aws {
+    pub let desk: BackendDesk;
+    pub let backend: AwsBackend;
+    pub var wish: list[WebWish];
+    pub var now: int;
+    pub safe func constructor(settings: string, environment: string = "", node: string = "rabbit@here") {
+        self.desk = BackendDesk(node, 25672);
+        self.backend = AwsBackend(self.desk, settingsOf(settings, environment));
+        self.wish = [];
+        self.now = 1000;
+        let m = self.desk.machine;
+        m.put("clock", "1440938160");
+        let b = self.backend;
+        b.begins(1000);
+    }
+    pub safe modifier func asked(): string {
+        let d = self.desk;
+        self.wish = d.takeWishes();
+        if (self.wish.length() == 0) { return ""; }
+        let a = self.wish[0].asks;
+        var scheme = "http://";
+        if (a.target.isTls) { scheme = "https://"; }
+        return a.method + " " + scheme + a.target.host + a.target.path;
+    }
+    pub func header(name: string): string {
+        for (h in self.wish[0].asks.headers) { if (h.name.to_lowercase() == name) { return h.value; } }
+        return "";
+    }
+    pub safe modifier func hears(status: int, body: string): void {
+        let a = WebAnswer();
+        a.status = status;
+        a.body = body;
+        if (status == 0) { a.problem = body; a.body = ""; }
+        let b = self.backend;
+        b.webSays(self.wish[0].id, a);
+    }
+    pub safe modifier func passes(ms: int): void {
+        self.now = self.now + ms;
+        let b = self.backend;
+        b.ticks(self.now);
+    }
+}
+func item(what: string): string { return "<item>" + what + "</item>"; }
+func one(name: string, what: string): string { return "<" + name + ">" + what + "</" + name + ">"; }
+func nic(index: int, public: string, addresses: string): string {
+    return item(one("attachment", one("deviceIndex", index.to_string())) + one("association", one("publicDnsName", "ec2-" + public
+        + ".eu-west-1.compute.amazonaws.com")) + addresses);
+}
+func address(ip: string, isPrimary: bool): string {
+    return item(one("privateIpAddress", ip) + one("privateDnsName", dnsOf(ip)) + one("primary", isPrimary.to_string()));
+}
+func dnsOf(ip: string): string { return "ip-" + ip.replace(".", "-") + ".eu-west-1.compute.internal"; }
+func instance(ip: string, nics: string): string {
+    return item(one("reservationId", "r-006") + "<groupSet/>" + one("instancesSet", item(one("instanceId", "i-0c6d")
+        + one("privateDnsName", dnsOf(ip)) + "<dnsName/>" + one("networkInterfaceSet", nics) + one("privateIpAddress", ip))));
+}
+func reservations(): string {
+    let first = nic(1, "203-0-113-12", one("privateIpAddressesSet", address("10.0.15.101", false) + address("10.0.15.100", true)))
+        + nic(0, "203-0-113-11", "");
+    let second = nic(0, "203-0-113-21", "") + nic(1, "203-0-113-22", one("privateIpAddressesSet", address("10.0.16.31", true)));
+    return "<?xml version=\"1.0\"?>\n" + one("DescribeInstancesResponse", one("reservationSet", instance("10.0.16.29", first)
+        + instance("10.0.16.31", second)));
+}
+const TAGGED: string = "aws.region=eu-west-1|aws.access_key_id=k|aws.secret_key=s|aws.instance_tags.service=rabbitmq";
+
+safe func found(settings: string, environment: string, node: string): string {
+    let t = Aws(TAGGED + settings, environment, node);
+    let b = t.backend;
+    b.lists();
+    let q = t.asked();
+    t.hears(200, reservations());
+    return outcome(t.desk);
+}
+safe func test_host_names(): void {
+    let long = "rabbit@here.internal";
+    expectEq(found("", "", long), "listed rabbit@ip-10-0-16-29.eu-west-1.compute.internal:0 rabbit@ip-10-0-16-31.eu-west-1.compute."
+        + "internal:0", "by private DNS");
+    expectEq(found("", "", "rabbit@here"), "listed rabbit@ip-10-0-16-29:0 rabbit@ip-10-0-16-31:0", "short names");
+    expectEq(found("", "AWS_USE_PRIVATE_IP=true", "rabbit@here"), "listed rabbit@10.0.16.29:0 rabbit@10.0.16.31:0", "addresses");
+    expectEq(found("", "AWS_HOSTNAME_PATH=networkInterfaceSet,1,association,publicDnsName", "rabbit@here"),
+        "listed rabbit@ec2-203-0-113-11:0 rabbit@ec2-203-0-113-21:0", "of the first interface");
+    expectEq(found("", "AWS_HOSTNAME_PATH=networkInterfaceSet,2,privateIpAddressesSet,1,privateDnsName", "rabbit@here"),
+        "listed rabbit@ip-10-0-15-100:0 rabbit@ip-10-0-16-31:0", "the primary address of the second");
+    expectEq(found("|aws.hostname_path=networkInterfaceSet,1,association,publicDnsName", "", "rabbit@here"),
+        "listed rabbit@ec2-203-0-113-11:0 rabbit@ec2-203-0-113-21:0", "of the configuration");
+    expectEq(found("|aws.hostname_path.2=privateIpAddress|aws.hostname_path.1=privateDnsName", "", "rabbit@here"),
+        "listed rabbit@ip-10-0-16-29:0 rabbit@10.0.16.29:0 rabbit@ip-10-0-16-31:0 rabbit@10.0.16.31:0", "several ways");
+    expectEq(found("|aws.hostname_path=networkInterfaceSet,7,nothing", "", "rabbit@here"), "listed ", "a way to nowhere");
+}
+safe func test_order(): void {
+    let i = parseXml(one("i", one("networkInterfaceSet", item(one("id", "b") + one("attachment", one("deviceIndex", "1")))
+        + item(one("id", "a") + one("attachment", one("deviceIndex", "0"))) + item(one("id", "c") + one("attachment",
+        one("deviceIndex", "2")))) + one("privateIpAddressesSet", address("10.0.14.176", false) + address("10.0.12.112", true)
+        + address("10.0.15.200", false))));
+    var out: list[string] = [];
+    for (n in ["1", "2", "3"]) {
+        out.push(hostAt(HostPath(["networkInterfaceSet", n, "id"]), i));
+        out.push(hostAt(HostPath(["privateIpAddressesSet", n, "privateIpAddress"]), i));
+    }
+    expectEq(out.join(" "), "a 10.0.12.112 b 10.0.14.176 c 10.0.15.200", "by index, and the primary one first");
+}
+safe func test_question(): void {
+    let t = Aws(TAGGED);
+    let b = t.backend;
+    b.lists();
+    expectEq(t.asked(), "GET https://ec2.eu-west-1.amazonaws.com/?Action=DescribeInstances&Filter.1.Name=tag%3Aservice&"
+        + "Filter.1.Value.1=rabbitmq&Filter.5.Name=instance-state-name&Filter.5.Value.1=running&Filter.5.Value.2=pending&"
+        + "Version=2015-10-01", "by tags");
+    expect(t.header("authorization").startsWith("AWS4-HMAC-SHA256 Credential=k/20150830/eu-west-1/ec2/aws4_request, "), "signed");
+    let u = Aws("aws.region=cn-north-1|aws.ec2_instance_states.1=stopped|aws.ec2_instance_states.2=odd",
+        "AWS_ACCESS_KEY_ID=k|AWS_SECRET_ACCESS_KEY=s|AWS_EC2_TAGS={\"region\": \"us-west-2\",\"service\": \"rabbitmq\"}");
+    let m = u.desk.machine;
+    m.put("env:AWS_SESSION_TOKEN", "session42");
+    let c = u.backend;
+    c.lists();
+    expectEq(u.asked(), "GET https://ec2.cn-north-1.amazonaws.com.cn/?Action=DescribeInstances&Filter.1.Name=tag%3Aregion&"
+        + "Filter.1.Value.1=us-west-2&Filter.2.Name=tag%3Aservice&Filter.2.Value.1=rabbitmq&Filter.7.Name=instance-state-name&"
+        + "Filter.7.Value.1=stopped&Version=2015-10-01", "from outside");
+    expectEq(u.header("x-amz-security-token"), "session42", "a token");
+    expect(logged(u.desk).contains("Ignoring invalid EC2 instance states in configuration: [odd]"), "a state that there is not");
+    let n = Aws("aws.region=x");
+    let d = n.backend;
+    d.lists();
+    expectEq(outcome(n.desk), "listed ", "nothing to go by");
+    expect(logged(n.desk).contains("because AWS tags are not configured!"), "the log");
+}
+safe func test_tries_again(): void {
+    let t = Aws(TAGGED);
+    let b = t.backend;
+    b.lists();
+    for (i in 0..5) {
+        expect(t.asked() != "", "asks");
+        t.hears(500, "x");
+        t.passes(499);
+        expectEq(t.asked(), "", "not at once");
+        t.passes(1);
+    }
+    expectEq(t.asked(), "", "five times");
+    expectEq(outcome(t.desk), "listed problem Cannot discover any nodes: DescribeInstances API call failed", "gives up");
+}
+const INSTANCE: string = "http://169.254.169.254/latest/";
+safe func test_everything_from_the_instance(): void {
+    let t = Aws("aws.use_autoscaling_group=true|aws.prefer_imdsv2=true");
+    let b = t.backend;
+    b.lists();
+    expectEq(t.asked(), "PUT " + INSTANCE + "api/token", "a token");
+    expectEq(t.header("x-aws-ec2-metadata-token-ttl-seconds"), "60", "for a minute");
+    t.hears(200, "secret_imdsv2_token");
+    expectEq(t.asked(), "GET " + INSTANCE + "meta-data/placement/availability-zone", "where it is");
+    expectEq(t.header("x-aws-ec2-metadata-token"), "secret_imdsv2_token", "with the token");
+    t.hears(200, "us-west-1a");
+    expectEq(t.asked(), "GET " + INSTANCE + "meta-data/instance-id", "who it is");
+    t.hears(200, "i-me");
+    expectEq(t.asked(), "GET " + INSTANCE + "meta-data/iam/security-credentials", "its role");
+    t.hears(200, "Bob");
+    expectEq(t.asked(), "GET " + INSTANCE + "meta-data/iam/security-credentials/Bob", "its keys");
+    t.hears(200, "{\"AccessKeyId\" : \"ASIA\", \"SecretAccessKey\" : \"x\", \"Token\" : \"T=\", \"Expiration\" : \"2015-08-30T12:36:50Z\"}");
+    let groups = "GET https://autoscaling.us-west-1.amazonaws.com/?Action=DescribeAutoScalingInstances";
+    expectEq(t.asked(), groups + "&Version=2011-01-01", "the groups");
+    expectEq(t.header("x-amz-security-token"), "T=", "the token of the keys");
+    t.hears(200, page(member("i-a", "one") + member("i-b", "two"), one("NextToken", "more")));
+    expectEq(t.asked(), groups + "&NextToken=more&Version=2011-01-01", "goes on");
+    t.hears(200, page(member("i-me", "one") + member("i-c", "one"), ""));
+    let q = t.asked();
+    expect(q.startsWith("GET https://ec2.us-west-1.amazonaws.com/?Action=DescribeInstances&Filter."), "the instances");
+    expect(q.contains("=i-a&") and q.contains("=i-me&") and q.contains("=i-c&") and not q.contains("i-b"), "those of its group");
+    t.hears(503, "");
+    t.passes(51000);
+    expectEq(t.asked(), "GET " + INSTANCE + "meta-data/iam/security-credentials", "the keys are too old");
+}
+func member(id: string, group: string): string { return one("member", one("AutoScalingGroupName", group) + one("InstanceId", id)); }
+func page(members: string, more: string): string {
+    return one("DescribeAutoScalingInstancesResponse", one("DescribeAutoScalingInstancesResult", one("AutoScalingInstances", members)
+        + more));
+}
+safe func test_no_group(): void {
+    let t = Aws(TAGGED, "AWS_AUTOSCALING=true");
+    let b = t.backend;
+    b.lists();
+    expectEq(t.asked(), "PUT " + INSTANCE + "api/token", "a token, by default");
+    t.hears(403, "");
+    expectEq(t.asked(), "GET " + INSTANCE + "meta-data/instance-id", "without a token");
+    expectEq(t.header("x-aws-ec2-metadata-token"), "", "without");
+    expect(logged(t.desk).contains("Falling back to EC2 IMDSv1 for now."), "says so");
+    t.hears(200, "i-me");
+    let q = t.asked();
+    t.hears(200, page(member("i-a", "one"), ""));
+    expectEq(outcome(t.desk), "listed ", "nobody");
+    expect(logged(t.desk).contains("because no AWS autoscaling group could be found"), "the log");
+    b.lists();
+    let q2 = t.asked();
+    t.hears(404, "");
+    expectEq(outcome(t.desk), "listed problem Failed to determine EC2 instance ID from metadata service", "no instance");
+}
+safe func test_no_keys(): void {
+    let t = Aws("aws.instance_tags.a=b|aws.prefer_imdsv2=false");
+    let b = t.backend;
+    b.lists();
+    let q = t.asked();
+    t.hears(0, "timeout");
+    expectEq(t.asked(), "GET " + INSTANCE + "meta-data/iam/security-credentials", "the usual region, then keys");
+    t.hears(0, "timeout");
+    expect(logged(t.desk).contains("Could not load AWS credentials from environment variables"), "the log");
+    expect(outcome(t.desk).startsWith("listed problem Cannot discover any nodes"), "no keys");
+}

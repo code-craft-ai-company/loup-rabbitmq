@@ -1,0 +1,202 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/erlang_cookie_hash_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/erlang_cookie_sources_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/list_network_interfaces_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/message_size_stats_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/resolve_hostname_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/diagnostics/commands/discover_peers_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/ctl/commands/environment_command.ex
+# Ports: deps/rabbitmq_cli/lib/rabbitmq/cli/core/networking.ex (partial)
+
+# The commands about the machine that a node, or the tool itself, runs on: its network, its names, its cookie. And three about the
+# node: what it is configured with, which peers it finds and how large the messages are that it gets.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, intOf, isList, isOn, numberAt, textAt, textOf);
+from rabbitmq_cli.command_spec import (Given);
+from rabbitmq_cli.formatters import (erlangTerm, sortedJson);
+from rabbitmq_cli.outcome import (EXIT_DATAERR, Outcome, Step, errorIn, errorTag, isJson);
+
+const FAMILIES: list[string] = ["inet", "inet4", "inet6", "ipv4", "ipv6", "IPv4", "IPv6"];
+const NO_SUCH_HOST: string = "Hostname does not resolve (resolution failed with an nxdomain)";
+const SIZES_OF_MESSAGES: list[string] = ["below 100B", "between 100B and 1KB", "between 1KB and 10KB", "between 10KB and 100KB",
+    "between 100KB and 1MB", "between 1MB and 10MB", "between 10MB and 50MB", "between 50MB and 100MB", "above 100MB"];
+
+pub func machineProblem(command: string, o: Given): string {
+    if (command == "resolve_hostname" and not FAMILIES.contains(o.text("address_family"))) {
+        return "Bad argument: unsupported IP address family " + o.text("address_family") + ". Valid values are: ipv4, ipv6";
+    }
+    if (command == "report" and o.text("formatter") != "report") { return "Only report formatter is supported"; }
+    return "";
+}
+pub func isFamily6(family: string): bool { return family.endsWith("6"); }
+
+## What the tool finds out by itself.
+pub safe func machineBegin(command: string, args: list[string], o: Given): Step? {
+    if (command == "erlang_cookie_sources") { return Some(Step.here(command, "", false)); }
+    if (command == "list_network_interfaces" and o.on("offline")) { return Some(Step.here(command, "", false)); }
+    if (command == "resolve_hostname" and o.on("offline")) {
+        return Some(Step.here(command, args[0], isFamily6(o.text("address_family"))));
+    }
+    return None;
+}
+
+func givenOr(text: string, otherwise: string): string {
+    if (text == "") { return otherwise; }
+    return text;
+}
+func yesText(b: bool): string {
+    if (b) { return "true"; }
+    return "false";
+}
+safe func cookieSources(o: Given, v: FieldValue): Outcome {
+    if (isJson(o)) { return Outcome.value_(v); }
+    var size = "(n/a)";
+    let hasFile = isOn(v, "cookie_file_exists");
+    if (hasFile) { size = numberAt(v, "cookie_file_size", 0).to_string(); }
+    var type_ = "";
+    var access = "";
+    if (hasFile) {
+        type_ = textAt(v, "cookie_file_type");
+        access = textAt(v, "cookie_file_access");
+    }
+    let lines = ["Cookie File", "Effective user: " + givenOr(textAt(v, "effective_user"), "(none)"),
+        "Effective home directory: " + givenOr(textAt(v, "home_dir"), "(none)"), "Cookie file path: " + textAt(v, "cookie_file_path"),
+        "Cookie file exists? " + yesText(hasFile), "Cookie file type: " + givenOr(type_, "(n/a)"),
+        "Cookie file access: " + givenOr(access, "(n/a)"), "Cookie file size: " + size,
+        "\nCookie CLI Switch", "--erlang-cookie value set? " + yesText(isOn(v, "switch_cookie_set")),
+        "--erlang-cookie value length: " + numberAt(v, "switch_cookie_value_length", 0).to_string(),
+        "\nEnv variable", "RABBITMQ_ERLANG_COOKIE value set? " + yesText(isOn(v, "os_env_cookie_set")),
+        "RABBITMQ_ERLANG_COOKIE value length: " + numberAt(v, "os_env_cookie_value_length", 0).to_string()];
+    return Outcome.text(lines.join("\n"));
+}
+
+# (an interface with several addresses has several of the same name; readers of JSON get the last one)
+safe func lastOfEach(all: FieldValue): FieldValue {
+    let out = MapOf();
+    for ((i, e) in all.items.enumerate()) {
+        var isLast = true;
+        for ((j, later) in all.items.enumerate()) { if (j > i and later.key == e.key) { isLast = false; } }
+        if (isLast) { out.add(e.key, e.value); }
+    }
+    return out.value();
+}
+safe func interfaces(o: Given, all: FieldValue): Outcome {
+    let node = o.text("node");
+    if (all.items.length() == 0 and not isJson(o)) { return Outcome.text("Node " + node + " reported no network interfaces"); }
+    if (isJson(o)) {
+        let nics = MapOf();
+        for (e in all.items) { nics.add(e.key, lastOfEach(e.value)); }
+        let m = MapOf();
+        m.text("result", "ok");
+        m.add("interfaces", nics.value());
+        if (all.items.length() == 0) { m.text("node", node); } else { m.text("message", "Node " + node + " reported network interfaces"); }
+        return Outcome.value_(m.value());
+    }
+    var lines: list[string] = [];
+    for (e in all.items) {
+        lines.push("Interface " + e.key + "\n");
+        let its = e.value.items;
+        for (var i = its.length() - 1; i >= 0; i = i - 1) { lines.push(its[i].key + ": " + its[i].value.text); }
+        lines.push("\n");
+    }
+    return Outcome.text(lines.join("\n"));
+}
+
+safe func addresses(o: Given, v: FieldValue): Outcome {
+    let found = fieldNamed(v, "addresses")!;
+    if (isJson(o)) {
+        let m = MapOf();
+        m.text("result", "ok");
+        m.text("node", o.text("node"));
+        m.text("hostname", textAt(v, "hostname"));
+        m.text("address_family", o.text("address_family"));
+        m.add("addresses", found);
+        return Outcome.value_(m.value());
+    }
+    var lines: list[string] = [];
+    for (a in found.items) { lines.push(a.value.text); }
+    return Outcome.text(lines.join("\n"));
+}
+safe func noAddress(o: Given): Outcome {
+    if (not isJson(o)) { return Outcome.error(EXIT_DATAERR, NO_SUCH_HOST); }
+    let m = MapOf();
+    m.text("result", "error");
+    m.text("node", o.text("node"));
+    m.text("message", NO_SUCH_HOST);
+    return Outcome.bare(EXIT_DATAERR, sortedJson(m.value()));
+}
+
+func hundredths(part: int, whole: int): string {
+    if (whole == 0) { return "0.00"; }
+    let n = (part * 10000 + whole / 2) / whole;
+    let rest = (n % 100).to_string();
+    if (rest.length() < 2) { return (n / 100).to_string() + ".0" + rest; }
+    return (n / 100).to_string() + "." + rest;
+}
+## The answer to `message_size_stats`: `counts`, the numbers of messages of each size, of each node.
+pub safe func sizeRows(counts: FieldValue): FieldValue {
+    var sums = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    var all = 0;
+    for (n in counts.items) {
+        for ((i, c) in n.value.items.enumerate()) {
+            if (i < 9) {
+                sums[i] = sums[i] + c.value.num;
+                all = all + c.value.num;
+            }
+        }
+    }
+    let out = ListOf();
+    for ((i, name) in SIZES_OF_MESSAGES.enumerate()) {
+        let m = MapOf();
+        m.text("Message Size", name);
+        m.number("Count", sums[i]);
+        m.text("Percentage", hundredths(sums[i], all));
+        out.add(m.value());
+    }
+    return out.value();
+}
+
+# As lists of pairs, a setting on each line.
+func environmentText(all: FieldValue): string {
+    var out: list[string] = [];
+    for (a in all.items) {
+        var lines: list[string] = [];
+        for (s in a.value.items) { lines.push("{" + s.key + "," + erlangTerm(s.value, true) + "}"); }
+        out.push("{" + a.key + ",\n     [" + lines.join(",\n      ") + "]}");
+    }
+    return "[" + out.join(",\n ") + "]";
+}
+
+pub safe func machineOutcome(command: string, o: Given, answer: FieldValue): Outcome? {
+    if (command == "resolve_hostname") {
+        match errorIn(answer) {
+            Some(e) => {
+                if (errorTag(e) == "nxdomain" or e.text == "nxdomain") { return Some(noAddress(o)); }
+                return None;
+            }
+            None => {}
+        }
+    }
+    match fieldNamed(answer, "value") {
+        Some(v) => {
+            if (command == "erlang_cookie_sources") { return Some(cookieSources(o, v)); }
+            if (command == "list_network_interfaces") { return Some(interfaces(o, v)); }
+            if (command == "resolve_hostname") { return Some(addresses(o, v)); }
+            if (command == "erlang_cookie_hash" and isJson(o)) {
+                let m = MapOf();
+                m.text("result", "ok");
+                m.add("value", v);
+                return Some(Outcome.value_(m.value()));
+            }
+            if (command == "environment" and o.text("formatter") == "erlang") { return Some(Outcome.shown(environmentText(v))); }
+            if (command == "message_size_stats") { return Some(Outcome.list_(v)); }
+            if (command == "discover_peers" and isList(v) and v.items.length() == 0) { return Some(Outcome.text("No peers discovered")); }
+        }
+        None => {}
+    }
+    return None;
+}

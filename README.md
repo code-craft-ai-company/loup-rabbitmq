@@ -4,8 +4,8 @@ A port of [RabbitMQ](https://github.com/rabbitmq/rabbitmq-server) 4.4.2 to Loup:
 line tools and the libraries under it (Ra, Khepri, Osiris, and the parts of Erlang/OTP they rely on).
 
 **The port is not finished:** an AMQP 0-9-1 and AMQP 1.0 broker with classic queues, quorum queues, streams, clusters, the management
-interface, the command line tools, the exchange types, the endpoint for Prometheus, STOMP and MQTT, both also over WebSockets, shovels, federation, tracing,
-and TLS for all of them (with a library of our own that nobody else has reviewed). Peer discovery is missing, and it is not fit for production. [`status/current-work.md`](status/current-work.md) says what works today and
+interface, the command line tools, the exchange types, the endpoint for Prometheus, STOMP and MQTT, both also over WebSockets, shovels, federation, tracing, peer discovery,
+and TLS for all of them (with a library of our own that nobody else has reviewed). Parts are missing, and it is not fit for production. [`status/current-work.md`](status/current-work.md) says what works today and
 [`specs/module-map.tsv`](specs/module-map.tsv) lists every upstream module with its state.
 
 ## Goal
@@ -37,6 +37,7 @@ python3 tests/harness/cluster.py      # three nodes: killed, cut off, restarted
 python3 tests/harness/in_cluster.py interop_pika.py   # a suite for one node, in a cluster
 python3 tests/harness/members.py      # nodes and members of queues that come and go
 python3 tests/harness/cli.py          # the command line tools
+sudo python3 tests/harness/peer_discovery.py all LOGDIR   # with etcd and Consul, which have to be installed
 python3 tests/harness/management.py   # the management API
 python3 tests/harness/streams.py all /tmp/logs          # streams over AMQP; stream_cluster.py: in a cluster
 python3 tests/harness/stream_protocol.py all /tmp/logs  # the stream protocol; stream_cli.py, stream_management.py, stream_protocol_cluster.py

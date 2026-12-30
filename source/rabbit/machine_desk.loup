@@ -1,0 +1,232 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_net.erl (partial)
+
+# What the machine says of its network, and what this user has for a cookie.
+
+from io.fs import (DirRights, OpenMode, directory);
+from net.addressing import (IpAddr);
+from rabbit_common.rabbit_binary_generator import (bytesFromInts);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_VOID);
+from rabbit_common.rabbit_misc import (base64, codesOf);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, sayError, sayValue, sayWrong);
+from rabbit.node_names import (hostAddresses);
+from rabbit.rabbit_password_hashing_md5 import (md5Of);
+from rabbit.rabbit_store_files import (systemCall);
+from rabbit.readable_file import (textOfFile);
+
+const SOCKET: int = 41;
+const CLOSE: int = 3;
+const IOCTL: int = 16;
+const ACCESS: int = 21;
+const FLAGS_OF: int = 0x8913;
+const ADDRESS_OF: int = 0x8915;
+const BROADCAST_OF: int = 0x8919;
+const NETMASK_OF: int = 0x891b;
+const HARDWARE_OF: int = 0x8927;
+const HAS_BROADCAST: int = 2;
+
+pub func cookieHash(cookie: string): string { return base64(bytesFromInts(md5Of(codesOf(cookie)))); }
+
+# Asks for `what` of the interface whose name is in two words; the eight bytes from the third word on, or -1.
+func ofInterface(socket: int, what: int, low: int, high: int): int {
+    var r = 0;
+    unsafe("asm: a system call fills in 40 bytes on the stack below what the compiler uses") asm {
+        "sub rsp, 256"
+        "mov [rsp], r8"
+        "mov [rsp + 8], r9"
+        "mov qword ptr [rsp + 16], 0"
+        "mov qword ptr [rsp + 24], 0"
+        "mov qword ptr [rsp + 32], 0"
+        "mov rdx, rsp"
+        "syscall"
+        "test rax, rax"
+        "js 3f"
+        "mov rax, [rsp + 16]"
+        "jmp 4f"
+        "3:"
+        "mov rax, -1"
+        "4:"
+        "add rsp, 256"
+        out: r = "=rax"
+        in: "rax" = IOCTL, "rdi" = socket, "rsi" = what, "r8" = low, "r9" = high
+        clobbers: ["rcx", "r11", "rdx", "memory", "cc"]
+    }
+    return r;
+}
+func word(name: string, from_: int): int {
+    var out = 0;
+    for (var i = 7; i >= 0; i = i - 1) {
+        out = out << 8;
+        # (the last byte of the sixteen stays zero)
+        if (from_ + i < name.byteLength() and from_ + i < 15) { out = out | (name.byteAt(from_ + i) as int); }
+    }
+    return out;
+}
+func addressIn4(w: int): string {
+    return ((w >> 32) & 255).to_string() + "." + ((w >> 40) & 255).to_string() + "." + ((w >> 48) & 255).to_string() + "."
+        + ((w >> 56) & 255).to_string();
+}
+const HEX_UPPER: string = "0123456789ABCDEF";
+func hardware(w: int): string {
+    var out: list[string] = [];
+    for (i in 0..6) {
+        let b = (w >> (16 + 8 * i)) & 255;
+        var s = HEX_UPPER.substring(b % 16, b % 16 + 1);
+        if (b >= 16) { s = HEX_UPPER.substring(b / 16, b / 16 + 1) + s; }
+        out.push(s);
+    }
+    return out.join(":");
+}
+func flagNames(flags: int): string {
+    var out: list[string] = [];
+    if (flags & 1 != 0) { out.push("up"); }
+    if (flags & 2 != 0) { out.push("broadcast"); }
+    if (flags & 8 != 0) { out.push("loopback"); }
+    if (flags & 16 != 0) { out.push("pointtopoint"); }
+    if (flags & 64 != 0) { out.push("running"); }
+    if (flags & 4096 != 0) { out.push("multicast"); }
+    return out.join(", ");
+}
+# `00000000000000000000000000000001`
+func address6(hex: string): string {
+    var parts: list[string] = [];
+    for (i in 0..8) { parts.push(hex.substring(4 * i, 4 * i + 4)); }
+    return IpAddr.parse(parts.join(":")).toString();
+}
+func mask6(length: int): string {
+    var hex: list[string] = [];
+    for (i in 0..32) {
+        let bits = length - 4 * i;
+        if (bits >= 4) { hex.push("f"); } else if (bits <= 0) { hex.push("0"); } else { hex.push("08ce".substring(bits, bits + 1)); }
+    }
+    return address6(hex.join(""));
+}
+func hexNumber(s: string): int {
+    var out = 0;
+    let t = s.to_lowercase();
+    for (i in 0..t.length()) { out = out * 16 + "0123456789abcdef".indexOf(t.substring(i, i + 1)); }
+    return out;
+}
+func wordsAt(path: string): list[string] {
+    var out: list[string] = [];
+    match textOfFile(path) {
+        Some(there) => {
+            let text: string = there;
+            let lines = text.split("\n");
+            for (l in lines) { if (l.trim() != "") { out.push(l.trim()); } }
+        }
+        None => {}
+    }
+    return out;
+}
+
+## Of every interface, by its name, what Erlang's `inet:getifaddrs` tells of it, as text.
+pub safe func networkInterfaces(): FieldValue {
+    let out = MapOf();
+    let s = systemCall(SOCKET, 2, 2);
+    let lines = wordsAt("/proc/net/dev");
+    let sixes = wordsAt("/proc/net/if_inet6");
+    for (l in lines) {
+        let i = l.indexOf(":");
+        if (i <= 0) { continue; }
+        let name = l.substring(0, i).trim();
+        let low = word(name, 0);
+        let high = word(name, 8);
+        let its = MapOf();
+        let flags = ofInterface(s, FLAGS_OF, low, high);
+        if (flags != -1) { its.text("flags", flagNames(flags & 65535)); }
+        let address = ofInterface(s, ADDRESS_OF, low, high);
+        if (address != -1) {
+            its.text("addr", addressIn4(address));
+            its.text("netmask", addressIn4(ofInterface(s, NETMASK_OF, low, high)));
+            if (flags & HAS_BROADCAST != 0) { its.text("broadaddr", addressIn4(ofInterface(s, BROADCAST_OF, low, high))); }
+        }
+        for (six in sixes) {
+            if (six.endsWith(" " + name)) {
+                its.text("addr", address6(six.substring(0, 32)));
+                its.text("netmask", mask6(hexNumber(six.substring(36, 38))));
+            }
+        }
+        let card = ofInterface(s, HARDWARE_OF, low, high);
+        if (card != -1) { its.text("hwaddr", hardware(card)); }
+        out.add(name, its.value());
+    }
+    let closed = systemCall(CLOSE, s, 0);
+    return out.value();
+}
+
+pub safe func cookiesHere(typed: string): FieldValue {
+    var home = "";
+    match env("HOME") {
+        Some(h) => { home = h; }
+        None => {}
+    }
+    let m = MapOf();
+    match env("RABBITMQ_ERLANG_COOKIE") {
+        Some(c) => {
+            m.flag("os_env_cookie_set", true);
+            m.number("os_env_cookie_value_length", c.length());
+        }
+        None => {
+            m.flag("os_env_cookie_set", false);
+            m.number("os_env_cookie_value_length", 0);
+        }
+    }
+    m.flag("switch_cookie_set", typed != "");
+    m.number("switch_cookie_value_length", typed.length());
+    match env("USER") {
+        Some(u) => { m.text("effective_user", u); }
+        None => { m.add("effective_user", FieldValue.number(TAG_VOID, 0)); }
+    }
+    m.text("home_dir", home);
+    let path = home + "/.erlang.cookie";
+    m.text("cookie_file_path", path);
+    var size = -1;
+    var writes = false;
+    match textOfFile(path) {
+        Some(there) => {
+            let text: string = there;
+            size = text.byteLength();
+        }
+        None => {}
+    }
+    if (size >= 0) {
+        try {
+            let f = directory(home, DirRights.ReadWrite).open(".erlang.cookie", OpenMode.Append);
+            f.close();
+            writes = true;
+        } catch (Exception as e) {}
+    }
+    m.flag("cookie_file_exists", size >= 0);
+    if (size < 0) {
+        for (k in ["cookie_file_type", "cookie_file_access", "cookie_file_size"]) { m.add(k, FieldValue.number(TAG_VOID, 0)); }
+        return sayValue(m.value());
+    }
+    m.atom("cookie_file_type", "regular");
+    if (writes) { m.atom("cookie_file_access", "read_write"); } else { m.atom("cookie_file_access", "read"); }
+    m.number("cookie_file_size", size);
+    return sayValue(m.value());
+}
+
+safe func hostSaid(name: string, all: list[string], why: string): FieldValue {
+    if (all.length() == 0) {
+        if (why == "") { return sayError(atomOf("nxdomain")); }
+        return sayWrong("timeout", why);
+    }
+    let l = ListOf();
+    for (a in all) { l.text(a); }
+    let m = MapOf();
+    m.text("hostname", name);
+    m.add("addresses", l.value());
+    return sayValue(m.value());
+}
+## The answer to `resolve_hostname`.
+pub async func resolvedHere(name: string, is6: bool): Task[FieldValue] {
+    let found = await hostAddresses(name, is6);
+    var out: FieldValue? = None;
+    safe { out = Some(hostSaid(name, found.all, found.problem)); }
+    return out!;
+}

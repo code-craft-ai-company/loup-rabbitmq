@@ -29,7 +29,8 @@ from rabbit.rabbit_amqp_reader import (Amqp10Protocol);
 from rabbit.control_desk import (ControlDesk, arguments);
 from rabbit.desk import (ASKS, Asker, Desk);
 from rabbit.node_facts import (Machinery, lookAtMemory);
-from rabbit.node_names import (KnownHosts, askedAddress);
+from rabbit.machine_desk import (cookieHash, networkInterfaces, resolvedHere);
+from rabbit.node_names import (KnownHosts, SeedLooks, askedAddress, lookForSeeds);
 from rabbit.node_streams import (broke, linkWith);
 from rabbit.outgoing import (OutgoingLines);
 from rabbit.program_options import (Import, Options, enabledPlugins, pluginsOf, settingsFor);
@@ -37,6 +38,7 @@ from rabbit.kept_records import (isKeptKey);
 from rabbit.rabbit import (Broker, Guest, isPlaceKey);
 from rabbit.rabbit_ctl import (Request);
 from rabbit.rabbit_dist import (DEFAULT_NODE_PORT, GUEST, NodeHome, NodeLink, NodeLinks, NodePeer);
+from rabbitmq_cli.machine_commands import (isFamily6);
 from rabbitmq_cli.plugin_commands import (PLUGINS_CHANGED);
 from rabbit.rabbit_plugins import (enabledText, pluginsFor);
 from rabbit.rabbit_cuttlefish import (ListenAddress);
@@ -57,6 +59,7 @@ from rabbitmq_web_dispatch.web_settings import (WebSettings);
 from rabbitmq_web_mqtt.rabbit_web_mqtt_app import (WebMqttProtocol);
 from rabbitmq_web_stomp_examples.static_site import (StaticContext, StaticSite);
 from rabbitmq_web_stomp.rabbit_web_stomp_listener import (WebStompProtocol);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_keeper import (PeerDiscoveryKeeper);
 from rabbitmq_federation_common.rabbit_federation_link_sup import (FederationSupervisor);
 from rabbitmq_auth_backend_http.rabbit_auth_http_keeper import (HttpAuthKeeper);
 from rabbitmq_auth_backend_ldap.rabbit_auth_backend_ldap import (LDAP_BACKEND);
@@ -132,6 +135,28 @@ class Order {
     }
 }
 
+# (there is nobody to tell when a signal has it stop)
+class Unasked implements Asker {
+    pub func constructor() {}
+    pub func answer(v: FieldValue): void {}
+}
+
+# A name that a tool wants resolved here.
+class Lookup {
+    pub let name: string;
+    pub let is6: bool;
+    let by: Asker;
+    pub func constructor(name: string, is6: bool, by: Asker) {
+        self.name = name;
+        self.is6 = is6;
+        self.by = by;
+    }
+    pub safe func say(v: FieldValue): void {
+        let b = self.by;
+        b.answer(v);
+    }
+}
+
 # Who changed the plugins, and what with.
 class PluginsAsker {
     let change: FieldValue;
@@ -161,6 +186,17 @@ class FrontDesk implements Desk {
         let to = by;
         if (command == "pid") {
             to.answer(sayValue(fieldNamed(self.app.facts.facts(), "pid")!));
+        } else if (command == "erlang_cookie_hash") {
+            to.answer(sayValue(textOf(cookieHash(self.app.cookie))));
+        } else if (command == "list_network_interfaces") {
+            to.answer(sayValue(networkInterfaces()));
+        } else if (command == "resolve_hostname") {
+            let r = Request(request);
+            let a = self.app;
+            a.looks(Lookup(r.arg(0), isFamily6(r.option("address_family")), by));
+        } else if (command == "discover_peers" and self.app.peers != None) {
+            let keeper = self.app.peers!;
+            keeper.peersFor(by);
         } else if (command == "app_state") {
             to.answer(sayResult(textOf(self.app.state)));
         } else if (command == "plugins") {
@@ -281,9 +317,18 @@ pub class Application {
     ## Plugins that were started and stopped, as long as nobody was told.
     pub var pluginsChanged: FieldValue?;
     var askers: list[PluginsAsker];
+    ## Names that tools asked for, until somebody looks.
+    pub var lookups: list[Lookup];
+    ## Finds the other nodes, as long as the broker runs.
+    pub var peers: PeerDiscoveryKeeper?;
+    ## What the program ends with.
+    pub var exitCode: int;
     pub func constructor(options: Options, node: string, settings: Settings, facts: Machinery, files: StoreFiles) {
         self.pluginsChanged = None;
         self.askers = [];
+        self.exitCode = 0;
+        self.lookups = [];
+        self.peers = None;
         self.options = options;
         self.node = node;
         self.nodePort = settings.nodePort;
@@ -394,6 +439,17 @@ pub class Application {
     # ---- orders
 
     pub modifier func want(o: Order): void { self.orders.push(o); }
+    pub modifier func looks(l: Lookup): void { self.lookups.push(l); }
+    pub modifier func takeLookups(): list[Lookup] {
+        let all = self.lookups;
+        self.lookups = [];
+        return all;
+    }
+    pub modifier func finds(keeper: PeerDiscoveryKeeper?): void { self.peers = keeper; }
+    pub safe modifier func stopForSignal(code: int): void {
+        self.exitCode = code;
+        self.want(Order("stop", Request(arguments([])), Unasked()));
+    }
     pub func hasOrder(): bool { return self.orders.length() > 0; }
     pub modifier func nextOrder(): Order {
         let first = self.orders[0];
@@ -962,6 +1018,7 @@ async func runOnce(of: Application): Task[string] {
     let written = Signal();
     let diskCalls = DiskCalls();
     let streams = StreamFiles(app.options.data);
+    let seeds = SeedLooks(machine);
     var shown: Pages? = None;
     safe {
         let desk = ControlDesk(broker, app.facts);
@@ -983,10 +1040,14 @@ async func runOnce(of: Application): Task[string] {
         broker.addPart(traces);
         broker.tracedBy(traces);
         broker.addPart(FederationSupervisor(broker, o));
+        let keeper = PeerDiscoveryKeeper(broker, o, settings, seeds);
+        broker.addPart(keeper);
+        app.finds(Some(keeper));
         broker.addPart(o);
     }
     let pages: Pages = shown!;
     await group {
+        spawn lookForSeeds(seeds);
         spawn keepWriting(filled!, app.files, written);
         spawn keepStreams(broker.disk, streams, diskCalls.jobs);
         spawn readStreams(broker.disk, streams, diskCalls.looks);
@@ -1145,11 +1206,11 @@ async func prepareJoin(of: Application, o: Order, staysOn: bool): Task[bool] {
     return true;
 }
 
-async func leaveProgram(o: Order): Task[void] {
+async func leaveProgram(app: Application, o: Order): Task[void] {
     safe { o.over(""); }
     # (the answer is to arrive)
     await sleep(Duration.milliseconds(200));
-    exitNow(0);
+    exitNow(app.exitCode);
 }
 
 ## Starts and stops the application as it is told, for as long as the program runs.
@@ -1185,7 +1246,7 @@ pub async func runApplication(of: Application): Task[void] {
                     isStarting = true;
                     let joins = await prepareJoin(app, o, true);
                 } else {
-                    await leaveProgram(o);
+                    await leaveProgram(app, o);
                 }
             }
             None => {}
@@ -1209,7 +1270,7 @@ pub async func runApplication(of: Application): Task[void] {
             } else if (o.command == "join_cluster") {
                 if (await mayJoin(app, o)) { isStarting = await prepareJoin(app, o, false); }
             } else {
-                await leaveProgram(o);
+                await leaveProgram(app, o);
             }
         }
     }
@@ -1256,9 +1317,27 @@ async func acceptNodes(l: Listener, links: NodeLinks): Task[void] {
 }
 
 
-## Lets other nodes and tools in, and connects to other nodes.
-pub async func linkNodes(l: Listener, links: NodeLinks): Task[void] {
+async func lookUp(of: Lookup): Task[void] {
+    let found = await resolvedHere(of.name, of.is6);
+    safe { of.say(found); }
+}
+async func lookUpAll(of: Application): Task[void] {
+    let app = of;
     await group {
+        while (true) {
+            await sleep(Duration.milliseconds(LOOK_MS));
+            if (app.lookups.length() == 0) { continue; }
+            var some: list[Lookup] = [];
+            safe { some = app.takeLookups(); }
+            for (l in some) { spawn lookUp(l); }
+        }
+    }
+}
+
+## Lets other nodes and tools in, and connects to other nodes.
+pub async func linkNodes(l: Listener, links: NodeLinks, app: Application): Task[void] {
+    await group {
+        spawn lookUpAll(app);
         spawn acceptNodes(l, links);
         spawn dialAll(links);
         spawn tickWhileStopped(links);

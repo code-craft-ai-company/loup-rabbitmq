@@ -1,0 +1,89 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_prelaunch/src/rabbit_prelaunch_sighandler.erl
+
+# The signals that a node gets: SIGTERM and SIGINT stop it in good order, SIGHUP and SIGTSTP do nothing.
+
+from core.time import (Duration, sleep);
+from rabbit.application import (Application);
+
+const RT_SIGPROCMASK: int = 14;
+const SIGNALFD4: int = 289;
+const WITHOUT_WAITING: int = 526336;
+pub const SIGINT: int = 2;
+pub const SIGTERM: int = 15;
+# (each signal's bit is one below its number: 1, 2, 15 and 20)
+const TAKEN: int = 540675;
+const LOOK_MS: int = 50;
+
+# A system call that gets the mask of signals `TAKEN` as its second argument.
+func withMask(nr: int, first: int, third: int, fourth: int): int {
+    var r = 0;
+    unsafe("asm: makes one system call, with a word on the stack below what the compiler uses") asm {
+        "sub rsp, 256"
+        "mov [rsp], r8"
+        "mov rsi, rsp"
+        "syscall"
+        "add rsp, 256"
+        out: r = "=rax"
+        in: "rax" = nr, "rdi" = first, "rdx" = third, "r10" = fourth, "r8" = TAKEN
+        clobbers: ["rcx", "r11", "rsi", "memory", "cc"]
+    }
+    return r;
+}
+# The number of a signal that came; 0 if none did.
+func nextSignal(from_: int): int {
+    var r = 0;
+    unsafe("asm: reads 128 bytes onto the stack below what the compiler uses") asm {
+        "sub rsp, 512"
+        "mov rsi, rsp"
+        "xor eax, eax"
+        "mov edx, 128"
+        "syscall"
+        "cmp rax, 128"
+        "jne 3f"
+        "mov eax, dword ptr [rsp]"
+        "jmp 4f"
+        "3:"
+        "xor eax, eax"
+        "4:"
+        "add rsp, 512"
+        out: r = "=rax"
+        in: "rdi" = from_
+        clobbers: ["rcx", "r11", "rsi", "rdx", "memory", "cc"]
+    }
+    return r;
+}
+
+## From now on signals are waited for. To be called before there is another thread. Where they arrive, below 0 if that fails.
+pub func takeSignals(): int {
+    let fd = withMask(SIGNALFD4, -1, 8, WITHOUT_WAITING);
+    if (fd < 0) { return fd; }
+    let blocked = withMask(RT_SIGPROCMASK, 0, 0, 8);
+    if (blocked < 0) { return blocked; }
+    return fd;
+}
+
+pub async func stopBySignal(arriving: int, of: Application): Task[void] {
+    if (arriving < 0) { return; }
+    let app = of;
+    var isStopping = false;
+    while (true) {
+        await sleep(Duration.milliseconds(LOOK_MS));
+        let got = nextSignal(arriving);
+        if (got != SIGINT and got != SIGTERM) { continue; }
+        var name = "SIGTERM";
+        var code = 0;
+        if (got == SIGINT) {
+            name = "SIGINT";
+            code = 130;
+        }
+        app.log("notice", name + " received - shutting down");
+        # (while it starts there is nobody to stop it, and nothing that a crash would not leave as well)
+        if (isStopping or app.state == "booting") { exitNow(code); }
+        isStopping = true;
+        safe { app.stopForSignal(code); }
+    }
+}

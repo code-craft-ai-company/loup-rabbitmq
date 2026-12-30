@@ -1,0 +1,442 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_peer_discovery_consul/src/rabbit_peer_discovery_consul.erl
+# Ports: deps/rabbitmq_peer_discovery_consul/src/rabbitmq_peer_discovery_consul.erl
+# Ports: deps/rabbitmq_peer_discovery_consul/src/rabbitmq_peer_discovery_consul_health_check_helper.erl
+# Ports: deps/rabbitmq_peer_discovery_consul/src/rabbitmq_peer_discovery_consul_app.erl
+# Ports: deps/rabbitmq_peer_discovery_consul/src/rabbitmq_peer_discovery_consul_sup.erl
+
+# Consul knows the nodes: each registers as an instance of a service, and says again and again that it is well. All nodes join the
+# one that registered first. While one looks, no other does: a session holds a lock in Consul's store.
+#
+# Two things are as upstream's documentation has them, and not as its code does: `include_nodes_with_warnings` counts, and without
+# it only instances that are well are taken (`passing` never leaves upstream's node). An instance says at which port other nodes
+# connect to it, in its metadata, if that is not the usual one: Erlang has epmd for that.
+
+from rabbit.rabbit_peer_discovery import (Listing);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_httpc import (HttpAsk, WebAnswer);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.terms import (MapOf, fieldNamed, numberAt, textAt, textList);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_backend import (BackendDesk, HostsFound, PeerBackend, REGISTERED,
+    UNREGISTERED);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (CONSUL, DiscoverySettings,
+    hasLongNames, hostIn, nodeCalled);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_httpc import (DISCOVERY_HTTP_MS, URL_ENCODED, pathOf, uriOf, webFinding);
+from rabbitmq_web_dispatch.http import (percentEncoded);
+
+const CHECK_NOTES: string = "RabbitMQ Consul-based peer discovery plugin TTL check";
+const NODE_IN_META: string = "erlang-node-name";
+const PORT_IN_META: string = "loup-rabbitmq-node-port";
+const USUAL_NODE_PORT: int = 25672;
+# How long Consul is to wait at most for the lock to be let go, in seconds: less than an answer may take.
+const LOCK_LOOK_S: int = 1;
+const RELISTS: int = 60;
+
+const NEW_SESSION: int = 1;
+const ACQUIRED: int = 2;
+const LOCK_STATUS: int = 3;
+const LOCK_LET_GO: int = 4;
+const INSTANCES: int = 5;
+const RELEASED: int = 6;
+const REGISTRATION: int = 7;
+const DEREGISTRATION: int = 8;
+const HEALTH: int = 9;
+const RENEWAL: int = 10;
+
+pub class ConsulBackend implements PeerBackend {
+    let desk: BackendDesk;
+    let s: DiscoverySettings;
+    var asked: dict[int, int];
+    var now: int;
+    # One list at a time, for the broker or for itself.
+    var isListing: bool;
+    var isForBroker: bool;
+    var isForItself: bool;
+    var relists: int;
+    var relistAt: int;
+    var session: string;
+    var renewAt: int;
+    var lockUntil: int;
+    var found: Listing;
+    # When it says next that it is well, -1 for never.
+    var passAt: int;
+    var isReregistering: bool;
+    pub func constructor(desk: BackendDesk, settings: DiscoverySettings) {
+        self.desk = desk;
+        self.s = settings;
+        self.asked = {};
+        self.now = 0;
+        self.isListing = false;
+        self.isForBroker = false;
+        self.isForItself = false;
+        self.relists = 0;
+        self.relistAt = -1;
+        self.session = "";
+        self.renewAt = -1;
+        self.lockUntil = 0;
+        self.found = Listing(true, "");
+        self.passAt = -1;
+        self.isReregistering = false;
+    }
+    safe modifier func _log(level: string, text: string): void {
+        let d = self.desk;
+        d.log(level, text);
+    }
+    func _ttl(): int { return self.s.number("consul.svc_ttl", "CONSUL_SVC_TTL", 30); }
+    # (one that the environment leaves empty is none)
+    func _isChecked(): bool {
+        return not self.s.isOutside("CONSUL_SVC_TTL") or self.s.text("", "CONSUL_SVC_TTL", "") != "";
+    }
+    func _cluster(): string { return self.s.text("consul.cluster_name", "CLUSTER_NAME", "default"); }
+    func _service(): string { return self.s.text("consul.svc", "CONSUL_SVC", "rabbitmq"); }
+    func _warned(): bool { return self.s.flag("consul.include_nodes_with_warnings", "CONSUL_INCLUDE_NODES_WITH_WARNINGS", false); }
+    # The answer comes to `_step` as `what`.
+    safe modifier func _send(what: int, method: string, path: string, query: string, body: string): void {
+        let s = self.s;
+        let to = uriOf(s.text("consul.scheme", "CONSUL_SCHEME", "http"), s.text("consul.host", "CONSUL_HOST", "localhost"),
+            s.number("consul.port", "CONSUL_PORT", 8500), path, query);
+        if (to.problem != "") { self._step(what, FieldValue.longstr(""), to.problem); return; }
+        let asks = HttpAsk(method, to);
+        let token = s.text("consul.acl_token", "CONSUL_ACL_TOKEN", "undefined");
+        if (token != "undefined") { asks.with_("X-Consul-Token", token); }
+        if (method == "PUT") { asks.sends(URL_ENCODED, body); }
+        self._log("debug", method + " " + to.hostLine() + to.path);
+        let d = self.desk;
+        let n = d.ask(asks, s.consulTls, DISCOVERY_HTTP_MS);
+        self.asked[n] = what;
+    }
+    func _lockPath(): string {
+        let prefix = self.s.text("consul.lock_prefix", "CONSUL_LOCK_PREFIX", "rabbitmq");
+        let parts = ["v1", "kv", prefix, self._cluster(), "startup_lock"];
+        return pathOf(parts);
+    }
+
+    # ---- the list
+
+    pub func begins(now: int): void {}
+    pub safe modifier func lists(): void {
+        if (not self.s.hasAny("consul")) {
+            self._log("warning", "Peer discovery backend is set to " + CONSUL + " but final config does not contain "
+                + "rabbit.cluster_formation.peer_discovery_consul. Cannot discover any nodes because Consul cluster details "
+                + "are not configured!");
+            let d = self.desk;
+            let none = Listing(true, "");
+            d.finds(none);
+            return;
+        }
+        self.isForBroker = true;
+        self._look();
+    }
+    safe modifier func _look(): void {
+        if (self.isListing) { return; }
+        self.isListing = true;
+        self.found = Listing(true, "");
+        let m = MapOf();
+        m.text("Name", self.desk.node);
+        m.text("TTL", self._ttl().to_string() + "s");
+        let v = m.value();
+        self._send(NEW_SESSION, "PUT", "/v1/session/create", "", jsonOf(v));
+    }
+    safe modifier func _acquire(): void {
+        if (self.now > self.lockUntil) { self._fails("Acquiring lock taking too long, bailing out"); return; }
+        self._send(ACQUIRED, "PUT", self._lockPath(), "acquire=" + percentEncoded(self.session), "");
+    }
+    # Without the lock.
+    safe modifier func _fails(why: string): void {
+        self.found = Listing(true, why);
+        self._listed();
+    }
+    safe modifier func _letGo(): void {
+        self.renewAt = -1;
+        self._send(RELEASED, "PUT", self._lockPath(), "release=" + percentEncoded(self.session), "");
+    }
+    safe modifier func _listed(): void {
+        self.renewAt = -1;
+        self.isListing = false;
+        let l = self.found;
+        if (self.isForBroker) {
+            self.isForBroker = false;
+            let d = self.desk;
+            d.finds(l);
+        }
+        if (self.isForItself) {
+            if (l.problem != "" and self.relists < RELISTS) {
+                self.relists = self.relists + 1;
+                self.relistAt = self.now + 1000;
+                return;
+            }
+            self.isForItself = false;
+            self._reregister(l);
+        }
+    }
+    safe modifier func _reregister(l: Listing): void {
+        if (l.problem != "") {
+            self._log("error", "Internal error in Consul while updating health check. Cannot obtain list of nodes registered in "
+                + "Consul either: " + l.problem);
+        } else if (l.has(self.desk.node)) {
+            self._log("error", "Internal error in Consul while updating health check");
+        } else {
+            self._log("error", "Internal error in Consul while updating health check, node is not registered. Re-registering");
+            self.isReregistering = true;
+            self._register();
+        }
+    }
+    func _instancesQuery(): string {
+        var parts: list[string] = [];
+        if (not self._warned()) { parts.push("passing"); }
+        let c = self._cluster();
+        if (c != "default") { parts.push("tag=" + percentEncoded(c)); }
+        return parts.join("&");
+    }
+    # The one of those that registered first.
+    safe modifier func _choose(all: FieldValue): void {
+        var first = -1;
+        let l = Listing(true, "");
+        for (x in all.items) {
+            if (not self._warned() or isWellEnough(x.value)) {
+                match fieldNamed(x.value, "Service") {
+                    Some(service) => {
+                        let index = numberAt(service, "CreateIndex", 0);
+                        if (first < 0 or index < first) {
+                            first = index;
+                            l.nodes.clear();
+                            self._name(l, x.value, service);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        self.found = l;
+    }
+    safe modifier func _name(to: Listing, instance: FieldValue, service: FieldValue): void {
+        let l = to;
+        let me = self.desk.node;
+        match fieldNamed(service, "Meta") {
+            Some(meta) => {
+                let called = textAt(meta, NODE_IN_META);
+                var port = 0;
+                match parseInt(textAt(meta, PORT_IN_META)) {
+                    Ok(n) => { port = n; }
+                    Err(e) => {}
+                }
+                if (called != "") { l.add(called, port); return; }
+            }
+            None => {}
+        }
+        let address = textAt(service, "Address");
+        if (address != "") { l.add(nodeCalled(address, me), 0); return; }
+        match fieldNamed(instance, "Node") {
+            Some(node) => {
+                var name = nodeCalled(textAt(node, "Node"), me);
+                if (hasLongNames(me)) { name = name + ".node." + self.s.text("consul.domain_suffix", "CONSUL_DOMAIN", "consul"); }
+                l.add(name, 0);
+            }
+            None => {}
+        }
+    }
+
+    # ---- registration
+
+    pub safe modifier func registers(): void { self._register(); }
+    safe modifier func _register(): void {
+        let v = self.registration();
+        let body = jsonOf(v);
+        self._log("debug", "Consul registration body: " + body);
+        self._send(REGISTRATION, "PUT", "/v1/agent/service/register", "", body);
+    }
+    ## What Consul is told of this node.
+    pub safe modifier func registration(): FieldValue {
+        let s = self.s;
+        let m = MapOf();
+        let address = self._address();
+        m.text("ID", self._id(address));
+        m.text("Name", self._service());
+        if (address != "") { m.text("Address", address); }
+        m.number("Port", s.number("consul.svc_port", "CONSUL_SVC_PORT", 5672));
+        if (self._isChecked()) { m.add("Check", self._check()); }
+        var tags: list[string] = [];
+        let c = self._cluster();
+        if (c != "default") { tags.push(c); }
+        let own = s.several("consul.svc_tags", "CONSUL_SVC_TAGS");
+        for (t in own) { tags.push(t.value); }
+        if (tags.length() > 0) { m.add("Tags", textList(tags)); }
+        let meta = MapOf();
+        let more = s.several("consul.svc_meta", "");
+        for (x in more) {
+            if (x.name != NODE_IN_META and x.name != "cluster" and x.name != PORT_IN_META) { meta.text(x.name, x.value); }
+        }
+        meta.text(NODE_IN_META, self.desk.node);
+        if (c != "default") { meta.text("cluster", c); }
+        if (self.desk.port > 0 and self.desk.port != USUAL_NODE_PORT) { meta.text(PORT_IN_META, self.desk.port.to_string()); }
+        m.add("Meta", meta.value());
+        return m.value();
+    }
+    safe func _check(): FieldValue {
+        let s = self.s;
+        let check = MapOf();
+        check.text("Notes", CHECK_NOTES);
+        check.text("TTL", self._ttl().to_string() + "s");
+        check.text("Status", "passing");
+        let after = s.number("consul.deregister_after", "CONSUL_DEREGISTER_AFTER", -1);
+        if (after >= 0) { check.text("DeregisterCriticalServiceAfter", after.to_string() + "s"); }
+        return check.value();
+    }
+    # "" if Consul is to find that out.
+    safe modifier func _address(): string {
+        let s = self.s;
+        let isAuto = s.flag("consul.svc_addr_auto", "CONSUL_SVC_ADDR_AUTO", false);
+        let byNode = s.flag("consul.svc_addr_use_nodename", "CONSUL_SVC_ADDR_NODENAME", false);
+        if (byNode and not isAuto) {
+            self._log("warning", "The parameter CONSUL_SVC_ADDR_NODENAME can be used only if CONSUL_SVC_ADDR_AUTO is true. "
+                + "CONSUL_SVC_ADDR_NODENAME value will be ignored.");
+        }
+        let nic = s.text("consul.svc_addr_nic", "CONSUL_SVC_ADDR_NIC", "undefined");
+        if (nic != "undefined") {
+            match self.desk.machine.value("nic") {
+                Some(a) => { return a; }
+                None => {
+                    self._log("error", "there is no address of the network interface " + nic);
+                    return "";
+                }
+            }
+        }
+        if (isAuto) {
+            if (byNode) { return hostIn(self.desk.node); }
+            match self.desk.machine.value("hostname") {
+                Some(h) => { return h; }
+                None => { return hostIn(self.desk.node); }
+            }
+        }
+        let given = s.text("consul.svc_addr", "CONSUL_SVC_ADDR", "undefined");
+        if (given == "undefined") { return ""; }
+        return given;
+    }
+    func _id(address: string): string {
+        let own = self.s.text("consul.svc_id", "CONSUL_SVC_ID", "undefined");
+        if (own != "undefined") { return own; }
+        if (address == "") { return self._service(); }
+        return self._service() + ":" + address;
+    }
+    pub safe modifier func unregisters(): void {
+        self.passAt = -1;
+        self.isForItself = false;
+        self.relistAt = -1;
+        let id = self._id(self._address());
+        self._log("debug", "Unregistering with Consul using service ID '" + id + "'");
+        self._send(DEREGISTRATION, "PUT", pathOf(["v1", "agent", "service", "deregister", id]), "", "");
+    }
+    safe modifier func _pass(): void {
+        if (not self._isChecked()) { return; }
+        self._log("debug", "Running Consul health check");
+        self.passAt = self.now + self._ttl() * 500;
+        self._send(HEALTH, "PUT", pathOf(["v1", "agent", "check", "pass", "service:" + self._id(self._address())]), "", "");
+    }
+
+    # ---- what comes
+
+    pub func letGo(): void {}
+    pub func locks(): void {}
+    pub func unlocks(): void {}
+    pub func namesCame(found: HostsFound): void {}
+    pub safe modifier func webSays(id: int, answer: WebAnswer): void {
+        match self.asked.get(id) {
+            Some(what) => {
+                let gone = self.asked.remove(id);
+                let f = webFinding(answer);
+                if (f.unread != "") {
+                    self._log("error", "HTTP client could not decode a JSON payload (JSON parser returned an error): "
+                        + f.unread + ".");
+                }
+                self._step(what, f.value, f.problem);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _step(what: int, v: FieldValue, why: string): void {
+        let d = self.desk;
+        if (what == NEW_SESSION) {
+            self.session = textAt(v, "ID");
+            if (why != "" or self.session == "") {
+                self._fails("Error while creating a session, reason: \"" + why + "\"");
+                return;
+            }
+            self._log("debug", "Starting session renewal");
+            self.renewAt = self.now + self._ttl() * 500;
+            self.lockUntil = self.now + self.s.number("consul.lock_wait_time", "LOCK_WAIT_TIME",
+                self.s.number("consul.lock_timeout", "", 300)) * 1000;
+            self._acquire();
+        } else if (what == ACQUIRED) {
+            if (why != "") { self._fails("Error while acquiring lock, reason: " + why); return; }
+            if (v.num == 1) {
+                self._send(INSTANCES, "GET", pathOf(["v1", "health", "service", self._service()]), self._instancesQuery(), "");
+            } else { self._send(LOCK_STATUS, "GET", self._lockPath(), "", ""); }
+        } else if (what == LOCK_STATUS) {
+            if (why != "") { self._fails("Error obtaining lock status, reason: " + why); return; }
+            if (v.items.length() == 0) { self._acquire(); return; }
+            let first = v.items[0].value;
+            if (textAt(first, "Session") == "") { self._acquire(); return; }
+            self._send(LOCK_LET_GO, "GET", self._lockPath(), "index=" + numberAt(first, "ModifyIndex", 0).to_string() + "&wait="
+                + LOCK_LOOK_S.to_string() + "s", "");
+        } else if (what == LOCK_LET_GO) {
+            if (why != "" and why != "timeout") { self._fails("Error waiting for lock release, reason: " + why); return; }
+            self._acquire();
+        } else if (what == INSTANCES) {
+            if (why != "") { self.found = Listing(true, why); } else { self._choose(v); }
+            self._letGo();
+        } else if (what == RELEASED) {
+            self._log("debug", "Stopped session renewal");
+            self._listed();
+        } else if (what == REGISTRATION) {
+            if (self.isReregistering) { self.isReregistering = false; } else {
+                d.tell(REGISTERED, why);
+                self._pass();
+            }
+        } else if (what == DEREGISTRATION) {
+            if (why != "") {
+                self._log("info", "Failed to unregister service with ID '" + self._id(self._address()) + "` with Consul: " + why);
+            }
+            d.tell(UNREGISTERED, why);
+        } else if (what == HEALTH) { self._passed(why); }
+    }
+    safe modifier func _passed(why: string): void {
+        if (why == "" or self.passAt < 0) { return; }
+        if (why == "429") {
+            self._log("warning", "Consul responded to a health check with 429 Too Many Requests");
+        } else if (why == "404" or why == "500") {
+            self._log("warning", "Consul responded to a health check with a " + why + " status, will wait and try re-registering");
+            if (self.isForItself) { return; }
+            self.isForItself = true;
+            self.relists = 0;
+            self._look();
+        } else { self._log("error", "Error running Consul health check: " + why); }
+    }
+    pub safe modifier func ticks(now: int): void {
+        self.now = now;
+        if (self.passAt >= 0 and now >= self.passAt) { self._pass(); }
+        if (self.relistAt >= 0 and now >= self.relistAt) {
+            self.relistAt = -1;
+            self._look();
+        }
+        if (self.renewAt >= 0 and now >= self.renewAt) {
+            self.renewAt = now + self._ttl() * 500;
+            self._send(RENEWAL, "PUT", pathOf(["v1", "session", "renew", self.session]), "", "");
+        }
+    }
+}
+func isWellEnough(instance: FieldValue): bool {
+    match fieldNamed(instance, "Checks") {
+        Some(checks) => {
+            for (c in checks.items) {
+                let is_ = textAt(c.value, "Status");
+                if (is_ != "passing" and is_ != "warning") { return false; }
+            }
+        }
+        None => {}
+    }
+    return true;
+}

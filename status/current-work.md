@@ -4,8 +4,8 @@ Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker 
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
 streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP, Web STOMP,
 MQTT, Web MQTT, shovels, federation, TLS and the authentication backends for HTTP, LDAP, OAuth 2, the cache and
-the loopback are done, but for what belongs to later parts. So are tracing and `rabbitmq_top`. Next comes peer
-discovery, then the rest.
+the loopback are done, but for what belongs to later parts. So are tracing, `rabbitmq_top` and peer discovery. Next comes what is
+listed as missing below.
 
 ## Works
 
@@ -87,13 +87,14 @@ They find the node as upstream's do: `-n rabbit@host`, `RABBITMQ_NODENAME`, and 
 `-n rabbit@host:port` or `RABBITMQ_DIST_PORT`.
 
 Users, permissions, virtual hosts, policies, parameters, limits, definitions, the `list_` commands, deleting and purging
-queues, closing connections, members of quorum queues (`rabbitmq-queues`), starting, stopping and waiting for nodes, joining and
+queues, closing connections, reports, addresses and names of hosts, members of quorum queues (`rabbitmq-queues`), starting, stopping and waiting for nodes, joining and
 leaving clusters, maintenance mode (`rabbitmq-upgrade drain`, `revive`), `status`, `cluster_status`, feature flags, limits of memory and disk, and the health checks work.
 Upstream's texts, columns, formats (`--formatter json|csv|pretty_table|erlang|...`) and exit codes are kept. Different or
 missing, always with an error where something is asked for that is not there:
 
 - Commands about the Erlang machine (`eval`, `remote_shell`, `erlang_version`, `observer`, ...).
-- `report`, `environment` and following the log.
+- Following the log (`log_tail`, `log_tail_stream`): the log goes to the standard output only.
+- `environment` shows the settings of the broker itself, and `report` leaves out the arguments of the Erlang machine.
 - Definitions in Erlang's term format; passwords hashed with pbkdf2.
 - Titles are not bold, and the `erlang` formatter prints on one line.
 - The memory of queues is an estimate from the sizes of their messages.
@@ -107,7 +108,7 @@ All plugins are in the program; `enabled_plugins` (`RABBITMQ_ENABLED_PLUGINS_FIL
 `rabbitmq_web_dispatch`, `rabbitmq_stream`, `rabbitmq_stream_common`, `rabbitmq_stream_management`, `rabbitmq_prometheus`, `rabbitmq_stomp`,
 `rabbitmq_web_stomp`, `rabbitmq_web_stomp_examples`, `rabbitmq_mqtt`, `rabbitmq_web_mqtt`, `rabbitmq_web_mqtt_examples`,
 `rabbitmq_consistent_hash_exchange`, `rabbitmq_random_exchange`, `rabbitmq_recent_history_exchange`,
-`rabbitmq_jms_topic_exchange`, `rabbitmq_event_exchange`, `rabbitmq_amqp1_0` (which does nothing, as there) and `rabbitmq_sharding`; one that is not ported yet is refused, a name
+`rabbitmq_jms_topic_exchange`, `rabbitmq_event_exchange`, `rabbitmq_amqp1_0` (which does nothing, as there) and `rabbitmq_sharding`; those of the sections below come on top. A name
 that upstream does not know is ignored with a warning, as there.
 
 The API listens on port 15672 with upstream's paths, status codes, columns, paging, sorting and rates (`tests/harness/management.py`
@@ -170,6 +171,32 @@ does. `tests/harness/tracing.py` checks both. Different:
 - What is traced is forgotten when the node's app stops, too (upstream keeps it until the node itself stops).
 - `rabbitmq_top` has a row for the program, and one for each connection, channel and queue. Reductions are the packets of a connection, else
   0; there are no ETS tables, and that list is empty.
+
+## Peer discovery
+
+`cluster_formation.peer_discovery_backend` names who knows the other nodes: `classic_config` (the default), `dns`, `aws`, `consul`,
+`etcd` or `k8s`, with upstream's settings and environment variables. All but the first two need their plugins
+(`rabbitmq_peer_discovery_*`); with one that is not enabled a node does not start. Under them are ports of
+`rabbitmq_aws` (signed requests, `~/.aws` files, the instance's metadata service with IMDSv2), and a small HTTP/2 and gRPC client of our
+own for etcd. `cluster_formation.proxy.*` leads through proxies. `cluster_formation.node_cleanup.*`
+removes nodes that cannot be reached and that the backend knows nothing of any more; as upstream has it, only with
+backends that name all nodes (`classic_config`, `dns`, `aws`).
+
+`tests/harness/peer_discovery.py` runs clusters with a real etcd and a real Consul (both have to be installed; it was run with etcd
+3.4.30 and Consul 1.20.1), and with an AWS and a name server that are played by the test. None of it has met the real AWS, and Kubernetes was only
+played with names. Different from upstream:
+
+- With `consul` and `etcd` a node also tells its port for other nodes (`loup-rabbitmq-node-port` in the service's metadata, `port` in etcd's
+  value), as there is no epmd to ask.
+- Locks: `aws`, `dns` and `k8s` need none, since the metadata store takes nodes in one after the other. `internal_lock_retries`
+  is read and does nothing. `lock_acquisition_failure_mode` is refused.
+- `{rabbit, [{cluster_formation, ...}]}` in `advanced.config` is refused: `rabbitmq.conf` has all of it.
+- Of AWS's configuration files, settings within settings (those that are indented) are not read.
+- `cluster_formation.registration.enabled = false`, `cluster_formation.target_cluster_size_hint` and `discovery_retry_*` are as there.
+
+`distribution.listener.interface` and `distribution.listener.port_range.*` say where a node listens for others: at the first free port
+of the range. Others look for it at the port that they have themselves unless they are told another, so a range
+of one port is the usual case.
 
 ## TLS
 
@@ -319,7 +346,8 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
 - The login `RABBIT-CR-DEMO`, a demonstration of upstream's, is refused in `auth_mechanisms`
   (shovels and links can use it with `auth_mechanism=crdemo`).
-- No consumer timeouts of classic queues. SIGTERM ends the program as a crash does; `rabbitmqctl stop` says goodbye to clients first.
+- No consumer timeouts of classic queues. SIGTERM and SIGINT stop a node in good order, as `rabbitmqctl stop` does; while
+  it is still starting they end it at once.
 - Pages of the management API that ask all nodes for statistics leave 1 to 3 KB behind for each request; the others nothing.
 - Bodies of all messages stay in memory. Starting takes about 3 seconds and 200 MB for a log of 60 MB.
 - Loss of power is not tested, only `kill -9` and, in a unit test, a log without its unsynced end.
@@ -463,4 +491,4 @@ Also:
 
 ## Next
 
-Stage 4 goes on with the other plugins.
+What the sections above list as missing, beginning with the leftover commands of the tools.

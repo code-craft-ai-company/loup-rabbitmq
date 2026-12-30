@@ -43,6 +43,7 @@ from rabbit.rabbit_fifo_dlx_worker import (DeadLetterHome, DeadLetterWorker);
 from rabbit.rabbit_fifo_msg import (CREDITED, DELIVERY, DONE, DOWN, ENDED, FOUND, FifoEvent, FifoParcel, NEW_LEADER, NOT_LEADER,
     TAKEN, enqueueCommand, nodeOf, plainCommand);
 from rabbit.rabbit_peer_discovery import (Discovery, DiscoveryHome);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (CLASSIC_CONFIG, ETCD, K8S);
 from rabbit.kept_records import (KeptRecords, keptVhosts);
 from rabbit.rabbit_khepri import (ID_ROOM, METADATA_GROUP, MetadataHost, MetadataStore, OP_BIND, OP_CHANGE, OP_CONSUMER_GROUP,
     OP_CONTAINER, OP_EXCHANGE_ADD,
@@ -742,12 +743,24 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
         var others: list[string] = [];
         for (n in self.settings.nodes.clusterNodes) { if (n.host != self.nodeName) { others.push(n.host); } }
-        if (others.length() == 0) { self.beginCluster(); } else { self._discover(others); }
+        if (others.length() == 0 and not self._asksBackend()) { self.beginCluster(); } else { self._discover(others); }
     }
+    func _asksBackend(): bool { return self.settings.nodes.discovery.backend != CLASSIC_CONFIG; }
+    ## How it looks for others, as long as it does.
+    pub func discovering(): Discovery? { return self.discovery; }
     safe modifier func _discover(others: list[string]): void {
         if (not self.links.isOn()) {
             self.failure = "a cluster needs a secret that all its nodes know, the cookie. Set RABBITMQ_ERLANG_COOKIE or put it "
                 + "into the file .erlang.cookie";
+            return;
+        }
+        if (self._asksBackend()) {
+            let none: list[string] = [];
+            let d = Discovery(self.nodeName, none, self.settings.nodes.discoveryLimit, self.settings.nodes.discoveryInterval, self);
+            let module = self.settings.nodes.discovery.backend;
+            if (module == K8S) { d.endless(); }
+            d.asks(module == ETCD, self.settings.nodes.targetClusterSize);
+            self.discovery = Some(d);
             return;
         }
         var nodes = others;
@@ -766,6 +779,15 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     safe modifier func _sayStarted(): void {
         let meta = self.meta;
         let n = meta.submit(nodeStartedOp(self.nodeName, self.settings.nodePort, self.boot), self);
+    }
+    pub func isJoining(): bool { return self.meta.server != None; }
+    pub safe modifier func reaches(node: string, port: int): void {
+        let l = self.links;
+        if (port > 0) { l.know(node, port); } else { l.know(node, self.settings.nodePort); }
+    }
+    pub safe modifier func leavesOut(node: string): void {
+        let l = self.links;
+        l.forget(node);
     }
     pub safe modifier func beginCluster(): void {
         self.discovery = None;
@@ -800,7 +822,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         } else {
             # it stopped while it was joining
             for (n in self.settings.nodes.clusterNodes) { if (n.host != self.nodeName) { others.push(n.host); } }
-            if (others.length() > 0) { self._discover(others); }
+            if (others.length() > 0 or self._asksBackend()) { self._discover(others); }
         }
     }
 
@@ -836,6 +858,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let s = self.store;
         s.recovered(queues);
         self.waits.restored = true;
+        match self.discovery {
+            Some(d) => { d.finish(); }
+            None => {}
+        }
         self.discovery = None;
         self.quorum.membersStart = true;
         for (v in self.realm.allVhosts()) { for (q in v.allQueues()) { if (q.kind == QUORUM

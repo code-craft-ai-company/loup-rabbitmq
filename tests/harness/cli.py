@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The command line tools against a live broker, judged by exit code and output: python tests/harness/cli.py [test|all] [log dir].
 The expected texts are upstream's, read from deps/rabbitmq_cli (no Erlang broker was there to compare with)."""
-import json, os, sys, time, traceback, urllib.request
+import base64, hashlib, json, os, sys, time, traceback, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import pika
 from broker import Broker
@@ -323,7 +323,6 @@ def test_plugins():
         has(tool("list", "dispatch"), "[E ] rabbitmq_web_dispatch 4.4.2")
         has(tool("enable", "--all", "--online"), "Enabling ALL plugins on node " + LOCAL, "  rabbitmq_management\n", "\nstarted ")
         until(http)
-        has(tool("enable", "rabbitmq_peer_discovery_aws", code=65), "not ported")
         has(tool("enable", code=64), "not enough arguments")
         n.b.environment = (lambda e: lambda: dict(e(), RABBITMQ_ENABLED_PLUGINS_FILE=file + "2"))(n.b.environment)
         has(tool("enable", "rabbitmq_web_dispatch", code=65), "uses a different path (%s)" % file)
@@ -344,6 +343,46 @@ def test_auth_attempts():
         n.diag("disable_auth_attempt_source_tracking")
         n.diag("reset_node_auth_attempt_metrics")
         assert n.json("list_node_auth_attempt_stats", script="rabbitmq-diagnostics")["attempts"] == []
+
+
+def test_machine():
+    with Node("machine") as n:
+        want = base64.b64encode(hashlib.md5(n.b.environment()["RABBITMQ_ERLANG_COOKIE"].encode()).digest()).decode()
+        assert n.diag("erlang_cookie_hash", "-q").strip() == want
+        assert n.json("erlang_cookie_hash", script="rabbitmq-diagnostics")["value"] == want
+        got = n.json("erlang_cookie_sources", script="rabbitmq-diagnostics")
+        assert got["os_env_cookie_set"] is True and got["switch_cookie_set"] is False, got
+        assert got["cookie_file_path"].endswith("/.erlang.cookie"), got
+        has(n.diag("erlang_cookie_sources"), "Cookie File\n", "\n\nCookie CLI Switch\n--erlang-cookie value set? false\n")
+        for more in ([], ["--offline"]):
+            nics = n.json("list_network_interfaces", *more, script="rabbitmq-diagnostics")["interfaces"]
+            assert nics["lo"]["addr"] == "127.0.0.1" and nics["lo"]["netmask"] == "255.0.0.0", nics
+            assert "loopback" in nics["lo"]["flags"].split(", "), nics
+            has(n.diag("list_network_interfaces", *more), "Interface lo\n\n")
+            assert n.diag("resolve_hostname", "localhost", "-q", *more).split() == ["127.0.0.1"]
+            assert n.diag("resolve_hostname", "::1", "-q", "-a", "ipv6", *more).split() == ["::1"]
+        assert n.diag("discover_peers") == "Discovering peers nodes ...\nNo peers discovered\n"
+
+
+def test_sizes_and_reports():
+    with Node("sizes") as n:
+        c = n.connect()
+        ch = c.channel()
+        ch.queue_declare("a queue", durable=True)
+        for size in (1, 100, 101, 5000): ch.basic_publish("", "a queue", b"x" * size)
+        assert ch.queue_declare("a queue", passive=True).method.message_count == 4
+        rows = n.json("message_size_stats", script="rabbitmq-diagnostics")
+        assert [(r["Count"], r["Percentage"]) for r in rows] == [(2, "50.00"), (1, "25.00"), (1, "25.00")] + [(0, "0.00")] * 6, rows
+        has(n.diag("message_size_stats"), "Message Size", "between 1KB and 10KB")
+        has(n.diag("environment"), "[{rabbit,\n", "{channel_max,", "{default_user,<<\"guest\">>}")
+        assert "default_pass" not in n.diag("environment")
+        n.ctl("add_vhost", "other")
+        for script in ("rabbitmqctl", "rabbitmq-diagnostics"):
+            report = n.tool(script, "report")
+            has(report, "Reporting server status of node " + LOCAL, "\nStatus of node ", "\nCluster status of node ",
+                "\nApplication environment of node ", "\nListing connections ...\n", "\nListing queues for vhost / ...\n",
+                "\nListing queues for vhost other ...\n", "a queue", "\nListing bindings for vhost other...\n")
+        c.close()
 
 
 if __name__ == "__main__":

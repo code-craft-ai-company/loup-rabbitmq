@@ -1,0 +1,386 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# A client for gRPC over HTTP/2 (RFC 9113), what the libraries gun and eetcd are for: questions with one message each, and an answer
+# with one. It has no sockets: what moves the bytes sees it as any other line.
+
+from io.buffer import (Buffer, BufferView);
+from rabbit_common.line_client import (ClientWaker, LineClient);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit.tls_options import (TlsOptions);
+from rabbitmq_peer_discovery_etcd.http2_headers import (HeaderOpener, packHeader);
+
+const F_DATA: int = 0;
+const F_HEADERS: int = 1;
+const F_RESET: int = 3;
+const F_SETTINGS: int = 4;
+const F_PUSH: int = 5;
+const F_PING: int = 6;
+const F_GOAWAY: int = 7;
+const F_WINDOW: int = 8;
+const F_CONTINUED: int = 9;
+const END_STREAM: int = 1;
+const END_HEADERS: int = 4;
+const PADDED: int = 8;
+const WITH_PRIORITY: int = 32;
+const LARGEST_FRAME: int = 16384;
+const LARGEST_ANSWER: int = 1048576;
+const WINDOW: int = 65535;
+# How long the server may say nothing before it is asked whether it is still there, and how long it may take to answer that.
+const QUIET_MS: int = 10000;
+const PING_MS: int = 10000;
+
+pub class GrpcAnswer {
+    ## 0 if it went well; -1 if there was no answer at all.
+    pub let status: int;
+    pub let problem: string;
+    pub let message: WireWriter;
+    pub func constructor(status: int, problem: string, message: WireWriter) {
+        self.status = status;
+        self.problem = problem;
+        self.message = message;
+    }
+}
+pub interface GrpcUser {
+    func grpcUp(): void;
+    func grpcSays(call: int, answer: GrpcAnswer): void;
+    ## It is over; all that was asked has been answered.
+    func grpcDown(why: string): void;
+}
+## Whoever has sockets.
+pub interface GrpcMaker {
+    func openGrpc(host: string, port: int, tls: TlsOptions, isTls: bool, timeout: int, user: GrpcUser): GrpcClient;
+}
+class GrpcCall {
+    pub let until: int;
+    pub let body: WireWriter;
+    ## The answer: five bytes, and a message.
+    pub let got: WireWriter;
+    pub var isSent: bool;
+    pub var status: string;
+    pub var problem: string;
+    pub func constructor(until: int, body: WireWriter) {
+        self.until = until;
+        self.body = body;
+        self.got = WireWriter(256);
+        self.isSent = false;
+        self.status = "";
+        self.problem = "";
+    }
+    pub modifier func sent(): void { self.isSent = true; }
+    pub modifier func says(status: string, problem: string): void { self.status = status; self.problem = problem; }
+}
+
+pub class GrpcClient implements LineClient {
+    let user: GrpcUser;
+    let bell: ClientWaker;
+    let host: string;
+    let scheme: string;
+    ## What says who asks, "" if nothing does.
+    var token: string;
+    var out: WireWriter;
+    let opener: HeaderOpener;
+    var calls: dict[int, GrpcCall];
+    var next: int;
+    var now: int;
+    var isConnected: bool;
+    var isGreeted: bool;
+    var isEnded: bool;
+    # How much the server takes at present, of all calls together and of a new one.
+    var window: int;
+    var streamWindow: int;
+    # Headers that go on in the next frame: whose, whether nothing follows them, and what there is of them.
+    var headersOf: int;
+    var headersEnd: bool;
+    var headers: WireWriter;
+    var heardAt: int;
+    var askedAt: int;
+    pub safe func constructor(user: GrpcUser, bell: ClientWaker, host: string, isTls: bool) {
+        self.user = user;
+        self.bell = bell;
+        self.host = host;
+        self.scheme = "http";
+        if (isTls) { self.scheme = "https"; }
+        self.token = "";
+        self.out = WireWriter(1024);
+        self.opener = HeaderOpener();
+        self.calls = {};
+        self.next = 1;
+        self.now = -1;
+        self.isConnected = false;
+        self.isGreeted = false;
+        self.isEnded = false;
+        self.window = WINDOW;
+        self.streamWindow = WINDOW;
+        self.headersOf = 0;
+        self.headersEnd = false;
+        self.headers = WireWriter(256);
+        self.heardAt = 0;
+        self.askedAt = -1;
+        let w = self.out;
+        w.text("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        # (nothing is to come that was not asked for)
+        self._frame(F_SETTINGS, 0, 0, 6);
+        w.u16(2);
+        w.u32(0);
+    }
+    safe modifier func _frame(kind: int, flags: int, stream: int, size: int): void {
+        let w = self.out;
+        w.u8(size / 65536);
+        w.u16(size % 65536);
+        w.u8(kind);
+        w.u8(flags);
+        w.u32(stream);
+    }
+    pub modifier func knownBy(token: string): void { self.token = token; }
+    ## Asks; the number that the answer comes under. `timeout` is in milliseconds.
+    pub safe modifier func call(path: string, message: BufferView, timeout: int): int {
+        let n = self.next;
+        self.next = n + 2;
+        let h = WireWriter(256);
+        packHeader(h, ":method", "POST");
+        packHeader(h, ":scheme", self.scheme);
+        packHeader(h, ":path", path);
+        packHeader(h, ":authority", self.host);
+        packHeader(h, "content-type", "application/grpc");
+        packHeader(h, "te", "trailers");
+        if (self.token != "") { packHeader(h, "authorization", self.token); }
+        self._frame(F_HEADERS, END_HEADERS, n, h.length());
+        let w = self.out;
+        w.bytesOf(h.view());
+        let body = WireWriter(message.length() + 5);
+        body.u8(0);
+        body.u32(message.length());
+        body.bytesOf(message);
+        self.calls[n] = GrpcCall(self.now + timeout, body);
+        self._sendBodies();
+        self.bell.wakeClient();
+        return n;
+    }
+    # Those that the server has room for.
+    safe modifier func _sendBodies(): void {
+        let all = self.calls.keys();
+        for (n in all) {
+            match self.calls.get(n) {
+                Some(c) => {
+                    let size = c.body.length();
+                    if (not c.isSent and size <= self.window and size <= self.streamWindow and size <= LARGEST_FRAME) {
+                        c.sent();
+                        self.window = self.window - size;
+                        self._frame(F_DATA, END_STREAM, n, size);
+                        let w = self.out;
+                        w.bytesOf(c.body.view());
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    safe modifier func _over(n: int, status: int, why: string): void {
+        match self.calls.get(n) {
+            Some(c) => {
+                let gone = self.calls.remove(n);
+                let m = WireWriter(c.got.length() + 1);
+                if (c.got.length() > 5) { m.bytesOf(c.got.view().slice(5, c.got.length())); }
+                let a = GrpcAnswer(status, why, m);
+                let u = self.user;
+                u.grpcSays(n, a);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _end(why: string): void {
+        if (self.isEnded) { return; }
+        self.isEnded = true;
+        let all = self.calls.keys();
+        for (n in all) { self._over(n, -1, why); }
+        let u = self.user;
+        u.grpcDown(why);
+        self.bell.wakeClient();
+    }
+
+    # ---- as a line
+
+    pub func length(): int { return self.out.length(); }
+    pub safe modifier func take(spare: Buffer): Buffer {
+        let w = self.out;
+        return w.exchange(spare);
+    }
+    pub safe modifier func connected(): void {
+        self.isConnected = true;
+        self.heardAt = self.now;
+        self.bell.wakeClient();
+    }
+    pub safe modifier func failed(why: string): void { self._end(why); }
+    pub safe modifier func lost(): void { self._end("closed"); }
+    pub func excused(): void {}
+    pub safe modifier func close(): void {
+        self.isEnded = true;
+        self.bell.wakeClient();
+    }
+    pub func isConnecting(): bool { return not self.isConnected and not self.isEnded; }
+    pub func isOver(): bool { return self.isEnded; }
+    pub safe modifier func tick(now: int): void {
+        self.now = now;
+        if (self.isEnded) { return; }
+        let all = self.calls.keys();
+        for (n in all) {
+            match self.calls.get(n) {
+                Some(c) => {
+                    if (now >= c.until) {
+                        if (self.isConnected) {
+                            self._frame(F_RESET, 0, n, 4);
+                            let w = self.out;
+                            # CANCEL
+                            w.u32(8);
+                        }
+                        self._over(n, -1, "timeout");
+                    }
+                }
+                None => {}
+            }
+        }
+        if (not self.isGreeted) { return; }
+        if (self.askedAt < 0 and now - self.heardAt >= QUIET_MS) {
+            self.askedAt = now;
+            self._frame(F_PING, 0, 0, 8);
+            let w = self.out;
+            w.u32(0);
+            w.u32(1);
+        } else if (self.askedAt >= 0 and now - self.askedAt >= PING_MS) { self._end("timeout"); }
+        if (self.out.length() > 0) { self.bell.wakeClient(); }
+    }
+    pub safe modifier func feed(data: BufferView): int {
+        var at = 0;
+        self.heardAt = self.now;
+        self.askedAt = -1;
+        try {
+            while (not self.isEnded and data.length() - at >= 9) {
+                let size = (data.byteAt(at) as int) * 65536 + (data.byteAt(at + 1) as int) * 256 + (data.byteAt(at + 2) as int);
+                if (size > LARGEST_FRAME) { throw Exception("a frame is too large"); }
+                if (data.length() - at < 9 + size) { break; }
+                let stream = numberAtView(data, at + 5) & 2147483647;
+                self._got(data.byteAt(at + 3) as int, data.byteAt(at + 4) as int, stream, data.slice(at + 9, at + 9 + size));
+                at = at + 9 + size;
+            }
+        } catch (Exception as e) { self._end("no HTTP/2: " + e.message); }
+        if (self.isEnded) { return data.length(); }
+        if (self.out.length() > 0) { self.bell.wakeClient(); }
+        return at;
+    }
+    safe modifier func _got(kind: int, flags: int, stream: int, d: BufferView): void {
+        if (not self.isGreeted and kind != F_SETTINGS) { throw Exception("the server does not begin with its settings"); }
+        if (self.headersOf > 0 and (kind != F_CONTINUED or stream != self.headersOf)) {
+            throw Exception("headers without their end");
+        }
+        if (kind == F_SETTINGS) { self._settings(flags, d); } else if (kind == F_PING) {
+            if ((flags & 1) == 0) {
+                if (d.length() != 8) { throw Exception("a ping of another size"); }
+                self._frame(F_PING, 1, 0, 8);
+                let w = self.out;
+                w.bytesOf(d);
+            }
+        } else if (kind == F_WINDOW) {
+            if (d.length() != 4) { throw Exception("a window of another size"); }
+            if (stream == 0) {
+                self.window = self.window + (numberAtView(d, 0) & 2147483647);
+                self._sendBodies();
+            }
+        } else if (kind == F_GOAWAY) {
+            self._end("the server goes away");
+        } else if (kind == F_RESET) {
+            self._over(stream, -1, "the server gave up with error " + numberAtView(d, 0).to_string());
+        } else if (kind == F_PUSH) { throw Exception("something that was not asked for"); } else if (kind == F_DATA) {
+            self._data(flags, stream, d);
+        } else if (kind == F_HEADERS) {
+            var from_ = 0;
+            var end = d.length();
+            if ((flags & PADDED) != 0) { from_ = 1; end = end - (d.byteAt(0) as int); }
+            if ((flags & WITH_PRIORITY) != 0) { from_ = from_ + 5; }
+            if (from_ > end) { throw Exception("more filling than frame"); }
+            self.headers = WireWriter(256);
+            self.headersEnd = (flags & END_STREAM) != 0;
+            self.headersOf = stream;
+            self._headers(flags, d.slice(from_, end));
+        } else if (kind == F_CONTINUED) {
+            if (self.headersOf == 0) { throw Exception("headers without their beginning"); }
+            self._headers(flags, d);
+        }
+    }
+    safe modifier func _settings(flags: int, d: BufferView): void {
+        if ((flags & 1) != 0) { return; }
+        var at = 0;
+        while (at + 6 <= d.length()) {
+            let what = (d.byteAt(at) as int) * 256 + (d.byteAt(at + 1) as int);
+            if (what == 4) { self.streamWindow = numberAtView(d, at + 2); }
+            at = at + 6;
+        }
+        self._frame(F_SETTINGS, 1, 0, 0);
+        if (not self.isGreeted) {
+            self.isGreeted = true;
+            let u = self.user;
+            u.grpcUp();
+        }
+        self._sendBodies();
+    }
+    # What was read is given back at once, so that the server never has to wait.
+    safe modifier func _data(flags: int, stream: int, d: BufferView): void {
+        let w = self.out;
+        if (d.length() > 0) {
+            self._frame(F_WINDOW, 0, 0, 4);
+            w.u32(d.length());
+        }
+        var from_ = 0;
+        var end = d.length();
+        if ((flags & PADDED) != 0) { from_ = 1; end = end - (d.byteAt(0) as int); }
+        if (from_ > end) { throw Exception("more filling than frame"); }
+        match self.calls.get(stream) {
+            Some(c) => {
+                let g = c.got;
+                if (g.length() + d.length() > LARGEST_ANSWER) { throw Exception("an answer is too large"); }
+                g.bytesOf(d.slice(from_, end));
+                if (d.length() > 0 and (flags & END_STREAM) == 0) {
+                    self._frame(F_WINDOW, 0, stream, 4);
+                    w.u32(d.length());
+                }
+            }
+            None => {}
+        }
+        if ((flags & END_STREAM) != 0) { self._over(stream, -1, "the answer has no end"); }
+    }
+    safe modifier func _headers(flags: int, d: BufferView): void {
+        let h = self.headers;
+        if (h.length() + d.length() > LARGEST_ANSWER) { throw Exception("too many headers"); }
+        h.bytesOf(d);
+        if ((flags & END_HEADERS) == 0) { return; }
+        let stream = self.headersOf;
+        self.headersOf = 0;
+        let o = self.opener;
+        let all = o.open_(h.view());
+        let status = all.value(":status");
+        match self.calls.get(stream) {
+            Some(c) => {
+                if (status != "" and status != "200" and not status.startsWith("1")) {
+                    self._over(stream, -1, "status " + status);
+                    return;
+                }
+                let g = all.value("grpc-status");
+                if (g != "") { c.says(g, all.value("grpc-message")); }
+                if (not self.headersEnd) { return; }
+                var code = -1;
+                match parseInt(c.status) {
+                    Ok(n) => { code = n; }
+                    Err(e) => { code = -1; }
+                }
+                self._over(stream, code, c.problem);
+            }
+            None => {}
+        }
+    }
+}
+func numberAtView(d: BufferView, at: int): int {
+    return (d.byteAt(at) as int) * 16777216 + (d.byteAt(at + 1) as int) * 65536 + (d.byteAt(at + 2) as int) * 256
+        + (d.byteAt(at + 3) as int);
+}

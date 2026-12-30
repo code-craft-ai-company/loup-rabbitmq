@@ -243,6 +243,25 @@ def second_broker(b):
 
 
 @test
+def asked_to_stop(b):
+    """SIGTERM and SIGINT stop it in good order; SIGHUP and SIGTSTP do nothing."""
+    for number, code in ((signal.SIGTERM, 0), (signal.SIGINT, 130)):
+        c = connect(b)
+        ch = c.channel()
+        ch.queue_declare("kept", durable=True)
+        ch.basic_publish("", "kept", b"x", LASTING)
+        for n in (signal.SIGHUP, signal.SIGTSTP): b.process.send_signal(n)
+        time.sleep(0.2)
+        assert ch.queue_declare("kept", passive=True).method.message_count >= 1
+        b.process.send_signal(number)
+        assert b.process.wait(10) == code, b.process.returncode
+        b.start()
+    c = connect(b)
+    assert len(drain(c.channel(), "kept")) == 2
+    c.close()
+
+
+@test
 def damage(b):
     """A cut end is what a crash leaves and is dropped; damage before the end is not, and the broker says so."""
     ch = connect(b).channel()

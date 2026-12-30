@@ -1,0 +1,118 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_aws/src/rabbitmq_aws_sign.erl
+# Ports: deps/rabbitmq_aws/src/rabbitmq_aws_urilib.erl
+
+# Signs what AWS is asked: Signature Version 4.
+
+from loup_tls.tls_hash import (hmacOf, sha2Digest);
+from rabbit_common.rabbit_misc import (textBefore, textLess);
+from rabbitmq_web_dispatch.http import (percentEncoded, plainDate);
+
+const ALGORITHM: string = "AWS4-HMAC-SHA256";
+const HASH: int = 32;
+const HEX: string = "0123456789abcdef";
+
+pub class AwsPair {
+    pub let name: string;
+    pub let value: string;
+    pub func constructor(name: string, value: string) { self.name = name; self.value = value; }
+}
+pub class AwsPairs {
+    pub var all: list[AwsPair];
+    pub func constructor() { self.all = []; }
+    ## Where it belongs by name; of two with the same name the later one counts.
+    pub modifier func put(name: string, value: string): void {
+        var out: list[AwsPair] = [];
+        let one = AwsPair(name, value);
+        var isIn = false;
+        for (p in self.all) {
+            if (not isIn and textLess(name, p.name)) { out.push(one); isIn = true; }
+            if (p.name != name) { out.push(p); }
+        }
+        if (not isIn) { out.push(one); }
+        self.all = out;
+    }
+    ## `a=1&b=2`.
+    pub func query(): string {
+        var out: list[string] = [];
+        for (p in self.all) { out.push(awsEncoded(p.name) + "=" + awsEncoded(p.value)); }
+        return out.join("&");
+    }
+}
+func awsEncoded(t: string): string { return percentEncoded(t).replace("+", "%20"); }
+
+pub class AwsKeys {
+    pub let id: string;
+    pub let secret: string;
+    ## "" for none.
+    pub let token: string;
+    ## In seconds since 1970, -1 for never.
+    pub let until: int;
+    pub func constructor(id: string, secret: string, token: string, until: int) {
+        self.id = id;
+        self.secret = secret;
+        self.token = token;
+        self.until = until;
+    }
+}
+
+func octets(t: string): list[int] {
+    var out: list[int] = [];
+    for (i in 0..t.byteLength()) { out.push(t.byteAt(i)); }
+    return out;
+}
+func hex(all: list[int]): string {
+    var out: list[string] = [];
+    for (b in all) { out.push(HEX.substring(b >> 4, (b >> 4) + 1) + HEX.substring(b & 15, (b & 15) + 1)); }
+    return out.join("");
+}
+pub func sha256Text(t: string): string {
+    let data = octets(t);
+    let d = sha2Digest(HASH, data);
+    return hex(d);
+}
+func keyed(key: list[int], text: string): list[int] {
+    let data = octets(text);
+    return hmacOf(HASH, key, data);
+}
+## `20250102T030405Z`.
+pub func awsTime(seconds: int): string {
+    let t = plainDate(seconds * 1000);
+    return t.replace("-", "").replace(":", "").replace(" ", "T") + "Z";
+}
+
+## All headers of a request, the signature among them. `time` is as `awsTime` has it; `more` are headers of the asker's own.
+pub safe func signedHeaders(keys: AwsKeys, time: string, region: string, service: string, method: string, host: string,
+        path: string, query: string, more: AwsPairs, body: string): AwsPairs {
+    let payload = sha256Text(body);
+    let headers = AwsPairs();
+    headers.put("content-length", body.byteLength().to_string());
+    headers.put("date", time);
+    headers.put("host", host);
+    headers.put("x-amz-content-sha256", payload);
+    if (keys.token != "") { headers.put("x-amz-security-token", keys.token); }
+    for (h in more.all) { headers.put(h.name.to_lowercase(), h.value); }
+    var lines: list[string] = [];
+    var names: list[string] = [];
+    for (h in headers.all) {
+        lines.push(h.name + ":" + h.value + "\n");
+        names.push(h.name);
+    }
+    let signedNames = names.join(";");
+    let request = [method, path, query, lines.join(""), signedNames, payload].join("\n");
+    let day = textBefore(time, "T");
+    let scope = [day, region, service, "aws4_request"].join("/");
+    let toSign = [ALGORITHM, time, scope, sha256Text(request)].join("\n");
+    let secret = octets("AWS4" + keys.secret);
+    let k1 = keyed(secret, day);
+    let k2 = keyed(k1, region);
+    let k3 = keyed(k2, service);
+    let k4 = keyed(k3, "aws4_request");
+    let signature = keyed(k4, toSign);
+    headers.put("authorization", ALGORITHM + " Credential=" + keys.id + "/" + scope + ", SignedHeaders=" + signedNames
+        + ", Signature=" + hex(signature));
+    return headers;
+}

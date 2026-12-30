@@ -1,0 +1,286 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_aws/src/rabbitmq_aws.erl
+# Ports: deps/rabbitmq_aws/src/rabbitmq_aws_json.erl
+# Ports: deps/rabbitmq_aws/src/rabbitmq_aws_app.erl
+# Ports: deps/rabbitmq_aws/src/rabbitmq_aws_sup.erl
+
+# Asks AWS, one thing after the other: signed requests to its services, again and again if they fail, and before that whatever it
+# takes: the region, keys that are still good, and what the instance's own web server knows (IMDS).
+
+from loup_tls.tls_der import (secondsOfDate);
+from rabbit.tls_options import (TlsOptions);
+from rabbit_common.lent import (Lent);
+from rabbit_common.rabbit_httpc import (HttpAsk, HttpTarget, WebAnswer, httpTarget);
+from rabbit_common.rabbit_json import (parseJson);
+from rabbit_common.terms import (textAt);
+from rabbitmq_aws.rabbitmq_aws_config import (USUAL_REGION, keysHere, regionHere);
+from rabbitmq_aws.rabbitmq_aws_sign import (AwsKeys, AwsPairs, awsTime, signedHeaders);
+from rabbitmq_aws.rabbitmq_aws_xml import (XmlElement, XmlError, parseXml);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_backend import (BackendDesk);
+
+const AWS_HTTP_MS: int = 2250;
+const MOST_TRIES: int = 5;
+const BACK_OFF_MS: int = 500;
+const TOKEN_TTL_S: int = 60;
+const INSTANCE: string = "http://169.254.169.254/latest/";
+const ADVICE: string = " Please refer to the AWS documentation for details on how to configure the instance metadata service: "
+    + "https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html.";
+
+const NOTHING: int = 0;
+const IMDS_TOKEN: int = 1;
+const IMDS_ZONE: int = 2;
+const IMDS_ID: int = 3;
+const IMDS_ROLE: int = 4;
+const IMDS_KEYS: int = 5;
+const API: int = 6;
+
+pub interface AwsUser {
+    func awsRegion(): void;
+    ## "" if it cannot be known.
+    func awsInstance(id: string): void;
+    ## None if it failed, for `why`.
+    func awsSays(answer: XmlElement?, why: string): void;
+}
+
+pub class AwsClient {
+    let desk: BackendDesk;
+    let prefersV2: bool;
+    let tls: TlsOptions;
+    var user: list[AwsUserOf];
+    pub var region: string;
+    var keys: AwsKeys?;
+    # Those of the configuration, which are good for ever.
+    var areFixed: bool;
+    var token: string;
+    var tokenUntil: int;
+    var asks: int;
+    var askId: int;
+    # What the instance is asked once there is a token.
+    var afterToken: int;
+    var afterPath: string;
+    var service: string;
+    var query: string;
+    var triesLeft: int;
+    var againAt: int;
+    var now: int;
+    # The time, in seconds since 1970, at `clockAt`.
+    var clock: int;
+    var clockAt: int;
+    pub func constructor(desk: BackendDesk, prefersV2: bool) {
+        self.desk = desk;
+        self.prefersV2 = prefersV2;
+        self.tls = TlsOptions("aws");
+        self.user = [];
+        self.region = "";
+        self.keys = None;
+        self.areFixed = false;
+        self.token = "";
+        self.tokenUntil = -1;
+        self.asks = NOTHING;
+        self.askId = 0;
+        self.afterToken = NOTHING;
+        self.afterPath = "";
+        self.service = "";
+        self.query = "";
+        self.triesLeft = 0;
+        self.againAt = -1;
+        self.now = 0;
+        self.clock = 0;
+        self.clockAt = 0;
+    }
+    pub modifier func tells(u: AwsUser): void { self.user = [AwsUserOf(u)]; }
+    pub modifier func forgetUser(): void { self.user = []; }
+    pub modifier func setClock(seconds: int): void { self.clock = seconds; self.clockAt = self.now; }
+    pub modifier func fix(keys: AwsKeys): void { self.keys = Some(keys); self.areFixed = true; }
+    func _seconds(): int { return self.clock + (self.now - self.clockAt) / 1000; }
+    safe modifier func _log(level: string, text: string): void {
+        let d = self.desk;
+        d.log(level, text);
+    }
+    safe modifier func _send(what: int, asks: HttpAsk): void {
+        self.asks = what;
+        let d = self.desk;
+        self.askId = d.ask(asks, self.tls, AWS_HTTP_MS);
+    }
+
+    # ---- the instance
+
+    safe modifier func _imds(what: int, path: string): void {
+        self.afterToken = what;
+        self.afterPath = path;
+        if (not self.prefersV2) { self._imdsNow(); return; }
+        self._log("debug", "EC2 Instance Metadata Service v2 (IMDSv2) is preferred.");
+        if (self.tokenUntil >= 0 and self._seconds() < self.tokenUntil) { self._imdsNow(); return; }
+        let url = INSTANCE + "api/token";
+        self._log("info", "Attempting to obtain EC2 IMDSv2 token from " + url + " ...");
+        let asks = HttpAsk("PUT", httpTarget(url));
+        asks.with_("X-aws-ec2-metadata-token-ttl-seconds", TOKEN_TTL_S.to_string());
+        asks.sends("text/plain", "");
+        self._send(IMDS_TOKEN, asks);
+    }
+    safe modifier func _imdsNow(): void {
+        let url = INSTANCE + "meta-data/" + self.afterPath;
+        self._log("debug", "Querying instance metadata service: " + url);
+        let asks = HttpAsk("GET", httpTarget(url));
+        if (self.token != "") { asks.with_("X-aws-ec2-metadata-token", self.token); }
+        self._send(self.afterToken, asks);
+    }
+    safe modifier func _hasToken(a: WebAnswer): void {
+        self.token = "";
+        self.tokenUntil = self._seconds() + TOKEN_TTL_S;
+        if (a.status == 200) {
+            self._log("debug", "Successfully obtained EC2 IMDSv2 token.");
+            self.token = a.body.trim();
+        } else if (a.status == 400) {
+            self._log("warning", "Failed to obtain EC2 IMDSv2 token: Missing or Invalid Parameters – The PUT request is "
+                + "not valid.");
+        } else {
+            self._log("warning", "Failed to obtain EC2 IMDSv2 token: " + whyNot(a) + ". Falling back to EC2 IMDSv1 for now. It is "
+                + "recommended to use EC2 IMDSv2." + ADVICE);
+        }
+        self._imdsNow();
+    }
+    # "" if there is none.
+    safe modifier func _bodyOf(a: WebAnswer): string {
+        if (a.status == 200) { return a.body.trim(); }
+        if (a.status == 401) { self._log("error", "Unauthorized instance metadata service request." + ADVICE); }
+        if (a.status == 403) {
+            self._log("error", "The request is not allowed or the instance metadata service is turned off." + ADVICE);
+        }
+        return "";
+    }
+
+    # ---- what is wanted of it
+
+    ## `given`: that of the configuration, "" if there is none.
+    pub safe modifier func findRegion(given: string): void {
+        var r = given;
+        if (r == "") { r = regionHere(self.desk.machine); }
+        if (r == "") { self._imds(IMDS_ZONE, "placement/availability-zone"); return; }
+        self._isIn(r);
+    }
+    safe modifier func _isIn(region: string): void {
+        self.region = region;
+        self._log("debug", "Setting AWS region to " + region);
+        for (u in self.user) {
+            let x = u.of;
+            x.awsRegion();
+        }
+    }
+    pub safe modifier func findInstance(): void { self._imds(IMDS_ID, "instance-id"); }
+    pub safe modifier func get(service: string, query: string): void {
+        self.service = service;
+        self.query = query;
+        self.triesLeft = MOST_TRIES;
+        self._log("debug", "invoking AWS get request {Service: \"" + service + "\"; Path: \"/?" + query + "\"}...");
+        self._try();
+    }
+    safe modifier func _try(): void {
+        self._log("debug", "Making sure AWS credentials are available and still valid");
+        match self.keys {
+            Some(k) => { if (k.until < 0 or self._seconds() < k.until) { self._ask(k); return; } }
+            None => {}
+        }
+        match keysHere(self.desk.machine) {
+            Some(k) => {
+                self.keys = Some(k);
+                self._ask(k);
+            }
+            None => { self._imds(IMDS_ROLE, "iam/security-credentials"); }
+        }
+    }
+    safe modifier func _ask(keys: AwsKeys): void {
+        var domain = "amazonaws.com";
+        if (self.region == "cn-north-1" or self.region == "cn-northwest-1") { domain = "amazonaws.com.cn"; }
+        let host = self.service + "." + self.region + "." + domain;
+        let to = httpTarget("https://" + host + "/?" + self.query);
+        let asks = HttpAsk("GET", to);
+        let more = AwsPairs();
+        let all = signedHeaders(keys, awsTime(self._seconds()), self.region, self.service, "GET", host, "/", self.query, more, "");
+        # (the host is said anyway)
+        for (h in all.all) { if (h.name != "host") { asks.with_(h.name, h.value); } }
+        self._send(API, asks);
+    }
+    safe modifier func _tell(answer: XmlElement?, why: string): void {
+        for (u in self.user) {
+            let x = u.of;
+            x.awsSays(answer, why);
+        }
+    }
+    safe modifier func _noKeys(): void {
+        self.keys = None;
+        self._log("error", "Could not load AWS credentials from environment variables, AWS_CONFIG_FILE, AWS_SHARED_"
+            + "CREDENTIALS_FILE or EC2 metadata endpoint: undefined. Will depend on config settings to be set");
+        self._tell(None, "credentials");
+    }
+    safe modifier func _hasKeys(a: WebAnswer): void {
+        if (a.status != 200) { self._noKeys(); return; }
+        try {
+            let v = parseJson(a.body);
+            let until = secondsOfDate(textAt(v, "Expiration"));
+            let k = AwsKeys(textAt(v, "AccessKeyId"), textAt(v, "SecretAccessKey"), textAt(v, "Token"), until);
+            if (k.id != "" and k.secret != "") {
+                self.keys = Some(k);
+                self._ask(k);
+                return;
+            }
+        } catch (Exception as e) {
+            self._log("error", "Could not decode the EC2 instance metadata credentials response: " + e.message);
+        }
+        self._noKeys();
+    }
+
+    # ---- what comes
+
+    pub safe modifier func hears(id: int, a: WebAnswer): void {
+        if (id != self.askId or self.asks == NOTHING) { return; }
+        let what = self.asks;
+        self.asks = NOTHING;
+        if (what == IMDS_TOKEN) { self._hasToken(a); } else if (what == IMDS_ZONE) {
+            let zone = self._bodyOf(a);
+            if (zone.length() < 2) { self._isIn(USUAL_REGION); } else { self._isIn(zone.substring(0, zone.length() - 1)); }
+        } else if (what == IMDS_ID) {
+            let body = self._bodyOf(a);
+            for (u in self.user) {
+                let x = u.of;
+                x.awsInstance(Lent(body).text);
+            }
+        } else if (what == IMDS_ROLE) {
+            let role = self._bodyOf(a);
+            if (role == "") { self._noKeys(); } else { self._imds(IMDS_KEYS, "iam/security-credentials/" + role); }
+        } else if (what == IMDS_KEYS) { self._hasKeys(a); } else if (what == API) { self._answered(a); }
+    }
+    safe modifier func _answered(a: WebAnswer): void {
+        if (a.status >= 200 and a.status < 300) {
+            try {
+                let x = parseXml(a.body);
+                self._tell(Some(x), "");
+                return;
+            } catch (XmlError as e) { self._log("warning", "Could not decode AWS response body: " + e.message); }
+        }
+        self._log("warning", "Error occurred: " + whyNot(a));
+        if (a.status > 0) { self._log("warning", "Failed AWS request: /?" + self.query + "\nResponse: " + a.body); }
+        self._log("warning", "Will retry AWS request, remaining retries: " + self.triesLeft.to_string());
+        self.triesLeft = self.triesLeft - 1;
+        self.againAt = self.now + BACK_OFF_MS;
+    }
+    pub safe modifier func ticks(now: int): void {
+        self.now = now;
+        if (self.againAt < 0 or now < self.againAt) { return; }
+        self.againAt = -1;
+        if (self.triesLeft > 0) { self._try(); return; }
+        self._log("error", "Request to AWS service has failed after " + MOST_TRIES.to_string() + " retries");
+        self._tell(None, "AWS service is unavailable");
+    }
+}
+class AwsUserOf {
+    pub let of: AwsUser;
+    pub func constructor(of: AwsUser) { self.of = of; }
+}
+func whyNot(a: WebAnswer): string {
+    if (a.status == 0) { return a.problem; }
+    return "status " + a.status.to_string();
+}

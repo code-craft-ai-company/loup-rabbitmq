@@ -1,0 +1,496 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_peer_discovery_common/src/rabbit_peer_discovery_common_app.erl
+# Ports: deps/rabbitmq_peer_discovery_common/src/rabbit_peer_discovery_common_sup.erl
+
+# Between the broker, which looks for a cluster (rabbit_peer_discovery.loup), and the backend that knows of nodes: has it asked,
+# registers this node before and unregisters it at the end, and cleans up.
+
+from rabbit.desk import (Asker, AskerOf);
+from rabbit.node_names import (SeedLooks);
+from rabbit.outgoing import (OutgoingLines);
+from rabbit.rabbit import (Broker, BrokerPart);
+from rabbit.rabbit_maintenance import (Forget);
+from rabbit.rabbit_peer_discovery import (Listing);
+from rabbit.rabbit_peer_discovery_dns import (DnsBackend);
+from rabbit.rabbit_settings import (Settings);
+from rabbit.readable_file import (textOfFile);
+from rabbit_common.lent import (Lent);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_httpc import (HttpUser, WebAnswer);
+from rabbit_common.terms import (ListOf, sayError, sayValue, textOf);
+from rabbitmq_aws.rabbitmq_aws_config import (AWS_VARIABLES);
+from rabbitmq_peer_discovery_aws.rabbit_peer_discovery_aws import (AwsBackend);
+from rabbitmq_peer_discovery_common.interface_address import (interfaceAddress);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_backend import (BackendDesk, BackendTraits, HostsFound, LISTED, LOCKED,
+    PeerBackend, REGISTERED, UNREGISTERED);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_cleanup import (NodeCleanup);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (AWS, CLASSIC_CONFIG, COMMON_PLUGIN, CONSUL, DNS,
+    DiscoverySettings, ETCD, K8S);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_httpc import (WebProxies);
+from rabbitmq_peer_discovery_consul.rabbit_peer_discovery_consul import (ConsulBackend);
+from rabbitmq_peer_discovery_etcd.rabbit_peer_discovery_etcd import (EtcdBackend);
+from rabbitmq_peer_discovery_k8s.rabbit_peer_discovery_k8s import (K8sBackend);
+
+# How long the end waits for this node to be unregistered.
+const GOODBYE_MS: int = 5000;
+
+class PeerAnswer {
+    pub let id: int;
+    pub let answer: WebAnswer;
+    pub func constructor(id: int, answer: WebAnswer) { self.id = id; self.answer = answer; }
+}
+class PeerInbox implements HttpUser {
+    pub var all: list[PeerAnswer];
+    let broker: Broker;
+    pub func constructor(broker: Broker) { self.all = []; self.broker = broker; }
+    pub safe modifier func answered(id: int, answer: WebAnswer): void {
+        self.all.push(PeerAnswer(id, answer));
+        let b = self.broker;
+        b.wake();
+    }
+    pub modifier func takeAnswers(): list[PeerAnswer] {
+        let some = self.all;
+        self.all = [];
+        return some;
+    }
+}
+class BackendBox {
+    pub let of: PeerBackend;
+    pub let traits: BackendTraits;
+    pub func constructor(of: PeerBackend, traits: BackendTraits) { self.of = of; self.traits = traits; }
+}
+# Hears that a node is gone.
+class GoneSaid implements Asker {
+    let broker: Broker;
+    pub func constructor(broker: Broker) { self.broker = broker; }
+    pub func answer(v: FieldValue): void {}
+}
+
+pub class PeerDiscoveryKeeper implements BrokerPart {
+    let broker: Broker;
+    let outgoing: OutgoingLines;
+    let settings: DiscoverySettings;
+    let plugins: Settings;
+    let seeds: SeedLooks;
+    let desk: BackendDesk;
+    let backend: BackendBox?;
+    let inbox: PeerInbox;
+    let proxies: WebProxies;
+    # What the web answers under which number.
+    var asked: dict[int, int];
+    var hasBegun: bool;
+    var registers: bool;
+    var isRegistered: bool;
+    var isLocked: bool;
+    var cleanup: NodeCleanup?;
+    var isCleaning: bool;
+    var isListing: bool;
+    # Those nodes that are being removed.
+    var forgets: list[Forget];
+    var leavingSince: int;
+    var hasLeft: bool;
+    # Tools that want to know what the backend finds.
+    var curious: list[AskerOf];
+    pub safe func constructor(broker: Broker, outgoing: OutgoingLines, settings: Settings, seeds: SeedLooks) {
+        self.broker = broker;
+        self.outgoing = outgoing;
+        self.settings = settings.nodes.discovery;
+        self.plugins = settings;
+        self.seeds = seeds;
+        self.desk = BackendDesk(broker.nodeName, settings.nodePort);
+        self.inbox = PeerInbox(broker);
+        self.proxies = WebProxies(settings.nodes.discovery);
+        self.asked = {};
+        self.hasBegun = false;
+        self.registers = false;
+        self.isRegistered = false;
+        self.isLocked = false;
+        self.cleanup = None;
+        self.isCleaning = false;
+        self.isListing = false;
+        self.forgets = [];
+        self.leavingSince = -1;
+        self.hasLeft = false;
+        self.curious = [];
+        let module = settings.nodes.discovery.backend;
+        let s = settings.nodes.discovery;
+        let d = self.desk;
+        if (module == DNS) {
+            let b = DnsBackend(d, s);
+            self.backend = Some(BackendBox(b, BackendTraits(false, true)));
+        } else if (module == K8S) {
+            let b = K8sBackend(d, s, settings.nodes.limitsDiscovery);
+            self.backend = Some(BackendBox(b, BackendTraits(false, false)));
+        } else if (module == CONSUL) {
+            let b = ConsulBackend(d, s);
+            self.backend = Some(BackendBox(b, BackendTraits(true, false)));
+        } else if (module == ETCD) {
+            let b = EtcdBackend(d, s, outgoing);
+            self.backend = Some(BackendBox(b, BackendTraits(true, false)));
+        } else if (module == AWS) {
+            let b = AwsBackend(d, s);
+            self.backend = Some(BackendBox(b, BackendTraits(false, true)));
+        } else { self.backend = None; }
+    }
+    func _log(level: string, text: string): void {
+        let b = self.broker;
+        safe { b.log(level, Lent(text).text); }
+    }
+    func _namesAll(): bool {
+        match self.backend {
+            Some(b) => { return b.traits.namesAll; }
+            None => { return true; }
+        }
+    }
+    # What the backend may want to know of the machine.
+    safe modifier func _lookAround(): void {
+        let m = self.desk.machine;
+        match textOfFile("/proc/sys/kernel/hostname") {
+            Some(there) => {
+                let text: string = there;
+                m.put("hostname", text.trim());
+            }
+            None => {}
+        }
+        if (self.settings.backend == AWS) { self._lookForAws(); }
+        let nic = self.settings.text("consul.svc_addr_nic", "CONSUL_SVC_ADDR_NIC", "undefined");
+        if (nic != "undefined") {
+            let a = interfaceAddress(nic);
+            if (a != "") { m.put("nic", a); }
+        }
+    }
+    safe modifier func _lookForAws(): void {
+        let m = self.desk.machine;
+        m.put("clock", (self.broker.wallMs() / 1000).to_string());
+        for (v in AWS_VARIABLES) {
+            match env(v) {
+                Some(x) => { m.put("env:" + v, x); }
+                None => {}
+            }
+        }
+        var home = ".";
+        match env("HOME") {
+            Some(x) => { home = x; }
+            None => {}
+        }
+        self._readInto("aws_config", "AWS_CONFIG_FILE", home + "/.aws/config");
+        self._readInto("aws_credentials", "AWS_SHARED_CREDENTIALS_FILE", home + "/.aws/credentials");
+    }
+    safe modifier func _readInto(name: string, variable: string, usual: string): void {
+        var path = usual;
+        match env(variable) {
+            Some(x) => { path = x; }
+            None => {}
+        }
+        match textOfFile(path) {
+            Some(there) => {
+                let text: string = there;
+                let m = self.desk.machine;
+                m.put(name, text);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _begin(now: int): void {
+        self.hasBegun = true;
+        let module = self.settings.backend;
+        self._log("info", "Peer discovery: configured backend: " + module);
+        if (self.proxies.problem != "") { self._log("error", "Peer discovery: a proxy cannot be used: " + self.proxies.problem); }
+        match self.backend {
+            Some(b) => {
+                self._lookAround();
+                let p = b.of;
+                p.begins(now);
+                if (b.traits.registers and self.settings.registers) {
+                    self.registers = true;
+                    self._log("info", "Peer discovery: will register with peer discovery backend " + module);
+                    p.registers();
+                    self._pump();
+                    return;
+                }
+                var why = "registration is not supported, skipping it";
+                if (not self.settings.registers) { why = "registration is disabled via configuration, skipping it"; }
+                self._log("debug", "Peer discovery: " + why);
+            }
+            None => {}
+        }
+        self._canAsk();
+    }
+    safe modifier func _canAsk(): void {
+        match self.broker.discovering() {
+            Some(d) => { d.canAsk(); }
+            None => {}
+        }
+    }
+    # Has it asked, if nobody waits for that already.
+    safe modifier func _list(): void {
+        if (self.isListing) { return; }
+        match self.backend {
+            Some(b) => {
+                self.isListing = true;
+                self._lookAround();
+                let p = b.of;
+                p.lists();
+            }
+            None => {}
+        }
+    }
+    safe modifier func _unlock(): void {
+        self.isLocked = false;
+        match self.backend {
+            Some(b) => {
+                let p = b.of;
+                p.unlocks();
+            }
+            None => {}
+        }
+    }
+    # What the broker wants, as long as it looks for a cluster.
+    safe modifier func _serve(): void {
+        match self.broker.discovering() {
+            Some(d) => {
+                if (d.takeWish()) { self._list(); }
+                if (d.takeLockWish()) {
+                    self._log("info", "Peer discovery: will try to lock with peer discovery backend " + self.settings.backend);
+                    match self.backend {
+                        Some(b) => {
+                            let p = b.of;
+                            p.locks();
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => { if (self.isLocked) { self._unlock(); } }
+        }
+    }
+    # What stands at the desk.
+    safe modifier func _pump(): void {
+        let d = self.desk;
+        while (d.hasNews()) {
+            let said = d.takeSaid();
+            for (s in said) { self._log(s.level, s.text); }
+            let wishes = d.takeWishes();
+            for (w in wishes) {
+                let o = self.outgoing;
+                let by = self.proxies.towards(w.asks.target);
+                # (a question may be sent elsewhere, what is put is not)
+                if (by == None and w.asks.method == "GET") {
+                    let n = o.follow(w.asks, w.tls, self.inbox, w.timeoutMs);
+                    self.asked[n] = w.id;
+                } else {
+                    let n = o.askBy(by, w.asks, w.tls, self.inbox, w.timeoutMs);
+                    self.asked[n] = w.id;
+                }
+            }
+            let seed = d.takeSeed();
+            if (seed != "") {
+                let l = self.seeds;
+                l.look(seed);
+            }
+            let outcomes = d.takeOutcomes();
+            for (o in outcomes) { self._heard(o.what, o.problem, o.listing); }
+        }
+    }
+    safe modifier func _heard(what: int, why: string, listing: Listing?): void {
+        let module = self.settings.backend;
+        if (what == LISTED) {
+            self.isListing = false;
+            match listing {
+                Some(l) => {
+                    match self.broker.discovering() {
+                        Some(d) => { d.listed(l); }
+                        None => {}
+                    }
+                    if (self.isCleaning) { self._clean(l); }
+                    self._tell(l);
+                }
+                None => {}
+            }
+        } else if (what == REGISTERED) {
+            if (why != "") {
+                self._log("error", "Peer discovery: failed to register with peer discovery backend " + module + ": " + why);
+            }
+            self.isRegistered = true;
+            self._canAsk();
+        } else if (what == UNREGISTERED) {
+            if (why != "") {
+                self._log("error", "Peer discovery: failed to unregister with peer discovery backend " + module + ": " + why);
+            }
+            self.hasLeft = true;
+        } else if (what == LOCKED) {
+            self.isLocked = why == "";
+            match self.broker.discovering() {
+                Some(d) => { d.locked(why); }
+                None => {}
+            }
+        }
+    }
+
+    ## For `discover_peers`.
+    pub safe modifier func peersFor(by: Asker): void {
+        self.curious.push(AskerOf(by));
+        if (self.backend == None) {
+            let l = Listing(false, "");
+            for (n in self.plugins.nodes.clusterNodes) { l.add(n.host, n.port); }
+            self._tell(l);
+            return;
+        }
+        self._list();
+        self._pump();
+    }
+    safe modifier func _tell(l: Listing): void {
+        if (self.curious.length() == 0) { return; }
+        let all = self.curious;
+        self.curious = [];
+        let names = ListOf();
+        for (n in l.nodes) { names.atom(n.host); }
+        for (a in all) {
+            let by = a.of;
+            if (l.problem != "") { by.answer(sayError(textOf(l.problem))); } else { by.answer(sayValue(names.value())); }
+        }
+    }
+
+    # ---- cleaning up
+
+    func _unreachable(): list[string] {
+        var out: list[string] = [];
+        let all = self.broker.clusterMembers();
+        for (n in all) { if (not self.broker.isUp(n)) { out.push(n); } }
+        return out;
+    }
+    safe modifier func _tickCleanup(now: int): void {
+        let isOn = self.plugins.management.isOn(COMMON_PLUGIN);
+        if (not isOn) { self.cleanup = None; return; }
+        if (self.cleanup == None) {
+            let c = NodeCleanup(self.settings, self._namesAll(), now);
+            self.cleanup = Some(c);
+        }
+        match self.cleanup {
+            Some(c) => {
+                if (self.broker.isReady and c.isDue(now)) {
+                    let gone = self._unreachable();
+                    if (c.looks(gone)) {
+                        self.isCleaning = true;
+                        if (self.backend == None) {
+                            let l = Listing(false, "");
+                            l.add(self.broker.nodeName, 0);
+                            for (n in self.plugins.nodes.clusterNodes) { l.add(n.host, n.port); }
+                            self._clean(l);
+                        } else { self._list(); }
+                    }
+                }
+                self._sayAll(c);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _removeOn(): void {
+        if (self.forgets.length() == 0) { return; }
+        let all = self.forgets;
+        self.forgets = [];
+        for (f in all) { if (not f.look()) { self.forgets.push(f); } }
+    }
+    safe modifier func _sayAll(c: NodeCleanup): void {
+        let of = c;
+        let said = of.takeSaid();
+        for (s in said) { self._log(s.level, s.text); }
+    }
+    safe modifier func _clean(l: Listing): void {
+        self.isCleaning = false;
+        match self.cleanup {
+            Some(c) => {
+                let lost = self._unreachable();
+                let gone = c.judge(lost, l);
+                self._sayAll(c);
+                let b = self.broker;
+                for (n in gone.all) {
+                    let by = GoneSaid(b);
+                    let job = Forget(b, n, by);
+                    self.forgets.push(job);
+                }
+            }
+            None => {}
+        }
+    }
+
+    # ---- as a part of the broker
+
+    pub safe modifier func tick(now: int): void {
+        if (self.leavingSince >= 0) { return; }
+        if (not self.hasBegun) { self._begin(now); }
+        match self.backend {
+            Some(b) => {
+                let p = b.of;
+                p.ticks(now);
+                self._serve();
+                self._pump();
+            }
+            None => {}
+        }
+        self._tickCleanup(now);
+        self._removeOn();
+        self._pump();
+    }
+    pub func hasWork(): bool { return self.inbox.all.length() > 0 or self.seeds.hasFound(); }
+    pub safe modifier func work(): void {
+        match self.backend {
+            Some(b) => {
+                let p = b.of;
+                let i = self.inbox;
+                let came = i.takeAnswers();
+                for (a in came) {
+                    match self.asked.get(a.id) {
+                        Some(n) => {
+                            let gone = self.asked.remove(a.id);
+                            p.webSays(n, a.answer);
+                        }
+                        None => {}
+                    }
+                }
+                let l = self.seeds;
+                match l.takeFound() {
+                    Some(f) => { p.namesCame(f); }
+                    None => {}
+                }
+                self._pump();
+            }
+            None => {}
+        }
+    }
+    pub func forced(user: string, vhost: string, why: string): void {}
+    pub safe modifier func goodbye(now: int): bool {
+        if (self.leavingSince < 0) {
+            self.leavingSince = now;
+            self.hasLeft = true;
+            if (self.registers) {
+                match self.backend {
+                    Some(b) => {
+                        self.hasLeft = false;
+                        self._log("info", "Peer discovery: will unregister with peer discovery backend " + self.settings.backend);
+                        let p = b.of;
+                        p.unregisters();
+                        self._pump();
+                    }
+                    None => {}
+                }
+            }
+        }
+        if (not self.hasLeft and now - self.leavingSince < GOODBYE_MS) { return false; }
+        self.seeds.close();
+        return true;
+    }
+    pub safe modifier func letGo(): void {
+        match self.backend {
+            Some(b) => {
+                let p = b.of;
+                p.letGo();
+            }
+            None => {}
+        }
+    }
+    pub func answerTo(command: string, request: FieldValue, to: ListOf): void {}
+}

@@ -1,0 +1,353 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_peer_discovery_aws/src/rabbit_peer_discovery_aws.erl
+# Ports: deps/rabbitmq_peer_discovery_aws/src/rabbitmq_peer_discovery_aws.erl
+
+# EC2 knows the nodes: those instances that have certain tags, or that are in the same autoscaling group as this one.
+
+from rabbit.rabbit_peer_discovery import (Listing);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_httpc import (WebAnswer);
+from rabbit_common.rabbit_json import (jsonOf, parseJson);
+from rabbit_common.terms import (isText);
+from rabbitmq_aws.rabbitmq_aws import (AwsClient, AwsUser);
+from rabbitmq_aws.rabbitmq_aws_sign import (AwsKeys, AwsPairs);
+from rabbitmq_aws.rabbitmq_aws_xml import (XmlElement);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_backend import (BackendDesk, HostsFound, PeerBackend);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (DiscoverySettings, commaWords, nodeCalled);
+
+const STATES: list[string] = ["pending", "running", "shutting-down", "terminated", "stopping", "stopped"];
+
+pub class HostPath {
+    pub let keys: list[string];
+    pub func constructor(keys: list[string]) { self.keys = keys; }
+}
+class NumberedElement {
+    pub let number: int;
+    pub let element: XmlElement;
+    pub func constructor(number: int, element: XmlElement) { self.number = number; self.element = element; }
+}
+# Network interfaces by their place at the instance, addresses with the primary one first.
+func rankOf(set: string, e: XmlElement): int {
+    if (set == "privateIpAddressesSet") {
+        if (e.textOf("primary") == "true") { return 0; }
+        return 1;
+    }
+    match e.part("attachment") {
+        Some(a) => {
+            match parseInt(a.textOf("deviceIndex")) {
+                Ok(n) => { return n; }
+                Err(e2) => { return 1000000; }
+            }
+        }
+        None => { return 1000000; }
+    }
+}
+safe func setInOrder(set: XmlElement): XmlElement {
+    if (set.name != "networkInterfaceSet" and set.name != "privateIpAddressesSet") { return set; }
+    var sorted: list[NumberedElement] = [];
+    for (p in set.parts) {
+        let one = NumberedElement(rankOf(set.name, p), p);
+        var at = sorted.length();
+        sorted.push(one);
+        while (at > 0 and sorted[at - 1].number > one.number) {
+            sorted[at] = sorted[at - 1];
+            at = at - 1;
+        }
+        sorted[at] = one;
+    }
+    let out = XmlElement(set.name);
+    for (s in sorted) { out.adds(s.element); }
+    return out;
+}
+## What is at the end of the path, "" if it leads nowhere: names of elements, and numbers for one of several.
+pub safe func hostAt(path: HostPath, instance: XmlElement): string {
+    var here = instance;
+    if (path.keys.length() == 0) { return ""; }
+    for (k in path.keys) {
+        var next: XmlElement? = None;
+        match parseInt(k) {
+            Ok(n) => {
+                if (n > 0 and n <= here.parts.length() and here.parts[n - 1].name == "item") { next = Some(here.parts[n - 1]); }
+            }
+            Err(e) => {
+                match here.part(k) {
+                    Some(p) => { next = Some(setInOrder(p)); }
+                    None => {}
+                }
+            }
+        }
+        match next {
+            Some(x) => { here = x; }
+            None => { return ""; }
+        }
+    }
+    return here.text;
+}
+
+pub class AwsBackend implements PeerBackend, AwsUser {
+    let desk: BackendDesk;
+    let s: DiscoverySettings;
+    let aws: AwsClient;
+    var isBound: bool;
+    # Of the autoscaling groups: this instance, and which instance is in which group as far as it is known.
+    var instance: string;
+    var groups: AwsMembers;
+    var isAskingGroups: bool;
+    pub func constructor(desk: BackendDesk, settings: DiscoverySettings) {
+        self.desk = desk;
+        self.s = settings;
+        self.aws = AwsClient(desk, settings.prefersImds2);
+        self.isBound = false;
+        self.instance = "";
+        self.groups = AwsMembers();
+        self.isAskingGroups = false;
+    }
+    safe modifier func _log(level: string, text: string): void {
+        let d = self.desk;
+        d.log(level, text);
+    }
+    pub func begins(now: int): void { let a = self.aws; safe { a.ticks(now); } }
+    pub safe modifier func lists(): void {
+        let a = self.aws;
+        if (not self.isBound) {
+            self.isBound = true;
+            a.tells(self);
+        }
+        match self.desk.machine.value("clock") {
+            Some(c) => {
+                match parseInt(c) {
+                    Ok(n) => { a.setClock(n); }
+                    Err(e) => {}
+                }
+            }
+            None => {}
+        }
+        let id = self.s.text("aws.access_key_id", "AWS_ACCESS_KEY_ID", "undefined");
+        let secret = self.s.text("aws.secret_key", "AWS_SECRET_ACCESS_KEY", "undefined");
+        if (id != "undefined" and secret != "undefined") {
+            # (with a token if the environment has all three of them)
+            var token = "";
+            if (self.s.isOutside("AWS_ACCESS_KEY_ID")) {
+                match self.desk.machine.value("env:AWS_SESSION_TOKEN") {
+                    Some(t) => { token = t; }
+                    None => {}
+                }
+            }
+            a.fix(AwsKeys(id, secret, token, -1));
+        }
+        var region = self.s.text("aws.region", "AWS_EC2_REGION", "undefined");
+        if (region == "undefined") { region = ""; }
+        a.findRegion(region);
+    }
+    safe modifier func _found(l: Listing): void {
+        let d = self.desk;
+        d.finds(l);
+    }
+    pub safe modifier func awsRegion(): void {
+        let a = self.aws;
+        if (self.s.flag("aws.use_autoscaling_group", "AWS_AUTOSCALING", false)) { a.findInstance(); return; }
+        if (self.tags().all.length() == 0) {
+            self._log("warning", "Cannot discover any nodes because AWS tags are not configured!");
+            self._found(Listing(false, ""));
+            return;
+        }
+        self.isAskingGroups = false;
+        a.get("ec2", self.instancesQuery([]));
+    }
+    ## The tags that the instances have.
+    pub safe func tags(): AwsPairs {
+        let out = AwsPairs();
+        let outside = self.s.text("", "AWS_EC2_TAGS", "");
+        if (outside != "") {
+            try {
+                let v = parseJson(outside);
+                for (x in v.items) {
+                    if (isText(x.value)) { out.put(x.key, x.value.text); } else { out.put(x.key, jsonOf(x.value)); }
+                }
+            } catch (Exception as e) {}
+            return out;
+        }
+        let all = self.s.several("aws.instance_tags", "");
+        for (t in all) { out.put(t.name, t.value); }
+        return out;
+    }
+    ## Asks for these instances (or any), with the tags, in a state that counts.
+    pub safe modifier func instancesQuery(ids: list[string]): string {
+        let q = AwsPairs();
+        q.put("Action", "DescribeInstances");
+        q.put("Version", "2015-10-01");
+        for (i in ids) { q.put("InstanceId." + (q.all.length() + 1).to_string(), i); }
+        var n = 1;
+        let tags = self.tags();
+        for (t in tags.all) {
+            q.put("Filter." + n.to_string() + ".Name", "tag:" + t.name);
+            q.put("Filter." + n.to_string() + ".Value.1", t.value);
+            n = n + 1;
+        }
+        n = q.all.length() + 1;
+        var states: list[string] = [];
+        let given = self.s.several("aws.ec2_instance_states", "AWS_EC2_INSTANCE_STATES");
+        for (g in given) { states.push(g.value); }
+        if (states.length() == 0) { states = ["running", "pending"]; }
+        var strange: list[string] = [];
+        q.put("Filter." + n.to_string() + ".Name", "instance-state-name");
+        var i = 1;
+        for (state in states) {
+            if (STATES.contains(state)) {
+                q.put("Filter." + n.to_string() + ".Value." + i.to_string(), state);
+                i = i + 1;
+            } else { strange.push(state); }
+        }
+        if (strange.length() > 0) {
+            self._log("warning", "Ignoring invalid EC2 instance states in configuration: [" + strange.join(",")
+                + "]. Valid states are: [" + STATES.join(",") + "]");
+        }
+        return q.query();
+    }
+    pub safe modifier func awsInstance(id: string): void {
+        if (id == "") { self._found(Listing(false, "Failed to determine EC2 instance ID from metadata service")); return; }
+        self._log("debug", "EC2 instance ID is determined from metadata service: " + id);
+        self.instance = id;
+        self.groups = AwsMembers();
+        self._askGroups("");
+    }
+    safe modifier func _askGroups(token: string): void {
+        self.isAskingGroups = true;
+        let q = AwsPairs();
+        q.put("Action", "DescribeAutoScalingInstances");
+        q.put("Version", "2011-01-01");
+        if (token != "") { q.put("NextToken", token); }
+        let a = self.aws;
+        a.get("autoscaling", q.query());
+    }
+    pub safe modifier func awsSays(answer: XmlElement?, why: string): void {
+        match answer {
+            Some(x) => { if (self.isAskingGroups) { self._hearGroups(x); } else { self._hearInstances(x); } }
+            None => {
+                if (self.isAskingGroups) {
+                    self._log("error", "Error fetching autoscaling group instance list: " + why);
+                    let all = "Cannot discover any nodes because AWS autoscaling group description API call failed";
+                    self._log("warning", all);
+                    self._found(Listing(false, all));
+                    return;
+                }
+                self._log("error", "Error fetching node list via EC2 API, error: " + why);
+                let all = "Cannot discover any nodes: DescribeInstances API call failed";
+                self._found(Listing(false, all));
+            }
+        }
+    }
+    safe modifier func _hearGroups(x: XmlElement): void {
+        var next = "";
+        match x.part("DescribeAutoScalingInstancesResult") {
+            Some(r) => {
+                next = r.textOf("NextToken");
+                match r.part("AutoScalingInstances") {
+                    Some(all) => {
+                        let g = self.groups;
+                        for (m in all.parts) { g.put(m.textOf("InstanceId"), m.textOf("AutoScalingGroupName")); }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        if (next != "") { self._askGroups(next); return; }
+        let ids = self.groups.with_(self.instance);
+        if (ids.length() == 0) {
+            self._log("warning", "Cannot discover any nodes because no AWS autoscaling group could be found in the instance "
+                + "description. Make sure that this instance belongs to an autoscaling group.");
+            self._found(Listing(false, ""));
+            return;
+        }
+        self._log("debug", "Performing autoscaling group discovery, found instances: [" + ids.join(",") + "]");
+        self.isAskingGroups = false;
+        let a = self.aws;
+        a.get("ec2", self.instancesQuery(ids));
+    }
+    ## The ways to an instance's host name.
+    pub safe func hostPaths(): list[HostPath] {
+        var out: list[HostPath] = [];
+        let some = self.s.several("aws.hostname_path", "AWS_HOSTNAME_PATHS");
+        var at: list[int] = [];
+        for (x in some) {
+            var n = 0;
+            match parseInt(x.name) {
+                Ok(k) => { n = k; }
+                Err(e) => {}
+            }
+            var i = out.length();
+            out.push(HostPath([]));
+            at.push(n);
+            while (i > 0 and at[i - 1] > n) {
+                out[i] = out[i - 1];
+                at[i] = at[i - 1];
+                i = i - 1;
+            }
+            let words = commaWords(x.value);
+            out[i] = HostPath(words);
+            at[i] = n;
+        }
+        if (out.length() == 0) {
+            let words = commaWords(self.s.text("aws.hostname_path", "AWS_HOSTNAME_PATH", "privateDnsName"));
+            out.push(HostPath(words));
+        }
+        if (self.s.flag("aws.use_private_ip", "AWS_USE_PRIVATE_IP", false)) {
+            for (i in 0..out.length()) {
+                if (out[i].keys.join(",") == "privateDnsName") { out[i] = HostPath(["privateIpAddress"]); }
+            }
+        }
+        return out;
+    }
+    safe modifier func _hearInstances(x: XmlElement): void {
+        let l = Listing(false, "");
+        let paths = self.hostPaths();
+        match x.part("reservationSet") {
+            Some(all) => {
+                for (r in all.parts) {
+                    match r.part("instancesSet") {
+                        Some(items) => {
+                            for (p in paths) {
+                                for (i in items.parts) {
+                                    let host = hostAt(p, i);
+                                    if (host != "") { l.add(nodeCalled(host, self.desk.node), 0); }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        var names: list[string] = [];
+        for (n in l.nodes) { names.push(n.host); }
+        self._log("debug", "AWS peer discovery: extracted nodes [" + names.join(",") + "]");
+        self._found(l);
+    }
+    pub func letGo(): void { let a = self.aws; safe { a.forgetUser(); } }
+    pub func registers(): void {}
+    pub func unregisters(): void {}
+    pub func locks(): void {}
+    pub func unlocks(): void {}
+    pub func namesCame(found: HostsFound): void {}
+    pub func webSays(id: int, answer: WebAnswer): void { let a = self.aws; safe { a.hears(id, answer); } }
+    pub func ticks(now: int): void { let a = self.aws; safe { a.ticks(now); } }
+}
+class AwsMembers {
+    var ids: list[string];
+    var groups: list[string];
+    pub func constructor() { self.ids = []; self.groups = []; }
+    pub modifier func put(id: string, group: string): void { self.ids.push(id); self.groups.push(group); }
+    ## All in the same group as that one.
+    pub func with_(id: string): list[string] {
+        var out: list[string] = [];
+        let at = self.ids.indexOf(id);
+        if (at < 0) { return out; }
+        for (i in 0..self.ids.length()) { if (self.groups[i] == self.groups[at]) { out.push(self.ids[i]); } }
+        return out;
+    }
+}

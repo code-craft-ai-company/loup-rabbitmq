@@ -10,7 +10,14 @@
 #
 # The first by name waits for the others before it begins: one of them may know of a cluster. It does not wait forever;
 # should there be a cluster nevertheless, the nodes refuse to talk to each other from then on, and say so.
+#
+# Instead of the configuration, a backend can say which nodes there are: somebody else takes the wish for that (`takeWish`), asks,
+# and brings what came of it (`listed`), again and again until this node is in a cluster. Such a backend names all nodes that it
+# knows of, or it has chosen one of them. All of those that are named begin a cluster as those in the configuration do, but after
+# the limit the first of those that are there begins. The one that is chosen begins one if it is this node; if not, this node
+# waits until it is in one and joins it, and is on its own after the limit.
 
+from rabbit.rabbit_cuttlefish import (ListenAddress);
 from rabbit_common.lent import (Lent);
 from rabbit_common.rabbit_misc import (textLess);
 
@@ -20,6 +27,70 @@ pub interface DiscoveryHome {
     ## This node is to begin a cluster.
     func beginCluster(): void;
     func askToJoin(node: string): void;
+    ## This node is to be connected to that one; a port of 0 stands for the one that this node has itself.
+    func reaches(node: string, port: int): void;
+    ## It is no concern of this one any more.
+    func leavesOut(node: string): void;
+    ## Whether a cluster is taking this node in.
+    func isJoining(): bool;
+}
+
+## What a backend found.
+pub class Listing {
+    ## By their names, with ports as far as they are known.
+    pub var nodes: list[ListenAddress];
+    ## The backend has chosen it, and named no others.
+    pub let isChosen: bool;
+    ## Why there is nothing, "" if there is.
+    pub let problem: string;
+    pub func constructor(isChosen: bool, problem: string) {
+        self.nodes = [];
+        self.isChosen = isChosen;
+        self.problem = problem;
+    }
+    pub modifier func add(node: string, port: int): void {
+        if (not self.has(node)) { self.nodes.push(ListenAddress(node, port)); }
+    }
+    pub func has(node: string): bool {
+        for (n in self.nodes) { if (n.host == node) { return true; } }
+        return false;
+    }
+}
+
+const NO_LOCK: int = 0;
+const WANTS_LOCK: int = 1;
+const ASKED_LOCK: int = 2;
+const HAS_LOCK: int = 3;
+# What the backend has of this node and of others.
+class Asking {
+    pub var hasBegun: bool;
+    pub var wishes: bool;
+    pub var isListing: bool;
+    pub var listing: Listing?;
+    pub let usesLock: bool;
+    pub var lock: int;
+    pub let sizeHint: int;
+    pub func constructor(usesLock: bool, sizeHint: int) {
+        self.hasBegun = false;
+        self.wishes = false;
+        self.isListing = false;
+        self.listing = None;
+        self.usesLock = usesLock;
+        self.lock = NO_LOCK;
+        self.sizeHint = sizeHint;
+    }
+    pub modifier func begin(): void { self.hasBegun = true; }
+    pub modifier func wish(): void {
+        if (self.isListing) { return; }
+        self.isListing = true;
+        self.wishes = true;
+    }
+    pub modifier func taken(): void { self.wishes = false; }
+    pub modifier func came(l: Listing): void {
+        self.isListing = false;
+        self.listing = Some(l);
+    }
+    pub modifier func locks(state: int): void { self.lock = state; }
 }
 
 class Heard {
@@ -31,7 +102,7 @@ pub class Discovery {
     let node: string;
     ## The configured nodes, with or without this one.
     let nodes: list[string];
-    let limit: int;
+    var limit: int;
     let interval: int;
     let home: DiscoveryHome;
     var heard: dict[string, Heard];
@@ -39,6 +110,7 @@ pub class Discovery {
     var nextAt: int;
     var refusal: string;
     pub var isOver: bool;
+    var asking: Asking?;
 
     pub func constructor(node: string, nodes: list[string], limit: int, interval: int, home: DiscoveryHome) {
         self.node = node;
@@ -51,6 +123,8 @@ pub class Discovery {
         self.nextAt = 0;
         self.refusal = "";
         self.isOver = false;
+        self.asking = None;
+        if (nodes.length() == 0) { return; }
         var listed = false;
         for (n in nodes) { if (n == node) { listed = true; } }
         if (not listed) {
@@ -70,6 +144,159 @@ pub class Discovery {
         self.refusal = why;
     }
     pub modifier func finish(): void { self.isOver = true; }
+
+    # ---- with a backend
+
+    ## A backend is asked for the nodes; with some, only one node may join at a time. `sizeHint`: how many nodes there are to be.
+    pub modifier func asks(usesLock: bool, sizeHint: int): void { self.asking = Some(Asking(usesLock, sizeHint)); }
+    ## It never gives up.
+    pub modifier func endless(): void { self.limit = -1; }
+    ## The backend knows of this node, if it is to: it can be asked for the others from now on.
+    pub safe modifier func canAsk(): void {
+        match self.asking {
+            Some(a) => { a.begin(); }
+            None => {}
+        }
+        self.nextAt = 0;
+    }
+    ## Whether the backend is to be asked; once for each time.
+    pub safe modifier func takeWish(): bool {
+        match self.asking {
+            Some(a) => {
+                let was = a.wishes;
+                a.taken();
+                return was and not self.isOver;
+            }
+            None => { return false; }
+        }
+    }
+    pub safe modifier func listed(l: Listing): void {
+        match self.asking {
+            Some(a) => {
+                if (self.isOver) { return; }
+                let h = self.home;
+                if (l.problem != "") {
+                    h.log("error", Lent("Peer discovery: failed to query the list of nodes from the backend: " + l.problem).text);
+                } else {
+                    match a.listing {
+                        Some(old) => { for (n in old.nodes) { if (not l.has(n.host)) { h.leavesOut(Lent(n.host).text); } } }
+                        None => {}
+                    }
+                    for (n in l.nodes) { if (n.host != self.node) { h.reaches(Lent(n.host).text, n.port); } }
+                }
+                # (what was known before does not count any more)
+                a.came(l);
+                self._judge(a, false);
+            }
+            None => {}
+        }
+    }
+    ## Whether the backend is to let nobody else join; once for each time.
+    pub safe modifier func takeLockWish(): bool {
+        match self.asking {
+            Some(a) => {
+                if (a.lock != WANTS_LOCK or self.isOver) { return false; }
+                a.locks(ASKED_LOCK);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    ## `why`: why it did not, "" if it did.
+    pub safe modifier func locked(why: string): void {
+        match self.asking {
+            Some(a) => {
+                if (why == "") { a.locks(HAS_LOCK); self.nextAt = 0; return; }
+                a.locks(NO_LOCK);
+                self.home.log("warning", Lent("Peer discovery: failed to acquire a lock: " + why).text);
+            }
+            None => {}
+        }
+    }
+    safe modifier func _tickAsking(of: Asking): void {
+        let a = of;
+        if (not a.hasBegun or self.home.isJoining()) { return; }
+        self.tries = self.tries + 1;
+        self._judge(a, true);
+        if (not self.isOver) { a.wish(); }
+    }
+    safe modifier func _begins(): void {
+        self.isOver = true;
+        self.home.beginCluster();
+    }
+    # `isDue`: an interval has passed.
+    safe modifier func _judge(of: Asking, isDue: bool): void {
+        let a = of;
+        let h = self.home;
+        if (self.isOver or h.isJoining()) { return; }
+        var found = Listing(false, "");
+        match a.listing {
+            Some(l) => { found = l; }
+            None => {}
+        }
+        for (n in found.nodes) {
+            let name = n.host;
+            if (self.heard.contains(name) and self.heard[name].inCluster) {
+                if (a.usesLock and a.lock != HAS_LOCK) {
+                    if (a.lock == NO_LOCK) {
+                        h.log("info", Lent("Peer discovery: node '" + name + "' selected for auto-clustering").text);
+                        a.locks(WANTS_LOCK);
+                    }
+                } else if (isDue) { h.askToJoin(Lent(name).text); } else { self.nextAt = 0; }
+                # (the limit is for finding one: what follows takes the time that it takes)
+                return;
+            }
+        }
+        let isIn = found.has(self.node);
+        if (isIn and found.nodes.length() == 1 and (found.isChosen or a.sizeHint <= 1)) {
+            if (found.isChosen) {
+                h.log("info", Lent("Peer discovery: node '" + self.node + "' selected for auto-clustering").text);
+                h.log("debug", "Peer discovery: the selected node is this node; proceed with boot");
+            } else {
+                h.log("debug", "Peer discovery: no nodes to cluster with according to backend; proceeding as a standalone node");
+            }
+            self._begins();
+            return;
+        }
+        if (isIn and not found.isChosen and found.nodes.length() > 1) {
+            var there = 0;
+            var isFirst = true;
+            for (n in found.nodes) {
+                if (self.heard.contains(n.host)) { there = there + 1; }
+                if (textLess(n.host, self.node)) { isFirst = false; }
+            }
+            if (isFirst and there == found.nodes.length() - 1) {
+                h.log("info", Lent("Peer discovery: node '" + self.node + "' selected for auto-clustering").text);
+                self._begins();
+                return;
+            }
+        }
+        if (not isDue) { return; }
+        if (self.limit >= 0 and self.tries > self.limit) { self._givesUp(a, found); return; }
+        if (self.tries % 10 != 1 or self.tries == 1) { return; }
+        if (found.nodes.length() == 0) {
+            h.log("info", Lent("Peer discovery: discovered no peer nodes to cluster with. Some discovery backends can filter nodes out "
+                + "based on a readiness criteria. Enabling debug logging might help troubleshoot.").text);
+        } else {
+            h.log("info", "Peer discovery: no nodes available for auto-clustering; waiting before retrying...");
+        }
+    }
+    safe modifier func _givesUp(a: Asking, found: Listing): void {
+        let h = self.home;
+        if (not found.isChosen) {
+            # (one that is there and comes before this one by name begins, as soon as it has waited as long)
+            for (n in found.nodes) {
+                if (self.heard.contains(n.host) and textLess(n.host, self.node)) {
+                    if (self.tries % 10 == 1) { h.log("info", Lent("waiting for node " + n.host + " to begin a cluster").text); }
+                    return;
+                }
+            }
+        }
+        h.log("error", "Peer discovery: could not discover and join another node; proceeding as a standalone node");
+        self._begins();
+    }
+
+    # ---- with the nodes of the configuration
 
     func _first(): string {
         var best = self.nodes[0];
@@ -92,6 +319,10 @@ pub class Discovery {
         let now = self.home.nowMs();
         if (self.isOver or now < self.nextAt) { return; }
         self.nextAt = now + self.interval;
+        match self.asking {
+            Some(a) => { self._tickAsking(a); return; }
+            None => {}
+        }
         let h = self.home;
         var there = false;
         for (n in self.heard.keys()) {

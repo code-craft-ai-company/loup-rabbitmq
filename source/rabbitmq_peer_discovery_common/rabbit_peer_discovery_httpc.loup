@@ -1,0 +1,121 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_peer_discovery_common/src/rabbit_peer_discovery_httpc.erl
+
+# What backends ask of web servers: URLs, what the answers mean, and whether a proxy is in between.
+
+from rabbit.rabbit_cuttlefish import (ListenAddress);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_httpc import (HttpTarget, WebAnswer, httpTarget);
+from rabbit_common.rabbit_json import (parseJson);
+from rabbit_common.rabbit_misc import (textBefore);
+from rabbit_common.terms import (ListOf);
+from rabbitmq_peer_discovery_common.rabbit_peer_discovery_config import (DiscoverySettings);
+from rabbitmq_web_dispatch.http import (percentEncoded);
+
+pub const DISCOVERY_HTTP_MS: int = 2250;
+pub const URL_ENCODED: string = "application/x-www-form-urlencoded";
+
+# What may stand in a path as it is (RFC 3986, 3.3), slashes aside.
+const IN_PATHS: string = "!$&'()*+,;=:@";
+func pathPart(text: string): string {
+    # (it writes a blank as forms have it)
+    var out = percentEncoded(text).replace("+", "%20");
+    for (i in 0..IN_PATHS.length()) {
+        let c = IN_PATHS.substring(i, i + 1);
+        let coded = percentEncoded(c);
+        if (coded != c) { out = out.replace(coded, c); }
+    }
+    return out;
+}
+pub func pathOf(segments: list[string]): string {
+    var out: list[string] = [];
+    for (s in segments) { out.push(pathPart(s)); }
+    return "/" + out.join("/");
+}
+pub func uriOf(scheme: string, host: string, port: int, path: string, query: string): HttpTarget {
+    var h = host;
+    if (h.contains(":") and not h.startsWith("[")) { h = "[" + h + "]"; }
+    var p = path;
+    if (not p.startsWith("/")) { p = "/" + p; }
+    if (query != "") { p = p + "?" + query; }
+    return httpTarget(scheme + "://" + h + ":" + port.to_string() + p);
+}
+
+## What came, or why nothing of use did.
+pub class WebFinding {
+    ## An empty list if there was nothing, or nothing that can be read.
+    pub let value: FieldValue;
+    pub let problem: string;
+    ## Why what came cannot be read.
+    pub let unread: string;
+    pub func constructor(value: FieldValue, problem: string, unread: string) {
+        self.value = value;
+        self.problem = problem;
+        self.unread = unread;
+    }
+}
+pub safe func webFinding(a: WebAnswer): WebFinding {
+    let nothing = ListOf();
+    let none = nothing.value();
+    if (a.status == 0) { return WebFinding(none, a.problem, ""); }
+    if (a.status == 204) { return WebFinding(none, "", ""); }
+    if (a.status != 200 and a.status != 201) { return WebFinding(none, a.status.to_string(), ""); }
+    if (a.body == "") { return WebFinding(none, "", ""); }
+    let kind = textBefore(a.header("content-type"), ";").trim();
+    if (kind != "" and kind != "application/json") { return WebFinding(none, "", "the answer is of type " + kind); }
+    var why = "";
+    try {
+        let v = parseJson(a.body);
+        return WebFinding(v, "", "");
+    } catch (Exception as e) { why = e.message; }
+    return WebFinding(none, "", why);
+}
+
+## The proxies of the configuration.
+pub class WebProxies {
+    var plain: ListenAddress?;
+    var secure: ListenAddress?;
+    let exclusions: list[string];
+    ## What is wrong with them, "" if nothing is.
+    pub var problem: string;
+    pub safe func constructor(s: DiscoverySettings) {
+        self.plain = None;
+        self.secure = None;
+        self.exclusions = [];
+        self.problem = "";
+        if (not s.hasAny("proxy")) { return; }
+        self.plain = self._address(s.text("proxy.http_proxy", "HTTP_PROXY", ""), "http");
+        self.secure = self._address(s.text("proxy.https_proxy", "HTTPS_PROXY", ""), "https");
+        let given = s.several("proxy.proxy_exclusions", "PROXY_EXCLUSIONS");
+        for (x in given) { self.exclusions.push(x.value); }
+    }
+    modifier func _address(url: string, scheme: string): ListenAddress? {
+        if (url == "" or url == "undefined") { return None; }
+        var whole = url;
+        if (not url.startsWith(scheme)) { whole = scheme + "://" + url; }
+        let t = httpTarget(whole);
+        if (t.problem != "") { self.problem = t.problem; return None; }
+        # (whatever the scheme, a proxy is at port 80 unless it says otherwise)
+        var port = t.port;
+        let rest = whole.substring(whole.indexOf("://") + 3, whole.length());
+        if (not hasPort(textBefore(rest, "/"))) { port = 80; }
+        return Some(ListenAddress(t.host, port));
+    }
+    func _isLeftOut(host: string): bool {
+        for (x in self.exclusions) {
+            if (x == host) { return true; }
+            if (x.startsWith("*.") and host.endsWith(x.substring(1, x.length()))) { return true; }
+        }
+        return false;
+    }
+    ## The proxy to go by, none if it goes straight there.
+    pub func towards(t: HttpTarget): ListenAddress? {
+        if (self._isLeftOut(t.host)) { return None; }
+        if (t.isTls) { return self.secure; }
+        return self.plain;
+    }
+}
+func hasPort(authority: string): bool { return authority.lastIndexOf(":") > authority.lastIndexOf("]"); }
