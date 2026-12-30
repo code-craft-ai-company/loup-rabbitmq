@@ -1,0 +1,216 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_tracing/src/rabbit_tracing_consumer.erl
+
+# A trace: a client within the broker that gets what the firehose says, and what that looks like in a file.
+
+from io.buffer import (BufferView);
+from amqp_client.amqp_connection import (AmqpClient, ClientReply, ClientUser);
+from amqp_client.amqp_uri import (AmqpParams);
+from rabbit.mc import (decodeProperties);
+from rabbit.outgoing import (OutgoingLines);
+from rabbit.rabbit_trace import (TRACE_EXCHANGE);
+from rabbit_common.lent import (Lent);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_TABLE);
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicConsume, MethodRecord, QueueBind, QueueDeclare);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbit_common.rabbit_misc import (base64, formatFieldTerm, lookupField, textOfCodes);
+from rabbit_common.terms import (MapOf, numberAt, textAt);
+from rabbitmq_web_dispatch.http import (dateText);
+
+const MAIN: int = 1;
+const MOST_LINES: int = 100;
+const RULE: string = "================================================================================";
+
+# ---- what is written
+
+func textsUnder(headers: FieldValue, key: string): list[string] {
+    var out: list[string] = [];
+    match lookupField(headers.items, key) {
+        Some(v) => { for (e in v.items) { out.push(e.value.text); } }
+        None => {}
+    }
+    return out;
+}
+func termOf(texts: list[string]): string {
+    var out: list[string] = [];
+    for (t in texts) { if (t == "") { out.push("<<>>"); } else { out.push("<<\"" + t + "\">>"); } }
+    return "[" + out.join(",") + "]";
+}
+# As upstream prints a table: its three parts, and `true` and numbers as they are.
+func tableTerm(items: list[TableEntry]): string {
+    let t = FieldValue.table(items);
+    return formatFieldTerm(t);
+}
+## Bytes that are no UTF-8 are taken for Latin-1.
+pub func payloadText(v: BufferView): string {
+    if (v.length() == 0) { return ""; }
+    try { return v.toText(); } catch (Exception as e) {}
+    var codes: list[int] = [];
+    for (i in 0..v.length()) {
+        let b = v.byteAt(i) as int;
+        if (b < 128) { codes.push(b); } else {
+            codes.push(192 | b >> 6);
+            codes.push(128 | b & 63);
+        }
+    }
+    return textOfCodes(codes);
+}
+func jsonTexts(all: list[string]): FieldValue {
+    var out: list[TableEntry] = [];
+    for (s in all) { out.push(TableEntry("", FieldValue.longstr(s))); }
+    return FieldValue.array(out);
+}
+
+## What a message of the firehose is in a log: `most` bytes of the payload, all of it with -1.
+pub safe func logRecord(isJson: bool, key: string, props: BufferView, body: BufferView, most: int, at: int): string {
+    let parsed = decodeProperties(props);
+    let headers = FieldValue.table(parsed.headers);
+    let isPublished = key.startsWith("publish.");
+    var payload = body;
+    if (most >= 0 and body.length() > most) { payload = body.slice(0, most); }
+    var kind = "received";
+    var queue = "none";
+    if (isPublished) { kind = "published"; } else { queue = key.substring(8, key.length()); }
+    let routed = textsUnder(headers, "routed_queues");
+    let keys = textsUnder(headers, "routing_keys");
+    var properties: list[TableEntry] = [];
+    match lookupField(parsed.headers, "properties") {
+        Some(p) => { if (p.tag == TAG_TABLE) { properties = p.items; } }
+        None => {}
+    }
+    if (isJson) {
+        let m = MapOf();
+        m.number("channel", numberAt(headers, "channel", 0));
+        m.text("connection", textAt(headers, "connection"));
+        m.text("exchange", textAt(headers, "exchange_name"));
+        m.text("node", textAt(headers, "node"));
+        m.text("payload", base64(payload.toBytes()));
+        m.add("properties", FieldValue.table(properties));
+        m.text("queue", queue);
+        if (isPublished) { m.add("routed_queues", jsonTexts(routed)); } else { m.text("routed_queues", "none"); }
+        m.add("routing_keys", jsonTexts(keys));
+        m.text("timestamp", dateText(at));
+        m.text("type", kind);
+        m.text("user", textAt(headers, "user"));
+        m.text("vhost", textAt(headers, "vhost"));
+        return jsonOf(m.value()) + "\n";
+    }
+    var out = ["", RULE, dateText(at) + ": Message " + kind, "",
+        "Node:         " + textAt(headers, "node"),
+        "Connection:   " + textAt(headers, "connection"),
+        "Virtual host: " + textAt(headers, "vhost"),
+        "User:         " + textAt(headers, "user"),
+        "Channel:      " + numberAt(headers, "channel", 0).to_string(),
+        "Exchange:     " + textAt(headers, "exchange_name"),
+        "Routing keys: " + termOf(keys)];
+    if (isPublished) { out.push("Routed queues: " + termOf(routed)); } else { out.push("Queue:        " + queue); }
+    out.push("Properties:   " + tableTerm(properties));
+    out.push("Payload: ");
+    out.push(payloadText(payload));
+    return out.join("\n") + "\n";
+}
+
+# ---- the client
+
+## Whom a tracer tells what becomes of it.
+pub interface TracerHome {
+    func lines(): OutgoingLines;
+    func wallMs(): int;
+    func write(tracer: int, text: string): void;
+    func tracerRuns(tracer: int): void;
+    func tracerEnded(tracer: int, why: string): void;
+}
+
+pub class Tracer implements ClientUser {
+    let number: int;
+    let home: TracerHome;
+    let pattern: string;
+    let isJson: bool;
+    let most: int;
+    var line: int;
+    ## "" until it is there.
+    pub var queue: string;
+    var isOver: bool;
+    var kept: list[string];
+    pub func constructor(number: int, home: TracerHome, pattern: string, isJson: bool, most: int) {
+        self.number = number;
+        self.home = home;
+        self.pattern = pattern;
+        self.isJson = isJson;
+        self.most = most;
+        self.line = 0;
+        self.queue = "";
+        self.isOver = false;
+        self.kept = [];
+    }
+    pub safe modifier func start(vhost: string, user: string, password: string): void {
+        let ways = ["PLAIN"];
+        let p = AmqpParams(true, false, "", 0, true, user, true, password, vhost, ways, 0, 0, 0, -1);
+        let o = self.home.lines();
+        self.line = o.open(p, "", self, false);
+    }
+    ## Writes what there is, and leaves.
+    pub safe modifier func stop(): void {
+        self.flush();
+        self.isOver = true;
+        let o = self.home.lines();
+        o.close(self.line);
+    }
+    pub safe modifier func flush(): void {
+        if (self.kept.length() == 0) { return; }
+        let text = self.kept.join("");
+        self.kept = [];
+        let h = self.home;
+        h.write(self.number, Lent(text).text);
+    }
+    func _client(): AmqpClient? { return self.home.lines().client(self.line); }
+    safe func _cast(m: MethodRecord): void {
+        match self._client() {
+            Some(c) => { c.cast(MAIN, m); }
+            None => {}
+        }
+    }
+    safe modifier func _fails(why: string): void {
+        if (self.isOver) { return; }
+        self.stop();
+        let h = self.home;
+        h.tracerEnded(self.number, why);
+    }
+    pub safe modifier func connectionOpened(): void {
+        match self._client() {
+            Some(c) => { c.openChannel(MAIN); }
+            None => {}
+        }
+    }
+    pub safe modifier func replied(channel: int, what: ClientReply): void {
+        if (self.isOver) { return; }
+        let none: list[TableEntry] = [];
+        if (what.name == "channel.open_ok") {
+            self._cast(QueueDeclare(0, "", false, false, true, false, false, none));
+        } else if (what.name == "queue.declare_ok") {
+            self.queue = what.queue;
+            self._cast(QueueBind(0, self.queue, TRACE_EXCHANGE, self.pattern, false, none));
+        } else if (what.name == "queue.bind_ok") {
+            self._cast(BasicConsume(0, self.queue, "", false, true, false, false, none));
+        } else if (what.name == "basic.consume_ok") {
+            let h = self.home;
+            h.tracerRuns(self.number);
+        }
+    }
+    pub safe modifier func delivered(channel: int, tag: int, exchange: string, key: string, isRedelivered: bool, props: BufferView,
+            body: BufferView): void {
+        if (self.isOver) { return; }
+        self.kept.push(logRecord(self.isJson, key, props, body, self.most, self.home.wallMs()));
+        if (self.kept.length() >= MOST_LINES) { self.flush(); }
+    }
+    pub func confirmed(channel: int, seq: int, multiple: bool, isTaken: bool): void {}
+    pub safe modifier func consumerCancelled(channel: int, tag: string): void { self._fails("the consumer was cancelled"); }
+    pub safe modifier func channelClosed(channel: int, code: int, text: string): void {
+        self._fails("{shutdown,{server_initiated_close," + code.to_string() + ",<<\"" + text + "\">>}}");
+    }
+    pub func connectionBlocked(on: bool): void {}
+    pub safe modifier func connectionEnded(why: string): void { self._fails(why); }
+}

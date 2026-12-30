@@ -27,6 +27,7 @@ from rabbit.amqqueue import (AmqQueue, PlacedQueues, CLASSIC, IN, JOINING, LEAVI
     readQueue);
 from rabbit.rabbit_stream_coordinator import (CoordinatorHome, StreamCoordinator);
 from rabbit.rabbit_stream_msg import (STREAM_ELECT, isForCoordinator, streamFrame, streamWriteCommand);
+from rabbit.rabbit_trace import (TraceWish);
 from rabbit.rabbit_stream_queue import (STREAM_LEADS, StreamDisk, StreamHome, StreamJob, StreamMember, isStreamKey, streamOfKey);
 from rabbit.mc import (Message);
 from rabbit.rabbit_amqqueue import (QueueSettings, deliveryTime, textArg);
@@ -120,7 +121,10 @@ class AdminTask implements OpWaiter {
     let work: AdminWork;
     # What is to be told when it is done.
     let events: EventLog;
-    pub func constructor(broker: Broker, work: AdminWork, events: EventLog) {
+    # What is to be traced then.
+    let wishes: list[TraceWish];
+    pub func constructor(broker: Broker, work: AdminWork, events: EventLog, wishes: list[TraceWish]) {
+        self.wishes = wishes;
         self.broker = broker;
         self.work = work;
         self.events = events;
@@ -136,6 +140,7 @@ class AdminTask implements OpWaiter {
         } else if (name != "") {
             w.finished(Lent(name + ": " + explanation).text);
         } else {
+            for (x in self.wishes) { b.trace(x.vhost, x.on); }
             b.tell(self.events);
             w.finished("");
         }
@@ -300,6 +305,14 @@ pub interface BrokerPart {
     func letGo(): void;
     ## Answers a question into `to`, unless someone else has the answer.
     func answerTo(command: string, request: FieldValue, to: ListOf): void;
+}
+## One that answers later.
+pub interface PartAsk {
+    func heeds(request: FieldValue, by: Asker): void;
+}
+class PartAskOf {
+    pub let of: PartAsk;
+    pub func constructor(of: PartAsk) { self.of = of; }
 }
 const MOST_ROUNDS: int = 50;
 class PartOf {
@@ -484,7 +497,10 @@ class BrokerExtras {
     ## The exchange that was made last is a sharded one.
     pub var getsShards: bool;
     pub var hadSharding: bool;
+    ## The part that has to do with traces.
+    pub var tracer: PartAskOf?;
     pub func constructor() {
+        self.tracer = None;
         self.pluginsOf = {};
         self.sharedPlugins = "";
         self.sharedToo = [];
@@ -495,6 +511,7 @@ class BrokerExtras {
         self.getsShards = false;
         self.hadSharding = false;
     }
+    pub modifier func asksFor(p: PartAskOf?): void { self.tracer = p; }
 }
 
 # What the broker is in the middle of.
@@ -665,6 +682,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.quorum.members = {};
         self.quorum.workers = {};
         self.quorum.workersByName = {};
+        let x = self.extras;
+        x.asksFor(None);
         self.quorum.clients = {};
         self.quorum.clientsOf = {};
         self.waits.classics = {};
@@ -862,6 +881,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             }
             for (p in self.parts) { p.of.work(); }
             if (self.metrics.events.all.length() > 0) { self._publishEvents(); }
+            if (self._hasTraces()) { self._publishTraces(); }
             for (c in realm.takeClosings()) {
                 self.closeConnections(c.user, c.vhost, c.why);
                 for (p in self.parts) { p.of.forced(c.user, c.vhost, c.why); }
@@ -891,7 +911,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             on = self.doing.results.length() > 0 or self.doing.called.length() > 0 or self.quorum.letters.length() > 0 or self.quorum.taken.length() > 0
                 or self.waits.unsettled.length() > 0 or desk.hasNews()
                 or self.metrics.events.all.length() > 0 or self.flows.busy.length() > 0 or self.flows.mail.length() > 0
-                    or realm.closings.length() > 0 or ra.hasWork();
+                    or realm.closings.length() > 0 or ra.hasWork() or self._hasTraces();
             for (p in self.parts) { if (p.of.hasWork()) { on = true; } }
             rounds = rounds + 1;
             if (on and rounds >= MOST_ROUNDS and self.parts.length() > 0) {
@@ -1667,6 +1687,38 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
     }
 
+    ## The virtual host is traced on this node from now on, or no more.
+    pub safe modifier func trace(vhost: string, on: bool): void {
+        let d = self.realm.definitions;
+        let t = d.tracing;
+        let isNews = t.turn(vhost, on);
+        var what = "Tracing is already disabled";
+        if (isNews and on) { what = "Enabling tracing"; } else if (isNews) { what = "Disabling tracing"; } else if (on) { what = "Tracing is already enabled"; }
+        self.log("info", what + " for vhost '" + vhost + "'");
+    }
+    func _hasTraces(): bool {
+        let d = self.realm.definitions;
+        return d.tracing.hasNotes();
+    }
+    # These are of no other exchange, so that they lead to no more of them.
+    safe modifier func _publishTraces(): void {
+        let d = self.realm.definitions;
+        let t = d.tracing;
+        let all = t.takeNotes();
+        for (n in all) {
+            match self.realm.vhostNamed(n.vhost) {
+                Some(v) => {
+                    v.publishEvent(n.message);
+                    v.settle();
+                }
+                None => {}
+            }
+        }
+    }
+    safe modifier func _heedWishes(all: list[TraceWish]): void {
+        for (w in all) { self.trace(w.vhost, w.on); }
+    }
+
     func _running(): list[string] {
         var out = [self.nodeName];
         for (n in self.links.upNodes()) { out.push(n); }
@@ -1676,8 +1728,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let w = what;
         let meta = self.meta;
         let trial = self.realm.trial(meta.version);
+        let d = self.realm.definitions;
+        let tracing = d.tracing;
+        var wishes: list[TraceWish] = [];
         try {
-            w.work(trial);
+            try { w.work(trial); } finally { wishes = tracing.takeWishes(); }
             if (self.host.hasPlugin(SHARDING_PLUGIN)) { shardExchanges(trial, self._running(), self.host); }
         } catch (AdminError as e) {
             w.finished(e.message);
@@ -1687,8 +1742,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             return;
         }
         match changeOp(self.realm.definitions, trial.definitions, meta.version, meta.isShared()) {
-            Some(op) => { let n = self.submit(op, AdminTask(self, w, trial.definitions.events)); }
+            Some(op) => { let n = self.submit(op, AdminTask(self, w, trial.definitions.events, wishes)); }
             None => {
+                self._heedWishes(wishes);
                 self.tell(trial.definitions.events);
                 w.finished("");
             }
@@ -2449,6 +2505,20 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         return isDone;
     }
     pub modifier func addPart(p: BrokerPart): void { self.parts.push(PartOf(p)); }
+    pub safe modifier func tracedBy(p: PartAsk): void {
+        let x = self.extras;
+        x.asksFor(Some(PartAskOf(p)));
+    }
+    ## What is asked of the plugin that keeps traces.
+    pub safe modifier func askTracer(request: FieldValue, by: Asker): void {
+        match self.extras.tracer {
+            Some(t) => {
+                let p = t.of;
+                p.heeds(request, by);
+            }
+            None => {}
+        }
+    }
     ## Rows; none if no part knows of it.
     pub safe modifier func askParts(command: string, request: FieldValue): FieldValue {
         let out = ListOf();

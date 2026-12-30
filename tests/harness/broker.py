@@ -26,7 +26,7 @@ class Broker:
             plugins = list(plugins) + ["rabbitmq_auth_backend_http"]
             with open(self.plugins_file, "w") as f:
                 f.write("[" + ",".join(plugins) + "].\n")
-            config += "auth_backends.1.authn = internal\nauth_backends.1.authz = http\n"
+            config += "\nauth_backends.1.authn = internal\nauth_backends.1.authz = http\n"
             for what in "user", "vhost", "resource", "topic":
                 config += "auth_http.%s_path = %s/%s\n" % (what, asked, what)
         if plugins or config:

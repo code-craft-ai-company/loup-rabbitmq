@@ -446,7 +446,7 @@ def test_configuration():
         c.close()
         log = open(s.log).read()
         assert "vm_memory_high_watermark" not in log, log
-        assert "auth_oauth2.resource_server_id is for a plugin" in log, log
+        assert "auth_oauth2.resource_server_id" not in log, log
         assert "se#cret" not in log and "from-outside" not in log
 
 

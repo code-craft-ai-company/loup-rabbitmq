@@ -1,0 +1,106 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_top/src/rabbit_top_extension.erl
+# Ports: deps/rabbitmq_top/src/rabbit_top_wm_processes.erl
+# Ports: deps/rabbitmq_top/src/rabbit_top_wm_process.erl
+# Ports: deps/rabbitmq_top/src/rabbit_top_wm_ets_tables.erl
+
+# The HTTP API of rabbitmq_top. There are no ETS tables here, so that the list of those is always empty.
+
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, textAt, textList);
+from rabbitmq_management.rabbit_mgmt_db import (questionFor, saidByNodes);
+from rabbitmq_management.rabbit_mgmt_util import (Call, Worker, halt, notFound);
+from rabbitmq_management.rabbit_mgmt_wm_stats import (askNodes);
+from rabbitmq_management_agent.rabbit_mgmt_format import (nodeOfPid);
+from rabbitmq_top.rabbit_top_util import (topRows, topSortKey);
+
+## See `API` in rabbit_mgmt_dispatcher.loup.
+pub const TOP_API: list[string] = [
+    "top/:node|top_processes|read|admin|",
+    "top/ets/:node|top_tables|read|admin|",
+    "process/:pid|top_process|read|admin|"];
+
+func paramOf(c: Call, name: string, otherwise: string): string {
+    match c.request.param(name) {
+        Some(t) => { return t; }
+        None => { return otherwise; }
+    }
+}
+func rowCount(c: Call): int {
+    match parseInt(paramOf(c, "row_count", "20")) {
+        Ok(n) => { if (n >= 0) { return n; } }
+        Err(e) => {}
+    }
+    throw halt(500, "internal_server_error", "Internal Server Error");
+}
+
+pub safe func topApi(call: Call): void {
+    let c = call;
+    var node = "";
+    if (c.route == "top_process") { node = nodeOfPid(c.id("pid")); } else { node = c.id("node"); }
+    if (not c.stage.broker.isInCluster(node)) { throw notFound(); }
+    if (c.route == "top_tables") {
+        let m = MapOf();
+        m.text("node", node);
+        m.number("row_count", rowCount(c));
+        m.add("ets_tables", ListOf().value());
+        c.reply(m.value());
+        return;
+    }
+    let q = questionFor("top", c.spans(false));
+    q.text("node", node);
+    askNodes(c, TopShown(c, node), 0, q);
+}
+class TopShown implements Worker {
+    let call: Call;
+    let node: string;
+    pub func constructor(call: Call, node: string) {
+        self.call = call;
+        self.node = node;
+    }
+    safe func _rows(said: FieldValue): list[FieldValue] {
+        var out: list[FieldValue] = [];
+        match fieldNamed(said, self.node) {
+            Some(l) => { for (e in l.items) { out.push(e.value); } }
+            None => {}
+        }
+        return out;
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        let said = saidByNodes(v);
+        let rows = self._rows(said);
+        if (c.route == "top_process") {
+            for (r in rows) {
+                if (textAt(r, "pid") == c.id("pid")) {
+                    let m = MapOf();
+                    for (e in r.items) { m.add(e.key, e.value); }
+                    m.text("current_stacktrace", "[]");
+                    m.flag("trap_exit", false);
+                    m.add("monitors", textList([]));
+                    m.add("monitored_by", textList([]));
+                    c.reply(m.value());
+                    return;
+                }
+            }
+            throw notFound();
+        }
+        let n = rowCount(c);
+        let l = ListOf();
+        let key = topSortKey(paramOf(c, "sort", ""), "reduction_delta");
+        for (r in topRows(rows, key, paramOf(c, "sort_reverse", "") == "true", n)) {
+            let m = MapOf();
+            for (e in r.items) { if (e.key != "links") { m.add(e.key, e.value); } }
+            l.add(m.value());
+        }
+        let m = MapOf();
+        m.text("node", self.node);
+        m.number("row_count", n);
+        m.add("processes", l.value());
+        c.reply(m.value());
+    }
+}

@@ -1,0 +1,147 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_trace.erl
+
+# The firehose: a copy of each message that is published to a traced virtual host, or delivered from it, goes to
+# `amq.rabbitmq.trace` with what is known about it in its headers. A node says for itself which virtual hosts it traces.
+
+from io.buffer import (BufferView);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONG, TAG_SIGNEDINT);
+from rabbit.mc import (Message, decodeProperties, newMessage, propertyList);
+
+pub const TRACE_EXCHANGE: string = "amq.rabbitmq.trace";
+# Only `headers`.
+const HEADERS_FLAG: int = 8192;
+
+func shortText(s: string): string {
+    # (a routing key has at most 255 bytes, and one of these has a word more than the name in it)
+    var n = s.length();
+    while (s.substring(0, n).byteLength() > 255) { n = n - 1; }
+    return s.substring(0, n);
+}
+
+func textArray(all: list[string]): FieldValue {
+    var out: list[TableEntry] = [];
+    for (s in all) { out.push(TableEntry("", FieldValue.longstr(s))); }
+    return FieldValue.array(out);
+}
+# As upstream writes a number: with 32 bits, whether it fits or not.
+func signedInt(n: int): FieldValue {
+    var low = n & 4294967295;
+    if (low >= 2147483648) { low = low - 4294967296; }
+    return FieldValue.number(TAG_SIGNEDINT, low);
+}
+# The last one comes first, as upstream puts each before those that it has.
+func tracedProperties(props: BufferView): FieldValue {
+    let all = propertyList(props);
+    var out: list[TableEntry] = [];
+    for (var i = all.length() - 1; i >= 0; i = i - 1) {
+        let e = all[i];
+        let v = e.value;
+        if (v.tag == TAG_LONG) { out.push(TableEntry(e.key, signedInt(v.num))); } else { out.push(e); }
+    }
+    return FieldValue.table(out);
+}
+
+## Who published a message, or gets it. `channel` is 0 where the protocol has none.
+pub class TracedBy {
+    pub let node: string;
+    pub let vhost: string;
+    pub let connection: string;
+    pub let channel: int;
+    pub let user: string;
+    pub func constructor(node: string, vhost: string, connection: string, channel: int, user: string) {
+        self.node = node;
+        self.vhost = vhost;
+        self.connection = connection;
+        self.channel = channel;
+        self.user = user;
+    }
+}
+
+safe func traceMessage(key: string, m: Message, by: TracedBy, more: list[TableEntry]): Message {
+    let keys = m.routingKeys;
+    var headers: list[TableEntry] = [TableEntry("exchange_name", FieldValue.longstr(m.exchange)),
+        TableEntry("routing_keys", textArray(keys)), TableEntry("properties", tracedProperties(m.props)),
+        TableEntry("node", FieldValue.longstr(by.node))];
+    for (e in more) { headers.push(e); }
+    let w = WireWriter(512);
+    w.u16(HEADERS_FLAG);
+    w.table(headers);
+    let props = w.view();
+    return newMessage(TRACE_EXCHANGE, shortText(key), props, m.body, decodeProperties(props));
+}
+func byEntries(by: TracedBy): list[TableEntry] {
+    var out = [TableEntry("vhost", FieldValue.longstr(by.vhost)), TableEntry("connection", FieldValue.longstr(by.connection)),
+        TableEntry("channel", signedInt(by.channel)), TableEntry("user", FieldValue.longstr(by.user))];
+    return out;
+}
+## `queues` are those that it is routed to.
+pub safe func publishTrace(m: Message, queues: list[string], by: TracedBy): Message {
+    var more = byEntries(by);
+    more.push(TableEntry("routed_queues", textArray(queues)));
+    return traceMessage("publish." + m.exchange, m, by, more);
+}
+pub safe func deliverTrace(m: Message, queue: string, isAgain: bool, by: TracedBy): Message {
+    var again = 0;
+    if (isAgain) { again = 1; }
+    var more: list[TableEntry] = [TableEntry("redelivered", signedInt(again))];
+    for (e in byEntries(by)) { more.push(e); }
+    return traceMessage("deliver." + queue, m, by, more);
+}
+
+## One to publish.
+pub class TraceNote {
+    pub let vhost: string;
+    pub let message: Message;
+    pub func constructor(vhost: string, message: Message) {
+        self.vhost = vhost;
+        self.message = message;
+    }
+}
+
+## A virtual host is to be traced from now on, or no more.
+pub class TraceWish {
+    pub let vhost: string;
+    pub let on: bool;
+    pub func constructor(vhost: string, on: bool) {
+        self.vhost = vhost;
+        self.on = on;
+    }
+}
+
+## What a node traces, and what of that is not published yet.
+pub class Tracing {
+    var vhosts: dict[string, bool];
+    var notes: list[TraceNote];
+    # Of an administrator's work that may still fail.
+    var wishes: list[TraceWish];
+    pub func constructor() {
+        self.vhosts = {};
+        self.notes = [];
+        self.wishes = [];
+    }
+    pub func isOn(vhost: string): bool { return self.vhosts.length() > 0 and self.vhosts.contains(vhost); }
+    ## Whether this changed anything.
+    pub modifier func turn(vhost: string, on: bool): bool {
+        if (self.isOn(vhost) == on) { return false; }
+        if (on) { self.vhosts[vhost] = true; } else { let gone = self.vhosts.remove(vhost); }
+        return true;
+    }
+    pub modifier func add(n: TraceNote): void { self.notes.push(n); }
+    pub func hasNotes(): bool { return self.notes.length() > 0; }
+    pub modifier func takeNotes(): list[TraceNote] {
+        let all = self.notes;
+        self.notes = [];
+        return all;
+    }
+    pub modifier func wish(vhost: string, on: bool): void { self.wishes.push(TraceWish(vhost, on)); }
+    pub modifier func takeWishes(): list[TraceWish] {
+        let all = self.wishes;
+        self.wishes = [];
+        return all;
+    }
+}

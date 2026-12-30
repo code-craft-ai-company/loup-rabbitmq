@@ -1,0 +1,221 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_tracing/src/rabbit_tracing_mgmt.erl
+# Ports: deps/rabbitmq_tracing/src/rabbit_tracing_wm_traces.erl
+# Ports: deps/rabbitmq_tracing/src/rabbit_tracing_wm_trace.erl
+# Ports: deps/rabbitmq_tracing/src/rabbit_tracing_wm_files.erl
+# Ports: deps/rabbitmq_tracing/src/rabbit_tracing_wm_file.erl
+
+# The HTTP API of traces and their files, those of this node or of another one.
+
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY, TAG_TABLE);
+from rabbit_common.rabbit_misc import (isIntField);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, intOf, isText, numberAt, textAt);
+from rabbitmq_management.rabbit_mgmt_db import (QueueFacts, questionFor, saidByNodes);
+from rabbitmq_management.rabbit_mgmt_util import (Call, CallStep, Worker, badRequest, notFound);
+from rabbitmq_management.rabbit_mgmt_wm_stats import (askNodes);
+from rabbitmq_management_agent.rabbit_mgmt_format import (BASIC_STATS, PLAIN, stripPids);
+from rabbit.amqqueue import (AmqQueue);
+from rabbitmq_management_agent.rabbit_mgmt_metrics_collector import (Spans);
+from rabbitmq_tracing.rabbit_tracing_util import (safeRelativePath);
+from rabbitmq_web_dispatch.http import (HttpReply);
+
+## See `API` in rabbit_mgmt_dispatcher.loup.
+pub const TRACING_API: list[string] = [
+    "traces|trace_all|read|admin|",
+    "traces/node/:node|trace_all|read|admin|",
+    "traces/:vhost|trace_all|read|admin|",
+    "traces/node/:node/:vhost|trace_all|read|admin|",
+    "traces/:vhost/:name|trace_one|HEAD,GET,PUT,DELETE|admin|",
+    "traces/node/:node/:vhost/:name|trace_one|HEAD,GET,PUT,DELETE|admin|",
+    "trace-files|trace_files|read|admin|",
+    "trace-files/node/:node|trace_files|read|admin|",
+    "trace-files/:name|trace_file|HEAD,GET,DELETE|admin|",
+    "trace-files/node/:node/:name|trace_file|HEAD,GET,DELETE|admin|"];
+
+const CANNOT_START: string = "Something went wrong trying to start the trace - check the logs.";
+const LOOKED: int = 0;
+const CREATED: int = 1;
+const STOPPED: int = 2;
+const FILE_GONE: int = 3;
+const QUEUES: int = 4;
+const NO_ORDER: list[string] = [];
+
+pub safe func tracingApi(call: Call): void {
+    let c = call;
+    let b = c.stage.broker;
+    if (c.has("node") and not b.isInCluster(c.id("node"))) { throw badRequest("Node is not a cluster member"); }
+    let r = c.route;
+    let w = Traces(c, c.spans(true));
+    if (r == "trace_all") { w.asks("list", LOOKED); return; }
+    if (r == "trace_files") { w.asks("files", LOOKED); return; }
+    if (r == "trace_file") {
+        if (c.is_("DELETE")) { w.asks("delete", FILE_GONE); } else { w.asks("read", LOOKED); }
+        return;
+    }
+    let v = c.vhost();
+    w.asks("lookup", LOOKED);
+}
+
+# Why it cannot be, "" if it can.
+func wrongTrace(name: string, trace: FieldValue): string {
+    if (safeRelativePath(name) == None) { return "invalid trace name"; }
+    match fieldNamed(trace, "max_payload_bytes") {
+        Some(n) => { if (not isIntField(n.tag)) { return "max_payload_bytes not integer"; } }
+        None => {}
+    }
+    let format = textAt(trace, "format");
+    if (format != "json" and format != "text") { return "format not json or text"; }
+    return "";
+}
+
+class Traces implements Worker {
+    let call: Call;
+    let spans: Spans;
+    # The traces to show, once it is known how their queues are.
+    var shown: list[FieldValue];
+    var isNew: bool;
+    pub func constructor(call: Call, spans: Spans) {
+        self.call = call;
+        self.spans = spans;
+        self.shown = [];
+        self.isNew = false;
+    }
+    func _node(): string {
+        if (self.call.has("node")) { return self.call.id("node"); }
+        return self.call.stage.broker.nodeName;
+    }
+    pub safe func asks(what: string, step: int): void {
+        let m = MapOf();
+        m.text("do", what);
+        self._ask(m, step);
+    }
+    safe func _ask(what: MapOf, step: int): void {
+        let c = self.call;
+        let m = what;
+        if (c.has("vhost") and c.has("name")) { m.text("vhost", c.vhostName()); }
+        if (c.has("name")) { m.text("name", c.id("name")); }
+        let o = MapOf();
+        o.text("node", self._node());
+        o.add("tracing", m.value());
+        let q = MapOf();
+        q.add("options", o.value());
+        c.ask("tracing", q.value(), CallStep(c, self, step));
+    }
+    pub safe modifier func heard(step: int, v: FieldValue): void {
+        let c = self.call;
+        let said = saidByNodes(v);
+        if (step == QUEUES) { self._show(said); return; }
+        var answer: FieldValue? = fieldNamed(said, self._node());
+        match answer {
+            Some(a) => {
+                if (isText(a) and a.text == "undef") { answer = None; }
+            }
+            None => {}
+        }
+        match answer {
+            Some(a) => { self._heard(step, a); }
+            None => {
+                let why = "Node '" + self._node() + "' could not be contacted: {badrpc,nodedown}";
+                c.stage.broker.log("warning", why);
+                throw badRequest(why);
+            }
+        }
+    }
+    safe modifier func _heard(step: int, a: FieldValue): void {
+        let c = self.call;
+        if (step == CREATED) {
+            if (a.text != "") { throw badRequest(CANNOT_START); }
+            c.created(self.isNew);
+            return;
+        }
+        if (step == STOPPED) { c.done(); return; }
+        if (step == FILE_GONE) {
+            if (a.tag != TAG_TABLE) { throw notFound(); }
+            c.done();
+            return;
+        }
+        if (c.route == "trace_files") { c.replyList(rowsOf(a), NO_ORDER); return; }
+        if (c.route == "trace_file") {
+            if (a.tag != TAG_TABLE) { throw notFound(); }
+            let text = textAt(a, "text");
+            c.send(HttpReply(200, "text/plain; charset=utf-8", text));
+            return;
+        }
+        if (c.route == "trace_one") {
+            let isThere = a.tag == TAG_TABLE;
+            if (c.is_("PUT")) { self._create(not isThere); return; }
+            if (not isThere) { throw notFound(); }
+            if (c.is_("DELETE")) { self.asks("stop", STOPPED); return; }
+            self.shown.push(a);
+        } else { self.shown = rowsOf(a); }
+        self._askQueues();
+    }
+    safe modifier func _create(isNew: bool): void {
+        let c = self.call;
+        self.isNew = isNew;
+        let needed = ["format", "pattern"];
+        let trace = c.decodedWith(needed);
+        let why = wrongTrace(c.id("name"), trace);
+        if (why != "") { throw badRequest(why); }
+        let m = MapOf();
+        m.text("do", "create");
+        m.add("trace", trace);
+        self._ask(m, CREATED);
+    }
+
+    # ---- how the queues are
+
+    safe modifier func _askQueues(): void {
+        let c = self.call;
+        let ids = ListOf();
+        for (t in self.shown) {
+            match self._queueOf(t) {
+                Some(q) => { ids.add(intOf(q.id)); }
+                None => {}
+            }
+        }
+        if (ids.length() == 0) { self._show(FieldValue.table([])); return; }
+        let q = questionFor("queues", self.spans);
+        q.add("ids", ids.value());
+        if (not c.statsOff()) { q.flag("stats", true); }
+        askNodes(c, self, QUEUES, q);
+    }
+    func _queueOf(t: FieldValue): AmqQueue? {
+        match self.call.stage.broker.realm.vhostNamed(textAt(t, "vhost")) {
+            Some(v) => { return v.queue(textAt(t, "queue")); }
+            None => { return None; }
+        }
+    }
+    safe func _show(said: FieldValue): void {
+        let c = self.call;
+        let facts = QueueFacts(said, self.spans);
+        var rows: list[FieldValue] = [];
+        for (t in self.shown) {
+            let m = MapOf();
+            match self._queueOf(t) {
+                Some(q) => {
+                    let v = c.stage.broker.realm.vhostNamed(textAt(t, "vhost"))!;
+                    var how = BASIC_STATS;
+                    if (c.statsOff()) { how = PLAIN; }
+                    let row = facts.row(v, q, how);
+                    m.add("queue", stripPids(row.value()));
+                }
+                None => {}
+            }
+            for (e in t.items) { if (e.key != "queue") { m.add(e.key, e.value); } }
+            rows.push(m.value());
+        }
+        if (c.route == "trace_one") {
+            let one = rows[0];
+            c.reply(one);
+        } else { c.replyList(rows, NO_ORDER); }
+    }
+}
+func rowsOf(v: FieldValue): list[FieldValue] {
+    var out: list[FieldValue] = [];
+    for (e in v.items) { out.push(e.value); }
+    return out;
+}

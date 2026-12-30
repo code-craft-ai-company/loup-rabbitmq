@@ -34,6 +34,11 @@ loup run tools/precompile_ejs_templates.lpscr build/www/rabbitmq_management/js/s
 cp source/rabbitmq_federation_management/www/js/federation.js build/www/rabbitmq_management/js/
 loup run tools/precompile_ejs_templates.lpscr build/www/rabbitmq_management/js/federation_management-ejs.js \
     source/rabbitmq_federation_management/www/js/tmpl/*.ejs
+cp source/rabbitmq_top/www/js/top.js build/www/rabbitmq_management/js/
+loup run tools/precompile_ejs_templates.lpscr build/www/rabbitmq_management/js/top-ejs.js source/rabbitmq_top/www/js/tmpl/*.ejs
+cp source/rabbitmq_tracing/www/js/tracing.js build/www/rabbitmq_management/js/
+loup run tools/precompile_ejs_templates.lpscr build/www/rabbitmq_management/js/tracing-ejs.js \
+    source/rabbitmq_tracing/www/js/tmpl/*.ejs
 cp -r source/rabbitmq_web_stomp_examples/www build/www/rabbitmq_web_stomp_examples
 cp -r source/rabbitmq_web_mqtt_examples/www build/www/rabbitmq_web_mqtt_examples
 # the command line tools are the same program under other names

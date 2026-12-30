@@ -1,0 +1,147 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_top/src/rabbit_top_worker.erl
+# Ports: deps/rabbitmq_top/src/rabbit_top_app.erl
+# Ports: deps/rabbitmq_top/src/rabbit_top_sup.erl
+
+# What of a node works most. There are no processes here: the program itself, connections, channels and queues stand for those
+# that upstream has. For reductions there are the packets of a connection; other kinds have none.
+
+from rabbit.amqqueue import (AmqQueue, CLASSIC, STREAM);
+from rabbit.info import (localChannels, localConnections, localQueue);
+from rabbit.pid import (pidText);
+from rabbit.rabbit import (Broker);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.terms import (ListOf, MapOf, numberAt, textAt, textList);
+
+# So long upstream waits between two looks.
+const LOOK_MS: int = 5000;
+
+class TopSample {
+    pub let reductions: int;
+    pub let delta: int;
+    pub func constructor(reductions: int, delta: int) { self.reductions = reductions; self.delta = delta; }
+}
+
+func kindOfQueue(q: AmqQueue): string {
+    if (q.kind == CLASSIC) { return "rabbit_amqqueue_process"; }
+    if (q.kind == STREAM) { return "rabbit_stream_queue"; }
+    return "rabbit_quorum_queue";
+}
+
+pub class TopWorker {
+    let broker: Broker;
+    # By pid: what there was at the last look.
+    var seen: dict[string, TopSample];
+    var lookedAt: int;
+    pub func constructor(broker: Broker) {
+        self.broker = broker;
+        self.seen = {};
+        self.lookedAt = -LOOK_MS;
+    }
+    ## Rows of all there are; `used` is the memory of the program.
+    pub safe modifier func processes(used: int): FieldValue {
+        let b = self.broker;
+        let now = b.nowMs();
+        let isNew = now - self.lookedAt >= LOOK_MS;
+        var next: dict[string, TopSample] = {};
+        let rows = ListOf();
+        let program = MapOf();
+        program.text("type", "registered");
+        program.text("name", "rabbit");
+        rows.add(self._row(pidText(b.connectionPrefix(), 0, 0), program, used, 0, 0, [], isNew));
+        var names: dict[string, string] = {};
+        var channels: dict[string, string] = {};
+        let theChannels = localChannels(b);
+        for (e in theChannels.items) {
+            let owner = textAt(e.value, "connection");
+            var all = "";
+            match channels.get(owner) {
+                Some(t) => { all = t + " "; }
+                None => {}
+            }
+            channels[owner] = all + textAt(e.value, "pid");
+        }
+        let theConnections = localConnections(b);
+        var infos: list[FieldValue] = [];
+        for (e in theConnections.items) { infos.push(e.value); }
+        for (x in b.otherConnections()) { if (x.connection.protocolName() != "amqp10") { infos.push(x.connection.info()); } }
+        for (info in infos) {
+            let pid = textAt(info, "pid");
+            names[pid] = textAt(info, "name");
+            let m = MapOf();
+            m.text("supertype", "connection");
+            m.text("type", "rabbit_reader");
+            m.text("connection_name", textAt(info, "name"));
+            let work = numberAt(info, "recv_cnt", 0) + numberAt(info, "send_cnt", 0);
+            var links: list[string] = [];
+            match channels.get(pid) {
+                Some(t) => { let all: string = t; links = all.split(" "); }
+                None => {}
+            }
+            let row = self._row(pid, m, numberAt(info, "send_pend", 0), 0, work, links, isNew);
+            next[pid] = TopSample(work, numberAt(row, "reduction_delta", 0));
+            rows.add(row);
+        }
+        for (e in theChannels.items) {
+            let owner = textAt(e.value, "connection");
+            let m = MapOf();
+            m.text("supertype", "channel");
+            m.text("type", "rabbit_channel");
+            var name = "";
+            match names.get(owner) {
+                Some(t) => { name = t; }
+                None => {}
+            }
+            m.text("connection_name", name);
+            m.number("channel_number", numberAt(e.value, "number", 0));
+            rows.add(self._row(textAt(e.value, "pid"), m, 0, 0, 0, [owner], isNew));
+        }
+        for (v in b.realm.allVhosts()) { for (q in v.allQueues()) { self._addQueue(rows, q, isNew); } }
+        if (isNew) {
+            self.seen = next;
+            self.lookedAt = now;
+        }
+        return rows.value();
+    }
+    safe func _addQueue(to: ListOf, q: AmqQueue, isNew: bool): void {
+        let rows = to;
+        match localQueue(self.broker, q) {
+            Some(x) => {
+                let pid = textAt(x, "pid");
+                # (one that is only copied here has none)
+                if (pid == "") { return; }
+                let m = MapOf();
+                m.text("supertype", "queue");
+                m.text("type", kindOfQueue(q));
+                m.text("queue_name", q.name);
+                m.text("vhost", q.vhost);
+                rows.add(self._row(pid, m, numberAt(x, "memory", 0), 0, 0, [], isNew));
+            }
+            None => {}
+        }
+    }
+    safe func _row(pid: string, name: MapOf, memory: int, mailbox: int, reductions: int, links: list[string], isNew: bool): FieldValue {
+        var delta = reductions / 5;
+        match self.seen.get(pid) {
+            Some(s) => {
+                delta = s.delta;
+                if (isNew) { delta = (reductions - s.reductions) * 1000 / (self.broker.nowMs() - self.lookedAt); }
+            }
+            None => {}
+        }
+        let m = MapOf();
+        m.text("pid", pid);
+        m.add("name", name.value());
+        m.number("buffer_len", -1);
+        m.number("reduction_delta", delta as int);
+        m.number("memory", memory);
+        m.number("message_queue_len", mailbox);
+        m.number("reductions", reductions);
+        m.text("status", "waiting");
+        m.add("links", textList(links));
+        return m.value();
+    }
+}

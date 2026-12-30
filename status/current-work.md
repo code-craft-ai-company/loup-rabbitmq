@@ -4,7 +4,8 @@ Stages 1 to 3 of `specs/compatibility-target.md` are done: an AMQP 0-9-1 broker 
 policies, a configuration file, quorum queues and clusters. Of stage 4, the command line tools, the management interface and
 streams, AMQP 1.0, the exchange types, the endpoint for Prometheus, STOMP, Web STOMP,
 MQTT, Web MQTT, shovels, federation, TLS and the authentication backends for HTTP, LDAP, OAuth 2, the cache and
-the loopback are done, but for what belongs to later parts. Next come tracing, peer discovery, then the rest.
+the loopback are done, but for what belongs to later parts. So are tracing and `rabbitmq_top`. Next comes peer
+discovery, then the rest.
 
 ## Works
 
@@ -92,7 +93,7 @@ Upstream's texts, columns, formats (`--formatter json|csv|pretty_table|erlang|..
 missing, always with an error where something is asked for that is not there:
 
 - Commands about the Erlang machine (`eval`, `remote_shell`, `erlang_version`, `observer`, ...).
-- Tracing, `report`, `environment` and following the log.
+- `report`, `environment` and following the log.
 - Definitions in Erlang's term format; passwords hashed with pbkdf2.
 - Titles are not bold, and the `erlang` formatter prints on one line.
 - The memory of queues is an estimate from the sizes of their messages.
@@ -157,8 +158,18 @@ properties, flow control, delayed wills and reason codes; as with upstream, no s
 messages are, as upstream has it, only known to the node they were published at and only found by a filter without wildcards.
 `rabbitmq_web_mqtt` has the same by WebSockets, on port 15675 at `/ws`. The cases of upstream's suites were written again
 (`tests/harness/mqtt_suite.py`, also by WebSockets, and `mqtt_cluster.py`). A node that hears that one of its clients is at another node now
-asks that node whether it still is before it sends the client away: what it heard may be older than its own connection. There is no proxy protocol, no
-message interceptor, and no tracing yet.
+asks that node whether it still is before it sends the client away: what it heard may be older than its own connection. There is no proxy protocol, and no
+message interceptor yet.
+
+## Tracing and top
+
+`rabbitmqctl trace_on` and `trace_off` work for each virtual host on each node, with messages of every protocol but the stream one, as
+upstream has it. `rabbitmq_tracing` writes them to files (text or JSON) and has its API and page; `rabbitmq_top` shows what the program
+does. `tests/harness/tracing.py` checks both. Different:
+
+- What is traced is forgotten when the node's app stops, too (upstream keeps it until the node itself stops).
+- `rabbitmq_top` has a row for the program, and one for each connection, channel and queue. Reductions are the packets of a connection, else
+  0; there are no ETS tables, and that list is empty.
 
 ## TLS
 
@@ -335,6 +346,7 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 Each of these leaks memory; the code works around them. They were found with Loup 1.36.1. The toolchain is now Loup's `main` of 2026-12-29;
 most were not tried again with it.
 
+- `list[SomeClass].contains(a string)` compiles and crashes the program when it runs: compare a field in a loop instead.
 - (New with 1.36.2.) An enum that holds an object or a list and is given to an `async` function: `await connectTo(Endpoint.Tcp(address))` left
   256 bytes for each connection, so for each start of a shovel. Out of a list it is released (`reach` in `source/rabbit/socket_options.loup`;
   `tools/check_enums_to_async.py`).

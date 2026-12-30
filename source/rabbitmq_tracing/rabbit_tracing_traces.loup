@@ -1,0 +1,345 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_tracing/src/rabbit_tracing_traces.erl
+# Ports: deps/rabbitmq_tracing/src/rabbit_tracing_app.erl
+# Ports: deps/rabbitmq_tracing/src/rabbit_tracing_sup.erl
+# Ports: deps/rabbitmq_tracing/src/rabbit_tracing_consumer_sup.erl
+
+# The traces of a node. The virtual host of one is traced as long as there is any.
+
+from rabbit.desk import (Asker, AskerOf);
+from rabbit.outgoing import (OutgoingLines);
+from rabbit.rabbit import (Broker, BrokerPart, PartAsk);
+from rabbit.rabbit_settings import (Settings);
+from rabbit_common.lent import (Lent);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_TABLE);
+from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isText, numberAt, sayValue, textAt, textOf);
+from rabbitmq_tracing.rabbit_tracing_consumer import (Tracer, TracerHome);
+from rabbitmq_tracing.rabbit_tracing_util import (TRACING_PLUGIN, safeRelativePath);
+
+# As upstream's supervisor has it: this often in so long.
+const MOST_RESTARTS: int = 3;
+const RESTARTS_MS: int = 10000;
+
+pub class TraceFile {
+    pub let name: string;
+    pub let size: int;
+    pub func constructor(name: string, size: int) { self.name = name; self.size = size; }
+}
+pub class TraceFiles {
+    pub let files: list[TraceFile];
+    pub func constructor() { self.files = []; }
+    pub modifier func add(f: TraceFile): void { self.files.push(f); }
+}
+pub class FileText {
+    pub let isThere: bool;
+    pub let text: string;
+    pub func constructor(isThere: bool, text: string) { self.isThere = isThere; self.text = text; }
+}
+## The directory of the traces. The names are relative, and safe.
+pub interface TraceDisk {
+    func path(name: string): string;
+    ## Why it could not be written, or "".
+    func writeMore(name: string, text: string): string;
+    func all(): TraceFiles;
+    func isThere(name: string): bool;
+    func contents(name: string): FileText;
+    func delete(name: string): string;
+}
+
+class KeptTrace {
+    pub let vhost: string;
+    pub let name: string;
+    ## As they were given.
+    pub let options: FieldValue;
+    pub var tracer: Tracer?;
+    pub var number: int;
+    pub var isRunning: bool;
+    ## When it was started again.
+    pub var restarts: list[int];
+    ## Who waits to hear whether it runs.
+    pub var waiting: list[AskerOf];
+    pub func constructor(vhost: string, name: string, options: FieldValue) {
+        self.vhost = vhost;
+        self.name = name;
+        self.options = options;
+        self.tracer = None;
+        self.number = 0;
+        self.isRunning = false;
+        self.restarts = [];
+        self.waiting = [];
+    }
+    pub modifier func has(tracer: Tracer, number: int): void {
+        self.tracer = Some(tracer);
+        self.number = number;
+        self.isRunning = false;
+    }
+    pub modifier func runs(): void { self.isRunning = true; }
+    pub modifier func isWithout(): void {
+        self.tracer = None;
+        self.isRunning = false;
+    }
+    pub modifier func awaitedBy(a: Asker): void { self.waiting.push(AskerOf(a)); }
+    pub safe modifier func tell(what: string): void {
+        let all = self.waiting;
+        self.waiting = [];
+        for (w in all) {
+            let a = w.of;
+            a.answer(sayValue(textOf(what)));
+        }
+    }
+    ## Whether it may start once more.
+    pub modifier func mayRestart(now: int): bool {
+        var out: list[int] = [];
+        for (t in self.restarts) { if (now - t < RESTARTS_MS) { out.push(t); } }
+        out.push(now);
+        let n = out.length();
+        self.restarts = out;
+        return n <= MOST_RESTARTS;
+    }
+    pub func fileName(): string {
+        match safeRelativePath(self.name) {
+            Some(p) => { return p + ".log"; }
+            None => { return ""; }
+        }
+    }
+    ## Without passwords.
+    pub safe func shown(): FieldValue {
+        let m = MapOf();
+        if (self.isRunning) { m.text("queue", self.tracer!.queue); }
+        m.text("name", self.name);
+        m.text("vhost", self.vhost);
+        for (e in self.options.items) {
+            if (e.key != "name" and e.key != "vhost" and e.key != "pid" and e.key != "queue" and e.key != "tracer_connection_password") {
+                m.add(e.key, e.value);
+            }
+        }
+        return m.value();
+    }
+}
+
+pub class TraceKeeper implements BrokerPart, TracerHome, PartAsk {
+    let broker: Broker;
+    let outgoing: OutgoingLines;
+    let settings: Settings;
+    let disk: TraceDisk;
+    var traces: list[KeptTrace];
+    var last: int;
+    # Those that ended, with why.
+    var ended: dict[int, string];
+    pub func constructor(broker: Broker, outgoing: OutgoingLines, settings: Settings, disk: TraceDisk) {
+        self.broker = broker;
+        self.outgoing = outgoing;
+        self.settings = settings;
+        self.disk = disk;
+        self.traces = [];
+        self.last = 0;
+        self.ended = {};
+    }
+    func _isOn(): bool { return self.settings.management.isOn(TRACING_PLUGIN); }
+    func _at(vhost: string, name: string): int {
+        for ((i, t) in self.traces.enumerate()) { if (t.vhost == vhost and t.name == name) { return i; } }
+        return -1;
+    }
+    func _hasIn(vhost: string): bool {
+        for (t in self.traces) { if (t.vhost == vhost) { return true; } }
+        return false;
+    }
+
+    # ---- for the tracers
+
+    pub func lines(): OutgoingLines { return self.outgoing; }
+    pub func wallMs(): int { return self.broker.wallMs(); }
+    pub safe modifier func write(tracer: int, text: string): void {
+        for (t in self.traces) {
+            if (t.number == tracer) {
+                let why = self.disk.writeMore(Lent(t.fileName()).text, text);
+                if (why != "") { self.broker.log("error", "Trace '" + t.name + "' cannot be written: " + why); }
+            }
+        }
+    }
+    pub safe modifier func tracerRuns(tracer: int): void {
+        for (t in self.traces) {
+            if (t.number == tracer) {
+                # (it is there from now on, though nothing may come)
+                let file = t.fileName();
+                let why = self.disk.writeMore(Lent(file).text, "");
+                if (why != "") { self.ended[tracer] = why; return; }
+                t.runs();
+                self.broker.log("info", "Tracer opened log file \"" + self.disk.path(Lent(file).text) + "\" with format "
+                    + textAt(t.options, "format"));
+                t.tell("");
+            }
+        }
+    }
+    pub safe modifier func tracerEnded(tracer: int, why: string): void { self.ended[tracer] = why; }
+
+    # ---- traces
+
+    safe modifier func _start(of: KeptTrace): void {
+        let t = of;
+        let o = t.options;
+        self.last = self.last + 1;
+        var user = self.settings.more.tracing.username;
+        var password = self.settings.more.tracing.password;
+        if (fieldNamed(o, "tracer_connection_username") == None or textAt(o, "tracer_connection_username") != "") {
+            if (fieldNamed(o, "tracer_connection_username") != None) { user = textAt(o, "tracer_connection_username"); }
+            if (fieldNamed(o, "tracer_connection_password") != None) { password = textAt(o, "tracer_connection_password"); }
+        }
+        let tracer = Tracer(self.last, self, textAt(o, "pattern"), textAt(o, "format") == "json", numberAt(o, "max_payload_bytes", -1));
+        t.has(tracer, self.last);
+        tracer.start(t.vhost, user, password);
+    }
+    safe modifier func _create(vhost: string, name: string, options: FieldValue, by: Asker): void {
+        let i = self._at(vhost, name);
+        let a = by;
+        if (i >= 0) { a.answer(sayValue(textOf("already started"))); return; }
+        let isFirst = not self._hasIn(vhost);
+        let t = KeptTrace(vhost, name, options);
+        self.traces.push(t);
+        let b = self.broker;
+        if (isFirst) { b.trace(vhost, true); }
+        t.awaitedBy(by);
+        self._start(t);
+    }
+    safe modifier func _halt(of: KeptTrace): void {
+        let t = of;
+        match t.tracer {
+            Some(x) => {
+                let was = t.isRunning;
+                x.stop();
+                if (was) { self.broker.log("info", "Tracer closed log file \"" + self.disk.path(Lent(t.fileName()).text) + "\""); }
+            }
+            None => {}
+        }
+        t.isWithout();
+    }
+    safe modifier func _stop(vhost: string, name: string): void {
+        let i = self._at(vhost, name);
+        if (i >= 0) {
+            let t = self.traces[i];
+            self._halt(t);
+            let gone = self.traces.remove(i);
+            t.tell("stopped");
+        }
+        let b = self.broker;
+        if (not self._hasIn(vhost)) { b.trace(vhost, false); }
+    }
+    safe modifier func _again(number: int, why: string): void {
+        for (t in self.traces) {
+            if (t.number == number) {
+                let wasRunning = t.isRunning;
+                self._halt(t);
+                self.broker.log("error", "Tracer of trace '" + t.name + "' in virtual host '" + t.vhost + "' ended: " + why);
+                if (wasRunning and t.mayRestart(self.broker.nowMs())) { self._start(t); } else { t.tell(why); }
+                return;
+            }
+        }
+    }
+
+    # ---- as a part of the broker
+
+    pub safe modifier func tick(now: int): void {
+        if (self.traces.length() == 0 or self._isOn()) { return; }
+        # (the plugin was disabled; what is traced stays as it is, as with upstream)
+        self._leave();
+    }
+    safe modifier func _leave(): void {
+        for (t in self.traces) {
+            self._halt(t);
+            t.tell("stopped");
+        }
+        self.traces = [];
+    }
+    pub safe modifier func work(): void {
+        for (t in self.traces) {
+            match t.tracer {
+                Some(x) => { x.flush(); }
+                None => {}
+            }
+        }
+        if (self.ended.length() == 0) { return; }
+        let all = self.ended;
+        self.ended = {};
+        for (n in all.keys()) {
+            let why = all[n];
+            self._again(n, why);
+        }
+    }
+    pub func hasWork(): bool { return self.ended.length() > 0; }
+    pub func forced(user: string, vhost: string, why: string): void {}
+    pub func goodbye(now: int): bool { return true; }
+    pub safe modifier func letGo(): void { self._leave(); }
+    pub func answerTo(command: string, request: FieldValue, to: ListOf): void {}
+
+    # ---- questions
+
+    safe func _files(): FieldValue {
+        let l = ListOf();
+        let found = self.disk.all();
+        for (f in found.files) {
+            let m = MapOf();
+            m.text("name", f.name);
+            m.number("size", f.size);
+            l.add(m.value());
+        }
+        return l.value();
+    }
+    ## What came of it, or how it is: a list, a map, or a text. "" is for well done, or for not there.
+    pub safe modifier func heeds(request: FieldValue, by: Asker): void {
+        let a = by;
+        let what = textAt(request, "do");
+        let vhost = textAt(request, "vhost");
+        let name = textAt(request, "name");
+        if (not self._isOn()) { a.answer(sayValue(textOf("undef"))); return; }
+        if (what == "create") {
+            var options = FieldValue.table([]);
+            match fieldNamed(request, "trace") {
+                Some(t) => { options = t; }
+                None => {}
+            }
+            self._create(vhost, name, options, by);
+            return;
+        }
+        if (what == "list") {
+            let l = ListOf();
+            for (t in self.traces) { l.add(t.shown()); }
+            a.answer(sayValue(l.value()));
+            return;
+        }
+        if (what == "lookup") {
+            let i = self._at(vhost, name);
+            if (i < 0) { a.answer(sayValue(textOf(""))); } else { a.answer(sayValue(self.traces[i].shown())); }
+            return;
+        }
+        if (what == "stop") {
+            self._stop(vhost, name);
+            a.answer(sayValue(textOf("")));
+            return;
+        }
+        var answer = textOf("");
+        try {
+            if (what == "files") { answer = self._files(); } else { answer = self._file(what, name); }
+        } catch (Exception as e) { answer = textOf("failed"); self.broker.log("warning", "error with trace files: " + e.message); }
+        a.answer(sayValue(answer));
+    }
+    safe func _file(what: string, name: string): FieldValue {
+        match safeRelativePath(name) {
+            Some(p) => {
+                let file = p;
+                if (not self.disk.isThere(Lent(file).text)) { return textOf(""); }
+                let m = MapOf();
+                if (what == "read") {
+                    let t = self.disk.contents(Lent(file).text);
+                    if (not t.isThere) { return textOf(""); }
+                    m.text("text", t.text);
+                }
+                if (what == "delete") { m.text("error", self.disk.delete(Lent(file).text)); }
+                return m.value();
+            }
+            None => { return textOf(""); }
+        }
+    }
+}

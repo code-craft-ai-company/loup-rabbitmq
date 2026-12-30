@@ -21,6 +21,7 @@ from rabbit_common.rabbit_misc import (AdminError, AmqpError, base64, base64Deco
 from rabbit_common.terms import (MapOf, fieldNamed, textList);
 from io.buffer import (BufferView);
 from rabbit.patterns import (Patterns);
+from rabbit.rabbit_trace import (TRACE_EXCHANGE, TraceNote, TracedBy, deliverTrace, publishTrace);
 from rabbit.pid import (pidOfKey);
 from rabbit.mc import (Message, isDeathCycle);
 from rabbit.mc_convert import (deadLettered);
@@ -128,7 +129,6 @@ pub class Route {
     pub modifier func addReply(r: ReplyClient): void { self.replies.push(r); }
 }
 
-const TRACE_EXCHANGE: string = "amq.rabbitmq.trace";
 const REPLY_PREFIX: string = "amq.rabbitmq.reply-to";
 
 func nameOf(p: Policy?): string {
@@ -205,26 +205,24 @@ pub class VHostMetadata {
     pub var tags: list[string];
     ## The type of queues that are declared without one; "" for the broker's default.
     pub var queueType: string;
-    pub var tracing: bool;
     pub var isProtected: bool;
     pub func constructor() {
         self.description = "";
         self.tags = [];
         self.queueType = "";
-        self.tracing = false;
         self.isProtected = false;
     }
     pub modifier func describe(text: string): void { self.description = text; }
     pub modifier func setTags(tags: list[string]): void { self.tags = tags; }
     pub modifier func setQueueType(name: string): void { self.queueType = name; }
-    pub modifier func setTracing(on: bool): void { self.tracing = on; }
     pub modifier func protect(on: bool): void { self.isProtected = on; }
     pub safe func value(name: string): BufferView {
         let w = WireWriter(128);
         w.longstr(name);
         w.longstr(self.description);
         w.longstr(self.queueType);
-        writeFlag(edits: w, self.tracing);
+        # (nothing: whether it is traced was here, which only the node itself knows)
+        writeFlag(edits: w, false);
         writeFlag(edits: w, self.isProtected);
         writeTexts(edits: w, self.tags);
         return w.view();
@@ -234,7 +232,7 @@ pub class VHostMetadata {
         let m = VHostMetadata();
         m.describe(r.longstr());
         m.setQueueType(r.longstr());
-        m.setTracing(r.u8() == 1);
+        let unused = r.u8();
         m.protect(r.u8() == 1);
         m.setTags(readTexts(r));
         return m;
@@ -693,6 +691,38 @@ pub class VHost implements QueueHost {
             }
             None => {}
         }
+    }
+
+    # ---- the firehose
+
+    pub func isTraced(): bool {
+        let d = self.definitions;
+        return d.tracing.isOn(self.name);
+    }
+    safe func _tell(n: TraceNote): void {
+        let d = self.definitions;
+        let t = d.tracing;
+        if (not t.hasNotes()) { self.host.wake(); }
+        t.add(n);
+    }
+    # What is about traces is not traced, nor is anything as long as nobody listens.
+    func _isToTell(m: Message): bool { return m.exchange != TRACE_EXCHANGE and self.isHeard(TRACE_EXCHANGE); }
+    ## For virtual hosts that are traced: this message was published, and is routed there.
+    pub safe func tracePublish(m: Message, to: Route, connection: string, channel: int, user: string): void {
+        if (not self._isToTell(m)) { return; }
+        var names: list[string] = [];
+        for (q in to.queues) { names.push(q.name); }
+        if (to.replies.length() > 0) { for (k in m.routingKeys) { if (isReplyName(k)) { names.push(k); } } }
+        let by = TracedBy(self.node, self.name, connection, channel, user);
+        let traced = publishTrace(m, names, by);
+        self._tell(TraceNote(self.name, traced));
+    }
+    ## This message goes to a client.
+    pub safe func traceDelivery(m: Message, queue: string, isAgain: bool, connection: string, channel: int, user: string): void {
+        if (not self._isToTell(m)) { return; }
+        let by = TracedBy(self.node, self.name, connection, channel, user);
+        let traced = deliverTrace(m, queue, isAgain, by);
+        self._tell(TraceNote(self.name, traced));
     }
 
     # ---- what the types of exchanges keep that plugins add

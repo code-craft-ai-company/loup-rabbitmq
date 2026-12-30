@@ -323,7 +323,7 @@ def test_plugins():
         has(tool("list", "dispatch"), "[E ] rabbitmq_web_dispatch 4.4.2")
         has(tool("enable", "--all", "--online"), "Enabling ALL plugins on node " + LOCAL, "  rabbitmq_management\n", "\nstarted ")
         until(http)
-        has(tool("enable", "rabbitmq_top", code=65), "not ported")
+        has(tool("enable", "rabbitmq_peer_discovery_aws", code=65), "not ported")
         has(tool("enable", code=64), "not enough arguments")
         n.b.environment = (lambda e: lambda: dict(e(), RABBITMQ_ENABLED_PLUGINS_FILE=file + "2"))(n.b.environment)
         has(tool("enable", "rabbitmq_web_dispatch", code=65), "uses a different path (%s)" % file)
