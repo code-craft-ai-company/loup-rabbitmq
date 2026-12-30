@@ -5,10 +5,13 @@
 chance: nodes are killed, stand still, lose the others or stop their application, and shovels are restarted, changed, deleted and
 made again. With `on-confirm` every message that was confirmed has to arrive, and in the end one node runs each shovel, once.
 
-    shovel_storms.py SEED[,SEED...] LOGDIR [SECONDS] [quorum|mixed|tls]        (two at a time)
+    shovel_storms.py SEED[,SEED...] LOGDIR [SECONDS] [quorum|mixed|tls|modes|once]        (two at a time)
 
 `mixed`: classic queues, each on one of the nodes, quorum queues and streams, by chance. (A shovel reads a source that is a
-stream from its beginning each time it starts.) `tls`: the same, and the shovels that have a network have TLS."""
+stream from its beginning each time it starts.) `tls`: the same, and the shovels that have a network have TLS.
+`modes`: `mixed` with all three ways to acknowledge, by chance; with two of them messages may be lost in a storm. `once`: shovels that
+delete themselves after what their queue had (`src-delete-after`), and are made again when there is more. Whatever comes when the storm
+is over has to arrive once and in order."""
 import json, os, random, shutil, subprocess, sys, tempfile, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 import pika
@@ -19,6 +22,9 @@ from ports import free_port
 ENDS = ["net", "ten", "direct", "local"]
 KINDS = [(a, b) for a in ENDS for b in ENDS if a != b]
 
+# The messages after the storm, and the number of the first.
+FRESH, AFTER = 100, 10000000
+
 
 def sorts(seed, sort):
     """What the source and the destination of each shovel are."""
@@ -26,10 +32,17 @@ def sorts(seed, sort):
     r = random.Random(-seed)
     out = []
     for _ in KINDS:
-        a = r.choice(["quorum", "classic", "classic", "stream"])
+        a = r.choice(["quorum", "classic", "classic"] + ["stream"] * (sort != "once"))
         # (a classic queue refuses messages while its node is away, and a stream does not send again what was refused, upstream's neither)
         out.append((a, r.choice(["quorum", "stream"] if a == "stream" else ["quorum", "classic", "classic", "stream"])))
     return out
+
+
+def modes(seed, sort, types):
+    if sort != "modes": return ["on-confirm"] * len(KINDS)
+    r = random.Random(seed + 7)
+    # (a stream has no consumers that do not acknowledge)
+    return [r.choice(["on-publish", "on-confirm"] + ["no-ack"] * (2 * (a != "stream"))) for a, _ in types]
 
 
 def serves_tls(c, keys):
@@ -46,9 +59,12 @@ def serves_tls(c, keys):
 
 def settings(c, i, prefetch):
     a, b = KINDS[i]
+    # (upstream has no such number for a source with AMQP 1.0)
+    if c.once and a == "ten": a = "net"
     uris = ["amqp://guest:guest@127.0.0.1:%d" % n.port for n in c.nodes]
     if c.keys: uris = ["amqps://guest:guest@localhost:%d?cacertfile=%s/ca.pem&verify=verify_peer" % (n.tls_port, c.keys) for n in c.nodes]
-    d = {"ack-mode": "on-confirm", "reconnect-delay": 1}
+    d = {"ack-mode": c.modes[i], "reconnect-delay": 1}
+    if c.once: d["src-delete-after"] = "queue-length"
     for end, kind, q in ("src", a, "src-%d" % i), ("dest", b, "dst-%d" % i):
         d[end + "-uri"] = uris if kind in ("net", "ten") else "amqp://"
         d[end + "-protocol"] = {"ten": "amqp10", "local": "local"}.get(kind, "amqp091")
@@ -95,6 +111,41 @@ class Sender(threading.Thread):
             except Exception:
                 # (pika has many, and some of them have no parent in common)
                 time.sleep(0.1)
+
+
+class Filler(threading.Thread):
+    """Gives a queue whose shovel is gone more messages, and a shovel."""
+    def __init__(self, c, queues, seed):
+        super().__init__(daemon=True)
+        self.c, self.queues, self.random = c, queues, random.Random(seed)
+        self.over, self.sent, self.made = False, {q: 0 for q in queues}, 0
+
+    def run(self):
+        while not self.over:
+            n = self.random.choice(self.c.nodes)
+            there = shovels(n)
+            for q in self.queues:
+                if there is None or "s-%d" % q in there or self.over: continue
+                try:
+                    conn = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", n.port, socket_timeout=2, stack_timeout=3,
+                                                                             blocked_connection_timeout=2, heartbeat=2))
+                    ch = conn.channel()
+                    ch.confirm_delivery()
+                    for _ in range(self.random.choice([1, 40, 250])):
+                        ch.basic_publish("", "src-%d" % q, b"%d" % self.sent[q], pika.BasicProperties(delivery_mode=2), mandatory=True)
+                        self.sent[q] += 1
+                    conn.close()
+                except Exception:
+                    pass
+                self.made += tool(n, "set_parameter", "shovel", "s-%d" % q, settings(self.c, q, 100))[0] == 0
+            time.sleep(0.2)
+
+
+def shovels(n):
+    """The names of those that are defined; None if the node does not say."""
+    code, out, _ = tool(n, "-q", "list_parameters", "--formatter", "json")
+    try: return {x["name"] for x in json.loads(out) if x["component"] == "shovel"} if code == 0 else None
+    except ValueError: return None
 
 
 def tool(n, *args):
@@ -154,12 +205,14 @@ def run(seed, logs, seconds, sort):
         print("%6.2f" % (time.time() - began), x, file=log, flush=True)
     with Cluster(3, proxied=True, plugins=["rabbitmq_shovel"], start=False) as c:
         c.types = types = sorts(seed, sort)
+        c.modes, c.once = modes(seed, sort, types), sort == "once"
         c.keys = tempfile.mkdtemp(prefix="loup-storm-") if sort == "tls" else ""
         if c.keys: serves_tls(c, c.keys)
         for i, n in enumerate(c.nodes): n.log.close(); n.log = open(os.path.join(logs, "storm-%d.node%d" % (seed, i)), "a")
         c.start()
         until(lambda: c.nodes[0].tool("await_online_nodes", "3", timeout=10)[0] == 0, 30, "a cluster")
         say(types)
+        say(c.modes)
         for j, n in enumerate(c.nodes):
             conn = n.connect()
             ch = conn.channel()
@@ -169,10 +222,10 @@ def run(seed, logs, seconds, sort):
                     a = {"x-queue-type": x, **({"x-delivery-limit": -1} if x == "quorum" else {})}
                     if at % 3 == j: ch.queue_declare(q, durable=True, arguments=a)
             conn.close()
-        for i in range(len(KINDS)):
+        for i in range(0 if c.once else len(KINDS)):
             code, out, err = c.nodes[i % 3].tool("set_parameter", "shovel", "s-%d" % i, settings(c, i, 100))
             assert code == 0, (out, err)
-        senders = [Sender(c, [q for q in range(len(KINDS)) if q % 3 == j], seed * 10 + j) for j in range(3)]
+        senders = [(Filler if c.once else Sender)(c, [q for q in range(len(KINDS)) if q % 3 == j], seed * 10 + j) for j in range(3)]
         for s in senders: s.start()
         storm(c, random.Random(seed), seconds, say)
         for s in senders: s.over = True
@@ -193,9 +246,33 @@ def run(seed, logs, seconds, sort):
             odd = [r for r in rows if r["name"].startswith("src-") and (r["messages"], r["consumers"]) != (0, 1)
                    and types[int(r["name"][4:])][0] != "stream"]
             return odd or len(rows) == 2 * len(KINDS)
+        def done():
+            """Each shovel goes when it has moved what there is, on every node."""
+            there = shovels(c.nodes[0])
+            rows = json.loads(c.nodes[0].tool("list_queues", "name", "messages", "consumers", "--formatter", "json")[1])
+            odd = [x for x in rows if x["name"].startswith("src-") and (x["messages"], x["consumers"]) != (0, 0)]
+            for x in odd:
+                i = int(x["name"][4:])
+                if "s-%d" % i not in there: say(tool(c.nodes[i % 3], "set_parameter", "shovel", "s-%d" % i, settings(c, i, 100)))
+            left = [json.loads(n.tool("shovel_status", "--formatter", "json")[1]) for n in c.nodes]
+            return (len(rows) == 2 * len(KINDS) and not odd and not there and not any(left)) or (odd, there, left)
+
+        def fresh():
+            conn = c.nodes[(seed + 1) % 3].connect()
+            ch = conn.channel()
+            ch.confirm_delivery()
+            for i in range(len(KINDS)):
+                for k in range(FRESH):
+                    ch.basic_publish("", "src-%d" % i, b"%d" % (AFTER + k), pika.BasicProperties(delivery_mode=2), mandatory=True)
+            conn.close()
         try:
-            until(calm, 40, "not all of them run")
-            until(empty, 40, "messages left, or not one consumer")
+            if c.once: until(done, 60, "not all of them are through")
+            else:
+                until(calm, 40, "not all of them run")
+                until(empty, 40, "messages left, or not one consumer")
+            fresh()
+            if c.once: until(done, 40, "not all of them are through again")
+            else: until(empty, 40, "messages left of the last ones")
         except AssertionError:
             for n in c.nodes:
                 for what in (["list_queues", "name", "messages_ready", "messages_unacknowledged", "consumers", "leader", "online"],
@@ -203,30 +280,35 @@ def run(seed, logs, seconds, sort):
                              ["shovel_status", "--formatter", "json"]):
                     say("%s: %s\n%s%s" % (n.name, " ".join(what), *n.tool(*what)[1:]))
             raise
-        conn, twice, few = c.nodes[seed % 3].connect(), 0, {}
+        conn, twice, lost, few = c.nodes[seed % 3].connect(), 0, 0, {}
         ch = conn.channel()
         ch.basic_qos(prefetch_count=2000)
         for i in range(len(KINDS)):
             left = ch.queue_declare("dst-%d" % i, passive=True).method.message_count
-            got = set()
+            got, last = set(), []
             if left == 0: few["%s-%s %s (%d)" % (*KINDS[i], types[i], i)] = "nothing came"
             if left == 0: continue
             isStream = types[i][1] == "stream"
             for m, _, body in ch.consume("dst-%d" % i, inactivity_timeout=5, arguments={"x-stream-offset": "first"} if isStream else None):
                 if m is None: break
                 ch.basic_ack(m.delivery_tag)
-                twice += int(body) in got
-                got.add(int(body))
                 left -= 1
-                if len(got) == sent[i] and (isStream or left <= 0): break
+                if int(body) >= AFTER: last.append(int(body) - AFTER)
+                else:
+                    twice += int(body) in got
+                    got.add(int(body))
+                if len(got) >= sent[i] and len(last) >= FRESH and (isStream or left <= 0): break
             ch.cancel()
             if len(got) < sent[i]: say("%d: %d beyond the count of messages, %s" % (i, -left, tool(c.nodes[0], "list_queues", "name", "messages", "pid")))
-            missing = sorted(set(range(sent[i])) - got)
+            missing = sorted(set(range(sent[i])) - got) if c.modes[i] == "on-confirm" else []
+            lost += len(set(range(sent[i])) - got)
+            if last != list(range(FRESH)): few["%s-%s %s %s (%d), after it" % (*KINDS[i], types[i], c.modes[i], i)] = (len(last), last[:200])
             if missing: few["%s-%s %s (%d)" % (*KINDS[i], types[i], i)] = ranges(missing)
         conn.close()
         if c.keys: shutil.rmtree(c.keys)
         assert not few, "missing: %s" % few
-        return "%d messages, %d twice, %.0f s" % (sum(sent.values()), twice, time.time() - began)
+        return "%d messages, %d twice, %s%.0f s" % (sum(sent.values()), twice, "%d shovels, " % sum(s.made for s in senders) if c.once else
+                                                       "%d lost, " % lost if sort == "modes" else "", time.time() - began)
 
 
 def main():
