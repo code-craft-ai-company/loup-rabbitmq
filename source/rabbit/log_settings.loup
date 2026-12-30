@@ -1,0 +1,478 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_prelaunch_logging.erl
+
+# Where the log goes, from the settings `log.` ... and the environment (`RABBITMQ_LOGS`, `RABBITMQ_LOG`, `RABBITMQ_LOG_BASE`): to
+# the console, to files, to the exchange `amq.rabbitmq.log`, to a syslog server and to systemd's journal. Without any of these settings it goes to the standard output.
+
+from rabbit_common.rabbit_misc import (AdminError, sortedTexts);
+from rabbit_common.lent import (Lent);
+from rabbit.log_format import (LEVELS, LogFormat, NONE, logLevelOf);
+from rabbit.log_rotation import (RotationDate, RotationSettings);
+from rabbit.rabbit_cuttlefish import (Environment, Setting, flagOf, integerOf);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from syslog.syslog_protocol import (SyslogSettings);
+from systemd.systemd_journal import (JOURNAL_FIELDS, JournalFields);
+
+pub const TO_STDOUT: string = "<stdout>";
+pub const TO_STDERR: string = "<stderr>";
+pub const TO_EXCHANGE: string = "exchange";
+pub const TO_JOURNAL: string = "<journald>";
+pub const TO_SYSLOG: string = "syslog";
+const INFO: int = 1;
+const CATEGORIES: list[string] = ["connection", "channel", "mirroring", "queue", "federation", "upgrade", "user", "ra", "default"];
+# So many messages wait for the exchange, or for the syslog server, at most.
+const MOST_PENDING: int = 10000;
+
+func levelIn(s: Setting): int {
+    let l = logLevelOf(s.value);
+    if (l < 0) { throw AdminError(s.key + ": there is no level " + s.value); }
+    return l;
+}
+func sizeIn(s: Setting): int {
+    let n = integerOf(s);
+    if (n < 0) { throw AdminError(s.key + " must not be negative"); }
+    return n;
+}
+safe func setRotation(r: RotationSettings, name: string, s: Setting): bool {
+    let to = r;
+    if (name == "date") {
+        let looked = RotationDate(s.value);
+        to.date = s.value;
+    } else if (name == "compress") {
+        to.compress = 0;
+        if (flagOf(s)) { to.compress = 1; }
+    } else if (name == "size") { to.size = sizeIn(s); } else if (name == "count") { to.count = sizeIn(s); } else { return false; }
+    return true;
+}
+
+class CategoryLog {
+    pub let name: string;
+    # -1 if it is not said.
+    pub var level: int;
+    pub var file: string;
+    pub let rotation: RotationSettings;
+    pub func constructor(name: string) {
+        self.name = name;
+        self.level = -1;
+        self.file = "";
+        self.rotation = RotationSettings();
+    }
+}
+class CategoryLimit {
+    pub let name: string;
+    pub let level: int;
+    pub func constructor(name: string, level: int) {
+        self.name = name;
+        self.level = level;
+    }
+}
+
+pub class LogOutput {
+    ## A file, or one of `TO_STDOUT`, `TO_STDERR`, `TO_EXCHANGE`, `TO_JOURNAL`, `TO_SYSLOG`.
+    pub let to: string;
+    pub let level: int;
+    ## Of certain categories only.
+    pub let isOnly: bool;
+    pub let format: LogFormat;
+    pub let rotation: RotationSettings;
+    var limits: list[CategoryLimit];
+    pub func constructor(to: string, level: int, isOnly: bool, format: LogFormat, rotation: RotationSettings) {
+        self.to = to;
+        self.level = level;
+        self.isOnly = isOnly;
+        self.format = format;
+        self.rotation = rotation;
+        self.limits = [];
+    }
+    pub func isFile(): bool {
+        for (t in [TO_STDOUT, TO_STDERR, TO_EXCHANGE, TO_JOURNAL, TO_SYSLOG]) { if (self.to == t) { return false; } }
+        return true;
+    }
+    pub modifier func limit(category: string, level: int): void { self.limits.push(CategoryLimit(category, level)); }
+    pub func knows(category: string): bool {
+        for (l in self.limits) { if (l.name == category) { return true; } }
+        return false;
+    }
+    pub func wants(level: int, category: string): bool {
+        var least = self.level;
+        if (self.isOnly) { least = NONE; }
+        for (l in self.limits) { if (l.name == category) { least = l.level; } }
+        return level >= least and least != NONE;
+    }
+}
+
+## Writes a line to a file or to the console, and sends one to a syslog server that takes datagrams.
+pub interface LogSink {
+    func lineTo(to: LogOutput, line: string): void;
+    func toJournal(entry: WireWriter): void;
+    func nowUs(): int;
+    ## The number of this process.
+    func process(): int;
+    func serverAt(address: string, port: int): void;
+}
+class LogSinkOf {
+    pub let of: LogSink;
+    pub func constructor(of: LogSink) { self.of = of; }
+}
+## A message for the exchange.
+pub class LogNote {
+    pub let level: string;
+    pub let body: string;
+    pub let isJson: bool;
+    pub func constructor(level: string, body: string, isJson: bool) {
+        self.level = level;
+        self.body = body;
+        self.isJson = isJson;
+    }
+}
+
+class SideOutput {
+    # -1 if it is not said.
+    pub var on: int;
+    pub var level: int;
+    pub let format: LogFormat;
+    pub func constructor() {
+        self.on = -1;
+        self.level = -1;
+        self.format = LogFormat();
+    }
+    pub func isOn(): bool { return self.on == 1 or (self.on < 0 and self.level >= 0 and self.level != NONE); }
+}
+
+pub class LogSettings {
+    let console: SideOutput;
+    let exchange: SideOutput;
+    let file: SideOutput;
+    let journal: SideOutput;
+    let system: SideOutput;
+    ## `log.syslog.` ...
+    pub let syslog: SyslogSettings;
+    var fields: JournalFields;
+    # For a syslog server that is connected to.
+    var forServer: list[string];
+    var isPlaced: bool;
+    let rotation: RotationSettings;
+    var path: string;
+    var toStderr: bool;
+    var folder: string;
+    var categories: list[CategoryLog];
+    ## What came of all this.
+    pub var outputs: list[LogOutput];
+    var sinks: list[LogSinkOf];
+    ## For the exchange, as long as there is one.
+    var pending: list[LogNote];
+    var isPublishing: bool;
+    pub safe func constructor() {
+        self.console = SideOutput();
+        self.exchange = SideOutput();
+        self.file = SideOutput();
+        self.journal = SideOutput();
+        self.system = SideOutput();
+        self.syslog = SyslogSettings();
+        self.fields = JournalFields(JOURNAL_FIELDS);
+        self.isPlaced = false;
+        self.forServer = [];
+        self.rotation = RotationSettings();
+        self.path = "";
+        self.toStderr = false;
+        self.folder = "";
+        self.categories = [];
+        self.outputs = [];
+        self.sinks = [];
+        self.pending = [];
+        self.isPublishing = false;
+        let f = self.console.format;
+        f.hasColors = true;
+        for (o in [self.journal, self.system]) {
+            let plain = o.format;
+            let done = plain.set("plaintext.format", "$msg");
+        }
+    }
+
+    # ---- settings
+
+    ## `log.` ...; false if it does nothing here.
+    pub safe modifier func set(s: Setting): bool {
+        let k = s.key;
+        if (k == "log.dir") { self.folder = s.value; return true; }
+        if (k == "log.file") {
+            self.path = s.value;
+            if (s.value == "false") { self.path = ""; self.file.on = 0; } else { self.file.on = 1; }
+            return true;
+        }
+        if (k.startsWith("log.file.rotation.")) { return setRotation(self.rotation, k.substring(18, k.length()), s); }
+        if (k == "log.console.stdio") {
+            if (s.value != "stdout" and s.value != "stderr") { throw AdminError(k + " is stdout or stderr, not " + s.value); }
+            self.toStderr = s.value == "stderr";
+            return true;
+        }
+        if (k == "log.console.use_colors") { let f = self.console.format; f.hasColors = flagOf(s); return true; }
+        if (k.startsWith("log.console.color_esc_seqs.")) {
+            let l = logLevelOf(k.substring(27, k.length()));
+            if (l < 0 or l == NONE) { return false; }
+            let f = self.console.format;
+            f.color(l, s.value);
+            return true;
+        }
+        if (k.startsWith("log.console")) { return self._side(self.console, k.substring(11, k.length()), s); }
+        if (k.startsWith("log.exchange")) { return self._side(self.exchange, k.substring(12, k.length()), s); }
+        if (k.startsWith("log.file")) { return self._side(self.file, k.substring(8, k.length()), s); }
+        if (k == "log.journald" or k == "log.journald.level") { return self._side(self.journal, k.substring(12, k.length()), s); }
+        if (k == "log.journald.fields") { self.fields = JournalFields(s.value); return true; }
+        if (k == "log.syslog" or k == "log.syslog.level" or k.startsWith("log.syslog.formatter")) {
+            return self._side(self.system, k.substring(10, k.length()), s);
+        }
+        if (k.startsWith("log.syslog.")) { let y = self.syslog; return y.set(k.substring(11, k.length()), s); }
+        let w = s.words();
+        if (w.length() >= 3 and CATEGORIES.contains(w[1])) { return self._category(w[1], k.substring(5 + w[1].length(), k.length()), s); }
+        return false;
+    }
+    safe func _side(of: SideOutput, name: string, s: Setting): bool {
+        let o = of;
+        if (name == "") {
+            o.on = 0;
+            if (flagOf(s)) { o.on = 1; }
+            return true;
+        }
+        if (name == ".level") { o.level = levelIn(s); return true; }
+        let f = o.format;
+        if (name == ".formatter.single_line") { f.isSingleLine = flagOf(s); return true; }
+        if (name == ".formatter") { return f.set("", s.value); }
+        if (name.startsWith(".formatter.")) { return f.set(name.substring(11, name.length()), s.value); }
+        return false;
+    }
+    modifier func _named(name: string): CategoryLog {
+        for (c in self.categories) { if (c.name == name) { return c; } }
+        let c = CategoryLog(name);
+        self.categories.push(c);
+        return c;
+    }
+    safe modifier func _category(category: string, name: string, s: Setting): bool {
+        let c = self._named(category);
+        if (name == "level") { c.level = levelIn(s); return true; }
+        if (name == "file") { c.file = s.value; return category != "default"; }
+        if (name.startsWith("rotation.")) { return setRotation(c.rotation, name.substring(9, name.length()), s); }
+        return false;
+    }
+
+    # ---- what comes of them
+
+    ## `home` is where files go if nothing says where. `hasFile`: there is a configuration file.
+    ## `host` is the name of the machine, `process` our number there.
+    pub safe modifier func settle(node: string, home: string, hasFile: bool, from_: Environment, host: string, process: int): void {
+        let default_ = self._named("default");
+        self._levelsIn(textFrom(from_, "RABBITMQ_LOG"), hasFile);
+        var folder = textFrom(from_, "RABBITMQ_LOG_BASE");
+        if (folder == "") { folder = self.folder; }
+        let isPlaced = folder != "";
+        if (folder == "") { folder = home; }
+        var general = INFO;
+        if (default_.level >= 0) { general = default_.level; }
+        let rotation = self.rotation;
+        rotation.over(default_.rotation);
+        var path = folder + "/" + node + ".log";
+        if (self.path != "") { path = within(folder, self.path); }
+        var consoleTo = TO_STDOUT;
+        if (self.toStderr) { consoleTo = TO_STDERR; }
+        let console = self.console;
+        let file = self.file;
+        let exchange = self.exchange;
+        var all: list[LogOutput] = [];
+        let isExplicit = self.path != "" or (file.on != 0 and file.level >= 0 and file.level != NONE);
+        let logs = textFrom(from_, "RABBITMQ_LOGS");
+        if (logs != "") {
+            # (one output, whatever the settings say)
+            if (logs == "-") { all.push(outputTo(TO_STDOUT, console, general, rotation)); } else if (logs == "-stderr") {
+                all.push(outputTo(TO_STDERR, console, general, rotation));
+            } else if (logs.startsWith("exchange:")) { all.push(outputTo(TO_EXCHANGE, exchange, general, rotation)); } else if (logs.startsWith("syslog:")) {
+                all.push(outputTo(TO_SYSLOG, self.system, general, rotation));
+            } else if (logs.startsWith("journald:")) { all.push(outputTo(TO_JOURNAL, self.journal, general, rotation)); } else { all.push(outputTo(logs, file, general, rotation)); }
+        } else {
+            if (console.isOn()) { all.push(outputTo(consoleTo, console, general, rotation)); }
+            if (exchange.isOn()) { all.push(outputTo(TO_EXCHANGE, exchange, general, rotation)); }
+            if (self.journal.isOn()) { all.push(outputTo(TO_JOURNAL, self.journal, general, rotation)); }
+            if (self.system.isOn()) { all.push(outputTo(TO_SYSLOG, self.system, general, rotation)); }
+            if (isExplicit) { all.push(outputTo(path, file, general, rotation)); }
+            if (all.length() == 0) {
+                if (isPlaced or console.on == 0) { all.push(outputTo(path, file, general, rotation)); } else {
+                    all.push(outputTo(consoleTo, console, general, rotation));
+                }
+            }
+        }
+        for (c in self.categories) {
+            if (c.name == "default") { continue; }
+            let own = c.rotation;
+            own.over(default_.rotation);
+            if (c.file == "") {
+                for (o in all) {
+                    var least = o.level;
+                    if (c.level >= 0) { least = c.level; }
+                    if (not o.isOnly) { o.limit(c.name, least); }
+                }
+                continue;
+            }
+            let at = within(folder, c.file);
+            var isThere = false;
+            for (o in all) { if (o.to == at) { isThere = true; o.limit(c.name, o.level); } }
+            for (o in all) { if (not o.isOnly and not o.knows(c.name)) { o.limit(c.name, NONE); } }
+            if (not isThere) {
+                var least = general;
+                if (c.level >= 0) { least = c.level; }
+                let o = LogOutput(at, least, true, file.format, own);
+                o.limit(c.name, least);
+                all.push(o);
+            }
+        }
+        self.outputs = all;
+        let y = self.syslog;
+        y.check(self.system.isOn());
+        y.isFrom(node, host, process);
+    }
+    # `RABBITMQ_LOG=debug,connection=error,+single_line`
+    safe modifier func _levelsIn(given: string, hasFile: bool): void {
+        var isJson = false;
+        var isSingle = false;
+        var hasColors = hasFile;
+        let entries = given.split(",");
+        for (e in entries) {
+            if (e == "") { continue; }
+            if (e == "+json" or e == "-json") { isJson = e == "+json"; continue; }
+            if (e == "+single_line" or e == "-single_line") { isSingle = e == "+single_line"; continue; }
+            if (e == "+color" or e == "-color") { if (not hasFile) { hasColors = e == "+color"; } continue; }
+            let i = e.indexOf("=");
+            var name = e;
+            var level = INFO;
+            if (i > 0) {
+                name = e.substring(0, i);
+                level = logLevelOf(e.substring(i + 1, e.length()));
+            } else if (logLevelOf(e) >= 0) {
+                name = "default";
+                level = logLevelOf(e);
+            }
+            if (level >= 0) { let c = self._named(name); c.level = level; }
+        }
+        # (what a configuration file says of formats comes first)
+        if (hasFile) { return; }
+        for (o in [self.console, self.file, self.exchange, self.system]) {
+            let f = o.format;
+            f.isJson = isJson;
+            f.isSingleLine = isSingle;
+        }
+        let f = self.console.format;
+        f.hasColors = hasColors;
+    }
+
+    ## Files and the like, as `log_location` names them.
+    pub safe func locations(vhost: string): list[string] {
+        var out: list[string] = [];
+        for (o in self.outputs) {
+            var s = o.to;
+            if (s == TO_EXCHANGE) { s = "exchange:{resource,<<\"" + vhost + "\">>,exchange,<<\"amq.rabbitmq.log\">>}"; }
+            if (s == TO_SYSLOG) { s = "syslog:" + self.syslog.target(); }
+            if (not out.contains(s)) { out.push(s); }
+        }
+        return sortedTexts(out);
+    }
+    ## The one that tools look into.
+    pub safe func location(vhost: string): string {
+        let all = self.locations(vhost);
+        if (self.path != "" and all.contains(self.path)) { return self.path; }
+        return all[0];
+    }
+    ## The least level of everything that is not of a category.
+    pub func level(): string {
+        var least = NONE;
+        for (o in self.outputs) { if (not o.isOnly and o.level < least) { least = o.level; } }
+        return LEVELS[least];
+    }
+
+    # ---- lines
+
+    pub modifier func writesTo(sink: LogSink): void { self.sinks = [LogSinkOf(sink)]; }
+    ## `level` may have a category before it: `connection info`.
+    pub safe modifier func write(level: string, text: string): void {
+        var category = "";
+        var name = level;
+        let i = level.indexOf(" ");
+        if (i > 0) {
+            category = level.substring(0, i);
+            name = level.substring(i + 1, level.length());
+        }
+        let l = logLevelOf(name);
+        if (l < 0) { return; }
+        for (s in self.sinks) {
+            let sink = s.of;
+            for (o in self.outputs) {
+                if (not o.wants(l, category)) { continue; }
+                let f = o.format;
+                let line = f.shown(l, category, text, sink.nowUs());
+                if (o.to == TO_SYSLOG) { self._toSyslog(o, sink, 7 - l, line); } else if (o.to == TO_JOURNAL) {
+                    let entry = self.fields.entry(7 - l, name, category, line, sink.nowUs(), sink.process());
+                    sink.toJournal(entry);
+                } else if (o.to != TO_EXCHANGE) { sink.lineTo(o, Lent(line).text); } else if (not self.isPublishing and self.pending.length() < MOST_PENDING) {
+                    self.pending.push(LogNote(name, line + "\n", f.isJson));
+                }
+            }
+        }
+    }
+    safe modifier func _toSyslog(o: LogOutput, sink: LogSink, severity: int, text: string): void {
+        let messages = self.syslog.messages(severity, text, sink.nowUs());
+        for (m in messages) {
+            if (self.syslog.isDatagram()) { sink.lineTo(o, Lent(m).text); } else if (self.forServer.length() < MOST_PENDING) {
+                self.forServer.push(m);
+            }
+        }
+    }
+    ## The address of the syslog server is still to be told.
+    pub func needsAddress(): bool {
+        if (self.isPlaced or not self.syslog.isDatagram()) { return false; }
+        for (o in self.outputs) { if (o.to == TO_SYSLOG) { return true; } }
+        return false;
+    }
+    pub safe modifier func syslogAt(address: string): void {
+        self.isPlaced = true;
+        for (s in self.sinks) { let sink = s.of; sink.serverAt(Lent(address).text, self.syslog.port); }
+    }
+    ## There is a syslog server to be connected to.
+    pub func hasServer(): bool {
+        for (o in self.outputs) { if (o.to == TO_SYSLOG) { return not self.syslog.isDatagram(); } }
+        return false;
+    }
+    pub func hasForServer(): bool { return self.forServer.length() > 0; }
+    pub modifier func takeForServer(): list[string] {
+        let all = self.forServer;
+        self.forServer = [];
+        return all;
+    }
+    pub func hasExchange(): bool {
+        for (o in self.outputs) { if (o.to == TO_EXCHANGE) { return true; } }
+        return false;
+    }
+    pub func hasPending(): bool { return self.pending.length() > 0; }
+    pub modifier func takePending(): list[LogNote] {
+        let all = self.pending;
+        self.pending = [];
+        return all;
+    }
+    ## What publishing itself has to say does not go to the exchange.
+    pub modifier func publishing(on: bool): void { self.isPublishing = on; }
+}
+
+safe func outputTo(to: string, of: SideOutput, general: int, rotation: RotationSettings): LogOutput {
+    var level = general;
+    if (of.level >= 0) { level = of.level; }
+    return LogOutput(to, level, false, of.format, rotation);
+}
+func within(folder: string, path: string): string {
+    if (path.startsWith("/")) { return path; }
+    return folder + "/" + path;
+}
+func textFrom(e: Environment, name: string): string {
+    match e.lookup(name) {
+        Some(s) => { return s; }
+        None => { return ""; }
+    }
+}

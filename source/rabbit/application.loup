@@ -19,6 +19,7 @@ from system.time import (monotonicNs, realtimeNs);
 from ra.ra_server import (isRaKey);
 from rabbit_common.rabbit_binary_parser import (FieldValue, WireReader);
 from rabbit_common.rabbit_misc import (AdminError, SERVER_VERSION);
+from rabbit_common.numbers import (parseInt);
 from rabbit_common.terms import (atomOf, fieldNamed, sayError, sayOk, sayResult, sayValue, sayWrong, ListOf, MapOf, textList,
     textOf);
 from rabbit.auth_settings import (keepUsable);
@@ -29,6 +30,9 @@ from rabbit.rabbit_amqp_reader import (Amqp10Protocol);
 from rabbit.control_desk import (ControlDesk, arguments);
 from rabbit.desk import (ASKS, Asker, Desk);
 from rabbit.node_facts import (Machinery, lookAtMemory);
+from rabbit.log_exchange import (LogExchange);
+from rabbit.log_files import (logAfter, logTail);
+from rabbit.log_server import (LogServer);
 from rabbit.machine_desk import (cookieHash, networkInterfaces, resolvedHere);
 from rabbit.node_names import (KnownHosts, SeedLooks, askedAddress, lookForSeeds);
 from rabbit.node_streams import (broke, linkWith);
@@ -111,9 +115,7 @@ pub class Machine implements BrokerHost {
     }
     pub func nowMs(): int { return monotonicNs() / 1000000; }
     pub func wallMs(): int { return realtimeNs() / 1000000; }
-    pub func log(level: string, text: string): void {
-        if (self.settings.logs(level)) { println("[" + level + "] " + text); }
-    }
+    pub func log(level: string, text: string): void { let l = self.settings.logging; safe { l.write(level, text); } }
 }
 
 
@@ -141,14 +143,17 @@ class Unasked implements Asker {
     pub func answer(v: FieldValue): void {}
 }
 
-# A name that a tool wants resolved here.
+# What a tool wants looked up that takes a while: a name, or the end of the log.
 class Lookup {
+    pub let kind: string;
     pub let name: string;
-    pub let is6: bool;
+    # Whether addresses of IPv6 are wanted, or a number of lines, or a place in the file.
+    pub let number: int;
     let by: Asker;
-    pub func constructor(name: string, is6: bool, by: Asker) {
+    pub func constructor(kind: string, name: string, number: int, by: Asker) {
+        self.kind = kind;
         self.name = name;
-        self.is6 = is6;
+        self.number = number;
         self.by = by;
     }
     pub safe func say(v: FieldValue): void {
@@ -193,7 +198,26 @@ class FrontDesk implements Desk {
         } else if (command == "resolve_hostname") {
             let r = Request(request);
             let a = self.app;
-            a.looks(Lookup(r.arg(0), isFamily6(r.option("address_family")), by));
+            var six = 0;
+            if (isFamily6(r.option("address_family"))) { six = 6; }
+            a.looks(Lookup("host", r.arg(0), six, by));
+        } else if (command == "log_location") {
+            let s = self.app.settingsNow();
+            let m = MapOf();
+            let all = s.logging.locations(s.defaults.vhost);
+            m.add("paths", textList(all));
+            m.text("default", s.logging.location(s.defaults.vhost));
+            to.answer(sayValue(m.value()));
+        } else if (command == "log_tail" or command == "log_after") {
+            let r = Request(request);
+            let a = self.app;
+            let s = a.settingsNow();
+            var n = -1;
+            match parseInt(r.arg(0)) {
+                Ok(x) => { n = x; }
+                Err(x) => {}
+            }
+            a.looks(Lookup(command, s.logging.location(s.defaults.vhost), n, by));
         } else if (command == "discover_peers" and self.app.peers != None) {
             let keeper = self.app.peers!;
             keeper.peersFor(by);
@@ -348,7 +372,7 @@ pub class Application {
         self.others = [];
         self.hasRun = false;
     }
-    pub func log(level: string, text: string): void { if (self.settings.logs(level)) { println("[" + level + "] " + text); } }
+    pub func log(level: string, text: string): void { let l = self.settings.logging; safe { l.write(level, text); } }
     ## The links, which answer tools though there is no broker yet.
     pub safe modifier func rest(): NodeLinks {
         let home = Nobody(self, FrontDesk(self, NobodysDesk(self)));
@@ -439,6 +463,7 @@ pub class Application {
     # ---- orders
 
     pub modifier func want(o: Order): void { self.orders.push(o); }
+    pub func settingsNow(): Settings { return self.settings; }
     pub modifier func looks(l: Lookup): void { self.lookups.push(l); }
     pub modifier func takeLookups(): list[Lookup] {
         let all = self.lookups;
@@ -1044,6 +1069,8 @@ async func runOnce(of: Application): Task[string] {
         broker.addPart(keeper);
         app.finds(Some(keeper));
         broker.addPart(o);
+        if (settings.logging.hasServer()) { broker.addPart(LogServer(broker, settings.logging, o)); }
+        if (settings.logging.hasExchange()) { broker.addPart(LogExchange(broker, settings.logging)); }
     }
     let pages: Pages = shown!;
     await group {
@@ -1318,8 +1345,16 @@ async func acceptNodes(l: Listener, links: NodeLinks): Task[void] {
 
 
 async func lookUp(of: Lookup): Task[void] {
-    let found = await resolvedHere(of.name, of.is6);
-    safe { of.say(found); }
+    if (of.kind == "log_tail") {
+        let lines = await logTail(of.name, of.number);
+        safe { of.say(lines); }
+    } else if (of.kind == "log_after") {
+        let part = await logAfter(of.name, of.number);
+        safe { of.say(part); }
+    } else {
+        let found = await resolvedHere(of.name, of.number == 6);
+        safe { of.say(found); }
+    }
 }
 async func lookUpAll(of: Application): Task[void] {
     let app = of;
@@ -1334,10 +1369,25 @@ async func lookUpAll(of: Application): Task[void] {
     }
 }
 
+# Whoever takes the log by UDP may have a name that only the name servers know.
+async func lookForSyslog(of: Application): Task[void] {
+    while (true) {
+        let l = of.settingsNow().logging;
+        if (l.needsAddress()) {
+            try {
+                let at = await askedAddress(l.syslog.target());
+                safe { l.syslogAt(at); }
+            } catch (Exception as e) {}
+        }
+        await sleep(Duration.seconds(1));
+    }
+}
+
 ## Lets other nodes and tools in, and connects to other nodes.
 pub async func linkNodes(l: Listener, links: NodeLinks, app: Application): Task[void] {
     await group {
         spawn lookUpAll(app);
+        spawn lookForSyslog(app);
         spawn acceptNodes(l, links);
         spawn dialAll(links);
         spawn tickWhileStopped(links);

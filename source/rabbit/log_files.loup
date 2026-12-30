@@ -1,0 +1,280 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_prelaunch/src/rabbit_logger_std_h.erl (partial)
+# Ports: deps/rabbit/src/rabbit_log_tail.erl
+
+# Writes the log to files, which make way for new ones, to the console, to systemd's journal and to a syslog server that takes
+# datagrams; and reads the end of a log file for tools.
+
+from io.buffer import (Buffer);
+from io.fs import (DirRights, OpenMode, appendText, createPrivateDir, directory, exists, info, readBytes, remove, rename, writeBytes);
+from system.time import (realtimeNs);
+from osiris.osiris_log import (crc32);
+from rabbit_common.lent import (Lent);
+from rabbit_common.rabbit_binary_generator import (WireWriter, viewOf);
+from rabbit_common.rabbit_binary_parser import (FieldValue);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit_common.terms import (ListOf, MapOf, atomOf, sayError, sayValue);
+from rabbitmq_web_dispatch.permessage_deflate import (Deflater, INFLATED, Inflater);
+from rabbit.log_rotation import (RotationDate, RotationSettings);
+from rabbit.log_settings import (LogOutput, LogSettings, LogSink, TO_JOURNAL, TO_STDERR, TO_STDOUT, TO_SYSLOG);
+from rabbit.datagrams import (Datagrams, isThere);
+
+const WINDOW: int = 32768;
+const MOST_INFLATED: int = 1073741824;
+# So much of the end is read at first, then twice as much, and so on.
+const FIRST_LOOK: int = 16384;
+const MOST_AT_ONCE: int = 262144;
+const JOURNAL_SOCKET: string = "/run/systemd/journal/socket";
+const MOST_WAITING: int = 10000;
+
+func u32Reversed(edits w: WireWriter, n: int): void {
+    for (i in 0..4) { w.u8((n >> (8 * i)) & 255); }
+}
+# `path` becomes `path.gz`.
+safe func compressFile(path: string): void {
+    let data = readBytes(path);
+    let v = viewOf(data);
+    let w = WireWriter(65536);
+    for (b in [31, 139, 8, 0, 0, 0, 0, 0, 0, 255]) { w.u8(b); }
+    let d = Deflater();
+    d.deflate(v, edits: w, WINDOW);
+    # (what is left out of messages, and an empty last block)
+    for (b in [0, 0, 255, 255, 3, 0]) { w.u8(b); }
+    u32Reversed(edits: w, crc32(v));
+    u32Reversed(edits: w, v.length() & 4294967295);
+    let all = w.view().toBytes();
+    writeBytes(path + ".gz", all);
+    remove(path);
+}
+# `path.gz`, written by the function above, becomes `path`.
+safe func decompressFile(path: string): void {
+    let data = readBytes(path + ".gz");
+    let v = viewOf(data);
+    if (v.length() < 24) { return; }
+    let w = WireWriter(65536);
+    let i = Inflater();
+    # (without that last block and the end of the one before)
+    if (i.inflate(v.slice(10, v.length() - 14), edits: w, MOST_INFLATED) != INFLATED) { return; }
+    let all = w.view().toBytes();
+    writeBytes(path, all);
+    remove(path + ".gz");
+}
+func oldLog(path: string, n: int, isCompressed: bool): string {
+    if (isCompressed) { return path + "." + n.to_string() + ".gz"; }
+    return path + "." + n.to_string();
+}
+
+class OpenLog {
+    pub let path: string;
+    let rotation: RotationSettings;
+    let date: RotationDate;
+    let isCompressed: bool;
+    var size: int;
+    var last: int;
+    var isBroken: bool;
+    pub safe func constructor(path: string, rotation: RotationSettings, now: int) {
+        self.path = path;
+        self.rotation = rotation;
+        self.date = RotationDate(rotation.date);
+        self.isCompressed = rotation.compress == 1;
+        self.last = now;
+        self.isBroken = false;
+        appendText(path, "");
+        self.size = info(path).size;
+        self._tidy();
+        if (rotation.isOn() and rotation.size >= 0 and self.size > rotation.size) { self._rotate(now); }
+    }
+    # Old files that are too many go; the others are compressed or not, as it is now wanted.
+    safe func _tidy(): void {
+        let r = self.rotation;
+        var kept = 0;
+        if (r.isOn()) { kept = r.kept(); }
+        for (n in 0..kept) {
+            if (self.isCompressed and exists(oldLog(self.path, n, false))) { compressFile(oldLog(self.path, n, false)); }
+            if (not self.isCompressed and exists(oldLog(self.path, n, true))) { decompressFile(oldLog(self.path, n, false)); }
+        }
+        var n = kept;
+        while (exists(oldLog(self.path, n, false)) or exists(oldLog(self.path, n, true))) {
+            for (c in [false, true]) { if (exists(oldLog(self.path, n, c))) { remove(oldLog(self.path, n, c)); } }
+            n = n + 1;
+        }
+    }
+    safe modifier func _rotate(now: int): void {
+        let kept = self.rotation.kept();
+        if (kept == 0) { if (exists(self.path)) { remove(self.path); } } else {
+            var n = kept - 1;
+            while (n > 0) {
+                let from_ = oldLog(self.path, n - 1, self.isCompressed);
+                if (exists(from_)) { rename(from_, oldLog(self.path, n, self.isCompressed)); }
+                n = n - 1;
+            }
+            if (exists(self.path)) {
+                rename(self.path, oldLog(self.path, 0, false));
+                if (self.isCompressed) { compressFile(oldLog(self.path, 0, false)); }
+            }
+        }
+        self.size = 0;
+        self.last = now;
+    }
+    pub safe modifier func add(line: string, now: int): void {
+        let r = self.rotation;
+        let size = line.byteLength() + 1;
+        try {
+            if (r.isOn()) {
+                let d = self.date;
+                if ((r.size >= 0 and self.size + size > r.size) or d.isDue(self.last, now)) { self._rotate(now); }
+            }
+            # (by its name each time: something else may have moved the file away)
+            appendText(self.path, line + "\n");
+            self.size = self.size + size;
+            self.isBroken = false;
+        } catch (Exception as e) {
+            if (not self.isBroken) { printErr("cannot write to the log file " + self.path + ": " + e.message + "\n"); }
+            self.isBroken = true;
+        }
+    }
+}
+
+pub class LogFiles implements LogSink {
+    var all: list[OpenLog];
+    var journal: Datagrams?;
+    var syslog: Datagrams?;
+    # Until the address of the syslog server is known.
+    var waiting: list[string];
+    let number: int;
+    pub func constructor(number: int) {
+        self.all = [];
+        self.journal = None;
+        self.syslog = None;
+        self.waiting = [];
+        self.number = number;
+    }
+    pub func process(): int { return self.number; }
+    pub safe modifier func toJournal(entry: WireWriter): void {
+        match self.journal {
+            Some(j) => { j.send(entry); }
+            None => {}
+        }
+    }
+    ## The server of `log.syslog.host` is at this address.
+    pub safe modifier func serverAt(address: string, port: int): void {
+        let d = Datagrams.to(address, port);
+        self.syslog = Some(d);
+        for (line in self.waiting) { d.sendText(line); }
+        self.waiting = [];
+    }
+    pub func nowUs(): int { return realtimeNs() / 1000; }
+    ## Opens all files; throws if one cannot be written.
+    pub safe modifier func open(settings: LogSettings): void {
+        for (o in settings.outputs) {
+            if (o.to == TO_JOURNAL) {
+                if (not isThere(JOURNAL_SOCKET)) { throw AdminError("{cannot_log_to_file,unknown,no_journal_socket}"); }
+                self.journal = Some(Datagrams.toPath(JOURNAL_SOCKET));
+            }
+            if (not o.isFile()) { continue; }
+            try {
+                let parts = o.to.split("/");
+                var folder = "";
+                for ((i, p) in parts.enumerate()) {
+                    if (i == parts.length() - 1) { continue; }
+                    folder = folder + p;
+                    if (folder != "" and not exists(folder)) { createPrivateDir(folder); }
+                    folder = folder + "/";
+                }
+                self.all.push(OpenLog(o.to, o.rotation, realtimeNs() / 1000000));
+            } catch (Exception as e) { throw AdminError("{cannot_log_to_file,\"" + o.to + "\"}: " + e.message); }
+        }
+    }
+    pub safe modifier func lineTo(to: LogOutput, line: string): void {
+        if (to.to == TO_STDOUT) { println(line); return; }
+        if (to.to == TO_SYSLOG) {
+            match self.syslog {
+                Some(d) => { d.sendText(line); }
+                None => { if (self.waiting.length() < MOST_WAITING) { self.waiting.push(line); } }
+            }
+            return;
+        }
+        if (to.to == TO_STDERR) { printErr(line + "\n"); return; }
+        for (l in self.all) { if (l.path == to.to) { l.add(line, realtimeNs() / 1000000); } }
+    }
+}
+
+# ---- for tools
+
+async func readPart(path: string, from_: int, most: int): Task[Buffer] {
+    let parts = path.split("/");
+    let i = path.length() - parts[parts.length() - 1].length();
+    let d = directory(path.substring(0, i), DirRights.Read);
+    let f = d.open(path.substring(i, path.length()), OpenMode.Read);
+    let b = Buffer.allocate(most + 1);
+    var n = 1;
+    while (n > 0 and b.length() < most) { n = await f.readAt(b, from_ + b.length()); }
+    f.close();
+    d.close();
+    return b;
+}
+safe func lastLines(text: string, isWhole: bool, n: int): list[string] {
+    var all = text.split("\n");
+    if (all.length() > 0 and all[all.length() - 1] == "") { let end = all.pop(); }
+    if (not isWhole and all.length() > 0) { let cut = all.remove(0); }
+    var out: list[string] = [];
+    var i = 0;
+    if (all.length() > n) { i = all.length() - n; }
+    while (i < all.length()) { out.push(all[i]); i = i + 1; }
+    return out;
+}
+safe func linesSaid(all: list[string]): FieldValue {
+    let l = ListOf();
+    for (s in all) { l.text(s); }
+    return sayValue(l.value());
+}
+## The last `n` lines.
+pub async func logTail(path: string, n: int): Task[FieldValue] {
+    var out: FieldValue? = None;
+    try {
+        let size = info(path).size;
+        var look = FIRST_LOOK;
+        while (out == None) {
+            var start = size - look;
+            if (start < 0) { start = 0; }
+            let b = await readPart(path, start, size - start);
+            let lines = lastLines(b.filled().toText(), start == 0, n);
+            if (lines.length() >= n or start == 0) { safe { out = Some(linesSaid(lines)); } }
+            look = look * 2;
+        }
+    } catch (Exception as e) { safe { out = Some(sayError(atomOf("enoent"))); } }
+    return out!;
+}
+safe func partSaid(at: int, text: string): FieldValue {
+    let m = MapOf();
+    m.number("at", at);
+    m.text("text", text);
+    return sayValue(m.value());
+}
+## The whole lines after the byte `at`, and where they end; with -1 only where the end is.
+pub async func logAfter(path: string, at: int): Task[FieldValue] {
+    var out: FieldValue? = None;
+    try {
+        let size = info(path).size;
+        var from_ = at;
+        # (a new file)
+        if (from_ > size) { from_ = 0; }
+        var most = size - from_;
+        if (most > MOST_AT_ONCE) { most = MOST_AT_ONCE; }
+        if (at < 0) { safe { out = Some(partSaid(size, "")); } } else {
+            let b = await readPart(path, from_, most);
+            let v = b.filled();
+            var end = v.length();
+            while (end > 0 and v.byteAt(end - 1) != 10) { end = end - 1; }
+            # (a line that is longer than all this)
+            if (end == 0 and v.length() == MOST_AT_ONCE) { end = v.length(); }
+            var text = "";
+            if (end > 0) { text = v.sliceText(0, end); }
+            safe { out = Some(partSaid(from_ + end, text)); }
+        }
+    } catch (Exception as e) { safe { out = Some(sayError(atomOf("enoent"))); } }
+    return out!;
+}

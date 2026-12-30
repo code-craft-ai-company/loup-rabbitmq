@@ -1,0 +1,90 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit/src/rabbit_logger_exchange_h.erl
+
+# The log as messages: each line goes to the exchange `amq.rabbitmq.log` of the default virtual host, with its level as routing key.
+
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
+from rabbit_common.terms import (ListOf);
+from rabbit.log_settings import (LogNote, LogSettings);
+from rabbit.mc import (Message, decodeProperties, newMessage);
+from rabbit.rabbit import (Broker, BrokerPart);
+from rabbit.rabbit_realm import (AdminWork, Realm);
+
+const LOG_EXCHANGE: string = "amq.rabbitmq.log";
+
+class LogExchangeMaker implements AdminWork {
+    let vhost: string;
+    let log: LogSettings;
+    pub func constructor(vhost: string, log: LogSettings) {
+        self.vhost = vhost;
+        self.log = log;
+    }
+    pub safe func work(on: Realm): void {
+        let r = on;
+        if (r.vhostNamed(self.vhost) == None) { return; }
+        let v = r.vhostOrFail(self.vhost);
+        let none: list[TableEntry] = [];
+        if (v.exchange(LOG_EXCHANGE) == None) { let made = v.addExchange(LOG_EXCHANGE, "topic", true, false, true, none); }
+    }
+    pub safe modifier func finished(why: string): void {}
+}
+
+safe func logMessage(n: LogNote, node: string, seconds: int): Message {
+    let headers: list[TableEntry] = [TableEntry("node", FieldValue.longstr(node))];
+    let w = WireWriter(256);
+    # (content-type, headers, timestamp)
+    w.u16(41024);
+    if (n.isJson) { w.shortstr("application/json"); } else { w.shortstr("text/plain"); }
+    w.table(headers);
+    w.u64(seconds);
+    let b = WireWriter(n.body.byteLength() + 1);
+    b.text(n.body);
+    let props = w.view();
+    return newMessage(LOG_EXCHANGE, n.level, props, b.view(), decodeProperties(props));
+}
+
+pub class LogExchange implements BrokerPart {
+    let broker: Broker;
+    let log: LogSettings;
+    var isAsked: bool;
+    pub func constructor(broker: Broker, log: LogSettings) {
+        self.broker = broker;
+        self.log = log;
+        self.isAsked = false;
+    }
+    pub safe modifier func tick(now: int): void {
+        let b = self.broker;
+        if (not b.isReady) { return; }
+        if (not self.isAsked) {
+            self.isAsked = true;
+            b.administer(LogExchangeMaker(b.settings.defaults.vhost, self.log));
+        }
+        self.work();
+    }
+    pub safe modifier func work(): void {
+        let b = self.broker;
+        let l = self.log;
+        if (not b.isReady or not l.hasPending()) { return; }
+        match b.realm.vhostNamed(b.settings.defaults.vhost) {
+            Some(v) => {
+                if (v.exchange(LOG_EXCHANGE) == None) { return; }
+                let all = l.takePending();
+                if (not v.isHeard(LOG_EXCHANGE)) { return; }
+                l.publishing(true);
+                for (n in all) { try { v.publishEvent(logMessage(n, b.nodeName, b.wallMs() / 1000)); } catch (Exception as e) {} }
+                v.settle();
+                l.publishing(false);
+            }
+            None => {}
+        }
+    }
+    pub func hasWork(): bool { return self.isAsked and self.log.hasPending() and self.broker.isReady; }
+    pub func forced(user: string, vhost: string, why: string): void {}
+    pub func goodbye(now: int): bool { return true; }
+    pub func letGo(): void {}
+    pub func answerTo(command: string, request: FieldValue, to: ListOf): void {}
+}

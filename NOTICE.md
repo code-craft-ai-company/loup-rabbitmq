@@ -20,6 +20,10 @@ own. A module ported from one of them names its origin and licence in its header
 - `source/rabbitmq_prometheus/prometheus_text_format.loup`: prometheus.erl 6.1.1 (https://github.com/prometheus-erl/prometheus.erl),
   Copyright (c) 2016 Ilya Khaprov, (c) 2025 Nelson Vides, under the MIT License
   (`source/rabbitmq_prometheus/LICENSE-MIT-prometheus`).
+- `source/syslog/`: syslog 4.0.0 (https://github.com/schlagert/syslog), Copyright (c) 2011 Travelping GmbH, (c) 2013-2018 Tobias
+  Schlager, under the MIT License (`source/syslog/LICENSE-MIT`).
+- `source/systemd/`: systemd 0.6.1 for Erlang (https://github.com/hauleth/erlang-systemd), Copyright 2019 Łukasz Niemier, under the
+  Apache License 2.0 (`LICENSE-APACHE2`).
 
 The web pages of the management interface, `source/rabbitmq_management/www/`, are RabbitMQ's own, unchanged. With them come
 libraries of others, whose licences are in `source/rabbitmq_management/LICENSE*`: ExplorerCanvas (Apache 2.0), base64.js (BSD), EJS,

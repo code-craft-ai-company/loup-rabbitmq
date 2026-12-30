@@ -347,11 +347,13 @@ def test_auth_attempts():
 
 def test_machine():
     with Node("machine") as n:
-        want = base64.b64encode(hashlib.md5(n.b.environment()["RABBITMQ_ERLANG_COOKIE"].encode()).digest()).decode()
+        with open(os.path.join(n.b.home, ".erlang.cookie"), "rb") as f:
+            cookie = f.read()
+        want = base64.b64encode(hashlib.md5(cookie).digest()).decode()
         assert n.diag("erlang_cookie_hash", "-q").strip() == want
         assert n.json("erlang_cookie_hash", script="rabbitmq-diagnostics")["value"] == want
         got = n.json("erlang_cookie_sources", script="rabbitmq-diagnostics")
-        assert got["os_env_cookie_set"] is True and got["switch_cookie_set"] is False, got
+        assert got["os_env_cookie_set"] is False and got["cookie_file_size"] == len(cookie) and got["switch_cookie_set"] is False, got
         assert got["cookie_file_path"].endswith("/.erlang.cookie"), got
         has(n.diag("erlang_cookie_sources"), "Cookie File\n", "\n\nCookie CLI Switch\n--erlang-cookie value set? false\n")
         for more in ([], ["--offline"]):
@@ -378,7 +380,7 @@ def test_sizes_and_reports():
         assert "default_pass" not in n.diag("environment")
         n.ctl("add_vhost", "other")
         for script in ("rabbitmqctl", "rabbitmq-diagnostics"):
-            report = n.tool(script, "report")
+            report = n.ctl("report", script=script)
             has(report, "Reporting server status of node " + LOCAL, "\nStatus of node ", "\nCluster status of node ",
                 "\nApplication environment of node ", "\nListing connections ...\n", "\nListing queues for vhost / ...\n",
                 "\nListing queues for vhost other ...\n", "a queue", "\nListing bindings for vhost other...\n")

@@ -38,6 +38,7 @@ python3 tests/harness/in_cluster.py interop_pika.py   # a suite for one node, in
 python3 tests/harness/members.py      # nodes and members of queues that come and go
 python3 tests/harness/cli.py          # the command line tools
 sudo python3 tests/harness/peer_discovery.py all LOGDIR   # with etcd and Consul, which have to be installed
+python3 tests/harness/logging_suite.py all LOGDIR          # the log, and the tools that read it
 python3 tests/harness/management.py   # the management API
 python3 tests/harness/streams.py all /tmp/logs          # streams over AMQP; stream_cluster.py: in a cluster
 python3 tests/harness/stream_protocol.py all /tmp/logs  # the stream protocol; stream_cli.py, stream_management.py, stream_protocol_cluster.py

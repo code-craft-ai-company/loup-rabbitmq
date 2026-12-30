@@ -1,0 +1,162 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from syslog 4.0.0 (src/syslog_logger.erl, syslog_lib.erl, syslog_rfc3164.erl, syslog_rfc5424.erl), Copyright (c) 2011
+# Travelping GmbH, (c) 2013-2018 Tobias Schlager, under the MIT License (LICENSE-MIT).
+
+# Lines of the log as a syslog server wants them (RFC 3164 and RFC 5424), and the settings `log.syslog.` ...
+
+from rabbit.rabbit_cuttlefish import (Setting, flagOf, integerOf);
+from rabbit.tls_options import (TlsOptions);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbitmq_web_dispatch.http import (Civil);
+
+const FACILITIES: list[string] = ["kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp",
+    "ntp", "audit", "alert", "clock", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"];
+const DAEMON: int = 3;
+const MONTHS_SHORT: list[string] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const LOOPBACKS: list[string] = ["nohost", "localhost", "127.0.0.1", "::1"];
+const SYSLOG_PORT: int = 514;
+# (there are no processes to name)
+const NO_PROCESS: string = "<0.0.0>";
+
+func twoDigits(n: int): string {
+    if (n < 10) { return "0" + n.to_string(); }
+    return n.to_string();
+}
+func atMost(s: string, n: int): string {
+    if (s.length() <= n) { return s; }
+    return s.substring(0, n);
+}
+func isPlainAddress(host: string): bool {
+    if (host.contains(":")) { return true; }
+    for (b in host.split(".")) {
+        if (b == "" or b.length() > 3) { return false; }
+        for (i in 0..b.byteLength()) {
+            let c = b.byteAt(i) as int;
+            if (c < 48 or c > 57) { return false; }
+        }
+    }
+    return true;
+}
+
+pub class SyslogSettings {
+    ## Where the server is.
+    var host: string;
+    var ip: string;
+    pub var port: int;
+    var transport: string;
+    # "" if it is not said.
+    var protocol: string;
+    var facility: int;
+    var identity: string;
+    var isWhole: bool;
+    pub let tls: TlsOptions;
+    # Who we are.
+    var ownHost: string;
+    var process: string;
+    pub func constructor() {
+        self.host = "";
+        self.ip = "";
+        self.port = SYSLOG_PORT;
+        self.transport = "udp";
+        self.protocol = "";
+        self.facility = DAEMON;
+        self.identity = "";
+        self.isWhole = false;
+        self.tls = TlsOptions("log.syslog.ssl_options");
+        self.ownHost = "";
+        self.process = "";
+    }
+    ## What stands after `log.syslog.`; false if there is no such setting.
+    pub safe modifier func set(name: string, s: Setting): bool {
+        let v = s.value;
+        if (name == "host") { self.host = v; return true; }
+        if (name == "ip") {
+            if (not isPlainAddress(v)) { throw AdminError(s.key + " is not an IP address: " + v); }
+            self.ip = v;
+            return true;
+        }
+        if (name == "port") {
+            self.port = integerOf(s);
+            if (self.port < 1 or self.port > 65535) { throw AdminError(s.key + " must be between 1 and 65535"); }
+            return true;
+        }
+        if (name == "transport") {
+            if (v != "udp" and v != "tcp" and v != "tls" and v != "ssl") { throw AdminError(s.key + " must be one of udp, tcp, tls, ssl"); }
+            self.transport = v;
+            if (v == "ssl") { self.transport = "tls"; }
+            return true;
+        }
+        if (name == "protocol") {
+            if (v != "rfc3164" and v != "rfc5424") { throw AdminError(s.key + " must be one of rfc3164, rfc5424"); }
+            self.protocol = v;
+            return true;
+        }
+        if (name == "facility") {
+            var found = -1;
+            for ((i, f) in FACILITIES.enumerate()) { if (f == v) { found = i; } }
+            if (v == "kernel") { found = 0; }
+            if (found < 0) { throw AdminError(s.key + ": there is no facility " + v); }
+            self.facility = found;
+            return true;
+        }
+        if (name == "identity") { self.identity = v; return true; }
+        if (name == "multiline_mode") { self.isWhole = flagOf(s); return true; }
+        if (name.startsWith("ssl_options.")) {
+            let t = self.tls;
+            let words = s.words();
+            return t.set(s, words[3]);
+        }
+        return false;
+    }
+    ## Throws if this does not fit together. `isOn`: something is to go there.
+    pub func check(isOn: bool): void {
+        if (self.transport == "tls" and self.protocol == "rfc3164") { throw AdminError("Syslog protocol rfc3164 is not compatible with TLS"); }
+        if (self.host == "" and self.ip == "") { return; }
+        if (not isOn) { throw AdminError("log.syslog must be set to true to set log.syslog.host or log.syslog.ip"); }
+    }
+    ## `node` is this node's name, `host` the name of the machine.
+    pub modifier func isFrom(node: string, host: string, process: int): void {
+        let parts = node.split("@");
+        if (self.identity == "") { self.identity = parts[0]; }
+        self.ownHost = host;
+        if (parts.length() == 2 and not LOOPBACKS.contains(parts[1])) { self.ownHost = parts[1]; }
+        if (not self._isNew() and not isPlainAddress(self.ownHost)) {
+            let names = self.ownHost.split(".");
+            self.ownHost = names[0];
+        }
+        self.process = process.to_string();
+    }
+    func _isNew(): bool { return self.transport == "tls" or self.protocol == "rfc5424"; }
+    pub func isDatagram(): bool { return self.transport == "udp"; }
+    pub func isTls(): bool { return self.transport == "tls"; }
+    pub func target(): string {
+        if (self.ip != "") { return self.ip; }
+        if (self.host != "") { return self.host; }
+        return "127.0.0.1";
+    }
+    ## What to send for one entry of the log: a message for each line, or one for all. `severity` is 0 (emergency) to 7 (debug).
+    pub func messages(severity: int, text: string, us: int): list[string] {
+        let c = Civil(us / 1000);
+        let clock = twoDigits(c.hour) + ":" + twoDigits(c.minute) + ":" + twoDigits(c.second);
+        var head = "<" + (self.facility * 8 + severity).to_string() + ">";
+        if (self._isNew()) {
+            let micro = (1000000 + us % 1000000).to_string();
+            head = head + "1 " + c.year.to_string() + "-" + twoDigits(c.month) + "-" + twoDigits(c.day) + "T" + clock + "."
+                + micro.substring(1, 7) + "Z " + atMost(self.ownHost, 255) + " " + atMost(self.identity, 48) + " "
+                + atMost(self.process, 128) + " " + NO_PROCESS + " - ";
+        } else {
+            var day = c.day.to_string();
+            if (c.day < 10) { day = " " + day; }
+            head = head + MONTHS_SHORT[c.month - 1] + " " + day + " " + clock + " " + self.ownHost + " " + self.identity + "["
+                + self.process + "] " + NO_PROCESS + " - ";
+        }
+        var out: list[string] = [];
+        if (self.isWhole) { out.push(head + text); return out; }
+        let whole = text.replace("\r", "\n");
+        let lines = whole.split("\n");
+        for (l in lines) { if (l != "") { out.push(head + l); } }
+        return out;
+    }
+}

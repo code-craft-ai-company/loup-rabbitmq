@@ -1,5 +1,5 @@
 # makes authorities and certificates of every kind of key
-cd $1; 
+cd "$1" || exit 1
 newkey() { case $2 in rsa) openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out $1.key;; p256) openssl ecparam -name prime256v1 -genkey -noout -out $1.key;; p384|p521) openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-${2#p} -out $1.key;; ed) openssl genpkey -algorithm ED25519 -out $1.key;; pss) openssl genpkey -quiet -algorithm RSA-PSS -pkeyopt rsa_keygen_bits:2048 -out $1.key;; esac 2>/dev/null; }
 newkey ca rsa; openssl req -x509 -new -key ca.key -subj "/CN=Test CA/O=Loup" -days 3650 -out ca.pem -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
 newkey other rsa; openssl req -x509 -new -key other.key -subj "/CN=Other CA" -days 3650 -out other.pem 2>/dev/null

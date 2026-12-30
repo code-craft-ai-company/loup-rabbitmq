@@ -87,19 +87,34 @@ They find the node as upstream's do: `-n rabbit@host`, `RABBITMQ_NODENAME`, and 
 `-n rabbit@host:port` or `RABBITMQ_DIST_PORT`.
 
 Users, permissions, virtual hosts, policies, parameters, limits, definitions, the `list_` commands, deleting and purging
-queues, closing connections, reports, addresses and names of hosts, members of quorum queues (`rabbitmq-queues`), starting, stopping and waiting for nodes, joining and
-leaving clusters, maintenance mode (`rabbitmq-upgrade drain`, `revive`), `status`, `cluster_status`, feature flags, limits of memory and disk, and the health checks work.
+queues, closing connections, reports, the log, addresses and names of hosts, members of quorum queues (`rabbitmq-queues`), starting,
+stopping and waiting for nodes, joining and leaving clusters, maintenance mode (`rabbitmq-upgrade drain`, `revive`), `status`,
+`cluster_status`, feature flags, limits of memory and disk, and the health checks work.
 Upstream's texts, columns, formats (`--formatter json|csv|pretty_table|erlang|...`) and exit codes are kept. Different or
 missing, always with an error where something is asked for that is not there:
 
 - Commands about the Erlang machine (`eval`, `remote_shell`, `erlang_version`, `observer`, ...).
-- Following the log (`log_tail`, `log_tail_stream`): the log goes to the standard output only.
 - `environment` shows the settings of the broker itself, and `report` leaves out the arguments of the Erlang machine.
 - Definitions in Erlang's term format; passwords hashed with pbkdf2.
 - Titles are not bold, and the `erlang` formatter prints on one line.
 - The memory of queues is an estimate from the sizes of their messages.
 - `close_all_connections --per-connection-delay` with more than 0.
 - The tools do not look for a cookie that lies only in the node's data directory.
+
+## The log
+
+`log.console.*`, `log.file.*` (with `rotation` by size and date, and compressed old files), `log.exchange.*`, `log.syslog.*` (UDP, TCP,
+TLS), `log.journald.*`, the levels and files of categories (`log.connection.level`, ...), the formats as text and JSON, `log.dir`, `RABBITMQ_LOGS`, `RABBITMQ_LOG` and
+`RABBITMQ_LOG_BASE` are as upstream has them, and so are `log_location`, `log_tail` and `log_tail_stream`.
+`tests/harness/logging_suite.py` checks them. Different from upstream:
+
+- With no setting at all the log goes to the standard output, as in upstream's container image, not to a file in `/var/log/rabbitmq`.
+  Files go to `log` in the data directory if nothing says where.
+- Times, and the hours of rotation dates, are those of UTC.
+- `$pid` is always `<0.0.0>`.
+- What does not fit into one datagram does not get to the journal or to a syslog server by UDP.
+- The last lines before the node ends do not get to a syslog server by TCP or TLS.
+- What the broker writes has our own words in many places.
 
 ## Plugins and the management interface
 

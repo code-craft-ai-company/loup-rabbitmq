@@ -11,6 +11,7 @@ class Broker:
         self.home = tempfile.mkdtemp(prefix="loup-rabbitmq-")
         self.data = os.path.join(self.home, "data")
         self.log = open(log or os.devnull, "w")
+        self.process = None
         self.options = list(options)
         self.plugins_file = os.path.join(self.home, "enabled_plugins")
         if plugins:
@@ -91,7 +92,7 @@ class Broker:
         self.start()
 
     def alive(self):
-        return self.process.poll() is None
+        return self.process is not None and self.process.poll() is None
 
     def rss_kb(self):
         with open("/proc/%d/statm" % self.process.pid) as f:

@@ -1,0 +1,252 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbitmq_prelaunch/src/rabbit_logger_text_fmt.erl
+# Ports: deps/rabbitmq_prelaunch/src/rabbit_logger_json_fmt.erl
+# Ports: deps/rabbitmq_prelaunch/src/rabbit_logger_fmt_helpers.erl
+# Ports: deps/rabbitmq_prelaunch/src/rabbit_prelaunch_early_logging.erl (partial)
+
+# How a line of the log looks: as text by a pattern, or as JSON. Times are those of UTC.
+
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry);
+from rabbit_common.rabbit_json import (jsonOf);
+from rabbit_common.rabbit_misc import (AdminError);
+from rabbit_common.terms import (intOf, textOf);
+from rabbitmq_web_dispatch.http import (Civil);
+
+pub const LEVELS: list[string] = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency", "none"];
+## The level that nothing has.
+pub const NONE: int = 8;
+const LEVELS3: list[string] = ["dbg", "inf", "ntc", "wrn", "err", "crt", "alt", "emg"];
+const LEVELS4: list[string] = ["dbug", "info", "noti", "warn", "erro", "crit", "alrt", "emgc"];
+const COLORS: list[string] = ["\u{1b}[38;5;246m", "", "\u{1b}[38;5;87m", "\u{1b}[38;5;214m", "\u{1b}[38;5;160m",
+    "\u{1b}[1;37m\u{1b}[48;5;20m", "\u{1b}[1;37m\u{1b}[48;5;93m", "\u{1b}[1;37m\u{1b}[48;5;196m"];
+const TIME_FORMATS: list[string] = ["rfc3339_space", "rfc3339_T", "epoch_usecs", "epoch_secs", "lager_default"];
+const LEVEL_FORMATS: list[string] = ["lc", "uc", "lc3", "uc3", "lc4", "uc4"];
+const PLAIN_FORMAT: string = "$time [$level] $pid $msg";
+const FIELD_MAP: string = "time level msg gl:- logger_formatter:- report_cb:- error_logger:-";
+# (there are no processes to name)
+const PID: string = "<0.0.0>";
+const REST: string = "*";
+
+pub func logLevelOf(name: string): int {
+    for ((i, l) in LEVELS.enumerate()) { if (l == name) { return i; } }
+    return -1;
+}
+
+func withZeros(n: int, width: int): string {
+    var s = n.to_string();
+    while (s.length() < width) { s = "0" + s; }
+    return s;
+}
+func isWordByte(b: int): bool { return b == 95 or (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122); }
+
+# A piece of a pattern: `$time`, or what stands between such.
+class Piece {
+    pub let isName: bool;
+    pub let text: string;
+    pub func constructor(isName: bool, text: string) {
+        self.isName = isName;
+        self.text = text;
+    }
+}
+func piecesOf(format: string): list[Piece] {
+    var out: list[Piece] = [];
+    var i = 0;
+    let n = format.length();
+    while (i < n) {
+        var j = i + 1;
+        if (format.substring(i, i + 1) == "$") {
+            while (j < n and isWordByte(format.substring(j, j + 1).byteAt(0) as int)) { j = j + 1; }
+            if (j == i + 1) { throw AdminError("the log format " + format + " has a $ without a name"); }
+            out.push(Piece(true, format.substring(i + 1, j)));
+        } else {
+            while (j < n and format.substring(j, j + 1) != "$") { j = j + 1; }
+            out.push(Piece(false, format.substring(i, j)));
+        }
+        i = j;
+    }
+    return out;
+}
+
+# What becomes of a field: `to` is its new name, "" if it goes.
+class FieldRule {
+    pub let from_: string;
+    pub let to: string;
+    pub func constructor(from_: string, to: string) {
+        self.from_ = from_;
+        self.to = to;
+    }
+}
+func fieldRules(map: string): list[FieldRule] {
+    var keeps: list[FieldRule] = [];
+    var goes: list[FieldRule] = [];
+    var onlyThese = false;
+    let entries = map.split(" ");
+    for (e in entries) {
+        let i = e.indexOf(":");
+        if (i < 0) { keeps.push(FieldRule(e, e)); continue; }
+        let old = e.substring(0, i);
+        let new_ = e.substring(i + 1, e.length());
+        if (new_ == "-") {
+            if (old == REST) { onlyThese = true; }
+            goes.push(FieldRule(old, ""));
+        } else if (old == REST) {
+            throw AdminError("{bad_json_mapping,\"" + e + "\"}");
+        } else { keeps.push(FieldRule(old, new_)); }
+    }
+    if (onlyThese) { goes = [FieldRule(REST, "")]; }
+    for (g in goes) { keeps.push(g); }
+    return keeps;
+}
+
+pub class LogFormat {
+    pub var isJson: bool;
+    var time: string;
+    var level: string;
+    pub var isSingleLine: bool;
+    pub var hasColors: bool;
+    var pieces: list[Piece];
+    var colors: list[string];
+    var rules: list[FieldRule];
+    # For each level, -1 for none.
+    var verbosity: list[int];
+    pub func constructor() {
+        self.isJson = false;
+        self.time = "rfc3339_space";
+        self.level = "lc";
+        self.isSingleLine = false;
+        self.hasColors = false;
+        self.pieces = piecesOf(PLAIN_FORMAT);
+        self.colors = [];
+        for (c in COLORS) { self.colors.push(c); }
+        self.rules = fieldRules(FIELD_MAP);
+        self.verbosity = [-1, -1, -1, -1, -1, -1, -1, -1];
+    }
+    ## `name` is what follows `formatter`; false if there is no such setting.
+    pub modifier func set(name: string, value: string): bool {
+        if (name == "") {
+            if (value != "plaintext" and value != "json") { throw AdminError("a log formatter is plaintext or json, not " + value); }
+            self.isJson = value == "json";
+        } else if (name == "time_format") {
+            if (not TIME_FORMATS.contains(value)) { throw AdminError("there is no time_format " + value); }
+            self.time = value;
+        } else if (name == "level_format") {
+            if (not LEVEL_FORMATS.contains(value)) { throw AdminError("there is no level_format " + value); }
+            self.level = value;
+        } else if (name == "plaintext.format") {
+            self.pieces = piecesOf(value);
+        } else if (name == "json.field_map") {
+            self.rules = fieldRules(value);
+        } else if (name == "json.verbosity_map") {
+            self._verbosities(value);
+        } else { return false; }
+        return true;
+    }
+    modifier func _verbosities(map: string): void {
+        var all: list[int] = [-1, -1, -1, -1, -1, -1, -1, -1];
+        var otherwise = -1;
+        if (map != "") {
+            let entries = map.split(" ");
+            for (e in entries) {
+                let i = e.indexOf(":");
+                var n = -1;
+                if (i > 0) {
+                    match parseInt(e.substring(i + 1, e.length())) {
+                        Ok(x) => { n = x; }
+                        Err(x) => {}
+                    }
+                }
+                if (n < 0) { throw AdminError("bad verbosity_map entry " + e); }
+                let name = e.substring(0, i);
+                let l = logLevelOf(name);
+                if (name == REST) { otherwise = n; } else if (l >= 0 and l < NONE) { all[l] = n; }
+            }
+        }
+        for (i in 0..NONE) { if (all[i] < 0) { all[i] = otherwise; } }
+        self.verbosity = all;
+    }
+    ## `level` is one of `LEVELS`; `\\e` and `\\033` stand for the escape character.
+    pub modifier func color(level: int, sequence: string): void {
+        self.colors[level] = sequence.replace("\\e", "\u{1b}").replace("\\033", "\u{1b}");
+    }
+
+    func _level(level: int): string {
+        var s = LEVELS[level];
+        if (self.level.endsWith("3")) { s = LEVELS3[level]; }
+        if (self.level.endsWith("4")) { s = LEVELS4[level]; }
+        if (self.level.startsWith("uc")) { return s.to_uppercase(); }
+        return s;
+    }
+    func _time(us: int): string {
+        if (self.time == "epoch_usecs") { return us.to_string(); }
+        if (self.time == "epoch_secs") { return (us / 1000000).to_string() + "." + withZeros(us % 1000000, 6); }
+        let c = Civil(us / 1000);
+        var between = " ";
+        if (self.time == "rfc3339_T") { between = "T"; }
+        let shown = withZeros(c.year, 4) + "-" + withZeros(c.month, 2) + "-" + withZeros(c.day, 2) + between + withZeros(c.hour, 2) + ":"
+            + withZeros(c.minute, 2) + ":" + withZeros(c.second, 2) + ".";
+        if (self.time == "lager_default") { return shown + withZeros(us / 1000 % 1000, 3); }
+        return shown + withZeros(us % 1000000, 6) + "+00:00";
+    }
+    func _oneLine(text: string): string {
+        if (not self.isSingleLine) { return text; }
+        var out: list[string] = [];
+        let lines = text.trim().split("\n");
+        for ((i, l) in lines.enumerate()) {
+            var s = l;
+            if (i > 0) { s = s.trimStart(); }
+            if (i < lines.length() - 1) {
+                if (s.endsWith("\r")) { s = s.substring(0, s.length() - 1); }
+                if (s.endsWith(",")) { s = s.substring(0, s.length() - 1); }
+            }
+            out.push(s);
+        }
+        return out.join(", ");
+    }
+    ## Without the end of the last line. `us` are microseconds since 1970; `category` may be "".
+    pub func shown(level: int, category: string, text: string, us: int): string {
+        let msg = self._oneLine(text);
+        if (self.isJson) { return self._json(level, category, msg, us); }
+        let time = self._time(us);
+        var out: list[string] = [];
+        let lines = msg.split("\n");
+        for (l in lines) {
+            var parts: list[string] = [];
+            for (p in self.pieces) {
+                if (not p.isName) { parts.push(p.text); } else if (p.text == "msg") { parts.push(l); } else if (p.text == "time") {
+                    parts.push(time);
+                } else if (p.text == "level") { parts.push(self._level(level)); } else if (p.text == "pid") { parts.push(PID); } else if (p.text == "domain"
+                    and category != "") { parts.push("[rabbitmq," + category + "]"); } else { parts.push("<unknown " + p.text + ">"); }
+            }
+            let line = parts.join("").trimEnd();
+            if (self.hasColors) { out.push(self.colors[level] + line + "\u{1b}[0m"); } else { out.push(line); }
+        }
+        return out.join("\n");
+    }
+    func _json(level: int, category: string, msg: string, us: int): string {
+        var doc: list[TableEntry] = [];
+        if (category != "") { doc.push(TableEntry("domain", textOf("rabbitmq." + category))); }
+        doc.push(TableEntry("level", textOf(self._level(level))));
+        doc.push(TableEntry("msg", textOf(msg)));
+        doc.push(TableEntry("pid", textOf(PID)));
+        if (self.time == "epoch_usecs") { doc.push(TableEntry("time", intOf(us))); } else if (self.time == "epoch_secs") {
+            doc.push(TableEntry("time", intOf(us / 1000000)));
+        } else { doc.push(TableEntry("time", textOf(self._time(us)))); }
+        if (self.verbosity[level] >= 0) { doc.push(TableEntry("verbosity", intOf(self.verbosity[level]))); }
+        var out: list[TableEntry] = [];
+        for (r in self.rules) {
+            var rest: list[TableEntry] = [];
+            for (e in doc) {
+                if (r.from_ == REST) { continue; }
+                if (e.key != r.from_) { rest.push(e); } else if (r.to != "") { out.push(TableEntry(r.to, e.value)); }
+            }
+            doc = rest;
+        }
+        for (e in doc) { out.push(e); }
+        let made = FieldValue.table(out);
+        return jsonOf(made);
+    }
+}

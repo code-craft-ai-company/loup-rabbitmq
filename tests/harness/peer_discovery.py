@@ -57,13 +57,16 @@ class Peers:
         self.all = peers
 
     def __enter__(self):
-        for p in self.all: p.launch()
-        for p in self.all: p.wait()
+        try:
+            for p in self.all: p.launch()
+            for p in self.all: p.wait()
+        except BaseException:
+            self.__exit__()
+            raise
         return self.all
 
     def __exit__(self, *_):
-        for p in self.all:
-            if hasattr(p, "process"): p.stop()
+        for p in self.all: p.stop()
 
 
 def together(peers, seconds=40):
