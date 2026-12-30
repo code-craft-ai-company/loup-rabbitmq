@@ -2,7 +2,7 @@
 """The endpoint for Prometheus, after upstream's rabbit_prometheus_http_SUITE. Needs `pip install pika`; run tools/build.sh first.
 
     prometheus.py all|<test> LOGDIR"""
-import base64, os, re, socket, sys, time, traceback, urllib.error, urllib.parse, urllib.request
+import base64, gzip, os, re, socket, sys, time, traceback, urllib.error, urllib.parse, urllib.request
 import pika
 from broker import Broker
 from stream_client import FIRST, StreamClient
@@ -123,7 +123,12 @@ def the_page(log):
         b.get(accept="text/xdvi", status=406)
         b.get(accept="application/vnd.google.protobuf", status=406)
         b.get(accept_encoding="deflate")
-        assert b.headers["content-encoding"] is None
+        assert b.headers["content-encoding"] is None and b.headers["vary"] == "accept-encoding"
+        r = urllib.request.Request("http://127.0.0.1:%d/metrics" % b.metrics_port, headers={"accept-encoding": "gzip"})
+        a = urllib.request.urlopen(r, timeout=10)
+        packed = a.read()
+        assert a.headers["content-encoding"] == "gzip" and int(a.headers["content-length"]) == len(packed)
+        assert b"rabbitmq_build_info" in gzip.decompress(packed) and len(packed) * 3 < len(t), (len(packed), len(t))
         b.get(status=405, method="POST")
         m = b.families("/metrics/")
         info = dict(next(iter(m["rabbitmq_build_info"])))

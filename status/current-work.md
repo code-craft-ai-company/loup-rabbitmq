@@ -66,7 +66,7 @@ one node against a follower of three.
   the same again. Such a hash is of our own making: one that upstream wrote says nothing here, and then the import is done once more. A certificate that
   no authority of the system or of `definitions.tls.cacertfile` signed is refused.
 - `rabbitmqctl import_definitions --skip-if-unchanged` does what its help says. (Upstream's looks for the option in the wrong
-  place, and imports always.) Definitions as Erlang terms (`--format erlang`) are not ported.
+  place, and imports always.) `--format erlang` works, too (see the command line tools).
 - `proxy_protocol`, and `mqtt.`, `stomp.`, `web_mqtt.` and `web_stomp.proxy_protocol`: a load balancer says with the PROXY protocol, version 1 or 2, who the
   client is, before TLS begins. For streams upstream has no such key in `rabbitmq.conf`; `{rabbitmq_stream, [{proxy_protocol, true}]}` in
   `advanced.config` does it. A client that says it comes from this machine is believed only on a connection from this machine.
@@ -180,6 +180,8 @@ The API listens on port 15672 with upstream's paths, status codes, columns, pagi
 has most cases of upstream's own suite), and serves upstream's web pages; `tests/harness/web_ui.py` walks through them in a browser.
 `http_dispatch.access_log_dir` and `management.http_log_dir` say where the requests to all of these pages are logged, with upstream's lines and file names (the size is always that of what was sent); as there, nobody rotates
 these files.
+Answers of more than 300 bytes go out as gzip to those who take it, as Cowboy does it, unless `management.tcp.compress` (or the like for
+`ssl` and Prometheus) is off.
 With `management.credential_encryption_secret` browsers keep an encrypted token instead of the password; nodes of upstream with the same secret can read it.
 The passwords that the program itself holds in memory are not disguised there, as upstream does for its crash dumps.
 Different or missing, each refused if it is configured or asked for:
@@ -203,7 +205,6 @@ Different or missing, each refused if it is configured or asked for:
 - Metrics of the Erlang machine (`erlang_vm_...`, `erlang_mnesia_...`), and of Ra's files (segments, mem tables, `rabbitmq_raft_wal_...`):
   there is nothing of the kind. In `rabbitmq_build_info` the version of Erlang and of the client library are `none`.
 - What only an Erlang node counts is 0: reductions, garbage collections, reads and writes of files.
-- Answers are not compressed (`prometheus.tcp.compress` is taken and does nothing).
 
 ## STOMP
 
@@ -310,7 +311,7 @@ links inside the broker. There are `internal`, `http`, `ldap`, `oauth2`, `cache`
   wildcards (`hostname_verification`), what `log = network` writes has its own words, referrals are not followed, and `anon_auth` stays off.
   Queries can also be written in `advanced.config`.
 - A user that only another server knows and who changes something with the management API is logged in once more on the node that makes the
-  change, if that is another one: their password goes there over the connection between the nodes, which has no TLS yet.
+  change, if that is another one: their password goes there over the connection between the nodes, which has TLS only if it is set up (see "A cluster").
 - A login that another server is asked about leaves 1 to 4 KB behind, with LDAP 6 KB, and one with a certificate about 1 KB.
 - `tests/harness/auth_backends.py` has the cases of upstream's suites of the other backends.
 

@@ -13,12 +13,15 @@ from rabbit_common.lent import (Lent);
 from rabbit_common.numbers import (parseInt);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit.rabbit_writer import (Waker);
+from rabbitmq_web_dispatch.gzip import (gzipTo);
+from rabbitmq_web_dispatch.permessage_deflate import (Deflater);
 from rabbitmq_web_dispatch.http import (HttpField, HttpReply, HttpRequest, formFields, httpDate, logDate, reasonOf);
 
 const LONGEST_LINE: int = 8000;
 const LONGEST_HEADER: int = 4170;
 const LONGEST_NAME: int = 64;
 const MOST_HEADERS: int = 100;
+const LEAST_COMPRESSED: int = 300;
 # A connection that is done takes what still comes for so long, for a client that reads its reply only when all is sent.
 const DRAIN_MS: int = 2000;
 
@@ -76,12 +79,18 @@ pub class HttpLimits {
     pub var requests: int;
     ## Without them only an error names the methods there are.
     pub var hidesAllow: bool;
+    ## Answers to those who take gzip, as Cowboy's `cowboy_compress_h` does it.
+    pub var compresses: bool;
+    ## One for all connections.
+    pub let deflater: Deflater;
     pub func constructor() {
         self.body = 10000000;
         self.head = 5000;
         self.idle = 60000;
         self.requests = 1000;
         self.hidesAllow = false;
+        self.compresses = false;
+        self.deflater = Deflater();
     }
 }
 
@@ -109,6 +118,35 @@ func isToken(s: string): bool {
         if (b <= 32 or b >= 127 or "()<>@,;:\\\"/[]?={}".indexOf(s.substring(i, i + 1)) >= 0) { return false; }
     }
     return s != "";
+}
+# Whether `accept-encoding` has gzip, and not as what is refused.
+pub func takesGzip(accepted: string): bool {
+    let all = accepted.to_lowercase().split(",");
+    for (one in all) {
+        let parts = one.split(";");
+        if (parts[0].trim() != "gzip") { continue; }
+        var isRefused = false;
+        for ((i, p) in parts.enumerate()) {
+            let q = p.trim();
+            if (i > 0 and q.startsWith("q=")) {
+                let n = q.substring(2, q.length()).replace(".", "").replace("0", "");
+                if (n == "") { isRefused = true; }
+            }
+        }
+        if (not isRefused) { return true; }
+    }
+    return false;
+}
+safe func variesByEncoding(r: HttpReply): void {
+    let to = r;
+    let was = r.header("vary");
+    if (was == "") { to.setHeader("vary", "accept-encoding"); return; }
+    let names = was.to_lowercase().split(",");
+    for (n in names) {
+        let name = n.trim();
+        if (name == "*" or name == "accept-encoding") { return; }
+    }
+    to.setHeader("vary", was + ", accept-encoding");
 }
 func hexNumber(s: string): int {
     var n = 0;
@@ -452,7 +490,32 @@ pub class HttpConnection implements HttpAnswer {
         self._write(r, self.method == "HEAD");
     }
 
+    # Compresses the reply if it is worth it and the client takes it. (Pages have a tag, and go out as they are.)
+    safe func _pack(what: HttpReply): void {
+        match self.request {
+            Some(q) => {
+                let r = what;
+                variesByEncoding(r);
+                let n = r.size();
+                if (n <= LEAST_COMPRESSED or r.header("etag") != "" or r.header("content-encoding") != "") { return; }
+                if (not takesGzip(q.header("accept-encoding"))) { return; }
+                let plain = WireWriter(n);
+                match r.file {
+                    Some(b) => { plain.bytesOf(b.filled()); }
+                    None => { plain.text(r.text); }
+                }
+                let w = WireWriter(n / 4 + 64);
+                gzipTo(plain.view(), edits: w, self.limits.deflater);
+                let packed = w.exchange(Buffer.allocate(8));
+                r.setHeader("content-encoding", "gzip");
+                r.sends(packed);
+            }
+            None => {}
+        }
+    }
+
     safe modifier func _write(r: HttpReply, isHead: bool): void {
+        if (self.limits.compresses) { self._pack(r); }
         let bare = r.status == 304 or r.status == 204;
         let w = self.w;
         w.text("HTTP/1.1 ");
