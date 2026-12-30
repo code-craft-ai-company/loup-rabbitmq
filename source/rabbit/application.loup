@@ -39,6 +39,7 @@ from rabbit.log_server import (LogServer);
 from rabbit.machine_desk import (cookieHash, networkInterfaces, resolvedHere);
 from rabbit.node_names import (KnownHosts, SeedLooks, askedAddress, lookForSeeds);
 from rabbit.node_streams import (broke, linkWith);
+from rabbit.node_wires import (NodeWires, WireBox, wireIn, wireOut);
 from rabbit.definitions_sources import (DefinitionsInbox, FETCH_TIMEOUT);
 from rabbit.outgoing import (OutgoingLines);
 from rabbit.program_options import (Import, Options, enabledPlugins, pluginsOf, settingsFor);
@@ -331,6 +332,8 @@ pub class Application {
     ## What systemd is told.
     pub let boot: BootStates;
     pub var links: NodeLinks?;
+    ## How this node reaches others.
+    pub var wires: NodeWires?;
     var settings: Settings;
     var orders: list[Order];
     ## Who waits for the application to have started, and for it to have stopped.
@@ -371,6 +374,7 @@ pub class Application {
         self.state = "booting";
         self.boot = BootStates(node, settings.general.product.version(), ownNumber());
         self.links = None;
+        self.wires = None;
         self.orders = [];
         self.starter = None;
         self.stopper = None;
@@ -380,6 +384,7 @@ pub class Application {
         self.hasRun = false;
     }
     pub func log(level: string, text: string): void { let l = self.settings.logging; safe { l.write(level, text); } }
+    pub modifier func reachesBy(wires: NodeWires): void { self.wires = Some(wires); }
     ## The links, which answer tools though there is no broker yet.
     pub safe modifier func rest(): NodeLinks {
         let home = Nobody(self, FrontDesk(self, NobodysDesk(self)));
@@ -934,6 +939,13 @@ async func startUp(of: Application, broker: Broker, life: Life, settings: Settin
     }
     # (plugins listen before the broker lets clients in, so that all is there once a client can connect)
     while (not areListening(app.facts, settings) and not l.isOver() and l.why == "") { await sleep(Duration.milliseconds(1)); }
+    let wait_ = settings.nodes.startupDelay;
+    if (wait_ > 0) {
+        machine.log("info", "Delaying startup of client connection listeners by " + wait_.to_string() + " seconds");
+        let until = machine.nowMs() + wait_ * 1000;
+        while (machine.nowMs() < until and not l.isOver() and l.why == "") { await sleep(Duration.milliseconds(LOOK_MS)); }
+    }
+    machine.log("info", "Ready to start client connection listeners");
     let newer = Amqp10Protocol(broker, machine);
     let gate = gateFor("amqp/ssl", settings.tlsListeners, settings.tls, settings, machine, settings.general.way, app.outgoing);
     await letClientsIn(l, broker, sockets, settings, machine, app.facts, newer, gate);
@@ -1174,7 +1186,7 @@ async func listen(to: Line, of: NodeLinks, node: string, command: string, reques
     safe { links.change(line, "", true); }
 }
 # What the node answers, none if it does not.
-async func askOther(at: ListenAddress, cookie: string, command: string, request: FieldValue): Task[FieldValue?] {
+async func askOther(at: ListenAddress, wires: NodeWires, cookie: string, command: string, request: FieldValue): Task[FieldValue?] {
     let line = Line();
     let heard = Answered();
     var port = at.port;
@@ -1187,7 +1199,7 @@ async func askOther(at: ListenAddress, cookie: string, command: string, request:
         made = Some(l);
     }
     await group {
-        spawn connect(place, made!, line);
+        spawn connect(place, made!, line, wires);
         spawn listen(line, made!, place.node, command, request, heard);
     }
     return heard.value;
@@ -1200,7 +1212,7 @@ async func leave(app: Application): Task[string] {
     var why = "";
     for (n in app.others) {
         safe { app.log("info", "asking node " + n.host + " to remove this node from the cluster"); }
-        match await askOther(n, app.cookie, "leave", arguments(words)) {
+        match await askOther(n, app.wires!, app.cookie, "leave", arguments(words)) {
             Some(v) => {
                 match fieldNamed(v, "error") {
                     Some(e) => { why = "node " + n.host + " could not remove this node from the cluster: " + e.text; }
@@ -1242,7 +1254,7 @@ async func mayJoin(of: Application, o: Order): Task[bool] {
         return false;
     }
     let none: list[string] = [];
-    match await askOther(target, app.cookie, "cluster_members", arguments(none)) {
+    match await askOther(target, app.wires!, app.cookie, "cluster_members", arguments(none)) {
         Some(v) => {
             match fieldNamed(v, "value") {
                 Some(all) => {
@@ -1354,7 +1366,7 @@ pub async func runApplication(of: Application): Task[void] {
 
 # ---- links to other nodes
 
-async func dial(peer: NodePeer, links: NodeLinks, hosts: KnownHosts): Task[void] {
+async func dial(peer: NodePeer, links: NodeLinks, hosts: KnownHosts, wires: NodeWires): Task[void] {
     let all = links;
     let here = hosts;
     var made: Stream? = None;
@@ -1366,7 +1378,20 @@ async func dial(peer: NodePeer, links: NodeLinks, hosts: KnownHosts): Task[void]
         made = Some(await reach(SocketAddr(IpAddr.parse(address), peer.port)));
     } catch (Exception as e) { why = e.message; }
     match made {
-        Some(s) => { await linkWith(s, links, peer.name); }
+        Some(s) => {
+            let box_ = WireBox();
+            await wireOut(wires, s, peer.host(), box_);
+            match box_.wire {
+                Some(there) => {
+                    let w = there;
+                    await linkWith(w, links, peer.name);
+                }
+                None => {
+                    try { s.close(); } catch (IoError as e) {}
+                    safe { all.dialFailed(peer.name, box_.why); }
+                }
+            }
+        }
         None => { safe { all.dialFailed(peer.name, why); } }
     }
 }
@@ -1374,20 +1399,39 @@ safe func peersToDial(links: NodeLinks): list[NodePeer] {
     let all = links;
     return all.toDial();
 }
-async func dialAll(links: NodeLinks): Task[void] {
+async func dialAll(links: NodeLinks, wires: NodeWires): Task[void] {
     let hosts = KnownHosts(links.nowMs());
     await group {
         while (true) {
-            for (p in peersToDial(links)) { spawn dial(p, links, hosts); }
+            for (p in peersToDial(links)) { spawn dial(p, links, hosts, wires); }
             await sleep(Duration.milliseconds(50));
         }
     }
 }
-async func acceptNodes(l: Listener, links: NodeLinks): Task[void] {
+async func letNodeIn(s: Stream, links: NodeLinks, wires: NodeWires): Task[void] {
+    let box_ = WireBox();
+    await wireIn(wires, s, box_);
+    match box_.wire {
+        Some(there) => {
+            let w = there;
+            await linkWith(w, links, "");
+        }
+        None => { try { s.close(); } catch (IoError as e) {} }
+    }
+}
+async func watchGreetings(wires: NodeWires): Task[void] {
+    let g = wires.gate;
+    while (wires.isOn) {
+        await sleep(Duration.milliseconds(100));
+        safe { g.passes(100); }
+    }
+}
+async func acceptNodes(l: Listener, links: NodeLinks, wires: NodeWires): Task[void] {
     await group {
+        spawn watchGreetings(wires);
         while (true) {
             let s = await l.accept();
-            spawn linkWith(s, links, "");
+            spawn letNodeIn(s, links, wires);
         }
     }
 }
@@ -1433,12 +1477,12 @@ async func lookForSyslog(of: Application): Task[void] {
 }
 
 ## Lets other nodes and tools in, and connects to other nodes.
-pub async func linkNodes(l: Listener, links: NodeLinks, app: Application): Task[void] {
+pub async func linkNodes(l: Listener, links: NodeLinks, app: Application, wires: NodeWires): Task[void] {
     await group {
         spawn lookUpAll(app);
         spawn lookForSyslog(app);
-        spawn acceptNodes(l, links);
-        spawn dialAll(links);
+        spawn acceptNodes(l, links, wires);
+        spawn dialAll(links, wires);
         spawn tickWhileStopped(links);
     }
 }

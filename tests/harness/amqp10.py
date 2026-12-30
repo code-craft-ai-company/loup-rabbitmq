@@ -390,6 +390,25 @@ def anonymous():
 
 
 @test
+def jms_clients():
+    """What is for JMS alone needs a plugin that upstream does not give away."""
+    declare("jms")
+    s = client(properties={Sym("product"): "QpidJMS"}).session()
+    l = s.sender(None)
+    go = lambda to, kind: l.go("", message=message("b", annotations={Sym("x-opt-jms-dest"): Byte(kind)}, properties=[None, None, to]))
+    for kind in 1, 3:
+        d = go("topic", kind)
+        assert d.descriptor == REJECTED and d[0][0] == "amqp:not-implemented", d
+        assert d[0][1] == "unidentified JMS message producer requires rabbitmq_jms plugin", d
+    # (a queue)
+    assert go("/queues/jms", 0).descriptor == ACCEPTED
+    # for others the annotation means nothing
+    s = client().session()
+    l = s.sender(None)
+    assert go("/queues/jms", 1).descriptor == ACCEPTED
+
+
+@test
 def more_routing_keys():
     declare("a"), declare("b"), declare("c")
     c = client()

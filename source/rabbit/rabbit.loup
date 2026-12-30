@@ -4,19 +4,19 @@
 # Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
 # Ports: deps/rabbit/src/rabbit.erl (partial)
 # Ports: deps/rabbit/src/rabbit_networking.erl (partial)
-# Ports: deps/rabbit/src/rabbit_queue_location.erl (partial)
 
 # The broker: what definitions define, this node's connections, and the Raft groups it takes part in.
 #
 # `run` does what has gathered: it is to be called some time after `BrokerHost.wake`, and never from within the broker.
 
+from rabbit.rabbit_queue_location import (MemberPlace, MemberPlaces, START_RANDOM);
 from io.buffer import (BufferView);
 from rabbit_common.lent import (Lent);
 from rabbit_common.numbers import (parseInt);
 from rabbit_common.rabbit_event import (EventLog, INTERNAL_USER);
 from rabbitmq_event_exchange.rabbit_exchange_type_event import (EVENT_EXCHANGE, EVENT_PLUGIN, eventKey, eventMessage);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader);
-from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView, viewOf);
 from rabbit_common.rabbit_global_counters import (LETTERS_AT_MOST_ONCE, LETTERS_DISABLED);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError, guidName, lookupField);
 from ra.ra_msg import (Member, PROMOTABLE, RaMessage, VOTER);
@@ -36,7 +36,7 @@ from rabbit.rabbit_classic_visitor import (ClassicVisitor, VisitorHome, visitorP
 from rabbit.rabbit_access_control import (AccessControl, User);
 from rabbit_common.terms import (ListOf, MapOf, numberAt, sayError, textOf);
 from rabbit.desk import (ANSWERS, ASKS, Asker, Desk);
-from rabbit.rabbit_dist import (NodeHome, NodeLink, NodeLinks);
+from rabbit.rabbit_dist import (NodeHome, NodeLink, NodeLinks, SILENCE_MS);
 from rabbit.rabbit_db import (Pairs, readBinding, readExchange);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoPost, FifoUser);
 from rabbit.rabbit_fifo_dlx_worker import (DeadLetterHome, DeadLetterWorker);
@@ -67,7 +67,8 @@ from rabbit.rabbit_cuttlefish import (ListenAddress);
 from rabbit.rabbit_settings import (Settings, tagsValue);
 from rabbit.rabbit_fifo_notes import (letterOf);
 from rabbit.rabbit_store import (Store, StoreWaiter, readMessage, writeMessage);
-from rabbit.rabbit_vhost import (BrokerHost, QueueLinks, Replier, ReplyClient, SHARDING_PLUGIN, VHost, VHostMetadata, replyNode);
+from rabbit.rabbit_vhost import (BrokerHost, PlacementWish, QueueLinks, Replier, ReplyClient, SHARDING_PLUGIN, VHost,
+    VHostMetadata, replyNode);
 from rabbitmq_sharding.rabbit_sharding_shard import (shardExchanges);
 from rabbit.rabbit_writer import (ConnOutput, Waker);
 from rabbit.rabbit_ssl import (Caller, withoutTls);
@@ -198,6 +199,7 @@ class FirstWork implements AdminWork {
             r.setGlobal("internal_cluster_id", FieldValue.longstr(guidName("rabbitmq-cluster-id", r.randomBytes(16).all)));
         }
         r.setGlobalIfNew("cluster_tags", tagsValue(t.nodes.clusterTags));
+        r.setNodeTags(self.broker.nodeName, t.nodes.nodeTags);
         if (t.nodes.clusterName != "") { r.setGlobal("cluster_name", FieldValue.longstr(t.nodes.clusterName)); }
     }
     pub safe modifier func finished(why: string): void {
@@ -671,6 +673,10 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
             }
             None => { self.links = NodeLinks(nodeName, boot, settings.cookie, self); }
         }
+        let l = self.links;
+        if (settings.nodes.tickTime > 0) { l.waitsFor(settings.nodes.tickTime * 1000); } else { l.waitsFor(SILENCE_MS); }
+        let ra = self.ra;
+        if (settings.queues.mostEntries > 0) { ra.sendsAtOnce(settings.queues.mostEntries); }
         self._begin();
         self.run();
     }
@@ -1545,75 +1551,84 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     # ---- where queues are
 
     ## The nodes for a new queue, the first of which is to lead it.
-    pub safe func placeQueue(kind: int, size: int, locator: string, besides: PlacedQueues): NodeNames {
-        var how = locator;
+    pub safe func placeQueue(kind: int, wish: PlacementWish, besides: PlacedQueues): NodeNames {
+        var how = wish.locator;
         if (how == "") { how = self.settings.queues.leaderLocator; }
         var wanted = 1;
         if (kind == QUORUM) {
-            wanted = size;
-            if (size == 0) { wanted = self.settings.queues.quorumSize; }
+            wanted = wish.size;
+            if (wanted == 0) { wanted = self.settings.queues.quorumSize; }
         }
         let all = self.clusterMembers();
         if (kind == STREAM) {
-            wanted = size;
-            if (size == 0) { wanted = all.length(); }
+            wanted = wish.size;
+            if (wanted == 0) { wanted = all.length(); }
         }
         if (all.length() <= 1 or (wanted == 1 and how == "client-local")) { return NodeNames([self.nodeName]); }
-        # how many of these queues each has, and how many it leads
-        var has: dict[string, int] = {};
-        var leads: dict[string, int] = {};
+        var tag = "";
+        if (kind == QUORUM) { tag = self.placementTag(wish.tag); }
+        let places = MemberPlaces();
         for (n in all) {
-            has[n] = 0;
-            leads[n] = 0;
+            let up = self.isUp(n);
+            let drained = self.realm.isDrained(n);
+            let zone = self.realm.nodeTag(n, tag);
+            safe { places.add(MemberPlace(n, up, drained, zone)); }
         }
+        var queues = besides.kinds.length();
+        for (v in self.realm.allVhosts()) { queues = queues + v.queueCount(); }
+        if (queues >= START_RANDOM) {
+            let random = self.host.randomBytes(4 * all.length());
+            let chance = viewOf(random.all);
+            for ((i, p) in places.all.enumerate()) {
+                let x = p;
+                safe { x.counts(chance.byteAt(4 * i) * 256 + chance.byteAt(4 * i + 1), chance.byteAt(4 * i + 2) * 256 + chance.byteAt(4 * i + 3)); }
+            }
+        } else {
+            self._countQueues(kind, places, besides);
+        }
+        var chosen: list[string] = [];
+        if (kind == CLASSIC) {
+            chosen = all;
+        } else if (wanted >= all.length()) {
+            chosen = all;
+        } else if (tag != "" and places.hasZones()) {
+            chosen = places.spread(wanted);
+        } else {
+            if (tag != "") {
+                let why = "Quorum queue member-placement-tag '" + tag
+                    + "' is set but no cluster node has this tag. Falling back to default member placement.";
+                self.host.log("warning", Lent(why).text);
+            }
+            chosen = places.members(wanted, self.nodeName);
+        }
+        let ordered = places.ledBy(chosen, self.nodeName, how == "client-local");
+        if (kind == CLASSIC) { return NodeNames([ordered[0]]); }
+        return NodeNames(ordered);
+    }
+    # How many of these queues each node has, and how many it leads.
+    safe func _countQueues(kind: int, places: MemberPlaces, besides: PlacedQueues): void {
         for (v in self.realm.allVhosts()) {
             for (q in v.allQueues()) {
                 if (q.kind == kind) {
-                    for (n in q.nodes) { if (has.contains(n)) { has[n] = has[n] + 1; } }
+                    for (n in q.nodes) { places.seen(n, false); }
                     let first = self._leaderOf(q);
-                    if (leads.contains(first)) { leads[first] = leads[first] + 1; }
+                    places.seen(first, true);
                 }
             }
         }
         for ((i, k) in besides.kinds.enumerate()) {
             if (k == kind) {
                 let there = besides.nodes[i];
-                for (n in there.all) { if (has.contains(n)) { has[n] = has[n] + 1; } }
+                for (n in there.all) { places.seen(n, false); }
                 let first = there.all[0];
-                if (leads.contains(first)) { leads[first] = leads[first] + 1; }
+                places.seen(first, true);
             }
         }
-        var chosen: list[string] = [];
-        if (kind != CLASSIC) { chosen.push(self.nodeName); }
-        while (chosen.length() < wanted and chosen.length() < all.length()) {
-            chosen.push(self._least(all, chosen, has));
-        }
-        if (how != "client-local") {
-            let none: list[string] = [];
-            let first = self._least(chosen, none, leads);
-            var out = [first];
-            for (n in chosen) { if (n != first) { out.push(n); } }
-            return NodeNames(out);
-        }
-        return NodeNames(chosen);
     }
-    # The one with the least that is not `taken`; nodes that are down come last.
-    func _least(among: list[string], taken: list[string], count: dict[string, int]): string {
-        var best = "";
-        var least = 0;
-        for (n in among) {
-            var skip = false;
-            for (t in taken) { if (t == n) { skip = true; } }
-            if (not skip) {
-                var x = count[n];
-                if (not self.isUp(n) or self.realm.isDrained(n)) { x = x + 1000000000; }
-                if (best == "" or x < least) {
-                    best = n;
-                    least = x;
-                }
-            }
-        }
-        return best;
+    ## The tag of nodes that a quorum queue's members are spread over: its own or the usual one.
+    pub func placementTag(own: string): string {
+        if (own != "") { return own; }
+        return self.settings.queues.placementTag;
     }
     func _leaderOf(q: AmqQueue): string {
         match self.quorum.members.get(q.id) {

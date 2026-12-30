@@ -13,8 +13,8 @@
 # around it feeds it what the socket has and sends what gathers in its `ConnOutput`.
 
 from io.buffer import (BufferView);
-from rabbit_common.lent import (Lent);
-from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader, WireError, TAG_LONGSTR, TAG_BINARY,
+from rabbit_common.lent import (Lent, SomeBytes);
+from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, WireReader, WireError, bytesOfView, TAG_LONGSTR, TAG_BINARY,
     TAG_TABLE);
 from rabbit_common.rabbit_binary_generator import (WireWriter, FRAME_METHOD, FRAME_HEADER, FRAME_BODY, FRAME_HEARTBEAT, FRAME_END,
     EMPTY_FRAME_SIZE, viewOf);
@@ -23,7 +23,7 @@ from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, amqpErrorCode, 
     amqpMethodHasContent, amqpMethodName, decodeAmqpMethod, BasicGetEmpty, BasicPublish, ChannelClose, ConnectionBlocked,
         ConnectionClose,
     ConnectionCloseOk, ConnectionOpenOk, ConnectionStart, ConnectionStartOk, ConnectionTune, ConnectionTuneOk, ConnectionUnblocked,
-    ConnectionUpdateSecretOk);
+    ConnectionSecure, ConnectionUpdateSecretOk);
 from rabbit_common.rabbit_misc import (AmqpError, fieldIsTrue, lookupField, SERVER_VERSION, sortFields, textBefore);
 from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED, CoreMetrics);
 from rabbit_common.terms import (ListOf, MapOf, atomOf, intOf);
@@ -39,7 +39,7 @@ from rabbit.rabbit_stream_queue import (StreamMember);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoUser);
 from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
 from rabbit.rabbit_settings import (Settings);
-from rabbit.rabbit_vhost import (BrokerHost, VHost);
+from rabbit.rabbit_vhost import (BrokerHost, PlacementWish, VHost);
 from rabbit.rabbit_writer import (ConnOutput);
 from rabbit.rabbit_ssl import (Caller, TlsFacts);
 
@@ -105,7 +105,7 @@ pub interface ConnectionHome {
     func fifoOpen(q: AmqQueue, user: FifoUser): FifoClient;
     func streamMember(queue: int): StreamMember?;
     func isNodeUp(node: string): bool;
-    func placeQueue(kind: int, size: int, locator: string, besides: PlacedQueues): NodeNames;
+    func placeQueue(kind: int, wish: PlacementWish, besides: PlacedQueues): NodeNames;
 }
 
 # This much may wait for channels that are busy with something else before the client is held up.
@@ -239,6 +239,8 @@ class ConnectionLogin {
     pub var mechanism: string;
     ## The name that somebody tried to log in with.
     pub var tried: string;
+    ## The first answer to a mechanism that has two.
+    pub var firstAnswer: string;
     pub var capabilityTable: list[TableEntry];
     pub var clientProperties: list[TableEntry];
     ## What the auth backends were asked about its user.
@@ -251,6 +253,7 @@ class ConnectionLogin {
         self.vhost = None;
         self.mechanism = "";
         self.tried = "";
+        self.firstAnswer = "";
         self.capabilityTable = [];
         self.clientProperties = [];
         self.book = AskBook();
@@ -856,9 +859,9 @@ pub class Connection implements ChannelHome, OpWaiter {
     }
     pub func isNodeUp(node: string): bool { return self.home.isNodeUp(node); }
     pub func streamMember(queue: int): StreamMember? { return self.home.streamMember(queue); }
-    pub safe func placeQueue(kind: int, size: int, locator: string): NodeNames {
+    pub safe func placeQueue(kind: int, wish: PlacementWish): NodeNames {
         let h = self.home;
-        return h.placeQueue(kind, size, locator, PlacedQueues());
+        return h.placeQueue(kind, wish, PlacedQueues());
     }
 
     pub safe modifier func channelHasNews(number: int): void {
@@ -1126,6 +1129,13 @@ pub class Connection implements ChannelHome, OpWaiter {
                     return;
                 }
             }
+            AmqpMethod.ConnectionSecureOk(x) => {
+                if (self.state == SECURING) {
+                    let said = x.response;
+                    try { self._answered(said); } catch (NotYet as e) { self.login.comesAgain = true; }
+                    return;
+                }
+            }
             AmqpMethod.ConnectionTuneOk(x) => {
                 if (self.state == TUNING) {
                     self._tuneOk(x);
@@ -1212,7 +1222,8 @@ pub class Connection implements ChannelHome, OpWaiter {
     safe modifier func _startOk(x: ConnectionStartOk): void {
         # (who it is may have to be asked elsewhere: nothing is different before that)
         var login: SaslLogin? = None;
-        if (self.settings.offers(x.mechanism, self.tls)) {
+        let isDemo = x.mechanism == DEMO_MECHANISM;
+        if (not isDemo and self.settings.offers(x.mechanism, self.tls)) {
             let mechanism = x.mechanism;
             let settings = self.settings;
             let response = x.response;
@@ -1228,7 +1239,6 @@ pub class Connection implements ChannelHome, OpWaiter {
         }
         self.login.mechanism = x.mechanism;
         self.state = SECURING;
-        let access = self.home.accessControl();
         if (not self.settings.offers(x.mechanism, self.tls)) {
             var what = "unknown";
             let known = " PLAIN AMQPLAIN ANONYMOUS RABBIT-CR-DEMO ";
@@ -1236,7 +1246,34 @@ pub class Connection implements ChannelHome, OpWaiter {
                 or (x.mechanism == "EXTERNAL" and self.settings.management.isOn("rabbitmq_auth_mechanism_ssl"))) { what = "invalid"; }
             throw AmqpError("command_invalid", what + " authentication mechanism '" + x.mechanism + "'");
         }
+        if (isDemo) {
+            let name = viewOf(x.response);
+            self.login.firstAnswer = name.toText();
+            self._attempted(true);
+            let o = self.out;
+            let challenge = textBytes(DEMO_CHALLENGE);
+            let asked = challenge.all;
+            let m = ConnectionSecure(asked);
+            o.method(0, m);
+            return;
+        }
         let l: SaslLogin = login!;
+        self._loggedIn(l);
+    }
+    # The second answer.
+    safe modifier func _answered(said: bytes): void {
+        let name = self.login.firstAnswer;
+        let both = demoResponse(name, said);
+        let response = both.all;
+        let settings = self.settings;
+        let tls = self.tls;
+        let book = self.login.book;
+        let login = saslLogin(self.home.accessControl(), settings, DEMO_MECHANISM, response, tls, self.loopback,
+            clientHostOf(self.name), book);
+        self._loggedIn(login);
+    }
+    safe modifier func _loggedIn(l: SaslLogin): void {
+        let access = self.home.accessControl();
         self.login.tried = l.name;
         let outcome = l.outcome;
         match outcome.user {
@@ -1371,6 +1408,35 @@ func checkNegotiated(field: string, least: int, most: int, value: int): void {
     throw AmqpError("not_allowed", "negotiated " + field + " = " + value.to_string() + detail + bound);
 }
 
+## A demonstration of upstream's: a mechanism that asks for the password after the client gave a name.
+pub const DEMO_MECHANISM: string = "RABBIT-CR-DEMO";
+pub const DEMO_CHALLENGE: string = "Please tell me your password";
+const DEMO_ANSWER: string = "My password is ";
+pub safe func textBytes(s: string): SomeBytes {
+    let w = WireWriter(32);
+    w.text(s);
+    let v = w.view();
+    let all = bytesOfView(v);
+    return SomeBytes(all);
+}
+## The two answers of its client, as PLAIN would have them.
+pub safe func demoResponse(name: string, said: bytes): SomeBytes {
+    let v = viewOf(said);
+    let n = DEMO_ANSWER.byteLength();
+    if (v.length() < n or v.sliceText(0, n) != DEMO_ANSWER) {
+        throw AmqpError("syntax_error", "Invalid response '" + v.toText() + "'");
+    }
+    let w = WireWriter(64);
+    w.u8(0);
+    w.text(name);
+    w.u8(0);
+    let password = v.slice(n, v.length());
+    w.bytesOf(password);
+    let whole = w.view();
+    let all = bytesOfView(whole);
+    return SomeBytes(all);
+}
+
 ## Who tried to log in with a SASL mechanism that is offered, and how that went.
 pub class SaslLogin {
     pub let name: string;
@@ -1396,7 +1462,7 @@ pub safe func saslLogin(access: AccessControl, settings: Settings, mechanism: st
     if (mechanism == "EXTERNAL") { return externalLogin(access, settings, tls, address, book); }
     var name = settings.logins.anonymousUser;
     var password = settings.logins.anonymousPassword;
-    if (mechanism == "PLAIN") {
+    if (mechanism == "PLAIN" or mechanism == DEMO_MECHANISM) {
         let parts = plainParts(response);
         name = parts[0];
         password = parts[1];

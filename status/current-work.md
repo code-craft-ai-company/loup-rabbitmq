@@ -79,6 +79,10 @@ one node against a follower of three.
   that MQTT holds back for a while are not changed.
 - `quorum_queue.continuous_membership_reconciliation.*`: quorum queues get members on nodes that join, up to the size they aim at, and lose those of nodes
   that were forgotten. The leaders' nodes look after it, some time after a node came or went, and otherwise once an hour.
+- `listeners.tcp.NAME = unix:/run/rabbitmq/rabbitmq.sock:0` (or `local:...`, and the same for `listeners.ssl`): clients of AMQP 0-9-1 and 1.0 may come by a
+  Unix domain socket, and count as coming from this machine. The socket goes when the listener does; what else lies there is left alone, and
+  so is the socket of a node that was killed, which has to be removed before the node starts again, as with upstream. `tests/harness/unix_sockets.py` checks it.
+- `listeners.startup_delay`; `quorum_queue.max_append_entries_rpc_batch_size` (512 unless it is said); the login `RABBIT-CR-DEMO`, which asks in two steps.
 - systemd: `READY=1`, `STATUS=`, `STOPPING=1` and the watchdog go to `NOTIFY_SOCKET`; a terminal shows the state in its title. Tested with
   a socket of the suite's own, not with systemd.
 
@@ -102,16 +106,24 @@ cluster_formation.classic_config.nodes.2 = rabbit@host2:25673   # a port if it i
 A node without data joins the cluster that any of them is in; if there is none, the first by name begins one. Without a
 cookie the node port stays closed.
 
-- Links between nodes prove the cookie (HMAC-SHA256) but are **not encrypted**: use them in a network you trust.
+- Links between nodes, and those of the tools, prove the cookie (HMAC-SHA256) but are **not encrypted** unless they are told to use TLS (below):
+  use them in a network you trust.
+- TLS between nodes is said where upstream has it, in the arguments for the Erlang runtime: `RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS` for nodes and
+  `RABBITMQ_CTL_ERL_ARGS` for the tools, with `-proto_dist inet_tls` and `-ssl_dist_optfile FILE` or `-ssl_dist_opt server_certfile FILE ...`. Of
+  the file, `[{server, [...]}, {client, [...]}].`, the options that `ssl_options` has here are ported; others (`verify_fun`, `ktls`,
+  `crl_check`) stop the node. Other arguments mean nothing here and are warned of. `tests/harness/node_tls.py` checks it.
+- `node_tags.*` and `quorum_queue.member_placement_tag` (or the policy `member-placement-tag`, or `x-member-placement-tag`): a new quorum queue
+  gets its members on nodes with different values of that tag, such as availability zones. `target-group-size` in a policy is what
+  the reconciliation below aims at for its queues.
+- `net_ticktime`: the seconds of silence after which a node counts as gone, 6 unless it is said (Erlang's own is 60).
 - Host names are looked up in `/etc/hosts`, then with the name servers of `/etc/resolv.conf`, over TCP; IPv4 only from there.
-- A node that is cut off without a word counts as down after 6 seconds. A leader that is killed is replaced in about 0.3.
+- A leader that is killed is replaced in about 0.3.
 - `rabbitmqctl join_cluster rabbit@host2` makes a node join by hand; a node at another port than 25672 is named
   `rabbit@host2:25673`. What the node had before is deleted, as with upstream.
 - `rabbitmqctl forget_cluster_node` takes a node out that is stopped or lost. One that lost its data can join again only after
   that; one that still has its data refuses to start until `reset`.
 - `rabbitmqctl force_standalone_khepri_boot`, on a node that is left when most others are lost, makes it go on alone. Quorum
   queues that lost their majority stay without one.
-- Limits of connections for users and virtual hosts count on each node by itself.
 - An operation on definitions fails after 30 seconds without a majority, as upstream's does.
 
 ## The command line tools
@@ -132,7 +144,6 @@ missing, always with an error where something is asked for that is not there:
 - Definitions in Erlang's term format; passwords hashed with pbkdf2.
 - Titles are not bold, and the `erlang` formatter prints on one line.
 - The memory of queues is an estimate from the sizes of their messages.
-- `close_all_connections --per-connection-delay` with more than 0.
 - The tools do not look for a cookie that lies only in the node's data directory.
 
 ## The log
@@ -260,7 +271,7 @@ than in the rest. `tests/harness/broker_tls.py` checks the broker with it.
   processors with instructions for it, as anything else would tell of the key by its time.
 - Not there, and refused if it is configured: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman, pre-shared keys. Also not
   there: resumed sessions (every connection makes a whole handshake), name constraints, keys that 3DES protects.
-- Not yet: TLS between nodes.
+- TLS between nodes: see "A cluster".
 - Certificates that were taken back: `crl_check` (`true`, `peer` or `best_effort`) wherever upstream has it, and `ssl_options.crl_sources.*`.
   With an `http` source each handshake fetches the lists that the client's certificates name, as upstream does, once the client is
   known to hold its key and before the broker reads anything from it. A `dir` source is any set of files, PEM or DER, read again every two minutes; upstream reads that key
@@ -399,8 +410,6 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 ## Does not work yet
 
 - Definitions are imported again at every start, as upstream does. What is no longer in the file stays.
-- The login `RABBIT-CR-DEMO`, a demonstration of upstream's, is refused in `auth_mechanisms`
-  (shovels and links can use it with `auth_mechanism=crdemo`).
 - SIGTERM and SIGINT stop a node in good order, as `rabbitmqctl stop` does; while
   it is still starting they end it at once.
 - Pages of the management API that ask all nodes for statistics leave 1 to 3 KB behind for each request; the others nothing.
@@ -412,8 +421,9 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
 
 ## AMQP 1.0
 
-- Refused or missing: addresses of version 1 (upstream refuses them too, unless a deprecated feature is allowed) and what is only
-  for JMS clients (selectors, shared subscriptions).
+- Refused or missing: addresses of version 1 (upstream refuses them too, unless a deprecated feature is allowed). Topics of JMS
+  clients (with selectors and shared subscriptions) are refused with upstream's words: in upstream they need the plugin `rabbitmq_jms`,
+  which is not in its open source.
 - `rabbitmqctl sole_connection_status` shows the state of the definitions' Raft group: the container ids are kept there.
 - The cases in `tests/native/rabbit/amqp_filter_sql_test.lpscr` come from upstream's suite by `tools/gen_sql_cases.py`.
 

@@ -1,0 +1,127 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# TLS between nodes, and between tools and nodes, where it is wanted: agrees on it before the links say a word.
+
+from loup_tls.tls_names import (addressBytes);
+from loup_tls.tls_stream import (Wire);
+from net.tcp import (Stream);
+from rabbit.listen_options import (ListenerWay);
+from rabbit.node_tls import (NodeTls);
+from rabbit.proxy_header import (Passage);
+from rabbit.protocol_serving import (peerOf);
+from rabbit.readable_file import (textOfFile);
+from rabbit.rabbit_vhost import (BrokerHost);
+from rabbit.tls_desk import (ClientSources, TlsGate, TlsSource, passGate, plainGate, tlsGate);
+from rabbit.tls_options import (TlsOptions);
+from rabbitmq_trust_store.rabbit_trust_store import (TrustStore);
+from rabbit_common.lent import (Lent, SomeBytes);
+from rabbit_common.rabbit_binary_generator import (bytesFromInts);
+from rabbit_common.rabbit_misc import (AdminError);
+from system.time import (monotonicNs, realtimeNs);
+
+const HANDSHAKE_MS: int = 7000;
+const PLAIN: string = "clustering";
+const OVER_TLS: string = "clustering/ssl";
+
+## For who is no broker: a tool. Nobody reads its log.
+pub class NoBroker implements BrokerHost {
+    pub func constructor() {}
+    pub func wake(): void {}
+    pub func hasPlugin(name: string): bool { return false; }
+    pub func randomBytes(n: int): SomeBytes { return SomeBytes(bytesFromInts([])); }
+    pub func nowMs(): int { return monotonicNs() / 1000000; }
+    pub func wallMs(): int { return realtimeNs() / 1000000; }
+    pub func log(level: string, text: string): void {}
+}
+
+pub class NodeWires {
+    ## What the listener for other nodes is called.
+    pub let protocol: string;
+    pub let isOn: bool;
+    pub let gate: TlsGate;
+    let sources: ClientSources;
+    let client: TlsOptions;
+    ## Goes by the arguments for the Erlang runtime; an AdminError if that cannot be.
+    pub safe func constructor(arguments: string, host: BrokerHost) {
+        let o = NodeTls();
+        o.takeArguments(arguments);
+        self.isOn = o.isOn;
+        self.client = o.client;
+        self.sources = ClientSources(host);
+        for (s in o.strange) {
+            host.log("warning", Lent("the argument " + s + " for the Erlang runtime means nothing to loup-rabbitmq").text);
+        }
+        if (not o.isOn) {
+            self.protocol = PLAIN;
+            self.gate = plainGate(PLAIN, host, ListenerWay());
+            return;
+        }
+        if (o.file != "") {
+            match textOfFile(o.file) {
+                Some(there) => { let text: string = there; o.takeFile(text); }
+                None => { throw AdminError("cannot read " + o.file); }
+            }
+        }
+        self.protocol = OVER_TLS;
+        let source = TlsSource(o.server, host, true, TrustStore());
+        if (source.problem != "") { throw AdminError(source.problem); }
+        self.gate = tlsGate(OVER_TLS, source, host, HANDSHAKE_MS, ListenerWay());
+    }
+    safe func wireTo(s: Stream, host: string): Wire {
+        if (not self.isOn) { return Wire(s, None); }
+        var name = self.client.serverName;
+        if (name == "") { name = host; }
+        if (name == "disable") { name = ""; }
+        let from_ = self.sources;
+        let engine = from_.engineFor(self.client, name, name != "" and addressBytes(name).length() == 0);
+        return Wire(s, Some(engine));
+    }
+}
+# What became of it: a connection, or why there is none.
+pub class WireBox {
+    pub var wire: Wire?;
+    pub var why: string;
+    pub func constructor() { self.wire = None; self.why = ""; }
+    pub modifier func holds(w: Wire): void { self.wire = Some(w); }
+    pub modifier func says(why: string): void { self.why = why; }
+}
+## Another node, or a tool, came.
+pub async func wireIn(of: NodeWires, s: Stream, into: WireBox): Task[void] {
+    let box_ = into;
+    let g = of.gate;
+    var made: Wire? = None;
+    try { safe { made = Some(g.wireFor(s)); } } catch (Exception as e) { safe { box_.says(e.message); } }
+    if (box_.why != "") { return; }
+    let w: Wire = made!;
+    if (of.isOn) {
+        let passage = Passage();
+        if (not await passGate(g, w, peerOf(s), passage)) {
+            safe { box_.says("no TLS"); }
+            return;
+        }
+    }
+    safe { box_.holds(w); }
+}
+## This node, or this tool, goes to a node on that host.
+pub async func wireOut(of: NodeWires, s: Stream, host: string, into: WireBox): Task[void] {
+    let box_ = into;
+    let g = of.gate;
+    var made: Wire? = None;
+    try { safe { made = Some(of.wireTo(s, host)); } } catch (Exception as e) { safe { box_.says(e.message); } }
+    if (box_.why != "") { return; }
+    let w: Wire = made!;
+    if (of.isOn) {
+        var id = 0;
+        safe { id = g.begins(s, HANDSHAKE_MS); }
+        let why = await w.greet();
+        safe {
+            g.ends(id);
+            if (why != "") { box_.says("TLS: " + why); }
+        }
+        if (why != "") { return; }
+    }
+    safe { box_.holds(w); }
+}

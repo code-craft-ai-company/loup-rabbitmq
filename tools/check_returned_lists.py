@@ -7,7 +7,8 @@ Natively, Loup 1.36.1 then never releases what is in the variable (about 72 byte
 value and return it there, too (`out = [x]; return out;`), or return before it is made.
 
 The same becomes of every list, dict or `bytes` that a method of an interface returns, so there are to be no such methods: return an
-object with it (`SomeBytes` of rabbit_common/lent.loup), or an optional.
+object with it (`SomeBytes` of rabbit_common/lent.loup), or an optional. And of what `toBytes()` gives where a function returns it:
+`bytesOfView(v)` of rabbit_binary_parser.loup does without it.
 """
 import pathlib
 import re
@@ -37,6 +38,9 @@ def main():
             m = re.match(r"(?:pub )?interface (\w+)", l)
             if m: within = m[1]
             elif l == "}": within = ""
+            elif re.search(r"\breturn [^;]*\.toBytes\(\);", l) and "Some(" not in l:
+                print("%s:%d: what it returns is never released: %s" % (f.relative_to(ROOT.parent), n + 1, l.strip()))
+                found += 1
             elif within and re.search(r"\): (?:list\[|dict\[|bytes\b)[^?]*;", l):
                 print("%s:%d: what this method of %s returns is never released: %s" % (f.relative_to(ROOT.parent), n + 1, within, l.strip()))
                 found += 1

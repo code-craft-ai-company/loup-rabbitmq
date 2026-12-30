@@ -51,6 +51,8 @@ python3 tests/harness/web_stomp.py all /tmp/logs        # STOMP over WebSockets;
 python3 tests/harness/mqtt_suite.py all /tmp/logs       # MQTT; with `web` at the end: over WebSockets
 python3 tests/harness/mqtt_cluster.py /tmp/logs         # MQTT with three nodes
 tests/harness/tls.sh                  # the TLS library against OpenSSL and Python
+python3 tests/harness/node_tls.py all /tmp/logs         # TLS between nodes, and between them and the tools
+python3 tests/harness/unix_sockets.py all /tmp/logs     # clients by a Unix domain socket
 python3 tests/harness/broker_tls.py all /tmp/logs       # TLS in the broker: pip install rstream stomp.py python-qpid-proton
 python3 tests/harness/revocation.py all /tmp/logs       # certificates that were taken back
 python3 tests/harness/features.py all /tmp/logs         # limits, deprecated features, interceptors and more; definitions_sources.py, proxy_protocol.py

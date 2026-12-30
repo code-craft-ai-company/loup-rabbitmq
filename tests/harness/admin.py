@@ -489,7 +489,7 @@ def test_refused_to_start():
         ("conf", "just words", "line 1 is not of the form"),
         ("conf", "listeners.ssl.default = 5671\nssl_options.certfile = /nowhere.pem", "ssl_options.certfile invalid, PEM file does not exist"),
         ("conf", "auth_backends.1 = ldap", "`rabbitmq_auth_backend_ldap` plugin must be enabled"),
-        ("conf", "load_definitions = /nowhere/x.json", "file does not exist"),
+        ("conf", "load_definitions = /nowhere/x.json", "does not exist or cannot be read by the node"),
         ("json", "[1,", "not_json"),
         ("json", '{"users": [{"name": "a"}]}', "tags_not_present"),
         ("json", '{"queues": [{"name": "a"}]}', "missing the virtual host field"),

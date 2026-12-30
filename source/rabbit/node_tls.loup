@@ -1,0 +1,147 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+
+# Whether nodes and tools speak TLS among themselves, and by which options. It is said where upstream has it: in the arguments
+# for the Erlang runtime (`RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS`, `RABBITMQ_CTL_ERL_ARGS`), such as
+# `-proto_dist inet_tls -ssl_dist_optfile /etc/rabbitmq/inter_node_tls.config`, and in the file of that name:
+# `[{server, [{certfile, "..."}, ...]}, {client, [...]}].`
+
+from rabbit.rabbit_cuttlefish import (Setting);
+from rabbit.tls_options import (TlsOptions);
+from rabbit_common.erlang_terms import (ATOM, LIST, STRING, TUPLE, Term, TermError, parseTerm);
+from rabbit_common.rabbit_misc import (AdminError, codesOf, textOfCodes);
+
+## Whether everything that a line in a file says could be understood is known when it is read: an AdminError says what is not.
+pub class NodeTls {
+    pub var isOn: bool;
+    ## Where the options are, "" if they are all in the arguments.
+    pub var file: string;
+    pub let server: TlsOptions;
+    pub let client: TlsOptions;
+    ## Arguments that mean nothing here.
+    pub let strange: list[string];
+    pub func constructor() {
+        self.isOn = false;
+        self.file = "";
+        self.server = TlsOptions("ssl_dist_opt.server");
+        self.client = TlsOptions("ssl_dist_opt.client");
+        self.strange = [];
+    }
+    modifier func _speaks(protocol: string): void { self.isOn = protocol == "inet_tls" or protocol == "inet6_tls"; }
+    modifier func _reads(file: string): void { self.file = file; }
+
+    safe modifier func _set(side: string, key: string, value: string): void {
+        var o = self.server;
+        if (side == "client") { o = self.client; }
+        let s = Setting(o.prefix + "." + key, value, 0);
+        if (key == "ciphers") {
+            # (names with a colon between them, as OpenSSL has it)
+            for ((i, name) in value.split(":").enumerate()) {
+                let taken = o.set(Setting(s.key + "." + i.to_string(), name, 0), key);
+            }
+        } else if (key == "server_name_indication") {
+            let taken = o.set(s, "sni");
+        } else if (key.startsWith("crl_") or key == "log_level" or not o.set(s, key)) {
+            throw AdminError(s.key + " is not ported to loup-rabbitmq");
+        }
+    }
+    safe modifier func _pair(key: string, value: string): void {
+        for (side in ["server", "client"]) {
+            if (key.startsWith(side + "_")) {
+                self._set(side, key.substring(side.length() + 1, key.length()), value);
+                return;
+            }
+        }
+        throw AdminError("ssl_dist_opt: " + key + " begins with neither server_ nor client_");
+    }
+    ## Takes the arguments of the Erlang runtime.
+    pub safe modifier func takeArguments(text: string): void {
+        let words = argumentsIn(text);
+        var at = 0;
+        while (at < words.length()) {
+            let flag = words[at];
+            at = at + 1;
+            var values: list[string] = [];
+            while (at < words.length() and not (words[at].startsWith("-") or words[at].startsWith("+"))) {
+                values.push(words[at]);
+                at = at + 1;
+            }
+            let n = values.length();
+            if (flag == "-proto_dist" and n == 1) { self._speaks(values[0]); } else if (flag == "-ssl_dist_optfile" and n == 1) {
+                self._reads(values[0]);
+            } else if (flag == "-ssl_dist_opt") {
+                if (n == 0 or n % 2 == 1) { throw AdminError("-ssl_dist_opt needs names of options, each with a value"); }
+                for (var i = 0; i < n; i = i + 2) { self._pair(values[i], values[i + 1]); }
+            } else if (flag != "-pa" and flag != "-pz") { self.strange.push(flag); }
+        }
+    }
+    ## Takes what the file says.
+    pub safe modifier func takeFile(text: string): void {
+        var read: list[Term] = [];
+        var why = "";
+        try {
+            let codes = codesOf(text);
+            let all = parseTerm(codes);
+            read.push(all);
+        } catch (TermError as e) { why = e.message; }
+        if (why != "") { throw AdminError(self.file + ": " + why); }
+        let whole = read[0];
+        self._pairs("", whole);
+    }
+    # Of a side, or of the whole file.
+    safe modifier func _pairs(side: string, all: Term): void {
+        if (not all.isList()) { throw AdminError(self.file + ": a list is expected instead of " + all.shown()); }
+        for (t in all.items) {
+            if (t.kind != TUPLE or t.length() != 2 or t.at(0).kind != ATOM) {
+                throw AdminError(self.file + ": {key, value} is expected instead of " + t.shown());
+            }
+            let name = t.at(0);
+            let key = name.text;
+            let v = t.at(1);
+            if (side == "") {
+                if (key != "server" and key != "client") { throw AdminError(self.file + ": " + key + " is neither server nor client"); }
+                self._pairs(key, v);
+            } else if (v.kind == LIST and (key == "versions" or key == "ciphers")) {
+                var o = self.server;
+                if (side == "client") { o = self.client; }
+                for ((i, x) in v.items.enumerate()) {
+                    if (x.kind != ATOM and x.kind != STRING) { throw AdminError(self.file + ": " + x.shown() + " is not ported"); }
+                    let taken = o.set(Setting(o.prefix + "." + key + "." + i.to_string(), x.text, 0), key);
+                }
+            } else {
+                if (v.kind == LIST or v.kind == TUPLE) {
+                    throw AdminError(self.file + ": " + key + " is not ported to loup-rabbitmq with " + v.shown());
+                }
+                let value = v.text;
+                self._set(side, key, value);
+            }
+        }
+    }
+}
+## The words of a command line; what is between quotes is one, or a part of one.
+pub func argumentsIn(text: string): list[string] {
+    var out: list[string] = [];
+    var word: list[int] = [];
+    var quote = 0;
+    var isWord = false;
+    let codes = codesOf(text);
+    for (c in codes) {
+        if (quote != 0) {
+            if (c == quote) { quote = 0; } else { word.push(c); }
+        } else if (c == 34 or c == 39) {
+            quote = c;
+            isWord = true;
+        } else if (c == 32 or c == 9 or c == 10) {
+            if (isWord) { out.push(textOfCodes(word)); }
+            word = [];
+            isWord = false;
+        } else {
+            word.push(c);
+            isWord = true;
+        }
+    }
+    if (isWord) { out.push(textOfCodes(word)); }
+    return out;
+}

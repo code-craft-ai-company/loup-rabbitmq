@@ -9,22 +9,20 @@
 # (rabbit_reader.loup sees the first eight bytes, by which it is known what a client speaks.)
 
 from io.buffer import (BufferView);
-from rabbit_common.lent import (Lent);
-from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView);
+from rabbit_common.lent import (Lent, SomeBytes);
+from rabbit_common.rabbit_binary_generator import (WireWriter, emptyView, viewOf);
 from rabbit_common.rabbit_binary_parser import (FieldValue, WireError, WireReader);
 from rabbit_common.rabbit_core_metrics import (CONNECTION_CREATED);
 from rabbit_common.rabbit_misc import (AmqpError, SERVER_VERSION);
 from rabbit_common.terms import (ListOf, MapOf, intOf);
 from amqp10_common.amqp10_binary_generator import (AMQP_FRAME, SASL_FRAME, writeValue10);
-from amqp10_common.amqp10_binary_parser import (V_SYMBOL, V_UBYTE, V_USHORT, V_UTF8, Value10, array10, bool10, map10, noValues,
-    null10, number10,
-    readValue10, symbol10, utf810);
-from amqp10_common.amqp10_framing import (BEGIN, CLOSE, E_DECODE, E_INVALID_FIELD, E_RESOURCE_LOCKED, E_FRAMING,
-    E_FRAME_SIZE_TOO_SMALL, E_INTERNAL, E_LIMIT, E_NOT_ALLOWED,
-    E_NOT_FOUND, E_UNAUTHORIZED, Error10, OPEN, OPEN_CHANNEL_MAX, OPEN_CONTAINER_ID, OPEN_DESIRED, OPEN_HOSTNAME,
-        OPEN_IDLE_TIME_OUT,
-    OPEN_MAX_FRAME_SIZE, OPEN_PROPERTIES, Performative, SASL_INIT, SASL_MECHANISMS, SASL_OUTCOME, SASL_RESPONSE, error10, namesOf,
-    readPerformative, symbols10, uint10, writePerformative);
+from amqp10_common.amqp10_binary_parser import (V_BINARY, V_SYMBOL, V_UBYTE, V_USHORT, V_UTF8, Value10, array10, bool10, bytes10,
+    map10, noValues, null10, number10, readValue10, symbol10, utf810);
+from amqp10_common.amqp10_framing import (BEGIN, CLOSE, E_DECODE, E_FRAME_SIZE_TOO_SMALL, E_FRAMING, E_INTERNAL, E_INVALID_FIELD,
+    E_LIMIT, E_NOT_ALLOWED, E_NOT_FOUND, E_RESOURCE_LOCKED, E_UNAUTHORIZED, Error10, OPEN, OPEN_CHANNEL_MAX, OPEN_CONTAINER_ID,
+    OPEN_DESIRED, OPEN_HOSTNAME, OPEN_IDLE_TIME_OUT, OPEN_MAX_FRAME_SIZE, OPEN_PROPERTIES, Performative, SASL_CHALLENGE,
+    SASL_INIT, SASL_MECHANISMS, SASL_OUTCOME, SASL_RESPONSE, error10, namesOf, readPerformative, symbols10, uint10,
+    writePerformative);
 from rabbit.mc_amqpl import (tableOf10);
 from rabbit.pid import (pidOfKey);
 from rabbit.protocol_connection import (Protocol, ProtocolConnection, ProtocolEntry, ProtocolHome);
@@ -36,7 +34,8 @@ from rabbit.rabbit_fifo_msg import (nodeOf);
 from rabbit.rabbit_khepri import (OpWaiter, ownerGoneOp);
 from rabbit.rabbit_sole_conn import (CONTAINER_HELD, CONTAINER_LEAVE, CONTAINER_OF_OTHER, CONTAINER_SEIZE, CONTAINER_TAKE,
     containerOp);
-from rabbit.rabbit_reader import (clientHostOf, COPYRIGHT, hostOf, portOf, saslLogin);
+from rabbit.rabbit_reader import (COPYRIGHT, DEMO_CHALLENGE, DEMO_MECHANISM, clientHostOf, demoResponse, hostOf, portOf,
+    saslLogin, textBytes);
 from rabbit.rabbit_settings import (Settings);
 from rabbit.rabbit_stream_sac_coordinator import (SacNews);
 from rabbit.rabbit_vhost import (BrokerHost, VHost);
@@ -75,6 +74,11 @@ class SessionSlot {
     pub func constructor(session: Session10) { self.session = session; }
 }
 
+safe func wholeResponse(mechanism: string, first: string, sent: bytes): SomeBytes {
+    if (mechanism == DEMO_MECHANISM) { return demoResponse(first, sent); }
+    return SomeBytes(sent);
+}
+
 # Who the client says it is.
 class Login10 {
     ## What the auth backends were asked about its user.
@@ -83,6 +87,8 @@ class Login10 {
     pub var comesAgain: bool;
     pub var mechanism: string;
     pub var tried: string;
+    ## The first answer to a mechanism that has two.
+    pub var firstAnswer: string;
     pub var user: User?;
     pub var vhost: VHost?;
     pub var vhostName: string;
@@ -98,6 +104,7 @@ class Login10 {
         self.comesAgain = false;
         self.mechanism = "";
         self.tried = "";
+        self.firstAnswer = "";
         self.user = None;
         self.vhost = None;
         self.vhostName = "";
@@ -372,20 +379,33 @@ pub class Connection10 implements ProtocolConnection, SessionOwner, OpWaiter, An
     safe modifier func _sasl(p: Performative): void {
         if (p.code == SASL_INIT and self.state == WAITING_INIT) {
             let m = p.word(0);
-            if (m != "PLAIN" and m != "AMQPLAIN" and m != "ANONYMOUS" and m != "EXTERNAL") {
+            if (m != "PLAIN" and m != "AMQPLAIN" and m != "ANONYMOUS" and m != "EXTERNAL" and m != DEMO_MECHANISM) {
                 throw Error10(E_NOT_FOUND, "unknown authentication mechanism '" + m + "'");
             }
             if (not self.settings.offers(m, self.tls)) { throw Error10(E_NOT_FOUND, "invalid authentication mechanism '" + m
                 + "'"); }
             self.login.mechanism = m;
-            self._login(p.at(1).raw);
+            let response = p.at(1).raw;
+            if (m == DEMO_MECHANISM) {
+                self.login.firstAnswer = response.toText();
+                self.state = SECURING;
+                let challenge = textBytes(DEMO_CHALLENGE);
+                let asked = challenge.all;
+                self._send(SASL_FRAME, SASL_CHALLENGE, [bytes10(V_BINARY, viewOf(asked))]);
+                return;
+            }
+            self._login(response);
+        } else if (p.code == SASL_RESPONSE and self.state == SECURING) {
+            self._login(p.at(0).raw);
         } else {
             throw WireError("unexpected SASL frame");
         }
     }
     safe modifier func _login(response: BufferView): void {
         try {
-            let said = response.toBytes();
+            let sent = response.toBytes();
+            let whole = wholeResponse(self.login.mechanism, self.login.firstAnswer, sent);
+            let said = whole.all;
             let login = saslLogin(self.home.accessControl(), self.settings, self.login.mechanism, said, self.tls, self.loopback,
                 clientHostOf(self.name), self.login.book);
             self.login.tried = login.name;

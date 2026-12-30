@@ -13,6 +13,7 @@ class Sym(str): pass
 class UInt(int): pass
 class UShort(int): pass
 class UByte(int): pass
+class Byte(int): pass
 class ULong(int): pass
 class Int(int): pass
 class Long(int): pass
@@ -49,6 +50,7 @@ def enc(v):
     if isinstance(v, str): return b"\xb1" + enc32(v, 0xb1)
     if isinstance(v, bytes): return b"\xb0" + struct.pack(">I", len(v)) + v
     if isinstance(v, UShort): return b"\x60" + struct.pack(">H", v)
+    if isinstance(v, Byte): return b"\x51" + struct.pack(">b", v)
     if isinstance(v, UByte): return b"\x50" + struct.pack(">B", v)
     if isinstance(v, ULong): return b"\x53" + bytes([v]) if v < 256 else b"\x80" + struct.pack(">Q", v)
     if isinstance(v, Timestamp): return b"\x83" + struct.pack(">q", v)
@@ -179,11 +181,14 @@ class Client:
             self.buffer += got
         out, self.buffer = self.buffer[:n], self.buffer[n:]
         return out
-    def sasl(self, mechanism="PLAIN", response=b""):
+    def sasl(self, mechanism="PLAIN", response=b"", second=None):
         self.raw(b"AMQP\3\1\0\0")
         assert self.recv(8) == b"AMQP\3\1\0\0"
         self.mechanisms = self.expect(MECHANISMS)[0]
         self.send(INIT, [Sym(mechanism), response], kind=1)
+        if second is not None:
+            self.challenge = self.expect(CHALLENGE)[0]
+            self.send(RESPONSE, [second], kind=1)
         code = self.expect(OUTCOME)[0]
         if code != 0: raise Refused([Sym("sasl"), str(int(code))])
     def header(self):

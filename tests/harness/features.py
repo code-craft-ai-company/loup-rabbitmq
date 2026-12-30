@@ -10,6 +10,7 @@ from cluster import Cluster
 from mqtt_client import Mqtt
 from ports import free_port
 from stomp_client import Stomp
+from raw_client import Raw
 
 LOGS = None
 
@@ -553,6 +554,135 @@ def test_systemd():
             b.stop()
             s.close()
     shutil.rmtree(home)
+
+
+# auth_SUITE: RABBIT-CR-DEMO asks for the password after the client gave a name
+def test_login_in_two_steps():
+    b = broker("two-steps", "auth_mechanisms.1 = PLAIN\nauth_mechanisms.2 = RABBIT-CR-DEMO\n")
+    try:
+        demo = b"RABBIT-CR-DEMO"
+        def old(second): return Raw(socket.create_connection(("127.0.0.1", b.port)), demo, b"guest", second)
+        c = old(b"My password is guest")
+        assert c.challenge == b"Please tell me your password", c.challenge
+        c.there_and_back(b"x")
+        # (a client that does not say that it knows better sees only the end)
+        for second, said in (b"My password is wrong", "'guest' - invalid credentials"), (b"guest", "Invalid response 'guest'"):
+            try: old(second)
+            except EOFError: pass
+            else: raise AssertionError("taken: %r" % second)
+            until = time.time() + 5
+            while said not in logged(b) and time.time() < until: time.sleep(0.1)
+            assert said in logged(b), logged(b)
+        n = Client(b.port, open=False)
+        n.sasl("RABBIT-CR-DEMO", b"guest", b"My password is guest")
+        assert n.challenge == b"Please tell me your password", n.challenge
+        n.header()
+        n.drop()
+        try: Client(b.port, open=False).sasl("RABBIT-CR-DEMO", b"guest", b"My password is wrong")
+        except Refused as e: assert "1" in str(e), e
+        else: raise AssertionError("taken with a wrong password")
+        assert ctl(b, "-q", "list_connections", "auth_mechanism", "--no-table-headers").split() == ["RABBIT-CR-DEMO"]
+    finally:
+        b.stop()
+
+
+# rabbit_queue_location, member_placement_az
+def test_members_in_zones():
+    class Zoned(Cluster):
+        zones = ["a", "a", "a", "b", "c"]
+        def __init__(self, *a, **kw):
+            super().__init__(*a, start=False, **kw)
+            for n, z in zip(self.nodes, self.zones):
+                with open(n.options[-1], "a") as f: f.write("node_tags.availability_zone = %s\n" % z)
+            try: self.start()
+            except Exception:
+                self.stop()
+                raise
+    with Zoned(5, conf="quorum_queue.member_placement_tag = availability_zone\n") as c:
+        first = c.nodes[0]
+        ch = first.connect().channel()
+        def zones(q):
+            rows = json.loads(ctl(first, "quorum_status", q, "--formatter", "json", script="rabbitmq-queues"))
+            for r in rows: assert r["AZ"] == Zoned.zones[int(r["Node Name"][7])], r
+            return sorted(r["AZ"] for r in rows)
+        for i in range(8):
+            ch.queue_declare("q%d" % i, durable=True, arguments={"x-queue-type": "quorum"})
+            assert zones("q%d" % i) == ["a", "b", "c"], (i, zones("q%d" % i))
+        ch.queue_declare("five", durable=True, arguments={"x-queue-type": "quorum", "x-quorum-initial-group-size": 5})
+        assert zones("five") == ["a", "a", "a", "b", "c"]
+        # a tag that nobody has does nothing
+        ctl(first, "set_policy", "none", "^none", '{"member-placement-tag":"rack"}')
+        ch.queue_declare("none", durable=True, arguments={"x-queue-type": "quorum"})
+        out = json.loads(ctl(first, "quorum_status", "none", "--formatter", "json", script="rabbitmq-queues"))
+        assert len(out) == 3, out
+
+
+def test_startup_delay():
+    b = broker("delay", "listeners.startup_delay = 3\n", start=False)
+    try:
+        began = time.time()
+        b.launch(); b.wait()
+        assert 2.9 < time.time() - began < 8, time.time() - began
+        out = logged(b)
+        assert "Delaying startup of client connection listeners by 3 seconds" in out and "Ready to start client connection listeners" in out, out
+    finally:
+        b.stop()
+
+
+def test_connections_close_one_by_one():
+    with Cluster(2) as c:
+        a, d = c.nodes
+        all_ = [n.connect() for n in (a, d) for _ in range(3)]
+        until = time.time() + 10
+        while len(ctl(a, "-q", "list_connections", "name", "--no-table-headers").splitlines()) < 6 and time.time() < until: time.sleep(0.2)
+        began = time.time()
+        out = ctl(a, "close_all_connections", "--per-connection-delay", "300", "--limit", "5", "enough")
+        took = time.time() - began
+        assert "Closed 5 connections" in out and 1.4 < took < 6, (took, out)
+        left = 0
+        for x in all_:
+            try:
+                x.process_data_events(0.2)
+                left += 1
+            except ConnectionClosedByBroker as e: assert e.reply_code == 320 and "enough" in e.reply_text, e
+        assert left == 1, left
+
+
+def test_how_long_nodes_may_be_silent():
+    def notices(conf):
+        with Cluster(3, conf=conf) as c:
+            a, b, d = c.nodes
+            def up(): return len(json.loads(ctl(a, "cluster_status", "--formatter", "json"))["running_nodes"])
+            until = time.time() + 15
+            while up() < 3 and time.time() < until: time.sleep(0.2)
+            began = time.time()
+            d.pause()
+            while up() == 3 and time.time() - began < 15: time.sleep(0.1)
+            took = time.time() - began
+            d.go_on()
+            return took
+    assert 1 < notices("net_ticktime = 2\n") < 4.5
+    assert notices("net_ticktime = 10\n") > 8
+
+
+def test_small_batches():
+    with Cluster(3, conf="quorum_queue.max_append_entries_rpc_batch_size = 2\n") as c:
+        a, b, d = c.nodes
+        ch = a.connect().channel()
+        ch.confirm_delivery()
+        ch.queue_declare("q", durable=True, arguments={"x-queue-type": "quorum"})
+        d.kill()
+        for i in range(500): ch.basic_publish("", "q", b"%d" % i)
+        d.launch(); d.wait()
+        # the one that was away has all of it, and can do without the other
+        until = time.time() + 20
+        while time.time() < until:
+            rows = json.loads(ctl(a, "quorum_status", "q", "--formatter", "json", script="rabbitmq-queues"))
+            if len({r["Last Log Index"] for r in rows}) == 1 and len(rows) == 3: break
+            time.sleep(0.2)
+        assert len({r["Last Log Index"] for r in rows}) == 1, rows
+        other = d.connect().channel()
+        assert [int(other.basic_get("q", auto_ack=True)[2]) for _ in range(500)] == list(range(500))
 
 
 if __name__ == "__main__":

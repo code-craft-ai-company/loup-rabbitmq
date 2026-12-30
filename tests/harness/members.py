@@ -461,6 +461,23 @@ def queues_grow_and_shrink_by_themselves():
 
 
 @test
+def a_policy_says_how_many_members():
+    """A queue grows to what its policy aims at, by the argument if that is more, and does not shrink again."""
+    with Cluster(3, conf=RECONCILES.replace("target_group_size = 3", "target_group_size = 1")) as c:
+        a = c.nodes[0]
+        ch = confirmed(a)
+        for q in "p", "other": ch.queue_declare(q, durable=True, arguments=dict(Q, **{"x-quorum-initial-group-size": 1}))
+        put(ch, "p", "one")
+        stays(lambda: (len(members(a, "p")), len(members(a, "other"))), (1, 1), 6)
+        run(a, "set_policy", "wide", "^p$", '{"target-group-size":3}', "--apply-to", "quorum_queues", script="rabbitmqctl")
+        until(lambda: sorted(k for _, k in members(a, "p").values()), ["voter"] * 3, 15)
+        assert len(members(a, "other")) == 1
+        run(a, "clear_policy", "wide", script="rabbitmqctl")
+        stays(lambda: len(members(a, "p")), 3, 6)
+        assert bodies(ch, "p") == ["one"]
+
+
+@test
 def members_of_forgotten_nodes_stay_unless_told():
     with Cluster(4, conf=RECONCILES.replace("auto_remove = true", "auto_remove = false")) as c:
         a, b, d, e = c.nodes

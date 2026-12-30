@@ -11,6 +11,7 @@
 # own (`local_…`), which nodes ask each other. What only the single nodes know is gathered: all that are up are asked, and
 # when their answers are there, or a node went down or let the time pass, they are put together.
 
+from rabbit.rabbit_amqqueue import (textArg);
 from rabbit_common.rabbit_event import (CLI_USER);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY);
 from rabbit_common.rabbit_json import (decimalOf);
@@ -117,6 +118,45 @@ pub safe func arguments(args: list[string]): FieldValue {
 class AtWork {
     pub let job: Job;
     pub func constructor(job: Job) { self.job = job; }
+}
+
+# Closes connections one after the other, wherever they are. `args`: why, nothing, and their pids.
+class SlowClosing implements Job {
+    let broker: Broker;
+    let why: string;
+    var pids: list[string];
+    let delay: int;
+    let by: Asker;
+    var at: int;
+    var next: int;
+    pub func constructor(broker: Broker, args: list[string], delay: int, by: Asker) {
+        self.broker = broker;
+        self.why = args[0];
+        self.pids = [];
+        for ((i, x) in args.enumerate()) { if (i > 1) { self.pids.push(x); } }
+        self.delay = delay;
+        self.by = by;
+        self.at = 0;
+        self.next = 0;
+    }
+    pub safe modifier func look(): bool {
+        let b = self.broker;
+        let now = b.links.nowMs();
+        if (now < self.next) { return false; }
+        if (self.at == self.pids.length()) {
+            let to = self.by;
+            to.answer(sayValue(intOf(self.at)));
+            return true;
+        }
+        let one = [self.pids[self.at]];
+        let args = [self.why, "", one[0]];
+        let request = arguments(args);
+        for (node in b.links.upNodes()) { b.askPeer(node, 0, "local_close", request); }
+        b.closeByPid(one, self.why);
+        self.at = self.at + 1;
+        self.next = now + self.delay;
+        return false;
+    }
 }
 
 class AtStatistics {
@@ -463,9 +503,6 @@ pub class ControlDesk implements Desk {
                 Some(q) => { if (command == "delete_queue" and q.owner != "") { return Some(sayError(atomOf("protected"))); } }
                 None => { return Some(sayError(atomOf("not_found"))); }
             }
-        }
-        if (command == "close_all_connections" and r.has("per_connection_delay") and r.option("per_connection_delay") != "0") {
-            throw AdminError("a delay between connections is not supported by this broker");
         }
         if (askStreams(b, command, r, by)) { return None; }
         let protocol = protocolListed(command);
@@ -1107,7 +1144,7 @@ pub class ControlDesk implements Desk {
             work.next();
             return None;
         }
-        if (c == "close_all_connections") { return Some(self._closeAll(g)); }
+        if (c == "close_all_connections") { return self._closeAll(g); }
         if (c == "cluster_status") { return Some(sayValue(self._clusterStatus(g))); }
         if (c == "close_connection" or c == "close_all_user_connections" or c == "purge_queue" or c == CLEAR_AUTH_CACHE) { return Some(sayOk()); }
         return Some(sayResult(g.rows()));
@@ -1143,14 +1180,27 @@ pub class ControlDesk implements Desk {
         }
         return sayResult(out.value());
     }
+    # The row says in which zone the node is, if members of the queue are spread over some.
+    safe func _withZone(q: AmqQueue, node: string, row: FieldValue): FieldValue {
+        var own = textArg(q.policy, "member-placement-tag");
+        if (own == "") { own = textArg(q.args, "x-member-placement-tag"); }
+        let tag = self.broker.placementTag(own);
+        if (tag == "") { return row; }
+        let m = MapOf();
+        for (e in row.items) {
+            m.add(e.key, e.value);
+            if (e.key == "Node Name") { m.text("AZ", self.broker.realm.nodeTag(node, tag)); }
+        }
+        return m.value();
+    }
     safe func _quorumStatus(g: Gather): FieldValue {
         let out = ListOf();
         match self._queue(g.r) {
             Some(q) => {
                 for (n in sortedTexts(q.nodes)) {
                     match lookupField(g.answers.items, n) {
-                        Some(x) => { out.add(x); }
-                        None => { out.add(missingRow(n)); }
+                        Some(x) => { out.add(self._withZone(q, n, x)); }
+                        None => { out.add(self._withZone(q, n, missingRow(n))); }
                     }
                 }
             }
@@ -1203,7 +1253,7 @@ pub class ControlDesk implements Desk {
             None => { return Some(sayError(atomOf("not_found"))); }
         }
     }
-    safe modifier func _closeAll(g: Gather): FieldValue {
+    safe modifier func _closeAll(g: Gather): FieldValue? {
         let r = g.r;
         let b = self.broker;
         var args = [r.arg(0), ""];
@@ -1220,10 +1270,19 @@ pub class ControlDesk implements Desk {
                 n = n + 1;
             }
         }
+        match parseInt(r.option("per_connection_delay")) {
+            Ok(delay) => {
+                if (delay > 0 and n > 0) {
+                    self.begin(SlowClosing(b, args, delay, g.by));
+                    return None;
+                }
+            }
+            Err(e) => {}
+        }
         let request = arguments(args);
         for (node in b.links.upNodes()) { b.askPeer(node, 0, "local_close", request); }
         let done = self._local("local_close", Request(request));
-        return sayValue(intOf(n));
+        return Some(sayValue(intOf(n)));
     }
 
     safe func _clusterStatus(g: Gather): FieldValue {
