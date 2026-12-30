@@ -19,6 +19,7 @@
 from rabbit_common.rabbit_binary_parser import (FieldValue, TableEntry, TAG_LONGSTR, TAG_VOID, TAG_TIMESTAMP);
 from rabbit_common.rabbit_misc import (AmqpError, argsInequivalence, assertBoolEquivalence, assertTextEquivalence,
     fieldTypeName, formatFieldTerm, lookupField, rsExchange, sameTable, sortedTexts, textOfCodes);
+from rabbit_common.tables import (Table);
 from rabbit.mc import (Message);
 from rabbitmq_consistent_hash_exchange.rabbit_exchange_type_consistent_hash import (CONSISTENT_HASH, HashRing, bucketOf,
     checkHashArguments, phash2OfList, weightOf);
@@ -63,22 +64,98 @@ func splitTopic(key: string): list[string] {
     return out;
 }
 
+const MANY: int = 32;
+
+# Bindings that have something in common, in the order they came. Many of them are in a table, so that each can go at once.
+class SomeBindings {
+    var few: list[Binding];
+    var many: Table[Binding]?;
+    # `few` is the list of `many`.
+    var isListed: bool;
+    pub func constructor() {
+        self.few = [];
+        self.many = None;
+        self.isListed = false;
+    }
+    pub safe modifier func add(b: Binding): void {
+        match self.many {
+            Some(t) => {
+                t.put(b.id, b);
+                self._changed();
+                return;
+            }
+            None => {}
+        }
+        self.few.push(b);
+        if (self.few.length() > MANY) {
+            let t = Table[Binding]();
+            for (x in self.few) { t.put(x.id, x); }
+            self.many = Some(t);
+            self._changed();
+        }
+    }
+    pub safe modifier func drop(b: Binding): void {
+        match self.many {
+            Some(t) => {
+                t.remove(b.id);
+                self._changed();
+            }
+            None => { self.few = withoutBinding(self.few, b); }
+        }
+    }
+    modifier func _changed(): void {
+        self.few = [];
+        self.isListed = false;
+    }
+    pub func count(): int {
+        match self.many {
+            Some(t) => { return t.length(); }
+            None => { return self.few.length(); }
+        }
+    }
+    pub safe modifier func all(): list[Binding] {
+        match self.many {
+            Some(t) => {
+                if (not self.isListed) {
+                    self.few = t.values();
+                    self.isListed = true;
+                }
+            }
+            None => {}
+        }
+        return self.few;
+    }
+}
+
 # A node of a topic exchange's tree of binding keys, one level per word.
 class TopicNode {
     pub var kids: dict[string, TopicNode];
-    pub var here: list[Binding];
+    # Of the kids, how many have nothing left. (Taking one out of many takes long, so they go together.)
+    var empty: int;
+    pub var here: SomeBindings?;
     pub func constructor() {
         self.kids = {};
-        self.here = [];
+        self.empty = 0;
+        self.here = None;
     }
     pub safe modifier func add(words: list[string], at: int, b: Binding): void {
         if (at == words.length()) {
-            self.here.push(b);
+            match self.here {
+                Some(all) => { all.add(b); }
+                None => {
+                    let all = SomeBindings();
+                    all.add(b);
+                    self.here = Some(all);
+                }
+            }
             return;
         }
         let w = words[at];
         match self.kids.get(w) {
-            Some(k) => { k.add(words, at + 1, b); }
+            Some(k) => {
+                if (k.isEmpty()) { self.empty = self.empty - 1; }
+                k.add(words, at + 1, b);
+            }
             None => {
                 let k = TopicNode();
                 k.add(words, at + 1, b);
@@ -88,19 +165,45 @@ class TopicNode {
     }
     pub safe modifier func remove(words: list[string], at: int, b: Binding): void {
         if (at == words.length()) {
-            self.here = withoutBinding(self.here, b);
+            var none = false;
+            match self.here {
+                Some(all) => {
+                    all.drop(b);
+                    none = all.count() == 0;
+                }
+                None => {}
+            }
+            if (none) { self.here = None; }
             return;
         }
         let w = words[at];
         match self.kids.get(w) {
             Some(k) => {
+                if (k.isEmpty()) { return; }
                 k.remove(words, at + 1, b);
-                if (k.isEmpty()) { let gone = self.kids.remove(w); }
+                if (k.isEmpty()) { self._emptied(w); }
             }
             None => {}
         }
     }
-    pub func isEmpty(): bool { return self.here.length() == 0 and self.kids.length() == 0; }
+    modifier func _emptied(w: string): void {
+        if (self.kids.length() <= MANY) {
+            let gone = self.kids.remove(w);
+            return;
+        }
+        self.empty = self.empty + 1;
+        if (self.empty * 2 <= self.kids.length()) { return; }
+        var left: dict[string, TopicNode] = {};
+        for (n in self.kids.keys()) {
+            match self.kids.get(n) {
+                Some(k) => { if (not k.isEmpty()) { left[n] = k; } }
+                None => {}
+            }
+        }
+        self.kids = left;
+        self.empty = 0;
+    }
+    pub func isEmpty(): bool { return self.here == None and self.kids.length() == self.empty; }
 }
 
 func withoutBinding(xs: list[Binding], b: Binding): list[Binding] {
@@ -114,7 +217,6 @@ pub class Destinations {
     pub var found: list[Binding];
     pub func constructor() { self.found = []; }
     pub modifier func add(b: Binding): void { self.found.push(b); }
-    pub modifier func drop(b: Binding): void { self.found = withoutBinding(self.found, b); }
 }
 
 safe func matchTopic(node: TopicNode, words: list[string], at: int, edits out: Destinations): void {
@@ -126,7 +228,10 @@ safe func matchTopic(node: TopicNode, words: list[string], at: int, edits out: D
         None => {}
     }
     if (at == n) {
-        for (b in node.here) { out.add(b); }
+        match node.here {
+            Some(all) => { for (b in all.all()) { out.add(b); } }
+            None => {}
+        }
         return;
     }
     match node.kids.get(words[at]) {
@@ -189,7 +294,7 @@ func matchHeaders(args: list[TableEntry], headers: list[TableEntry]): bool {
 }
 
 # By destination, so that a message goes the same way after a restart.
-func inOrder(bindings: dict[string, Binding]): list[Binding] {
+func inOrder(bindings: Table[Binding]): list[Binding] {
     var byPlace: dict[string, Binding] = {};
     for (b in bindings.values()) {
         var kind = "exchange ";
@@ -221,6 +326,35 @@ pub func exchangePlugin(kind: string): string? {
     return None;
 }
 
+func endKey(toQueue: bool, name: string): string {
+    if (toQueue) { return "q" + name; }
+    return "x" + name;
+}
+# Adds a binding to those that are in the table under this key, and takes it away from them.
+safe func addUnder(table: Table[SomeBindings], key: string, b: Binding): void {
+    let t = table;
+    match t.get(key) {
+        Some(same) => { same.add(b); }
+        None => {
+            let same = SomeBindings();
+            same.add(b);
+            t.put(key, same);
+        }
+    }
+}
+safe func dropUnder(table: Table[SomeBindings], key: string, b: Binding): void {
+    let t = table;
+    var none = false;
+    match t.get(key) {
+        Some(same) => {
+            same.drop(b);
+            none = same.count() == 0;
+        }
+        None => {}
+    }
+    if (none) { t.remove(key); }
+}
+
 pub class Exchange {
     pub let vhost: string;
     pub let name: string;
@@ -236,7 +370,9 @@ pub class Exchange {
     ## How many queues it has on each node, -1 if it is not sharded, and what they are bound with: by a policy.
     pub var shards: int;
     pub var shardKey: string;
-    var bindings: dict[string, Binding];
+    let bindings: Table[Binding];
+    # The same by where they lead.
+    let ends: Table[SomeBindings];
     # The bindings as a list, made anew when one came or went.
     var listed: list[Binding];
     var stale: bool;
@@ -244,12 +380,12 @@ pub class Exchange {
     pub var sources: dict[string, bool];
     ## The last routing run that came past here.
     pub var seen: int;
-    var byKey: dict[string, Destinations];
+    let byKey: Table[SomeBindings];
     var topics: TopicNode;
     ## Of a consistent hash.
     pub let ring: HashRing;
     # Those of JMS clients, by the ids of the bindings.
-    var selectors: dict[string, JmsSelector];
+    let selectors: Table[JmsSelector];
 
     pub func constructor(vhost: string, name: string, kind: string, durable: bool, autoDelete: bool, internal: bool,
             args: list[TableEntry], alternate: string) {
@@ -263,15 +399,16 @@ pub class Exchange {
         self.alternate = alternate;
         self.shards = -1;
         self.shardKey = "";
-        self.bindings = {};
+        self.bindings = Table[Binding]();
+        self.ends = Table[SomeBindings]();
         self.listed = [];
         self.stale = false;
         self.sources = {};
         self.seen = 0;
-        self.byKey = {};
+        self.byKey = Table[SomeBindings]();
         self.topics = TopicNode();
         self.ring = HashRing();
-        self.selectors = {};
+        self.selectors = Table[JmsSelector]();
         match exchangePlugin(kind) {
             Some(p) => { self.plugin = p; }
             None => { self.plugin = kind; }
@@ -313,6 +450,18 @@ pub class Exchange {
         return self.listed;
     }
 
+    ## Those that lead to this queue or exchange.
+    pub safe func bindingsTo(toQueue: bool, destination: string): list[Binding] {
+        match self.ends.get(endKey(toQueue, destination)) {
+            Some(its) => {
+                let all = its.all();
+                return all;
+            }
+            None => { return []; }
+        }
+    }
+    pub func leadsTo(toQueue: bool, destination: string): bool { return self.ends.contains(endKey(toQueue, destination)); }
+
     ## The binding's arguments and key must suit the exchange's type.
     pub func validate(b: Binding): void {
         if (self.kind == "topic") {
@@ -351,41 +500,41 @@ pub class Exchange {
     }
 
     pub safe modifier func bind(b: Binding): void {
-        self.bindings[b.id] = b;
+        if (self.bindings.contains(b.id)) { return; }
+        let all = self.bindings;
+        all.put(b.id, b);
         self.stale = true;
+        self.listed = [];
+        addUnder(self.ends, endKey(b.toQueue, b.destination), b);
         if (self.kind == "topic") {
             let t = self.topics;
             let words = splitTopic(b.key);
             t.add(words, 0, b);
-        } else if (self.kind == "direct") {
-            if (not self.byKey.contains(b.key)) { self.byKey[b.key] = Destinations(); }
-            let same = self.byKey[b.key];
-            same.add(b);
-        } else if (self.kind == JMS_TOPIC) {
+        } else if (self.kind == "direct") { addUnder(self.byKey, b.key, b); } else if (self.kind == JMS_TOPIC) {
             match JmsSelector.from_(b.args) {
-                Some(s) => { self.selectors[b.id] = s; }
+                Some(s) => {
+                    let its = self.selectors;
+                    its.put(b.id, s);
+                }
                 None => {}
             }
         }
     }
 
     pub safe modifier func unbind(b: Binding): void {
-        let gone = self.bindings.remove(b.id);
+        if (not self.bindings.contains(b.id)) { return; }
+        let all = self.bindings;
+        all.remove(b.id);
         self.stale = true;
+        self.listed = [];
+        dropUnder(self.ends, endKey(b.toQueue, b.destination), b);
         if (self.kind == "topic") {
             let t = self.topics;
             let words = splitTopic(b.key);
             t.remove(words, 0, b);
-        } else if (self.kind == "direct") {
-            match self.byKey.get(b.key) {
-                Some(old) => {
-                    old.drop(b);
-                    if (old.found.length() == 0) { let last = self.byKey.remove(b.key); }
-                }
-                None => {}
-            }
-        } else if (self.kind == JMS_TOPIC) {
-            let last = self.selectors.remove(b.id);
+        } else if (self.kind == "direct") { dropUnder(self.byKey, b.key, b); } else if (self.kind == JMS_TOPIC) {
+            let its = self.selectors;
+            its.remove(b.id);
         }
     }
 
@@ -398,7 +547,7 @@ pub class Exchange {
         } else if (self.kind == "direct") {
             for (k in m.routingKeys) {
                 match self.byKey.get(k) {
-                    Some(same) => { for (b in same.found) { out.add(b); } }
+                    Some(same) => { for (b in same.all()) { out.add(b); } }
                     None => {}
                 }
             }

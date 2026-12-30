@@ -244,7 +244,8 @@ def backlog(k, mode="on-confirm"):
             if sent == 8000: before = B.own_kb()
         more = B.own_kb() - before
         until(lambda: status()["forwarded"] == sent, 20)
-        assert more < 8000, "%d KB more" % more
+        # (up to 4000 may wait whenever that is looked at, 16 MB; were all kept that went, it would be 88 MB)
+        assert more < 24000, "%d KB more" % more
 
 
 for k_ in "net", "ten", "net_ten", "ten_net", "local_ten": TESTS.append(("backlog_" + k_, lambda k=k_: backlog(k)))
@@ -1004,13 +1005,14 @@ def restarts(k):
                     until(lambda: [s["state"] for s in api("GET", "/shovels")[1]] == ["running"])
                 # (statistics of what is gone are kept for some seconds)
                 time.sleep(7)
-                return B.rss_kb()
+                return B.own_kb()
             kb = [again(100) for _ in range(4)]
         finally: B = others
         more = [y - x for x, y in zip(kb, kb[1:])]
         print("     KB more for each 100 restarts: %s" % more)
-        # (now and then the broker takes 64 KB at once, for a long time)
-        assert sorted(more)[1] < 20
+        # (Blocks of memory are kept by their exact size, and lists have many sizes: it takes some 2500 restarts until all are
+        # there and nothing more is added. What is lost for good each time would come on top of that.)
+        assert sorted(more)[1] < 60
 
 
 for k_ in "net", "ten", "local": TESTS.append(("restarts_" + k_, lambda k=k_: restarts(k)))
