@@ -108,6 +108,8 @@ def fits(kind, mode, size, n, most):
         if each < most or time.time() > end:
             break
     print("     %s, delivery mode %d: %d bytes of memory for a message of %d" % (kind, mode, each, size))
+    if each >= most:
+        ch.queue_delete(q)   # (else what comes next finds its messages on the disk)
     assert each < most, each
     take(ch, q, 2500 + n, size)
     ch.queue_delete(q)
@@ -116,8 +118,10 @@ def fits(kind, mode, size, n, most):
 
 @test
 def messages_are_not_in_memory():
+    # (bodies in memory would make it more than 10000; a quorum queue under load may need one more buffer of 8 MB for its log,
+    # which is 1100 for each message here, however many come)
     for kind in KINDS:
-        fits(kind, 2, 10000, 8000, 2000)
+        fits(kind, 2, 10000, 8000, 3500 if kind == "quorum" else 2000)
 
 
 @test

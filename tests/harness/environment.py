@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The environment variables and rabbitmq-env.conf, as upstream's rabbit_env has them, and the file with the process number (cases of
 signal_handling_SUITE). python tests/harness/environment.py [test,…|all] [log dir]."""
-import os, signal, threading, time
+import os, signal, socket, threading, time
 import pika
 import quorum_cluster
 from broker import Broker
@@ -88,6 +88,17 @@ def first_user():
         assert "se cret" not in b.said()
 
 
+def both_free():
+    """A port that nobody has, and nobody the one 20000 above it."""
+    while True:
+        n = free_port() % 20000 + 20000
+        try:
+            for k in n, n + 20000:
+                with socket.socket() as s: s.bind(("127.0.0.1", k))
+            return n
+        except OSError: pass
+
+
 @test
 def ports():
     other = free_port()
@@ -114,7 +125,7 @@ def ports():
         assert b.process.wait(10) == 1 and 'Invalid value for $RABBITMQ_NODE_PORT: "many"' in b.said(), b.said()
     # without a word on it, the port for nodes is 20000 above
     with Bare(RABBITMQ_DIST_PORT="-") as b:
-        b.port = b.variables["RABBITMQ_NODE_PORT"] = str(free_port() % 20000 + 20000)
+        b.port = b.variables["RABBITMQ_NODE_PORT"] = str(both_free())
         b.start()
         code, out, err = b.tool("status"); assert code == 0 and "port: %d, protocol: clustering" % (int(b.port) + 20000) in out, (out, err)
 

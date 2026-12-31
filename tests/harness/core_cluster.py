@@ -413,7 +413,7 @@ def quorum_queues_that_change_hands():
         ch = b.connect().channel()
         ch.queue_declare("q", passive=True); ch.queue_delete("q")
         assert names_of(b) == []
-        d.launch(); d.wait()
+        d.launch(); d.wait(); run(d, "await_startup")
         until(lambda: names_of(d), [], 20)
         ch.queue_declare("q", **q)
         run(a, "delete_vhost", "/")

@@ -991,14 +991,31 @@ def replies_are_traced(_):
 @test()
 def clients_that_go_while_an_alarm_blocks_them(_):
     states = lambda: [c["state"] for c in listed_connections()]
+    others = len(states())
     tool("set_vm_memory_high_watermark", "0.000000001")
     try:
-        k = connect(heartbeat=1)
-        k.channel().basic_publish("", "nowhere-to-go", b"foobar")
-        until(lambda: (k.process_data_events(0.05), states())[1], ["blocked"])
-        s = k._impl._transport._sock; s.shutdown(socket.SHUT_RDWR); s.close()
-        until(states, [])
+        # (what does not fit into the broker's buffer stays unread)
+        for size in 6, 16384, 100000, 3000000:
+            k = connect(heartbeat=1)
+            k.channel().basic_publish("", "nowhere-to-go", b"x" * size)
+            until(lambda: (k.process_data_events(0.05), states())[1].count("blocked") == 1, states)
+            s = k._impl._transport._sock; s.shutdown(socket.SHUT_RDWR); s.close()
+            until(lambda: len(states()) == others, states)
     finally: tool("set_vm_memory_high_watermark", "0.4")
+
+
+@test()
+def a_node_stops_while_an_alarm_blocks_clients(_):
+    with Broker(None, config="vm_memory_high_watermark.absolute = 1000\n") as b:
+        kept = []
+        for size in 6, 100000, 3000000:
+            k = connect(port=b.port, heartbeat=1 if size == 100000 else 60); kept.append(k)
+            k.channel().basic_publish("", "nowhere-to-go", b"x" * size)
+            try: k.process_data_events(0.1)
+            except pika.exceptions.AMQPError: pass
+        until(lambda: b.tool("list_connections", "state")[1].count("blocked") == 3, "all are blocked")
+        s = kept[1]._impl._transport._sock; s.shutdown(socket.SHUT_RDWR); s.close(); time.sleep(3)
+        at = time.time(); b.stop(); assert time.time() - at < 8
 
 
 def listed_connections():
