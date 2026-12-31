@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A node whose settings stand in `advanced.config`, as RabbitMQ's applications call them.
 python tests/harness/advanced_config.py [test[,test]|all] [log dir]"""
-import base64, contextlib, json, os, sys, traceback, urllib.error, urllib.request
+import base64, contextlib, json, os, socket, ssl, subprocess, sys, tempfile, traceback, urllib.error, urllib.request
 import pika
 from broker import Broker, free_port
 
@@ -140,6 +140,58 @@ def test_new_virtual_hosts():
         except pika.exceptions.ChannelClosedByBroker as e: assert "limit" in e.reply_text, e
         else: raise AssertionError("two queues")
         c.close()
+
+
+def binary(der): return "<<%s>>" % ",".join(str(b) for b in der)
+
+
+def der(path, *how):
+    return binary(subprocess.run(["openssl", *how, "-in", path, "-outform", "DER"], check=True, capture_output=True).stdout)
+
+
+def test_certificates_in_the_file():
+    """`cert`, `key` and `cacerts` hold what files would, and count more than those."""
+    with tempfile.TemporaryDirectory(prefix="loup-keys-") as keys:
+        subprocess.run(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "tls_pki.sh"), keys], check=True, capture_output=True)
+        path = lambda name: os.path.join(keys, name)
+        for name, kind, how in (("s_rsa", "RSAPrivateKey", ("rsa", "-traditional")), ("s_p256", "ECPrivateKey", ("ec",)),
+                                ("s_ed", "PrivateKeyInfo", ("pkcs8", "-topk8", "-nocrypt"))):
+            port, web = free_port(), free_port()
+            advanced = """[{rabbit, [{ssl_listeners, [%d]}, {ssl_options, [{cacerts, [%s]}, {cert, %s}, {key, {'%s', %s}},
+              {certfile, "/not/there.pem"}, {verify, verify_peer}, {fail_if_no_peer_cert, true}]}]}].""" % (
+                port, der(path("ca.pem"), "x509"), der(path(name + ".crt"), "x509"), kind, der(path(name + ".key"), *how))
+            with running("keys-" + name, advanced) as b:
+                c = ssl.create_default_context(cafile=path("ca.pem"))
+                c.load_cert_chain(path("c_rsa.crt"), path("c_rsa.key"))
+                with c.wrap_socket(socket.create_connection(("127.0.0.1", port), 10), server_hostname="localhost") as s:
+                    assert dict(x[0] for x in s.getpeercert()["subject"])["commonName"] == name, s.getpeercert()
+                o = pika.SSLOptions(c, "localhost")
+                pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", port, ssl_options=o)).close()
+                c = ssl.create_default_context(cafile=path("ca.pem"))
+                try:
+                    pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", port, ssl_options=pika.SSLOptions(c, "localhost")))
+                except Exception: pass
+                else: raise AssertionError("without a certificate")
+                assert "BEGIN" not in ctl(b, "environment") + ctl(b, "status")
+                ctl(b, "check_certificate_expiration", "--unit", "weeks", "--within", "1", script="rabbitmq-diagnostics")
+        with running("keys-bad", "[{rabbit, [{ssl_listeners, [%d]}, {ssl_options, [{cert, <<1,2,3>>}]}]}]." % free_port(),
+                     fails="a certificate is expected as DER"): pass
+
+
+def test_formatters():
+    log = os.path.join(LOGS, "advanced-formatted.log")
+    if os.path.exists(log): os.remove(log)
+    json_ = """[{rabbit, [{log, [{console, [{enabled, true}, {formatter, {rabbit_logger_text_fmt, #{time_format => {epoch, secs, binary},
+        level_format => uc4, single_line => true, prefix_format => ["<", level, "> ", time, " "], line_format => [msg, "!"], use_colors => false}}}]},
+      {file, [{file, "%s"}, {formatter, {rabbit_logger_json_fmt, #{time_format => {epoch, usecs, int}, level_format => lc3,
+        field_map => [{time, t}, {level, l}, {msg, msg}, {'$REST', false}], verbosity_map => #{info => 6}}}}]}]}]}].""" % log
+    with running("formatters", json_) as b:
+        with open(b.log.name) as f: shown = [l for l in f.read().split("\n") if l.startswith("<INFO> ")]
+        assert shown and all(l.endswith("!") and float(l.split()[1]) > 1.7e9 for l in shown), shown[:3]
+        with open(log) as f: lines = [json.loads(l) for l in f]
+        assert lines and all(set(l) == {"t", "l", "msg"} and l["t"] > 1.7e15 for l in lines), lines[:3]
+        assert "inf" in {l["l"] for l in lines}, lines[:3]
+    with running("formatter-other", "[{rabbit, [{log, [{file, [{formatter, {logger_formatter, #{}}}]}]}]}].", fails="there is no {logger_formatter,#{}}"): pass
 
 
 def test_what_stops_it():

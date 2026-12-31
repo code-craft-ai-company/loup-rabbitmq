@@ -1,0 +1,207 @@
+@mode(host.dual)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Values of `advanced.config` that are made up of several settings, or of bytes: how log lines are written
+# (`{rabbit_logger_json_fmt, #{time_format => {epoch, secs, int}}}`), and certificates and keys that stand in the file itself
+# (`{cert, <<48,130,...>>}`), which are made into what a PEM file would hold.
+
+from rabbit.log_format import (LEVELS, PLAIN_FORMAT);
+from rabbit.rabbit_cuttlefish import (Setting);
+from rabbit_common.erlang_terms import (ATOM, BINARY, BYTES, LIST, MAP, NUMBER, STRING, TUPLE, Term);
+from rabbit_common.numbers import (parseInt);
+from rabbit_common.rabbit_binary_generator import (bytesFromInts);
+from rabbit_common.rabbit_misc import (AdminError, base64, codesOf);
+
+func noSuchValue(where_: string, t: Term): AdminError { return AdminError(where_ + ": there is no " + t.shown()); }
+func mapPairs(where_: string, t: Term): list[Term] {
+    if (t.kind != MAP and not t.isList()) { throw AdminError(where_ + ": a map is expected instead of " + t.shown()); }
+    for (x in t.items) {
+        if (x.kind != TUPLE or x.length() != 2) { throw AdminError(where_ + ": {key, value} is expected instead of " + x.shown()); }
+    }
+    return t.items;
+}
+func isTrue(where_: string, t: Term): bool {
+    if (t.kind == ATOM and (t.text == "true" or t.text == "false")) { return t.text == "true"; }
+    throw AdminError(where_ + ": true or false is expected instead of " + t.shown());
+}
+
+# ---- how log lines are written
+
+const LAGER: string = "{local,\"~4..0b-~2..0b-~2..0b ~2..0b:~2..0b:~2..0b.~3..0b\","
+    + "[year,month,day,hour,minute,second,{second_fractional,3}]}";
+
+func timeFormat(where_: string, t: Term): string {
+    let said = t.shown();
+    if (said == "{rfc3339,32,[]}" or said == "{rfc3339,32,\"\"}") { return "rfc3339_space"; }
+    if (said == "{rfc3339,84,[]}" or said == "{rfc3339,84,\"\"}") { return "rfc3339_T"; }
+    if (said == "{epoch,secs,int}" or said == "{epoch,secs,binary}") { return "epoch_secs"; }
+    if (said == "{epoch,usecs,int}" or said == "{epoch,usecs,binary}") { return "epoch_usecs"; }
+    if (said == LAGER) { return "lager_default"; }
+    throw noSuchValue(where_, t);
+}
+# `[time, " [", level, "] "]` is `$time [$level] `.
+func pattern(where_: string, t: Term): string {
+    if (t.kind == STRING) {
+        if (t.text.contains("$")) { throw noSuchValue(where_, t); }
+        return t.text;
+    }
+    if (t.kind != LIST) { throw noSuchValue(where_, t); }
+    var out = "";
+    var isAfterName = false;
+    for (x in t.items) {
+        var piece = x.text;
+        if (x.kind == ATOM) { piece = "$" + x.text; }
+        let isBad = piece == "" or (x.kind == ATOM and not isPlainName(x.text)) or (x.kind == STRING and piece.contains("$"))
+            or (x.kind == STRING and isAfterName and isPlainName(piece.substring(0, 1)));
+        if (isBad or (x.kind != ATOM and x.kind != STRING)) { throw noSuchValue(where_, x); }
+        isAfterName = x.kind == ATOM;
+        out = out + piece;
+    }
+    return out;
+}
+func isPlainName(name: string): bool {
+    for (i in 0..name.byteLength()) {
+        let b = name.byteAt(i) as int;
+        if (b != 95 and (b < 48 or b > 57) and (b < 65 or b > 90) and (b < 97 or b > 122)) { return false; }
+    }
+    return name != "";
+}
+# `[{time, t}, {gl, false}]` is `time:t gl:-`.
+func fieldMap(where_: string, t: Term): string {
+    if (t.kind != LIST) { throw noSuchValue(where_, t); }
+    var out: list[string] = [];
+    for (x in t.items) {
+        if (x.kind != TUPLE or x.length() != 2 or x.at(0).kind != ATOM or x.at(1).kind != ATOM) { throw noSuchValue(where_, x); }
+        let first = x.at(0);
+        let second = x.at(1);
+        var old = first.text;
+        var new_ = second.text;
+        if (old == "$REST") { old = "*"; } else if (not isPlainName(old)) { throw noSuchValue(where_, x); }
+        if (new_ == "false") { new_ = "-"; } else if (not isPlainName(new_)) { throw noSuchValue(where_, x); }
+        out.push(old + ":" + new_);
+    }
+    return out.join(" ");
+}
+func levelOf(where_: string, t: Term): string {
+    if (t.kind != ATOM or not LEVELS.contains(t.text) or t.text == "none") { throw noSuchValue(where_, t); }
+    return t.text;
+}
+## What `rabbitmq.conf` would say of a formatter; `key` is what its settings begin with (`log.console.`).
+pub func formatterSettings(where_: string, key: string, v: Term): list[Setting] {
+    let isJson = v.tag() == "rabbit_logger_json_fmt";
+    if (v.length() != 2 or not isJson and v.tag() != "rabbit_logger_text_fmt") { throw noSuchValue(where_, v); }
+    let name = key + "formatter";
+    var out: list[Setting] = [];
+    var kind = "plaintext";
+    if (isJson) { kind = "json"; }
+    out.push(Setting(name, kind, 0));
+    var prefix = "";
+    var line = "";
+    var hasPrefix = false;
+    var hasLine = false;
+    for (x in mapPairs(where_, v.at(1))) {
+        let first = x.at(0);
+        let what = first.text;
+        let much = x.at(1);
+        let at = where_ + "." + what;
+        if (what == "time_format") {
+            out.push(Setting(name + ".time_format", timeFormat(at, much), 0));
+        } else if (what == "level_format" and much.kind == ATOM) { out.push(Setting(name + ".level_format", much.text, 0)); } else if (what == "single_line") {
+            out.push(Setting(name + ".single_line", isTrue(at, much).to_string(), 0));
+        } else if (what == "prefix_format") {
+            prefix = pattern(at, much);
+            hasPrefix = true;
+        } else if (what == "line_format") {
+            line = pattern(at, much);
+            hasLine = true;
+        } else if (what == "use_colors" and key == "log.console.") {
+            out.push(Setting("log.console.use_colors", isTrue(at, much).to_string(), 0));
+        } else if (what == "use_colors") {
+            if (isTrue(at, much)) { throw noSuchValue(at, much); }
+        } else if (what == "color_esc_seqs") {
+            for (c in mapPairs(at, much)) {
+                let sequence = c.at(1);
+                if (key != "log.console." or sequence.kind != STRING and not sequence.isList()) { throw noSuchValue(at, c); }
+                out.push(Setting("log.console.color_esc_seqs." + levelOf(at, c.at(0)), sequence.text, 0));
+            }
+        } else if (what == "field_map") {
+            out.push(Setting(name + ".json.field_map", fieldMap(at, much), 0));
+        } else if (what == "verbosity_map") {
+            var all: list[string] = [];
+            for (l in mapPairs(at, much)) {
+                let n = l.at(1);
+                if (n.kind != NUMBER) { throw noSuchValue(at, l); }
+                all.push(levelOf(at, l.at(0)) + ":" + n.text);
+            }
+            out.push(Setting(name + ".json.verbosity_map", all.join(" "), 0));
+        } else { throw noSuchValue(where_, x); }
+    }
+    if (hasPrefix or hasLine) {
+        if (not hasPrefix) { prefix = PLAIN_FORMAT.replace("$msg", ""); }
+        if (not hasLine) { line = "$msg"; }
+        out.push(Setting(name + ".plaintext.format", prefix + line, 0));
+    }
+    return out;
+}
+
+# ---- certificates and keys
+
+func labelOfKey(tag: string): string {
+    if (tag == "RSAPrivateKey") { return "RSA PRIVATE KEY"; }
+    if (tag == "ECPrivateKey") { return "EC PRIVATE KEY"; }
+    if (tag == "PrivateKeyInfo") { return "PRIVATE KEY"; }
+    return "";
+}
+func derIn(where_: string, t: Term): list[int] {
+    if (t.kind == BINARY) { return codesOf(t.text); }
+    if (t.kind != BYTES) { throw AdminError(where_ + ": a binary is expected"); }
+    var out: list[int] = [];
+    for (x in t.items) { match parseInt(x.text) { Ok(b) => { out.push(b); } Err(e) => {} } }
+    return out;
+}
+func pemOf(label: string, der: list[int]): string {
+    if (der.length() < 2 or der[0] != 48) { throw AdminError("a " + label.to_lowercase() + " is expected as DER"); }
+    let text = base64(bytesFromInts(der));
+    var lines = ["-----BEGIN " + label + "-----"];
+    var i = 0;
+    while (i < text.length()) {
+        var end = i + 64;
+        if (end > text.length()) { end = text.length(); }
+        lines.push(text.substring(i, end));
+        i = end;
+    }
+    lines.push("-----END " + label + "-----\n");
+    return lines.join("\n");
+}
+## Those that hold bytes, and the one that names a file with the same.
+pub func fileKeyOf(what: string): string {
+    if (what == "cert") { return "certfile"; }
+    if (what == "key") { return "keyfile"; }
+    if (what == "cacerts") { return "cacertfile"; }
+    return "";
+}
+## `cert`, `key` or `cacerts` as the text of a PEM file. What is wrong with them is said without showing them.
+pub func pemText(where_: string, what: string, v: Term): string {
+    if (what == "key") {
+        let tag = v.tag();
+        let label = labelOfKey(tag);
+        if (label != "" and v.length() == 2) {
+            let bytes_ = derIn(where_, v.at(1));
+            return pemOf(label, bytes_);
+        }
+        throw AdminError(where_ + ": {'RSAPrivateKey' | 'ECPrivateKey' | 'PrivateKeyInfo', Der} is expected");
+    }
+    if (v.kind != LIST) {
+        let bytes_ = derIn(where_, v);
+        return pemOf("CERTIFICATE", bytes_);
+    }
+    var all: list[string] = [];
+    for (x in v.items) {
+        let bytes_ = derIn(where_, x);
+        all.push(pemOf("CERTIFICATE", bytes_));
+    }
+    return all.join("");
+}
+## Whether a setting that names a file holds its text instead.
+pub func isPemText(value: string): bool { return value.startsWith("-----BEGIN "); }

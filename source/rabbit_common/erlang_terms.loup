@@ -5,7 +5,7 @@
 # Terms of Erlang as text: queries for LDAP servers are written so in the configuration.
 
 from rabbit_common.numbers import (parseFloat);
-from rabbit_common.rabbit_misc import (textOfCodes);
+from rabbit_common.rabbit_misc import (codesOf, textOfCodes);
 
 pub const ATOM: int = 0;
 pub const NUMBER: int = 1;
@@ -15,6 +15,8 @@ pub const LIST: int = 4;
 pub const TUPLE: int = 5;
 ## Its items are tuples of a key and a value.
 pub const MAP: int = 6;
+## A binary that is no text: its items are the bytes.
+pub const BYTES: int = 7;
 
 pub class TermError : Exception {
     pub func constructor(message: string) { super(message); }
@@ -24,7 +26,7 @@ pub class Term {
     pub let kind: int;
     ## Of an atom, a string, a binary, and a number as it was written.
     pub let text: string;
-    ## Of a list or a tuple.
+    ## Of a list, a tuple, a map, or a binary that is no text.
     pub var items: list[Term];
     pub func constructor(kind: int, text: string) {
         self.kind = kind;
@@ -52,10 +54,11 @@ pub class Term {
             if (self.text == "") { return "[]"; }
             return quotedTerm(self.text, "\"");
         }
-        if (self.kind == BINARY) { return "<<" + quotedTerm(self.text, "\"") + ">>"; }
+        if (self.kind == BINARY) { return binaryShown(self.text); }
         var parts: list[string] = [];
         for (t in self.items) { parts.push(t.shown()); }
         if (self.kind == LIST) { return "[" + parts.join(",") + "]"; }
+        if (self.kind == BYTES) { return "<<" + parts.join(",") + ">>"; }
         if (self.kind == MAP) {
             var pairs: list[string] = [];
             for (t in self.items) { pairs.push(t.at(0).shown() + " => " + t.at(1).shown()); }
@@ -63,6 +66,56 @@ pub class Term {
         }
         return "{" + parts.join(",") + "}";
     }
+}
+
+## The numbers of the characters in UTF-8; none if it is not that.
+pub func charactersIn(codes: list[int]): list[int]? {
+    var out: list[int] = [];
+    var i = 0;
+    while (i < codes.length()) {
+        let c = codes[i];
+        var more = 0;
+        var n = c;
+        if (c >= 240 and c < 245) { more = 3; n = c & 7; } else if (c >= 224) { more = 2; n = c & 15; }
+        else if (c >= 194) { more = 1; n = c & 31; } else if (c > 127) { return None; }
+        if (c >= 245 or i + more >= codes.length()) { return None; }
+        for (k in 0..more) {
+            let d = codes[i + 1 + k];
+            if (d < 128 or d > 191) { return None; }
+            n = n * 64 + (d & 63);
+        }
+        out.push(n);
+        i = i + more + 1;
+    }
+    return Some(out);
+}
+## What Erlang would print between quotes.
+pub func isShown(c: int): bool {
+    return (c >= 32 and c < 127) or (c >= 160 and c < 55296) or (c > 57343 and c < 1114112) or (c >= 8 and c <= 13) or c == 27;
+}
+# As text, or as numbers if some of it cannot be seen.
+func binaryShown(text: string): string {
+    if (text == "") { return "<<>>"; }
+    let codes = codesOf(text);
+    match charactersIn(codes) {
+        Some(some) => {
+            let all = some;
+            var isText = true;
+            for (c in all) { if (not isShown(c)) { isText = false; } }
+            if (isText) { return "<<" + quotedTerm(text, "\"") + ">>"; }
+        }
+        None => {}
+    }
+    var parts: list[string] = [];
+    for (c in codes) { parts.push(c.to_string()); }
+    return "<<" + parts.join(",") + ">>";
+}
+## Bytes are a text if they can be one.
+pub safe func binaryOf(codes: list[int]): Term {
+    if (charactersIn(codes) != None) { return Term(BINARY, textOfCodes(codes)); }
+    let out = Term(BYTES, "");
+    for (c in codes) { out.add(Term(NUMBER, c.to_string())); }
+    return out;
 }
 
 func quotedTerm(text: string, by: string): string {
@@ -202,6 +255,14 @@ class TermReader {
         if (c == 60 and self._next() == 60) { return self._binary(); }
         if (c == 35 and self._next() == 123) { return self._map(depth); }
         if (isLower(c)) { return Term(ATOM, self._word()); }
+        # (`$T` is the number of the character)
+        if (c == 36 and self._next() >= 0) {
+            self.at = self.at + 1;
+            var n = self._code();
+            self.at = self.at + 1;
+            if (n == 92 and not self.isDone()) { n = self._escape(); }
+            return Term(NUMBER, n.to_string());
+        }
         if ((c >= 48 and c <= 57) or (c == 45 and self._next() >= 48 and self._next() <= 57)) {
             var sign = "";
             if (c == 45) {
@@ -280,15 +341,41 @@ class TermReader {
         }
         return out;
     }
-    # `<<"text">>` or `<<"text"/utf8>>`.
+    # `<<"text">>`, `<<"text"/utf8>>`, or bytes: `<<1,255,"text">>`.
     safe modifier func _binary(): Term {
         self.at = self.at + 2;
+        var all: list[int] = [];
         self.blanks();
-        var text = "";
-        if (self._code() == 34) { text = self._strings(); }
-        if (self.skips(47)) { let w = self._word(); }
-        if (not self.skips(62) or not self.skips(62)) { throw self.wrong(); }
-        return Term(BINARY, text);
+        var isMore = self._code() != 62;
+        while (isMore) {
+            self.blanks();
+            if (self._code() == 34) {
+                let text = self._strings();
+                let codes = codesOf(text);
+                for (c in codes) { all.push(c); }
+            } else {
+                let byte = self._byte();
+                all.push(byte);
+            }
+            if (self.skips(47)) { let w = self._word(); }
+            isMore = self.skips(44);
+        }
+        if (not self.skips(62) or self._code() != 62) { throw self.wrong(); }
+        self.at = self.at + 1;
+        return binaryOf(all);
+    }
+    # As Erlang has it, only the lowest eight bits of a number count.
+    modifier func _byte(): int {
+        var isBelow = self._code() == 45;
+        if (isBelow) { self.at = self.at + 1; }
+        if (self._code() < 48 or self._code() > 57) { throw self.wrong(); }
+        var n = 0;
+        while (self._code() >= 48 and self._code() <= 57) {
+            n = (n * 10 + self._code() - 48) % 256;
+            self.at = self.at + 1;
+        }
+        if (isBelow) { return (256 - n) % 256; }
+        return n;
     }
 }
 

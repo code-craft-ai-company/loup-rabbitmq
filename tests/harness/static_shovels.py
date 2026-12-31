@@ -300,7 +300,7 @@ def wrong():
     for text, why in (
             ("[{rabbitmq_shovel, [{shovels, [{a, []}]}]}].", "{invalid_shovel_configuration,a,{missing_parameter,sources}}"),
             ("[{rabbitmq_shovel, [{shovels, invalid}]}].", "require_list_of_shovel_configurations"),
-            ("[{rabbit, [{tcp_listeners, []}]}].", "rabbit: tcp_listeners is not ported"),
+            ("[{rabbit, [{tcp_listener, []}]}].", "rabbit: tcp_listener is not ported"),
             ("[{rabbit, [", "advanced.config")):
         advanced(text)
         r = subprocess.run(S.B.command(), env=S.B.environment(), capture_output=True, text=True, timeout=20)
@@ -334,6 +334,19 @@ THEIRS = ("CfJXuka/uJYsqAtiJnwKpSY4moMPcOBh4sO8XDcdmhXbVYGKCDLKEilWPMfvOAQ2lN1BQ
           "dBO6n+G1OiBwZeLXhvmNYeTE57nhBOmicUBF34zo4nQjerzQaNoEk8GA2Ts5PzMhYeO6U6Y9eEmheqIr9Gzh2duLZic65ZMQtIKNpWcZJllEhGpk7aV1COr23Yur9fWG")
 LIKE_THEM = ("--cipher", "aes_256_cbc", "--hash", "sha512", "--iterations", "1000")
 DECODER = "{rabbit, [{config_entry_decoder, [{cipher, aes_256_cbc}, {hash, sha512}, {iterations, 1000}%s]}]}"
+
+
+@test
+def encrypted_terms():
+    """Of any kind that can be written: what `encode` closes, `decode` gives back."""
+    for term in ("0.5", "-0.0", "12345678901234567890123", "#{a => [1.5,-2],<<\"b\">> => {}}", "<<255,0,65>>", "{x,<<\"text\">>,'A b'}"):
+        text = closed(term)[len('{encrypted,<<"'):-len('">>}')]
+        code, out, err = S.B.tool("-q", "decode", '<<"%s">>' % text, "hello")
+        assert (code, out) == (0, term + "\n"), (term, code, out, err)
+        code, out, err = S.B.tool("-q", "decode", closed(term), "hello")
+        assert (code, out) == (0, term + "\n"), (term, code, out, err)
+    code, out, err = S.B.tool("-q", "decode", closed("#{a => 1.5}"), "hello", "--formatter", "json")
+    assert code == 0 and json.loads(out) == {"a": 1.5}, (code, out, err)
 
 
 @test

@@ -149,11 +149,11 @@ def run(case, logs):
         act = make(b, q, api, kind)
         left, counts = [], []
         for r in range(ROUNDS + 1):
-            before, n, end = b.rss_kb(), 0, time.time() + SECONDS
+            before, n, end = b.own_kb(), 0, time.time() + SECONDS
             while time.time() < end: n += act()
             time.sleep(1)
             if r > 0:
-                left.append((b.rss_kb() - before) * 1024 // n)
+                left.append((b.own_kb() - before) * 1024 // n)
                 counts.append(n)
     # (what a leak takes, it takes each time)
     isFine = sorted(left)[1] <= most

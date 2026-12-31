@@ -63,8 +63,10 @@ one node against a follower of three.
   directory or a pattern; `*` and `?` only in the name of the file); `include FILES` and `$(<FILE)` work as in upstream, relative to the file they are in. The last word
   on a key counts. A main file that is named but missing stops the node, where upstream goes on without it.
 - `advanced.config` can say what `rabbitmq.conf` can, with the applications' own names (`{rabbit, [{tcp_listeners, [5672]}]}`), and takes the
-  place of the whole setting as in upstream. The names come from upstream's schemas (`tools/gen_schema_keys.py`). Still refused there:
-  log formatters, keys and certificates written into the file, and what only Erlang applications know (`kernel`, `ra`, ...).
+  place of the whole setting as in upstream. The names come from upstream's schemas (`tools/gen_schema_keys.py`). Log formatters
+  (`{rabbit_logger_text_fmt, #{...}}`, `{rabbit_logger_json_fmt, #{...}}`) work as far as `rabbitmq.conf` can say the same, and certificates and keys may
+  stand in the file (`cert`, `key` and `cacerts` as binaries; no DSA keys). Still refused there: Erlang's other formatters, formats of
+  one's own for the time or with conditions, and what only Erlang applications know (`kernel`, `ra`, ...).
   Of what no other file can say these work: `default_consumer_prefetch`, `server_properties`, `trace_vhosts`,
   `dead_letter_worker_consumer_prefetch`, `dead_letter_worker_publisher_confirm_timeout` and `queue_count_start_random_selection`.
   Those that only tune Erlang's processes (`quorum_tick_interval`, `delegate_count`, ...) are warned of; the others are refused.
@@ -418,7 +420,7 @@ Values in `advanced.config` can be encrypted, `{encrypted, <<"...">>}`, such as 
 file, or typed at the terminal (`prompt`; asked once, not again when the application is started again). `rabbitmqctl encode`,
 `decode`, `encrypt_conf_value`, `decrypt_conf_value`, `list_ciphers` and `list_hashes` belong to it. There are fewer ciphers and hashes than
 in Erlang: AES with 128, 192 and 256 bits in the modes `cbc`, `cfb8`, `cfb128` and `ctr`, and MD5, SHA-1, SHA-256, SHA-384 and SHA-512;
-others are refused. Terms with floats, maps or binaries that are no text cannot be encrypted. A password such as `a:b` is taken as it
+others are refused. A password such as `a:b` is taken as it
 is, where upstream takes any word before a colon for `encrypted`.
 
 The connections of shovels and federation links within the broker are listed as upstream's direct ones are: in the management API, its
@@ -428,8 +430,11 @@ Limits of connections and channels count those of all nodes of a cluster. Each n
 that clients who come to several nodes at the same moment may pass a limit, as with upstream.
 
 `tests/harness/shovel_lives.py` measures what the lives of shovels leave in memory: made and deleted, changed, done, without their queue, refused,
-and at work (one that is made, moves its messages and deletes itself still leaves about 300 bytes; the others less than 100). `tests/harness/admin_requests.py` does the same for what administrators ask for. The log of definitions grows for the first 8,192
+and at work (it counts what the node takes for itself, not the log files that are mapped). `tests/harness/admin_requests.py` does the same for what administrators ask for. The log of definitions grows for the first 8,192
 changes (about 200 bytes each), and what is longer than what it takes the place of makes it grow again: warm up before measuring.
+Memory goes on growing a little for thousands of shovels that delete themselves, or of links that start again, and this is no leak: a freed block is used again only for
+what is just as long, so there comes to be a block or two of each length. Of what came during 1,500 such shovels 92 percent were free blocks, and what was in use
+(34 bytes for each) were statistics and tables that grow in steps. After 900 restarts of a federation link nothing more was alive than before.
 
 `rabbit_shovel_index.loup` says which dynamic shovels take from a queue or an exchange. As with upstream, nothing in RabbitMQ itself asks: it is
 for other plugins. So only its unit tests use it, and it is not in the built program.
@@ -462,7 +467,6 @@ queue's where it is led, and both move. `federation_status`, `restart_federation
   link that moves then begins a new queue, and what is left in the old one stays there.
 - As upstream, exported definitions of a broker that others federate from have bindings whose exchanges are not in the file; importing them
   where these exchanges are not fails.
-- A link that starts again, or begins anew because its policy was set, leaves 200 to 300 bytes behind.
 
 ## Does not work yet
 
@@ -619,5 +623,4 @@ Also:
 ## Next
 
 What has never been tried: a real loss of power, Active Directory, AWS, Kubernetes and systemd themselves (only stand-ins), and upstream's own suites, which need
-Erlang. Small things left: log formatters, keys and certificates written into `advanced.config`; floats and maps in `rabbitmqctl encode`; a few hundred
-bytes for each shovel that deletes itself and each restart of a federation link. The rest that the sections above call missing has no meaning without Erlang.
+Erlang. The rest that the sections above call missing has no meaning without Erlang.

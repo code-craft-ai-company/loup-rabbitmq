@@ -2,39 +2,23 @@
 # This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
 # not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-# Erlang terms as bytes: what `term_to_binary` makes of those that `erlang_terms` knows, and back. Floats, maps, compressed
-# terms and binaries that are no text are refused.
+# Erlang terms as bytes: what `term_to_binary` makes of those that `erlang_terms` knows, and back. Compressed terms and
+# numbers of more than ten thousand digits are refused.
 
-from rabbit_common.erlang_terms import (ATOM, BINARY, LIST, NUMBER, STRING, TUPLE, Term, TermError);
-from rabbit_common.numbers import (parseInt);
+from rabbit_common.erlang_terms import (ATOM, BINARY, BYTES, LIST, MAP, NUMBER, STRING, TUPLE, Term, TermError, binaryOf,
+    charactersIn, isShown);
+from rabbit_common.numbers import (parseFloat, parseInt);
+from rabbit_common.rabbit_json import (doubleBits, floatFromBits);
 from rabbit_common.rabbit_misc import (codesOf, textOfCodes);
 
 const VERSION: int = 131;
+# What it takes to read or write a number grows with the square of its length.
+const MOST_DIGITS: int = 10000;
+const MOST_BYTES: int = 4200;
 const DEEPEST: int = 100;
 
 # ---- characters
 
-# The numbers of the characters in UTF-8; none if it is not that.
-func charactersIn(codes: list[int]): list[int]? {
-    var out: list[int] = [];
-    var i = 0;
-    while (i < codes.length()) {
-        let c = codes[i];
-        var more = 0;
-        var n = c;
-        if (c >= 240 and c < 245) { more = 3; n = c & 7; } else if (c >= 224) { more = 2; n = c & 15; }
-        else if (c >= 194) { more = 1; n = c & 31; } else if (c > 127) { return None; }
-        if (c >= 245 or i + more >= codes.length()) { return None; }
-        for (k in 0..more) {
-            let d = codes[i + 1 + k];
-            if (d < 128 or d > 191) { return None; }
-            n = n * 64 + (d & 63);
-        }
-        out.push(n);
-        i = i + more + 1;
-    }
-    return Some(out);
-}
 func addCharacter(edits out: list[int], c: int): void {
     if (c < 128) { out.push(c); return; }
     if (c < 2048) { out.push(192 | (c >> 6)); } else {
@@ -45,10 +29,6 @@ func addCharacter(edits out: list[int], c: int): void {
         out.push(128 | ((c >> 6) & 63));
     }
     out.push(128 | (c & 63));
-}
-# What Erlang would print between quotes.
-func isShown(c: int): bool {
-    return (c >= 32 and c < 127) or (c >= 160 and c < 55296) or (c > 57343 and c < 1114112) or (c >= 8 and c <= 13) or c == 27;
 }
 # A list of numbers, which is a string if all of them are characters.
 safe func listFrom(numbers: list[int]): Term {
@@ -69,7 +49,71 @@ safe func listFrom(numbers: list[int]): Term {
 func addSize(edits out: list[int], n: int, count: int): void {
     for (i in 0..count) { out.push((n >> ((count - 1 - i) * 8)) & 255); }
 }
+func addFloat(edits out: list[int], text: string): void {
+    match parseFloat(text) {
+        Ok(x) => {
+            var bits = doubleBits(x);
+            if (text.startsWith("-") and bits == 0) { bits = 1 << 63; }
+            out.push(70);
+            addSize(edits: out, bits, 8);
+        }
+        Err(e) => { throw TermError("not a number that is known here: " + text); }
+    }
+}
+# A number of any size, from its decimal digits: its bytes, the lowest first.
+func addLarge(edits out: list[int], text: string): void {
+    var sign = 0;
+    var from_ = 0;
+    if (text.startsWith("-")) { sign = 1; }
+    if (sign == 1 or text.startsWith("+")) { from_ = 1; }
+    if (from_ == text.byteLength() or text.byteLength() > MOST_DIGITS) {
+        throw TermError("not a number that is known here: " + text);
+    }
+    var some: list[int] = [];
+    for (i in from_..text.byteLength()) {
+        var over = text.byteAt(i) - 48;
+        if (over < 0 or over > 9) { throw TermError("not a number that is known here: " + text); }
+        for (k in 0..some.length()) {
+            let x = some[k] * 10 + over;
+            some[k] = x & 255;
+            over = x >> 8;
+        }
+        if (over > 0) { some.push(over); }
+    }
+    if (some.length() < 256) {
+        out.push(110);
+        out.push(some.length());
+    } else {
+        out.push(111);
+        addSize(edits: out, some.length(), 4);
+    }
+    out.push(sign);
+    for (b in some) { out.push(b); }
+}
+# The decimal digits of a number, given its bytes, the lowest first.
+func largeShown(bytes: list[int], sign: int): string {
+    var some: list[int] = [];           # nine digits each, the lowest first
+    for (i in 0..bytes.length()) {
+        var over = bytes[bytes.length() - 1 - i];
+        for (k in 0..some.length()) {
+            let x = some[k] * 256 + over;
+            some[k] = x % 1000000000;
+            over = x / 1000000000;
+        }
+        if (over > 0) { some.push(over); }
+    }
+    if (some.length() == 0) { return "0"; }
+    var parts: list[string] = [];
+    if (sign != 0) { parts.push("-"); }
+    for (i in 0..some.length()) {
+        let digits = some[some.length() - 1 - i].to_string();
+        if (i > 0) { parts.push(zeroText(9 - digits.length())); }
+        parts.push(digits);
+    }
+    return parts.join("");
+}
 func addNumber(edits out: list[int], text: string): void {
+    if (text.contains(".")) { addFloat(edits: out, text); return; }
     match parseInt(text) {
         Ok(n) => {
             if (n >= 0 and n < 256) {
@@ -78,20 +122,9 @@ func addNumber(edits out: list[int], text: string): void {
             } else if (n >= -2147483648 and n <= 2147483647) {
                 out.push(98);
                 addSize(edits: out, n, 4);
-            } else {
-                if (n < -9223372036854775807) { throw TermError("the number is too large"); }
-                var left = n;
-                var sign = 0;
-                if (n < 0) { left = 0 - n; sign = 1; }
-                var some: list[int] = [];
-                while (left > 0) { some.push(left & 255); left = left >> 8; }
-                out.push(110);
-                out.push(some.length());
-                out.push(sign);
-                for (b in some) { out.push(b); }
-            }
+            } else { addLarge(edits: out, text); }
         }
-        Err(e) => { throw TermError("not a number that is known here: " + text); }
+        Err(e) => { addLarge(edits: out, text); }
     }
 }
 func addString(edits out: list[int], text: string): void {
@@ -128,6 +161,19 @@ func onlyBytes(t: Term): list[int]? {
     if (out.length() == 0 or out.length() > 65535) { return None; }
     return Some(out);
 }
+# Of a key that is there twice the last counts.
+func addMap(edits out: list[int], t: Term): void {
+    var places: dict[string, int] = {};
+    for ((i, x) in t.items.enumerate()) { places[x.at(0).shown()] = i; }
+    out.push(116);
+    addSize(edits: out, places.length(), 4);
+    for ((i, x) in t.items.enumerate()) {
+        if (places[x.at(0).shown()] == i) {
+            addTerm(edits: out, x.at(0));
+            addTerm(edits: out, x.at(1));
+        }
+    }
+}
 func addTerm(edits out: list[int], t: Term): void {
     if (t.kind == NUMBER) { addNumber(edits: out, t.text); return; }
     if (t.kind == STRING) { addString(edits: out, t.text); return; }
@@ -158,6 +204,13 @@ func addTerm(edits out: list[int], t: Term): void {
         for (x in t.items) { addTerm(edits: out, x); }
         return;
     }
+    if (t.kind == MAP) { addMap(edits: out, t); return; }
+    if (t.kind == BYTES) {
+        out.push(109);
+        addSize(edits: out, n, 4);
+        for (x in t.items) { match parseInt(x.text) { Ok(b) => { out.push(b); } Err(e) => {} } }
+        return;
+    }
     if (n == 0) { out.push(106); return; }
     match onlyBytes(t) {
         Some(some) => {
@@ -182,6 +235,58 @@ pub func codesOfTerm(t: Term): list[int] {
 }
 
 # ---- from bytes
+
+func zeroText(n: int): string {
+    var some: list[string] = [];
+    for (i in 0..n) { some.push("0"); }
+    return some.join("");
+}
+## As Erlang writes it: with a power of ten where that is shorter, and always from 2^53 on.
+pub func floatShown(x: float): string {
+    var text = x.to_string();
+    var sign = "";
+    if (text.startsWith("-")) { sign = "-"; }
+    if (text.startsWith("-")) { text = text.substring(1, text.length()); }
+    var power = 0;
+    let e = text.indexOf("e");
+    if (e >= 0) {
+        match parseInt(text.substring(e + 1, text.length()).replace("+", "")) { Ok(n) => { power = n; } Err(why) => {} }
+        text = text.substring(0, e);
+    }
+    # the digits, and how many of them stand before the point
+    var digits = text;
+    var place = text.length();
+    let dot = text.indexOf(".");
+    if (dot >= 0) {
+        digits = text.substring(0, dot) + text.substring(dot + 1, text.length());
+        place = dot;
+    }
+    place = place + power;
+    while (digits.startsWith("0")) {
+        digits = digits.substring(1, digits.length());
+        place = place - 1;
+    }
+    while (digits.endsWith("0")) { digits = digits.substring(0, digits.length() - 1); }
+    let count = digits.length();
+    if (count == 0) { return sign + "0.0"; }
+    if (place >= 0 and place < count) {
+        var before = digits.substring(0, place);
+        if (place == 0) { before = "0"; }
+        return sign + before + "." + digits.substring(place, count);
+    }
+    let tens = (place - 1).to_string();
+    var rest = digits.substring(1, count);
+    var cost = tens.length() + 2;
+    if (count == 1) {
+        rest = "0";
+        cost = cost + 1;
+    }
+    if (place < 0 and 2 - place <= cost) { return sign + "0." + zeroText(0 - place) + digits; }
+    if (place > 0 and place - count + 2 <= cost and x < 9007199254740992.0 and x > -9007199254740992.0) {
+        return sign + digits + zeroText(place - count) + ".0";
+    }
+    return sign + digits.substring(0, 1) + "." + rest + "e" + tens;
+}
 
 class ByteReader {
     let codes: list[int];
@@ -239,18 +344,32 @@ class ByteReader {
         if (numbers.length() == count) { return listFrom(numbers); }
         return out;
     }
-    safe modifier func _large(): Term {
-        let count = self.one();
-        let sign = self.one();
-        var n = 0;
-        let some = self.some(count);
+    modifier func _float(): string {
+        var bits = 0;
+        for (b in self.some(8)) { bits = (bits << 8) | b; }
+        if (((bits >> 52) & 2047) == 2047) { throw TermError("not a number"); }
+        # (less than nothing, but equal to it)
+        if (bits == 1 << 63) { return "-0.0"; }
+        return floatShown(floatFromBits(bits, 11, 52));
+    }
+    safe modifier func _map(count: int, depth: int): Term {
+        if (count * 2 > self.left()) { throw TermError("it ends too early"); }
+        let out = Term(MAP, "");
         for (i in 0..count) {
-            let b = some[count - 1 - i];
-            if (n > 36028797018963967) { throw TermError("the number is too large"); }
-            n = n * 256 + b;
+            let pair = Term(TUPLE, "");
+            let key = self.term(depth + 1);
+            let value = self.term(depth + 1);
+            pair.add(key);
+            pair.add(value);
+            out.add(pair);
         }
-        if (sign != 0) { n = 0 - n; }
-        return Term(NUMBER, n.to_string());
+        return out;
+    }
+    safe modifier func _large(count: int): Term {
+        if (count > MOST_BYTES) { throw TermError("the number is too large"); }
+        let sign = self.one();
+        let some = self.some(count);
+        return Term(NUMBER, largeShown(some, sign));
     }
     pub safe modifier func term(depth: int): Term {
         if (depth > DEEPEST) { throw TermError("it is too deep"); }
@@ -261,11 +380,17 @@ class ByteReader {
             if (n > 2147483647) { n = n - 4294967296; }
             return Term(NUMBER, n.to_string());
         }
-        if (kind == 110) { return self._large(); }
+        if (kind == 110) { return self._large(self.one()); }
+        if (kind == 111) { return self._large(self.number(4)); }
         if (kind == 119 or kind == 118) { return Term(ATOM, self._text(self.number(120 - kind))); }
         if (kind == 115) { return Term(ATOM, self._oldText(self.number(1))); }
         if (kind == 100) { return Term(ATOM, self._oldText(self.number(2))); }
-        if (kind == 109) { return Term(BINARY, self._text(self.number(4))); }
+        if (kind == 109) {
+            let some = self.some(self.number(4));
+            return binaryOf(some);
+        }
+        if (kind == 70) { return Term(NUMBER, self._float()); }
+        if (kind == 116) { return self._map(self.number(4), depth); }
         if (kind == 107) {
             let numbers = self.some(self.number(2));
             return listFrom(numbers);
