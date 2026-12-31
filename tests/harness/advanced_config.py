@@ -122,6 +122,26 @@ def test_plugins():
         assert ("http", http) in on and ("mqtt", other) in on, on
 
 
+def test_new_virtual_hosts():
+    advanced = """[{rabbit, [
+ {default_users, [{<<"extra">>, [{<<"password">>, <<"p">>}, {<<"tags">>, [monitoring]}, {<<"vhost_pattern">>, "^st"}]}]},
+ {default_limits, [{vhosts, [{<<"1">>, [{<<"pattern">>, "^st"}, {<<"max_queues">>, 1}]}]}]},
+ {default_policies, [{operator, [{<<"short">>, [{<<"queue_pattern">>, <<"^s">>}, {<<"expires">>, 700}]}]}]},
+ {message_interceptors, [{rabbit_msg_interceptor_timestamp, #{incoming => true, overwrite => false}}]}]}]."""
+    with running("vhosts", advanced) as b:
+        code, out, err = b.tool("add_vhost", "start"); assert code == 0, err
+        c = pika.BlockingConnection(pika.ConnectionParameters("127.0.0.1", b.port, "start", pika.PlainCredentials("extra", "p")))
+        ch = c.channel()
+        ch.queue_declare("s1", durable=True)
+        ch.basic_publish("", "s1", b"x")
+        assert "timestamp_in_ms" in ch.basic_get("s1", True)[1].headers
+        code, out, err = b.tool("list_operator_policies", "-p", "start"); assert "short" in out and '"expires":700' in out, out
+        try: ch.queue_declare("s2", durable=True)
+        except pika.exceptions.ChannelClosedByBroker as e: assert "limit" in e.reply_text, e
+        else: raise AssertionError("two queues")
+        c.close()
+
+
 def test_what_stops_it():
     with running("unknown", "[{rabbit, [{colour, red}]}].", fails="rabbit: colour is not ported to loup-rabbitmq in this file"): pass
     with running("wrong", "[{rabbit, [{heartbeat, 70000}]}].", fails="heartbeat must be from 0 to 65535"): pass

@@ -64,16 +64,17 @@ one node against a follower of three.
   on a key counts. A main file that is named but missing stops the node, where upstream goes on without it.
 - `advanced.config` can say what `rabbitmq.conf` can, with the applications' own names (`{rabbit, [{tcp_listeners, [5672]}]}`), and takes the
   place of the whole setting as in upstream. The names come from upstream's schemas (`tools/gen_schema_keys.py`). Still refused there:
-  log formatters, `default_users`, `default_limits`, `default_policies`, message interceptors, keys and certificates
-  written into the file, and what only Erlang applications know (`kernel`, `ra`, ...).
+  log formatters, keys and certificates written into the file, and what only Erlang applications know (`kernel`, `ra`, ...).
   Of what no other file can say these work: `default_consumer_prefetch`, `server_properties`, `trace_vhosts`,
-  `dead_letter_worker_consumer_prefetch` and `dead_letter_worker_publisher_confirm_timeout`; the others are refused.
+  `dead_letter_worker_consumer_prefetch`, `dead_letter_worker_publisher_confirm_timeout` and `queue_count_start_random_selection`.
+  Those that only tune Erlang's processes (`quorum_tick_interval`, `delegate_count`, ...) are warned of; the others are refused.
   `tests/harness/advanced_config.py` checks it.
 - `policies.max_*`, `runtime_parameters.*` and the limits for each kind of parameter; `classic_queues.enabled` and its like;
   `product.name`, `product.version` and `motd_file`; `initial_frame_max`; `prevent_startup_if_node_was_reset`.
 - `deprecated_features.permit.*`: those that upstream 4.4.2 has, with their warnings, and `rabbitmqctl list_deprecated_features`. With
   `amqp_address_v1` permitted, AMQP 1.0 takes addresses of version 1. A limit for the whole channel (`basic.qos` with `global`) works
-  if `global_qos` is permitted, but not for a classic queue that another node leads: consuming from one is refused then (540).
+  if `global_qos` is permitted. A classic queue that another node leads asks the channel for places before it sends (`rabbit_limiter.loup`,
+  `tests/harness/shared_limit.py`). At the limit consumers that do not acknowledge get nothing either, as upstream.
 - Policies place queues: `queue-leader-locator`, `initial-cluster-size` for streams, and `queue-master-locator` where that is permitted.
 - `definitions.import_backend` is `local_filesystem` or `https` (`definitions.https.url`, with `definitions.tls.*`; `http` works, too). With
   `definitions.skip_if_unchanged` a node remembers the hash of what it imported (`definitions.hashing.algorithm`) and does not import
@@ -317,7 +318,9 @@ than in the rest. `tests/harness/broker_tls.py` checks the broker with it.
   `amqp_client.ssl_options.*` and `amqp10_client.ssl_options.*`, and the parameters of `amqps://` URIs. Certificate files are read again every two minutes.
 - Suites: AES-GCM and ChaCha20-Poly1305, with ECDHE over X25519, P-256, P-384 and P-521; certificates with RSA, ECDSA and Ed25519 keys. AES is only offered on
   processors with instructions for it, as anything else would tell of the key by its time.
-- Not there, and refused if it is configured: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman, pre-shared keys.
+- Left out on purpose: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman and pre-shared keys. RFC 9325 advises against the first three, every client
+  with TLS 1.2 of the last ten years does without them, and `rabbitmq.conf` cannot say what upstream needs for the last. Suites of those kinds in a list
+  of `ciphers` are passed over with a warning, unless no other is left; `dh`, `dhfile` and `psk_identity` are warned of; old versions are refused.
 - Sessions of TLS 1.2 are taken up again by their identifiers, for listeners and for connections that the broker opens, unless
   `reuse_sessions = false`: up to 1000 of them per listener's settings, for a day, in memory. If the trust store or lists of revoked certificates have a
   say in a certificate, there is always a whole handshake (Erlang's `ssl` would not ask again). Tickets there are none, nor does Erlang give any out unless it is told to,
@@ -360,7 +363,7 @@ links inside the broker. There are `internal`, `http`, `ldap`, `oauth2`, `cache`
 - `{Backend, [Another, YetAnother]}` in `auth_backends` of `advanced.config`: each of the latter has to allow what is done.
 - A user that only another server knows and who changes something with the management API is logged in once more on the node that makes the
   change, if that is another one: their password goes there over the connection between the nodes, which has TLS only if it is set up (see "A cluster").
-- A login that another server is asked about leaves 1 to 4 KB behind, with LDAP 6 KB, and one with a certificate about 1 KB.
+- Logins that another server is asked about, and those with a certificate, leave nothing behind that grows (300 to 800 of each kind, below 200 bytes a time).
 - `tests/harness/auth_backends.py` has the cases of upstream's suites of the other backends.
 
 ### OAuth 2
@@ -615,4 +618,6 @@ Also:
 
 ## Next
 
-What the sections above list as missing, beginning with the leftover commands of the tools.
+What has never been tried: a real loss of power, Active Directory, AWS, Kubernetes and systemd themselves (only stand-ins), and upstream's own suites, which need
+Erlang. Small things left: log formatters, keys and certificates written into `advanced.config`; floats and maps in `rabbitmqctl encode`; a few hundred
+bytes for each shovel that deletes itself and each restart of a federation link. The rest that the sections above call missing has no meaning without Erlang.

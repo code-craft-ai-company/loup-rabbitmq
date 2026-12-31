@@ -22,8 +22,10 @@ from rabbit.mc import (Message);
 from rabbit.rabbit_fifo_msg import (ASK_CHECKED_OUT, ASK_COUNTS, ASK_SEEN, CANCEL, claimCommand, ConsumerSpec, COUNTS, creditCommand,
     CREDITED,
     CreditReply, Modification, modifyCommand, DELIVERY, DISCARD, DONE, DOWN,
-    ENDED, FAILED, FifoDelivery, FifoEvent, GOT, NEW_LEADER, NOT_LEADER, NOT_TAKEN, PURGE, REFUSED, REGISTER, RELEASED, RETURN,
-    SETTLE, STATUS, TAKEN, cancelCommand, checkoutCommand, dequeueCommand, enqueueCommand, idsCommand, plainCommand);
+    ENDED, FAILED, FifoDelivery, FifoEvent, GOT, NEW_LEADER, NOT_LEADER, NOT_TAKEN, PLACES, PURGE, REFUSED, REGISTER,
+    RELEASED, RETURN, SETTLE, STATUS, TAKEN, WANTS, cancelCommand, checkoutCommand, dequeueCommand, enqueueCommand, idsCommand,
+    limitCommand, plainCommand);
+from rabbit.rabbit_limiter import (Places, SharedLimit);
 
 ## Why a message is not in a queue.
 pub const FULL: int = 1;
@@ -89,6 +91,8 @@ pub interface FifoUser {
     func fifoReleased(c: FifoClient, to: FifoSubscription, e: FifoEvent): void;
     ## The same for what was asked for by `get`, or came to a consumer that is no more.
     func fifoTookBack(c: FifoClient, e: FifoEvent): void;
+    ## A classic queue wants places of the limit that the consumers share (`limitBy`), or has given some back.
+    func fifoPlaces(c: FifoClient): void;
     ## The queue is deleted.
     func fifoEnded(c: FifoClient): void;
     ## That was all for now.
@@ -263,6 +267,8 @@ pub class FifoClient {
     var wantsUntil: int;
     var isAsked: bool;
     var subscriptions: dict[string, FifoSubscription];
+    # Classic: its part of the limit that the consumers of the user share.
+    pub var places: Places;
     # Whether the queue takes messages.
     var status: int;
     var waiting: list[Waiting];
@@ -305,6 +311,7 @@ pub class FifoClient {
         self.wantsUntil = 0;
         self.isAsked = false;
         self.subscriptions = {};
+        self.places = Places(SharedLimit());
         self.status = UNKNOWN;
         self.waiting = [];
         self.missed = -1;
@@ -379,6 +386,30 @@ pub class FifoClient {
         self._send(s);
     }
 
+    ## The limit that the user's consumers share is in force, or no more.
+    pub safe modifier func limitBy(limit: SharedLimit, on: bool): void {
+        if (not self.isClassic or self.ended or self.places.isOn == on) { return; }
+        if (not self.places.isOf) {
+            let p = Places(limit);
+            p.belongs();
+            self.places = p;
+        }
+        self._limit(on, 0);
+    }
+    pub func hasConsumers(): bool { return self.subscriptions.length() > 0; }
+    ## Answers what it wants.
+    pub safe modifier func givePlaces(n: int): void {
+        let p = self.places;
+        p.give(n);
+        self._limit(true, n);
+    }
+    safe modifier func _limit(on: bool, places: int): void {
+        self.flush();
+        let n = self._nextCommand();
+        let p = self.places;
+        p.turn(on, n);
+        self._command(limitCommand(self.name, n, on, places));
+    }
     pub safe modifier func subscribe(tag: string, spec: ConsumerSpec): FifoSubscription {
         self.flush();
         let s = FifoSubscription(tag, self._newTag(tag), spec.ack);
@@ -521,6 +552,7 @@ pub class FifoClient {
         self.resume();
         self.flush();
         self.closing = true;
+        self._noPlaces();
         if (self.ended) {
             self._drop();
             return;
@@ -558,6 +590,7 @@ pub class FifoClient {
     safe modifier func _end(cause: int, why: string): void {
         if (self.ended) { return; }
         self.ended = true;
+        self._noPlaces();
         for (var i = 0; i < self.messages.length(); i = i + 1) {
             let s = self.messages.item(i);
             if (not s.done) { self._settled(s.unconfirmed, cause); }
@@ -576,6 +609,11 @@ pub class FifoClient {
             let u = self.user;
             u.fifoEnded(self);
         }
+    }
+
+    safe modifier func _noPlaces(): void {
+        let p = self.places;
+        p.back();
     }
 
     # ---- sending
@@ -781,6 +819,13 @@ pub class FifoClient {
                 Some(s) => { self._credited(s, CreditReply.of(e.ids)); }
                 None => {}
             }
+        } else if (k == WANTS or k == PLACES) {
+            if (k == PLACES) { let known = self._heard(e.number, now); }
+            if (self.closing) { return; }
+            let p = self.places;
+            if (k == WANTS) { p.want(); } else { p.answered(e.number); }
+            let u = self.user;
+            u.fifoPlaces(self);
         } else if (k == RELEASED) {
             match self.subscriptions.get(e.tag) {
                 Some(s) => {
@@ -810,6 +855,10 @@ pub class FifoClient {
     }
 
     safe modifier func _delivery(e: FifoEvent): void {
+        if (self.isClassic and e.first == 1) {
+            let p = self.places;
+            p.use();
+        }
         match self.subscriptions.get(e.tag) {
             Some(s) => {
                 # an answer has everything there is; other deliveries only what comes next

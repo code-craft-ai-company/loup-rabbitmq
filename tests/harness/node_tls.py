@@ -123,7 +123,7 @@ def test_names_must_match():
 def test_cannot_start():
     for arguments, why in ((by_tls("/nowhere.config"), "cannot read /nowhere.config"),
                            ("-proto_dist inet_tls -ssl_dist_opt server_certfile /nowhere.pem", "ssl_dist_opt.server.certfile invalid"),
-                           ("-proto_dist inet_tls -ssl_dist_opt server_dhfile /x", "not ported")):
+                           ("-proto_dist inet_tls -ssl_dist_opt server_cert /x", "not ported")):
         with Secret([arguments]) as c:
             c.launch()
             n = c.nodes[0]

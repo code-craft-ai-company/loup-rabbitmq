@@ -38,9 +38,10 @@ from rabbit.rabbit_deprecated_features import (GLOBAL_QOS);
 from rabbit.amqqueue import (AmqQueue, CLASSIC, NodeNames, QUORUM, STREAM, kindFor);
 from rabbit.rabbit_stream_client import (AcceptAll, StreamConsumer, StreamUser, streamMatcher, streamStart);
 from rabbit.rabbit_stream_queue import (StreamMember);
-from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, QueueClient, QueuedMessage, SharedLimit);
+from rabbit.rabbit_amqqueue_process import (Batch, ClassicQueue, Consumer, QueueClient, QueuedMessage);
 from rabbit.rabbit_db import (exchangeValue);
 from rabbit.rabbit_exchange import (Binding, Exchange);
+from rabbit.rabbit_limiter import (SharedLimit);
 from rabbit.rabbit_fifo_client import (FifoClient, FifoSubscription, FifoUser, Unconfirmed);
 from rabbit.rabbit_fifo_msg import (CreditReply, DONE, ConsumerSpec, FAILED, FifoDelivery, FifoEvent, GOING);
 from rabbit.rabbit_khepri import (OpWaiter, bindOp, exchangeAddOp, exchangeDeleteOp, queueAddOp, queueDeleteOp);
@@ -80,9 +81,12 @@ class PendingAck {
     pub let id: int;
     # From a stream.
     pub let stream: StreamConsumer?;
+    # It came to a consumer, and not for `basic.get`: then it counts for the limit that the consumers share.
+    pub let isConsumers: bool;
     pub var next: PendingAck?;
     pub func constructor(tag: int, queue: ClassicQueue?, item: QueuedMessage?, fifo: FifoClient?, wireTag: string, id: int,
-            stream: StreamConsumer?) {
+            stream: StreamConsumer?, isConsumers: bool) {
+        self.isConsumers = isConsumers;
         self.tag = tag;
         self.queue = queue;
         self.item = item;
@@ -93,13 +97,13 @@ class PendingAck {
         self.next = None;
     }
 }
-func classicAck(tag: int, queue: ClassicQueue, item: QueuedMessage): PendingAck {
-    return PendingAck(tag, Some(queue), Some(item), None, "", 0, None);
+func classicAck(tag: int, queue: ClassicQueue, item: QueuedMessage, isConsumers: bool): PendingAck {
+    return PendingAck(tag, Some(queue), Some(item), None, "", 0, None, isConsumers);
 }
-func quorumAck(tag: int, c: FifoClient, wireTag: string, id: int): PendingAck {
-    return PendingAck(tag, None, None, Some(c), wireTag, id, None);
+func quorumAck(tag: int, c: FifoClient, wireTag: string, id: int, isConsumers: bool): PendingAck {
+    return PendingAck(tag, None, None, Some(c), wireTag, id, None, isConsumers);
 }
-func streamAck(tag: int, c: StreamConsumer): PendingAck { return PendingAck(tag, None, None, None, "", 0, Some(c)); }
+func streamAck(tag: int, c: StreamConsumer): PendingAck { return PendingAck(tag, None, None, None, "", 0, Some(c), true); }
 
 # What the client has, by ascending delivery tag. Like upstream's this is a chain and not a map: clients acknowledge
 # the oldest first, or nearly so.
@@ -561,7 +565,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         self.prefetch = only.prefetch;
         let l = SharedLimit();
         self.common = l;
-        if (only.prefetchIsGlobal and only.prefetch > 0 and mayUseDeprecated(settings, GLOBAL_QOS, host)) { l.begin(only.prefetch, 0); }
+        if (only.prefetchIsGlobal and only.prefetch > 0 and mayUseDeprecated(settings, GLOBAL_QOS, host)) { l.setMost(only.prefetch); }
         self.consumers = {};
         self.fifos = {};
         self.lastQueue = "";
@@ -656,12 +660,19 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         return self.state != CHANNEL_RUNNING or o.isFull();
     }
 
+    pub func wantsPlace(): void {}
+    # A consumer has one more that is to be acknowledged.
+    safe modifier func _keep(a: PendingAck): void {
+        let u = self.unacked;
+        u.push(a);
+        let l = self.common;
+        l.more();
+    }
     pub safe modifier func deliver(c: Consumer, q: ClassicQueue, m: QueuedMessage): void {
         let tag = self.nextTag;
         self.nextTag = tag + 1;
         if (c.ackRequired) {
-            let u = self.unacked;
-            u.push(classicAck(tag, q, m));
+            self._keep(classicAck(tag, q, m, true));
         }
         self._delivered(q.id, q.name, q.countedAs, c.ackRequired, m.redelivered);
         let o = self.out;
@@ -803,8 +814,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let tag = self.nextTag;
         self.nextTag = tag + 1;
         if (to.ack) {
-            let u = self.unacked;
-            u.push(quorumAck(tag, c, to.wireTag, d.id));
+            self._keep(quorumAck(tag, c, to.wireTag, d.id, true));
         }
         self._delivered(c.queue.id, c.queue.name, c.queue.kind, to.ack, d.acquired > 0);
         let o = self.out;
@@ -813,6 +823,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         o.deliver(self.number, to.tag, tag, d.acquired > 0, self._leaving(what));
     }
 
+    pub safe modifier func fifoPlaces(c: FifoClient): void { if (not self.common.isReached()) { self._goOn(); } }
     pub func fifoCredits(c: FifoClient, to: FifoSubscription, r: CreditReply): void {}
     pub func streamCredits(c: StreamConsumer, r: CreditReply): void {}
 
@@ -820,8 +831,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
     pub safe modifier func streamDelivers(c: StreamConsumer, offset: int, m: Message): void {
         let tag = self.nextTag;
         self.nextTag = tag + 1;
-        let u = self.unacked;
-        u.push(streamAck(tag, c));
+        self._keep(streamAck(tag, c));
         let q = c.member.queue;
         self._delivered(q.id, q.name, STREAM, true, false);
         let o = self.out;
@@ -868,6 +878,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         }
         let c = gone;
         c.close();
+        # (the places that it had are free)
+        self.fifoPlaces(c);
     }
 
     pub safe modifier func fifoReleased(c: FifoClient, to: FifoSubscription, e: FifoEvent): void {
@@ -1068,7 +1080,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                 match self.fifos.get(q.id) {
                     Some(f) => {
                         let u = self.unacked;
-                        u.push(quorumAck(tag, f, a.tag, d.id));
+                        u.push(quorumAck(tag, f, a.tag, d.id, false));
                     }
                     None => {}
                 }
@@ -1542,6 +1554,8 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
 
     safe modifier func _settleAll(op: int, acks: list[PendingAck]): void {
         if (acks.length() == 0) { return; }
+        let l = self.common;
+        for (a in acks) { if (a.isConsumers) { l.less(); } }
         if (acks.length() == 1) {
             match acks[0].queue {
                 Some(q) => {
@@ -1625,15 +1639,37 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         let l = self.common;
         let had = l.isReached();
         if (isGlobal and mayUseDeprecated(self.settings, GLOBAL_QOS, self.host)) {
-            l.begin(count, self.unackedCount());
+            l.setMost(count);
         } else {
             self.prefetch = count;
-            l.begin(0, 0);
+            l.setMost(0);
         }
+        for (f in self.fifos.values()) { if (f.hasConsumers()) { f.limitBy(l, l.most > 0); } }
         if (had and not l.isReached()) { self._goOn(); }
     }
     # The consumers of classic queues, that share a limit.
     safe modifier func _goOn(): void {
+        let l = self.common;
+        if (l.turn()) {
+            self._sharePlaces();
+            self._goOnHere();
+        } else {
+            self._goOnHere();
+            self._sharePlaces();
+        }
+    }
+    # The queues on other nodes that want places get the same part of what is free, and at least one.
+    safe modifier func _sharePlaces(): void {
+        let l = self.common;
+        if (l.most == 0) { return; }
+        var n = 0;
+        for (f in self.fifos.values()) { if (f.places.isWaiting()) { n = n + 1; } }
+        if (n == 0) { return; }
+        var each = l.free() / n;
+        if (each < 1) { each = 1; }
+        for (f in self.fifos.values()) { if (f.places.isWaiting() and not l.isReached()) { f.givePlaces(each); } }
+    }
+    safe modifier func _goOnHere(): void {
         for (s in self.consumers.values()) {
             match s.queue {
                 Some(q) => { let consumer = s.consumer!; q.resume(consumer); }
@@ -1678,7 +1714,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
                 self.nextTag = tag + 1;
                 if (not noAck) {
                     let u = self.unacked;
-                    u.push(classicAck(tag, q, m));
+                    u.push(classicAck(tag, q, m, false));
                 }
                 self._got(q.id, q.name, CLASSIC, noAck, m.redelivered);
                 let msg = m.whole();
@@ -1723,8 +1759,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
             Some(v) => { priority = v.num; }
             None => {}
         }
-        # (a classic queue on another node cannot know what the others of the channel hold)
-        if (self.common.most > 0 and (r.kind == STREAM or r.isApart())) {
+        if (self.common.most > 0 and r.kind != CLASSIC) {
             throw AmqpError("not_implemented", r.rs() + " does not support global qos");
         }
         if (r.kind == STREAM) {
@@ -1733,6 +1768,7 @@ pub class Channel implements QueueClient, ReplyClient, OpWaiter, FifoUser, Strea
         }
         if (r.isApart()) {
             let f = self._fifo(r);
+            f.limitBy(self.common, self.common.most > 0);
             if (r.kind == QUORUM) {
                 self._reply(x.nowait, BasicConsumeOk(tag));
                 var isThere = false;

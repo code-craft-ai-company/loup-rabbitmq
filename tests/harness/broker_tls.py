@@ -400,7 +400,7 @@ def configurations():
             ("ssl_options.certfile = /nowhere.pem\nlisteners.ssl.1 = %(tls)d\n", "ssl_options.certfile invalid, PEM file does not exist"),
             ("ssl_options.verify = maybe\n", "ssl_options.verify must be one of verify_none, verify_peer"),
             (o + "ssl_options.versions.1 = tlsv1.1\n", "tlsv1.1 is not ported"),
-            (o + "ssl_options.dhfile = /x\n", "not ported"), (o + "ssl_options.crl_check = some\n", "must be one of"),
+            (o + "ssl_options.crl_check = some\n", "must be one of"),
             (o + "ssl_options.ciphers.1 = AES128-SHA\nlisteners.ssl.1 = %(tls)d\n", "none of these is ported"),
             (o + "ssl_options.nonsense = 1\n", "there is no setting with that name"),
             (options("ssl_options").replace("s_rsa.key", "gone.key") + "listeners.ssl.1 = %(tls)d\n", "ssl_options.keyfile"),
@@ -408,13 +408,13 @@ def configurations():
         text = own(config, ok=False)
         assert why in text, (config, text)
     b, p = own(o + "ssl_options.versions.1 = tlsv1.2\nssl_options.ciphers.1 = ECDHE-RSA-AES128-GCM-SHA256\nssl_options.ciphers.2 = AES128-SHA\n"
-        "ssl_options.password = never mind\nlisteners.ssl.1 = 127.0.0.1:%(tls)d\nlisteners.ssl.2 = %(tls2)d\n")
+        "ssl_options.dhfile = /x\nssl_options.password = never mind\nlisteners.ssl.1 = 127.0.0.1:%(tls)d\nlisteners.ssl.2 = %(tls2)d\n")
     with b:
         for q in p.values():
             s = dial(q)
             assert s.version() == "TLSv1.2" and s.cipher()[0] == "ECDHE-RSA-AES128-GCM-SHA256", s.cipher()
             s.close()
-        assert "AES128-SHA is not ported" in log(b)
+        assert "AES128-SHA is not ported" in log(b) and "ssl_options.dhfile is for cipher suites that are not ported" in log(b)
         assert "started TLS (SSL) listener on 127.0.0.1:%d" % p["tls"] in log(b), log(b)
         try:
             dial(p["tls"], version=ssl.TLSVersion.TLSv1_3)
