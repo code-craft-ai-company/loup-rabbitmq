@@ -3,6 +3,7 @@
 amqp_filter_*, unit_amqp_management, unit_amqp_reader and amqp10_connection_max suites that amqp10.py leaves out. Run tools/build.sh first; needs
 `pip install pika`. Usage: amqp10_access.py all|<test>… LOGDIR"""
 import struct, time, urllib.parse
+import pika
 import amqp10 as base
 from amqp10 import allow, amqp, client, ctl, declare, delete, denied, limited, message, ready, refused, test, until, with_limited
 from amqp10_client import *
@@ -400,6 +401,51 @@ def asking_and_answering():
     s.end()
     refused(lambda: t.sender(r.address), "amqp:not-found")
     asker.close(), helper.close()
+    delete("asked")
+
+
+@test
+def questions_and_answers_in_two_protocols():
+    declare("asked")
+    # asked with AMQP 0-9-1, answered with 1.0
+    k, ch = amqp()
+    got = []
+    tag = ch.basic_consume("amq.rabbitmq.reply-to", lambda _ch, m, p, body: got.append((m, p, body)), auto_ack=True)
+    ch.basic_publish("", "asked", b"request", pika.BasicProperties(reply_to="amq.rabbitmq.reply-to", message_id="🥕"))
+    c = client(); s = c.session()
+    r = s.receiver("/queues/asked", 1)
+    m = r.get(); r.settle(m, D(ACCEPTED, [])); p = m.section(PROPERTIES)
+    assert m.body == b"request" and p[0] == "🥕" and p[4].startswith("/queues/amq.rabbitmq.reply-to."), p
+    manage = Management(s)
+    code, q = manage("GET", p[4])
+    assert code == 200 and (q["durable"], q["type"], q["message_count"], q["consumer_count"]) == (False, "rabbit_volatile_queue", 0, 1), q
+    d = s.sender(p[4]).go("", message=message("reply", properties=["reply ID", None, None, None, None, "🥕"], header=[True, UByte(3)], application={"my key": "my val"}))
+    assert d.descriptor == ACCEPTED, d
+    until(lambda: (k.process_data_events(0.05), len(got))[1], 1)
+    m, back, body = got[0]
+    assert body == b"reply" and m.consumer_tag == tag and not m.redelivered and m.exchange == "" and "/queues/" + m.routing_key == urllib.parse.unquote(p[4]), m
+    assert (back.message_id, back.correlation_id, back.priority, back.delivery_mode) == ("reply ID", "🥕", 3, 2), back
+    assert back.headers["my key"] == "my val", back
+    ch.basic_cancel(tag)
+    name = p[4][len("/queues/"):]
+    assert manage("GET", p[4]) == (404, "queue '%s' in vhost '/' not found" % urllib.parse.unquote(name))
+    # the other way round
+    r = s.receiver(None, 1, source=volatile(), settled=True)
+    assert s.sender("/queues/asked").go("", message=message("request", properties=["🥕", None, None, None, r.address])).descriptor == ACCEPTED
+    until(lambda: ch.queue_declare("asked", passive=True).method.message_count, 1)
+    _, p, body = ch.basic_get("asked", auto_ack=True)
+    assert body == b"request" and p.message_id == "🥕" and p.reply_to == urllib.parse.unquote(r.address[len("/queues/"):]), p
+    there = ch.queue_declare(p.reply_to, durable=True).method
+    assert (there.queue, there.message_count, there.consumer_count) == (p.reply_to, 0, 1), there
+    ch.basic_publish("", p.reply_to, b"reply", pika.BasicProperties(message_id="msg ID reply", correlation_id="🥕"))
+    m = r.get()
+    assert m.body == b"reply" and m.section(PROPERTIES)[0] == "msg ID reply" and m.section(PROPERTIES)[5] == "🥕", m.sections
+    c.close()
+    until(lambda: manage("GET", r.address)[0], 404)
+    try: ch.queue_declare(p.reply_to, durable=True)
+    except pika.exceptions.ChannelClosedByBroker as e: assert e.reply_text == "NOT_FOUND - no queue '%s' in vhost '/'" % p.reply_to, e
+    else: raise AssertionError("it is still there")
+    k.close()
     delete("asked")
 
 
