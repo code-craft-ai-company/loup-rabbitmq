@@ -318,8 +318,8 @@ than in the rest. `tests/harness/broker_tls.py` checks the broker with it.
   `amqp_client.ssl_options.*` and `amqp10_client.ssl_options.*`, and the parameters of `amqps://` URIs. Certificate files are read again every two minutes.
 - Suites: AES-GCM and ChaCha20-Poly1305, with ECDHE over X25519, P-256, P-384 and P-521; certificates with RSA, ECDSA and Ed25519 keys. AES is only offered on
   processors with instructions for it, as anything else would tell of the key by its time.
-- Left out on purpose: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman and pre-shared keys. RFC 9325 advises against the first three, every client
-  with TLS 1.2 of the last ten years does without them, and `rabbitmq.conf` cannot say what upstream needs for the last. Suites of those kinds in a list
+- Left out on purpose: TLS 1.1 and older, CBC suites, finite field Diffie-Hellman and pre-shared keys. They are old ways with known weaknesses, or (the last)
+  need what `rabbitmq.conf` cannot say. A client with TLS 1.2 that knows neither AES-GCM nor ChaCha20 with ECDHE cannot connect, where upstream may let it in. Suites of those kinds in a list
   of `ciphers` are passed over with a warning, unless no other is left; `dh`, `dhfile` and `psk_identity` are warned of; old versions are refused.
 - Sessions of TLS 1.2 are taken up again by their identifiers, for listeners and for connections that the broker opens, unless
   `reuse_sessions = false`: up to 1000 of them per listener's settings, for a day, in memory. If the trust store or lists of revoked certificates have a
