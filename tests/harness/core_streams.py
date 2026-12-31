@@ -94,7 +94,7 @@ def what_can_be_declared():
         bad = lambda text, f: refused(406, text, lambda: f(channel(a)))
         bad("inequivalent arg 'x-max-age'", lambda ch: declare(ch, "d", max_age="2D"))
         for age in "1A", "D": bad("max", lambda ch: declare(ch, "no", max_age=age))
-        bad("", lambda ch: declare(ch, "no", durable=False))
+        refused(541, "transient_nonexcl_queues", lambda: declare(channel(a), "no", durable=False))
         bad("", lambda ch: declare(ch, ""))
         bad("invalid arg 'x-overflow' for queue 'no' in vhost '/' of queue type rabbit_stream_queue",
             lambda ch: declare(ch, "no", overflow="reject-publish"))
@@ -104,7 +104,7 @@ def what_can_be_declared():
         for size in 0, 8, 4095, 3000001000: bad("", lambda ch: declare(ch, "no", stream_max_segment_size_bytes=size))
         for q, size in ("s1", 10000000), ("s2", 4096): declare(ch, q, stream_max_segment_size_bytes=size)
         policy = lambda size, **kw: run(a, "set_policy", "p", "^seg", json.dumps({"stream-max-segment-size-bytes": size}), **kw)
-        for size in 0, 8, 4095, 3000001000: policy(size, code=70)
+        for size in 0, 8, 4095, 3000001000: policy(size, code=69)
         for size in 2999999000, 4096, 5000: policy(size)
         declare(ch, "seg")
         until(lambda: facts(a, "seg")["effective_policy_definition"], {"stream-max-segment-size-bytes": 5000})

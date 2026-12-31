@@ -100,12 +100,28 @@ one node against a follower of three.
 - systemd: `READY=1`, `STATUS=`, `STOPPING=1` and the watchdog go to `NOTIFY_SOCKET`; a terminal shows the state in its title. Tested with
   a socket of the suite's own, not with systemd.
 
+## Environment variables
+
+As upstream has them (`tests/harness/environment.py`), also without `RABBITMQ_` before the name, and an empty one counts as not set:
+
+- `NODENAME`, `USE_LONGNAME`, `NODE_IP_ADDRESS`, `NODE_PORT` (if the configuration has no `listeners.tcp`), `DIST_PORT` (20000 above
+  `NODE_PORT` if not set), `DEFAULT_USER`, `DEFAULT_PASS`, `DEFAULT_VHOST` (which count more than the configuration).
+- `MNESIA_BASE` and `MNESIA_DIR` say where the data is; without them, and without `--data`, it is `./rabbitmq-data`, unlike upstream.
+  `STREAM_DIR` is for the files of streams.
+- `CONFIG_FILE`, `CONFIG_FILES`, `ADVANCED_CONFIG_FILE`, `ENABLED_PLUGINS_FILE`, `ENABLED_PLUGINS`, `LOG`, `LOGS`, `LOG_BASE`, and `SYS_PREFIX` for all
+  that is below `/etc/rabbitmq`.
+- `PID_FILE`, or else `<data directory>.pid`: the number of the process, taken away at an orderly end unless `KEEP_PID_FILE_ON_EXIT` is set.
+- `/etc/rabbitmq/rabbitmq-env.conf`, or `CONF_ENV_FILE`: a program for the shell that sets any of these, for the broker and for the tools.
+- `DBG`, `FEATURE_FLAGS`, `FEATURE_FLAGS_FILE`, `PLUGINS_DIR`, `PLUGINS_EXPAND_DIR` and `QUORUM_DIR` do nothing, which is said in the log.
+
+A queue's `x-expires` goes on while its node is stopped: the node writes down at an orderly end how long each classic queue was idle.
+
 ## A cluster
 
 Each node needs a name, a node port that the others reach, and the same cookie:
 
 ```
-RABBITMQ_NODENAME=rabbit@host1       # rabbit@localhost if not set
+RABBITMQ_NODENAME=rabbit@host1       # rabbit@localhost if not set; without a host this machine's name is added
 RABBITMQ_DIST_PORT=25672             # the default
 RABBITMQ_ERLANG_COOKIE=...           # or .erlang.cookie in the data directory or the home directory
 ```
@@ -138,7 +154,14 @@ cookie the node port stays closed.
   that; one that still has its data refuses to start until `reset`.
 - `rabbitmqctl force_standalone_khepri_boot`, on a node that is left when most others are lost, makes it go on alone. Quorum
   queues that lost their majority stay without one.
-- An operation on definitions fails after 30 seconds without a majority, as upstream's does.
+- An operation on definitions fails after 30 seconds without a majority (`metadata_store.khepri.default_timeout`), as upstream's does. What
+  timed out stays in the log and is done once there is a majority. Queues that go with their connections or consumers go then, too.
+- Declaring, consuming from or attaching to a quorum queue without a majority times out after 30 seconds; what is published to it is refused
+  after 65 seconds.
+- `forget_cluster_node` deletes the classic queues that were on that node. Quorum queues and streams that had no other member stay, without
+  one, until they are deleted; the command names them and ends with 69, although the node is gone from the cluster, as with upstream.
+- Direct replies that other nodes route are dropped quietly once their reader is gone; a node remembers the last few thousand names of
+  such readers.
 
 ## The command line tools
 

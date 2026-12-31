@@ -14,6 +14,7 @@ from io.buffer import (BufferView);
 from rabbit_common.lent import (Lent);
 from rabbit_common.rabbit_binary_parser import (TableEntry, WireReader);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
+from rabbit_common.rabbit_event import (INTERNAL_USER);
 from rabbit_common.rabbit_misc import (AdminError, AmqpError);
 from rabbit_common.tables import (Table);
 from ra.ra_server import (COMMAND, LEADER, RaMachine, RaServer);
@@ -205,20 +206,33 @@ pub safe func nodeForgottenOp(node: string): BufferView {
 
 # ---- the group's machine, and the way of an operation to it
 
+const NEVER: int = 9000000000000000000;
+class Unheard implements OpWaiter {
+    pub func constructor() {}
+    pub func actor(): string { return INTERNAL_USER; }
+    pub func opDone(number: int, name: string, explanation: string): void {}
+}
 class PendingOp {
     pub let number: int;
     pub let data: BufferView;
-    pub let waiter: OpWaiter;
-    pub let deadline: int;
+    pub var waiter: OpWaiter;
+    pub var deadline: int;
+    ## It is to be done however long it takes, when nobody waits for it any more.
+    pub let insists: bool;
     pub var sentTo: string;
     pub var sentAt: int;
-    pub func constructor(number: int, data: BufferView, waiter: OpWaiter, deadline: int) {
+    pub func constructor(number: int, data: BufferView, waiter: OpWaiter, deadline: int, insists: bool) {
+        self.insists = insists;
         self.number = number;
         self.data = data;
         self.waiter = waiter;
         self.deadline = deadline;
         self.sentTo = "";
         self.sentAt = 0;
+    }
+    pub modifier func goesOn(): void {
+        self.waiter = Unheard();
+        self.deadline = NEVER;
     }
     pub modifier func sent(to: string, at: int): void {
         self.sentTo = to;
@@ -249,12 +263,13 @@ class Seen {
 
 const SEEN_ROOM: int = 1024;
 const RESEND_MS: int = 3000;
-pub const OPERATION_TIMEOUT_MS: int = 30000;
 
 pub class MetadataStore implements RaMachine {
     var host: MetadataHost;
     let node: string;
     let boot: string;
+    # An operation that is not done by then timed out.
+    let patienceMs: int;
     pub let definitions: Definitions;
     ## Where the last change is in the log.
     pub var version: int;
@@ -263,7 +278,8 @@ pub class MetadataStore implements RaMachine {
     var lastNumber: int;
     pub var server: RaServer?;
 
-    pub func constructor(host: MetadataHost, node: string, boot: string, definitions: Definitions) {
+    pub func constructor(host: MetadataHost, node: string, boot: string, definitions: Definitions, patienceMs: int = 30000) {
+        self.patienceMs = patienceMs;
         self.host = host;
         self.node = node;
         self.boot = boot;
@@ -288,13 +304,19 @@ pub class MetadataStore implements RaMachine {
 
     ## The operation's number; the waiter hears of it.
     pub safe modifier func submit(op: BufferView, waiter: OpWaiter): int {
+        # (what a connection leaves behind is to go although the connection has given up)
+        return self._ask(op, waiter, self.host.nowMs() + self.patienceMs, op.byteAt(0) == OP_OWNER_GONE);
+    }
+    ## The same, but it never times out.
+    pub safe modifier func insist(op: BufferView, waiter: OpWaiter): int { return self._ask(op, waiter, NEVER, true); }
+    safe modifier func _ask(op: BufferView, waiter: OpWaiter, deadline: int, insists: bool): int {
         self.lastNumber = self.lastNumber + 1;
         let w = WireWriter(op.length() + 80);
         w.shortstr(self.node);
         w.shortstr(self.boot);
         w.u64(self.lastNumber);
         w.bytesOf(op);
-        let p = PendingOp(self.lastNumber, w.view(), waiter, self.host.nowMs() + OPERATION_TIMEOUT_MS);
+        let p = PendingOp(self.lastNumber, w.view(), waiter, deadline, insists);
         self.pending.push(p);
         self._send(p);
         return self.lastNumber;
@@ -352,8 +374,9 @@ pub class MetadataStore implements RaMachine {
         }
         let h = self.host;
         for (p in late) {
-            self._take(p.number);
-            h.opResult(p.waiter, p.number, "timeout", "");
+            let by = p.waiter;
+            if (p.insists) { p.goesOn(); } else { self._take(p.number); }
+            h.opResult(by, p.number, "timeout", "");
         }
     }
     modifier func _take(number: int): void {

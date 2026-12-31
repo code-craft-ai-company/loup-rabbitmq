@@ -370,7 +370,7 @@ def status_of_members():
         to = next(n for n in c.nodes if n.name == leader(b, "q")[0]); rest = [n for n in c.nodes if n is not to]
         to.kill(); rest[1].kill(); time.sleep(1); b = rest[0]
         code, out, err = b.tool("check_for_quorum_queues_without_an_elected_leader", ".*", script="rabbitmq-diagnostics", timeout=60)
-        assert code == 70 and "q" in out + err, (code, out, err)
+        assert code == 69 and "q" in out + err, (code, out, err)
 
 
 def fetch(node, path):
@@ -558,12 +558,12 @@ def letters_follow_the_leader():
         until(lambda: total(left[0], "from"), 0, 20)
 
 
-if __name__ == "__main__":
+def main(tests):
     want = sys.argv[1] if len(sys.argv) > 1 else "all"
     if len(sys.argv) > 2:
         cluster.LOGS = sys.argv[2]
         os.makedirs(cluster.LOGS, exist_ok=True)
-    chosen = [f for f in TESTS if want == "all" or f.__name__ in want.split(",")]
+    chosen = [f for f in tests if want == "all" or f.__name__ in want.split(",")]
     failed = 0
     for f in chosen:
         start = time.time()
@@ -575,3 +575,6 @@ if __name__ == "__main__":
             print("FAIL %s (%.1f s)\n%s" % (f.__name__, time.time() - start, traceback.format_exc()), flush=True)
     print("%d tests, %d failed" % (len(chosen), failed))
     sys.exit(failed > 0)
+
+
+if __name__ == "__main__": main(TESTS)

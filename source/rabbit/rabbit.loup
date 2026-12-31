@@ -68,6 +68,7 @@ from rabbit.rabbit_cuttlefish import (ListenAddress);
 from rabbit.rabbit_settings import (Settings, tagsValue);
 from rabbit.rabbit_fifo_notes import (letterOf);
 from rabbit.rabbit_store import (Store, StoreWaiter, readMessage, writeMessage);
+from rabbit.idle_queues import (idleText, resumeIdle);
 from rabbit.rabbit_vhost import (BrokerHost, PlacementWish, QueueLinks, Replier, ReplyClient, SHARDING_PLUGIN, VHost,
     VHostMetadata, replyNode);
 from rabbitmq_sharding.rabbit_sharding_shard import (shardExchanges);
@@ -507,7 +508,10 @@ class BrokerWaits {
     pub var restored: bool;
     ## Virtual hosts with dead letters to send on.
     pub var unsettled: dict[string, bool];
+    ## What `idleText` said when the node stopped.
+    pub var idle: string;
     pub func constructor() {
+        self.idle = "";
         self.classics = NumberTable[AmqQueue]();
         self.visitors = {};
         self.held = [];
@@ -698,7 +702,7 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self.isReady = false;
         self.hasOpened = false;
         self.failure = "";
-        self.meta = MetadataStore(self, nodeName, boot, realm.definitions);
+        self.meta = MetadataStore(self, nodeName, boot, realm.definitions, settings.nodes.metadataMs);
         self.ra = RaSystem(nodeName, store, self, self, (random[8] as int) * 65536 + (random[9] as int) * 256
             + (random[10] as int));
         match links {
@@ -718,6 +722,11 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
 
     ## The broker has stopped, and nothing calls it any more. It and its parts refer to each other, so that they must be told to
     ## let go for the memory to be free.
+    pub safe func idleNow(): string {
+        let all = self.realm.allVhosts();
+        return idleText(all, self.wallMs());
+    }
+    pub safe modifier func idleWas(text: string): void { self.waits.idle = text; }
     pub safe modifier func letGo(): void {
         for (m in self.quorum.members.values()) { m.end(); }
         for (m in self.flows.streams.values()) { m.end(); }
@@ -924,6 +933,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         self._startStreams();
         self._dropOldGroups();
         for (v in self.realm.allVhosts()) { v.settle(); }
+        let all = self.realm.allVhosts();
+        resumeIdle(all, self.waits.idle, self.wallMs());
+        self.waits.idle = "";
         self.administer(FirstWork(self));
     }
     safe modifier func began(why: string): void {
@@ -1725,7 +1737,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         let g = self.going;
         if (q.closed or g.all.contains(q.id)) { return; }
         g.add(q.id);
-        let n = self.submit(queueDeleteOp(q.vhost, q.name, q.id), GoingQueue(g, q.id));
+        let meta = self.meta;
+        let n = meta.insist(queueDeleteOp(q.vhost, q.name, q.id), GoingQueue(g, q.id));
     }
 
     # ---- events
@@ -2064,7 +2077,8 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         }
     }
 
-    # Queues that only that node has go with it; others go on with the members they have left.
+    # Classic queues that only that node has go with it; quorum queues and streams stay, without a member, until somebody
+    # deletes them. Others go on with the members they have left.
     safe modifier func _forget(node: string): void {
         let realm = self.realm;
         realm.forgetNode(node);
@@ -2072,7 +2086,9 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
         for (v in realm.allVhosts()) {
             for (q in v.allQueues()) {
                 match q.place(node) {
-                    Some(p) => { if (q.nodes.length() < 2) { v.deleteQueue(q); } else { v.putPlace(q, p.to(LEAVING)); } }
+                    Some(p) => {
+                        if (q.nodes.length() > 1) { v.putPlace(q, p.to(LEAVING)); } else if (q.kind == CLASSIC) { v.deleteQueue(q); }
+                    }
                     None => {}
                 }
             }
@@ -2101,6 +2117,14 @@ pub class Broker implements ConnectionHome, MetadataHost, RaLinks, RaHost, OpWai
     pub safe func queuesOn(node: string): int {
         var n = 0;
         for (v in self.realm.allVhosts()) { for (q in v.allQueues()) { if (q.place(node) != None) { n = n + 1; } } }
+        return n;
+    }
+    ## Those of this kind that have no other node.
+    pub safe func queuesOnlyOn(node: string, kind: int): int {
+        var n = 0;
+        for (v in self.realm.allVhosts()) {
+            for (q in v.allQueues()) { if (q.kind == kind and q.nodes.length() < 2 and q.place(node) != None) { n = n + 1; } }
+        }
         return n;
     }
     # The group of the metadata store loses the nodes that were forgotten, and nodes that missed that they were hear of it.

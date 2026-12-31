@@ -1,0 +1,211 @@
+@mode(host.native)
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was
+# not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Derived from RabbitMQ 4.4.2, Copyright (c) 2007-2026 Broadcom. All Rights Reserved.
+# Ports: deps/rabbit_common/src/rabbit_env.erl (partial), deps/rabbitmq_prelaunch/src/rabbit_prelaunch.erl (partial)
+
+# The environment variables that say where things are, `rabbitmq-env.conf`, which can set them, and the file with the number of
+# the process. Upstream runs that file in a shell and reads what the shell says its variables are; here the program lets a shell
+# run it and then start the program again in its own place, with the same process number.
+
+from io.buffer import (Buffer);
+from io.fs import (createDir, readBytes, remove, writeText);
+from rabbit.node_facts import (hostHere, ownNumber);
+from rabbit.paths import (isFolder, isThere, kernelCall, pathRoom, zeroRoom);
+from rabbit_common.rabbit_binary_generator import (WireWriter);
+
+const EXECVE: int = 59;
+const PREFIX: string = "RABBITMQ_";
+# Says that the shell was here, and in which process.
+const MARK: string = "LOUP_RABBITMQ_ENV_READ_BY";
+
+## The variable `RABBITMQ_<name>`, or else `<name>` itself; "" if there is neither or it is empty.
+pub func rabbitVariable(name: string): string {
+    match env(PREFIX + name) {
+        Some(v) => { if (v != "") { return v; } }
+        None => {}
+    }
+    match env(name) {
+        Some(v) => { return v; }
+        None => { return ""; }
+    }
+}
+pub func isYes(text: string): bool {
+    let t = text.trim().toLowerCase();
+    return t == "1" or t == "yes" or t == "true";
+}
+
+# Upstream's file is a program for the shell. It sees where things are if nobody says otherwise; what it sets counts, except for
+# the file with the process number if whoever starts the broker named one: they will look for it there.
+const SHELL_PROGRAM: string = "f=$1; shift; pid_file=$RABBITMQ_PID_FILE; CONF_ENV_FILE_PHASE=rabbitmq-env; "
+    + "case $f in */*) ;; *) f=./$f ;; esac; set -a; . \"$f\" || true; set +a; "
+    + "if [ -n \"$pid_file\" ] && [ \"$pid_file\" != \"$RABBITMQ_PID_FILE\" ]; then "
+    + "echo \"WARNING: RABBITMQ_PID_FILE was already set by the init script to: $pid_file. "
+    + "The value set in rabbitmq-env.conf is ignored because it would break the init script.\" >&2; "
+    + "export RABBITMQ_PID_FILE=\"$pid_file\"; fi; exec \"$0\" \"$@\"";
+
+safe func placeAt(w: WireWriter, address: int): void {
+    let to = w;
+    var left = address;
+    for (i in 0..8) {
+        to.u8(left & 255);
+        left = left >> 8;
+    }
+}
+# Texts one after another, each with a zero byte at its end, and the places where they begin.
+class TextRow {
+    pub let bytes: WireWriter;
+    pub var starts: list[int];
+    pub func constructor() {
+        self.bytes = WireWriter(8192);
+        self.starts = [];
+    }
+    pub safe modifier func add(text: string): void {
+        self.starts.push(self.bytes.length());
+        self.bytes.text(text);
+        self.bytes.u8(0);
+    }
+    # What /proc has in this file, but for the first `without`.
+    pub safe modifier func addAll(path: string, without: int): void {
+        let all = readBytes(path);
+        var isNew = true;
+        var number = -1;
+        for (i in 0..all.length()) {
+            if (isNew) { number = number + 1; }
+            if (number >= without) {
+                if (isNew) { self.starts.push(self.bytes.length()); }
+                self.bytes.u8(all[i] as int);
+            }
+            isNew = (all[i] as int) == 0;
+        }
+    }
+}
+safe func addressesOf(row: TextRow, start: int): Buffer {
+    let w = WireWriter(row.starts.length() * 8 + 8);
+    for (s in row.starts) { placeAt(w, start + s); }
+    placeAt(w, 0);
+    return w.exchange(Buffer.allocate(8));
+}
+
+## The file with more variables, "" if there is none or it was read.
+func variablesFile(): string {
+    match env(MARK) {
+        Some(n) => { if (n == ownNumber().to_string()) { return ""; } }
+        None => {}
+    }
+    var file = rabbitVariable("CONF_ENV_FILE");
+    if (file == "") { file = systemPath("/etc/rabbitmq/rabbitmq-env.conf"); }
+    if (not isThere(file) or isFolder(file)) { return ""; }
+    return file;
+}
+## Where the system has it, below `SYS_PREFIX`.
+pub func systemPath(path: string): string {
+    match env("SYS_PREFIX") {
+        Some(p) => { if (p.endsWith("/")) { return p.substring(0, p.length() - 1) + path; } return p + path; }
+        None => { return path; }
+    }
+}
+## To be called first of all. Does not return if there is a file with variables: the program begins again and knows them.
+pub safe func learnVariables(): void {
+    let file = variablesFile();
+    if (file == "") { return; }
+    # (the program's own name stands for the shell's, `$0`)
+    let words = TextRow();
+    words.add("sh");
+    words.add("-c");
+    words.add(SHELL_PROGRAM);
+    let own = TextRow();
+    own.addAll("/proc/self/cmdline", 0);
+    if (own.starts.length() == 0) { return; }
+    let line = own.bytes.view();
+    var end = line.length();
+    if (own.starts.length() > 1) { end = own.starts[1]; }
+    words.add(line.sliceText(0, end - 1));
+    words.add(file);
+    words.addAll("/proc/self/cmdline", 1);
+    let known = TextRow();
+    known.addAll("/proc/self/environ", 0);
+    known.add(MARK + "=" + ownNumber().to_string());
+    let wordRoom = words.bytes.exchange(Buffer.allocate(8));
+    let knownRoom = known.bytes.exchange(Buffer.allocate(8));
+    let wordTable = addressesOf(words, wordRoom._handle());
+    let knownTable = addressesOf(known, knownRoom._handle());
+    let shell = pathRoom("/bin/sh");
+    let r = kernelCall(EXECVE, shell._handle(), wordTable._handle(), knownTable._handle());
+    # (still here: there is no shell)
+    printErr("cannot run a shell to read " + file + ": error " + (0 - r).to_string() + "\n");
+}
+
+## The node's name: what the variables say, with this machine's name if they say none.
+pub func namedNode(): string {
+    let name = rabbitVariable("NODENAME");
+    let long = isYes(rabbitVariable("USE_LONGNAME"));
+    if (name == "" and not long) { return "rabbit@localhost"; }
+    if (name.indexOf("@") >= 0) { return name; }
+    var host = hostHere();
+    let dot = host.indexOf(".");
+    if (not long and dot > 0) { host = host.substring(0, dot); }
+    if (name == "") { return "rabbit@" + host; }
+    return name + "@" + host;
+}
+## Where the node's data is if the variables say so, else `usual`.
+pub func namedData(usual: string): string {
+    let folder = rabbitVariable("MNESIA_DIR");
+    if (folder != "") { return folder; }
+    let base = rabbitVariable("MNESIA_BASE");
+    if (base != "") { return base + "/" + namedNode(); }
+    return usual;
+}
+
+## With all that is above it.
+pub safe func makeFolders(path: string): void {
+    var so = "";
+    for (part in path.split("/")) {
+        so = so + part;
+        if (so != "" and not isThere(so)) { createDir(so); }
+        so = so + "/";
+    }
+}
+
+pub safe func foldersAbove(path: string): void {
+    let end = path.lastIndexOf("/");
+    if (end > 0) { makeFolders(path.substring(0, end)); }
+}
+
+## The file with the number of the process, which others wait for and send signals to.
+pub class PidFile {
+    let path: string;
+    pub func constructor(data: string) {
+        var path = rabbitVariable("PID_FILE");
+        if (path == "") {
+            path = data;
+            while (path.endsWith("/")) { path = path.substring(0, path.length() - 1); }
+            path = path + ".pid";
+        }
+        self.path = path;
+    }
+    ## What went wrong, "" if nothing did.
+    pub func write(): string {
+        try {
+            safe { foldersAbove(self.path); }
+            writeText(self.path, ownNumber().to_string());
+        } catch (Exception as e) { return "Failed to write PID file \"" + self.path + "\": " + e.message; }
+        return "";
+    }
+    pub func remove_(): void {
+        if (isYes(rabbitVariable("KEEP_PID_FILE_ON_EXIT")) or not isThere(self.path)) { return; }
+        try { remove(self.path); } catch (IoError as e) {}
+    }
+}
+
+## Variables that upstream knows and that say nothing to this broker.
+pub func idleVariables(): list[string] {
+    var out: list[string] = [];
+    for (name in ["DBG", "FEATURE_FLAGS", "FEATURE_FLAGS_FILE", "PLUGINS_DIR", "PLUGINS_EXPAND_DIR", "QUORUM_DIR"]) {
+        match env(PREFIX + name) {
+            Some(v) => { out.push(PREFIX + name + " has no meaning for loup-rabbitmq and does nothing"); }
+            None => {}
+        }
+    }
+    return out;
+}

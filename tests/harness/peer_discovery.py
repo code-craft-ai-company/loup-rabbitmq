@@ -239,7 +239,8 @@ def consul_brings_nodes_together():
         # Consul forgets all of it
         consul.stop()
         consul.start()
-        until(consul.nodes, names, 30)
+        # (an agent whose word to its server failed says it again only within a minute)
+        until(consul.nodes, names, 100)
 
 
 @test
