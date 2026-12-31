@@ -166,7 +166,7 @@ def deliveries(k):
     t = c.next("b"); q.has(1, 0, 1)
     q.ch.basic_cancel(c.tag)
     q.has(1, 0, 1)
-    assert q.name not in tool("list_consumers", "queue_name")
+    until(lambda: q.name not in tool("list_consumers", "queue_name"), "the consumer is gone")
     q.publish("c", "d"); q.has(3, 2, 1)
     q.ack(t); q.has(2, 2, 0)
     c = Consumer(q, auto_ack=True)

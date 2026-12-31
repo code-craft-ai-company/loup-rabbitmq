@@ -114,6 +114,33 @@ def what_can_be_declared():
 
 
 @test
+def arguments_at_their_limits():
+    with Cluster(1) as c:
+        a, = c.nodes
+        def good(**args): ch = channel(a); declare(ch, "s", **args); ch.queue_delete("s"); ch.connection.close()
+        bad = lambda text, **args: refused(406, text, lambda: declare(channel(a), "s", **args))
+        for n in 16, 255: good(stream_filter_size_bytes=n)
+        for n in 15, 0: bad("PRECONDITION_FAILED - Invalid value for x-stream-filter-size-bytes", stream_filter_size_bytes=n)
+        for n in 0, 1000, 1 << 48: good(stream_initial_offset=n)
+        bad("PRECONDITION_FAILED - Exceeded max value for x-stream-initial-offset", stream_initial_offset=1 << 62)
+        bad("value_negative", stream_initial_offset=-1)
+        for key in "stream_filter_size_bytes", "stream_initial_offset":
+            bad("expected integer, got double", **{key: 32.0})
+            refused(406, "of queue type rabbit_classic_queue", lambda: channel(a).queue_declare("s", durable=True, arguments={
+                "x-queue-type": "classic", "x-" + key.replace("_", "-"): 32}))
+        for age in "10Y", "10M", "10D", "10h", "10m", "10s", "0" * 130000 + "1D", "9" * 254 + "D", "9" * 17 + "Y": good(max_age=age)
+        for age in "", "D", "M", "Year", "-1D", "0Y", "0s", "1y", "1D2", "9" * 255 + "D": bad("invalid_max_age", max_age=age)
+        ch = channel(a); declare(ch, "s", max_age="0" * 130000 + "1D", stream_initial_offset=1000)
+        declare(ch, "s", max_age="24h", stream_initial_offset=1000)
+        bad("inequivalent arg 'x-stream-initial-offset' for queue 's' in vhost '/': received '2000' but current is '1000'",
+            max_age="1D", stream_initial_offset=2000)
+        for age, code in ("9" * 254 + "D", 0), ("9" * 255 + "D", 69), ("0D", 69), ("1Y", 0):
+            run(a, "set_policy", "p", "^s", json.dumps({"max-age": age}), code=code)
+        # what may stay for ever does
+        ch = confirmed(a); declare(ch, "old", max_age="9" * 254 + "Y"); put(ch, "old", *["m"] * 100); Reader(channel(a, 100), "old", "first").offsets(0, 99)
+
+
+@test
 def as_much_as_was_asked_for():
     with Cluster(1) as c:
         a, = c.nodes

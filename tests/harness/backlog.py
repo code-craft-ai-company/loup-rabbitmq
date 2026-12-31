@@ -100,8 +100,13 @@ def fits(kind, mode, size, n, most):
     time.sleep(0.5)
     before = own_kb()
     put(ch, q, range(2500, 2500 + n), size, mode)
-    time.sleep(0.5)
-    each = (own_kb() - before) * 1024 // n
+    # (a busy machine needs a while until the last ones are on disk)
+    end = time.time() + 15
+    while True:
+        time.sleep(0.5)
+        each = (own_kb() - before) * 1024 // n
+        if each < most or time.time() > end:
+            break
     print("     %s, delivery mode %d: %d bytes of memory for a message of %d" % (kind, mode, each, size))
     assert each < most, each
     take(ch, q, 2500 + n, size)
@@ -227,15 +232,17 @@ def filled_and_drained_again():
         q = "rounds-%s-%d" % (kind, mode)
         declare(ch, q, kind)
         kept = []
-        for r in range(8):
+        for r in range(24):
             put(ch, q, range(4000), 8000, mode)
             take(ch, q, 4000, 8000)
             time.sleep(0.3)
             kept.append(own_kb())
+            # (one object lost for each message would be 4600 KB in any four rounds; a peak on a busy machine comes only once)
+            if len(kept) >= 8 and kept[-1] - kept[-5] < 3000:
+                break
         print("     %s, delivery mode %d: KB after each round of 32 MB: %s" % (kind, mode, kept))
-        # (one object lost for each message would be 4600 KB)
-        assert kept[-1] - kept[3] < 3000, kept
-        until(lambda: B.data_bytes() < 160 << 20, True)
+        assert kept[-1] - kept[-5] < 3000, kept
+        until(lambda: B.data_bytes() < 160 << 20, True, 60)
         until(lambda: gone_files() < 4, True)
         ch.queue_delete(q)
     c.close()

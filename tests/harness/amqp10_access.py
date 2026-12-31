@@ -412,11 +412,11 @@ def questions_and_answers_in_two_protocols():
     got = []
     tag = ch.basic_consume("amq.rabbitmq.reply-to", lambda _ch, m, p, body: got.append((m, p, body)), auto_ack=True)
     ch.basic_publish("", "asked", b"request", pika.BasicProperties(reply_to="amq.rabbitmq.reply-to", message_id="🥕"))
-    c = client(); s = c.session()
+    c, other = client(), client(); s = c.session()
     r = s.receiver("/queues/asked", 1)
     m = r.get(); r.settle(m, D(ACCEPTED, [])); p = m.section(PROPERTIES)
     assert m.body == b"request" and p[0] == "🥕" and p[4].startswith("/queues/amq.rabbitmq.reply-to."), p
-    manage = Management(s)
+    manage = Management(other.session())
     code, q = manage("GET", p[4])
     assert code == 200 and (q["durable"], q["type"], q["message_count"], q["consumer_count"]) == (False, "rabbit_volatile_queue", 0, 1), q
     d = s.sender(p[4]).go("", message=message("reply", properties=["reply ID", None, None, None, None, "🥕"], header=[True, UByte(3)], application={"my key": "my val"}))
@@ -445,7 +445,7 @@ def questions_and_answers_in_two_protocols():
     try: ch.queue_declare(p.reply_to, durable=True)
     except pika.exceptions.ChannelClosedByBroker as e: assert e.reply_text == "NOT_FOUND - no queue '%s' in vhost '/'" % p.reply_to, e
     else: raise AssertionError("it is still there")
-    k.close()
+    k.close(), other.close()
     delete("asked")
 
 

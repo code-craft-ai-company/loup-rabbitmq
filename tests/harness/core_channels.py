@@ -985,4 +985,84 @@ def replies_are_traced(_):
     tool("trace_off")
 
 
+# ---- disconnect_detected_during_alarm_SUITE, unit_access_control_SUITE, unit_topic_binding_validation_SUITE, unit_policy_validators_SUITE,
+# ---- unit_default_queue_type_SUITE
+
+@test()
+def clients_that_go_while_an_alarm_blocks_them(_):
+    states = lambda: [c["state"] for c in listed_connections()]
+    tool("set_vm_memory_high_watermark", "0.000000001")
+    try:
+        k = connect(heartbeat=1)
+        k.channel().basic_publish("", "nowhere-to-go", b"foobar")
+        until(lambda: (k.process_data_events(0.05), states())[1], ["blocked"])
+        s = k._impl._transport._sock; s.shutdown(socket.SHUT_RDWR); s.close()
+        until(states, [])
+    finally: tool("set_vm_memory_high_watermark", "0.4")
+
+
+def listed_connections():
+    out = tool("list_connections", "pid", "state", "--formatter", "json")
+    return json.loads(out[out.index("["):])
+
+
+@test()
+def headers_of_other_protocols(_):
+    def answer(header):
+        with socket.create_connection(("127.0.0.1", core.B.port), 10) as s: s.sendall(header); return s.recv(8)
+    v = lambda *n: b"AMQP" + bytes(n)
+    for h in (v(0, 1, 0, 0), v(0, 1, 0, 1), v(0, 1, 1, 0), v(0, 9, 1, 0), v(0, 0, 8, 0), v(1, 1, 0, 0), v(2, 1, 0, 0), v(3, 1, 0, 0),
+              v(3, 1, 0, 1), v(4, 1, 0, 0), v(9, 1, 0, 0), b"XXXX\0\1\0\0", b"XXXX\0\0\x09\1"): assert answer(h) == v(3, 1, 0, 0), h
+    for h in v(0, 0, 9, 2), v(0, 0, 10, 0), v(0, 0, 10, 1): assert answer(h) == v(0, 0, 9, 1), h
+
+
+@test()
+def keys_with_many_wildcards(_):
+    q = Queue(CLASSIC)
+    for key in "", "a.b.c", "*.*.*", "#", "a.#", "#.#", "#.a.#", "a#b", "##.##.##": q.ch.queue_bind(q.name, "amq.topic", key)
+    for key in "#.#.#", "#.*.#.*.#", "a.#.b.#.c.#", "#.#.#.#", ".".join("#" * 128):
+        text = refused(406, core.C.channel().queue_bind, q.name, "amq.topic", key)
+        assert text.startswith("PRECONDITION_FAILED - Topic binding key '" + key[:20]), text
+        assert len(key) > 200 or text.endswith("wildcards, at most 2 are allowed"), text
+
+
+@test()
+def policies_of_delayed_retries(_):
+    kind, least, most = "delayed-retry-type", "delayed-retry-min", "delayed-retry-max"
+    for t in "all", "failed", "returned": policy("p", "^none$", {kind: t, least: 1000})
+    for d in ({kind: "disabled"}, {least: 1000}, {most: 5000}, {kind: "all", least: 1000, most: 1000}): policy("p", "^none$", d)
+    def bad(d, why):
+        code, _, err = core.B.tool("set_policy", "p", "^none$", json.dumps(d))
+        assert code == 69 and why in err, (d, code, err)
+    for t in "none", "unknown", 0, True: bad({kind: t, least: 1000}, "is not a valid delayed retry type. Must be one of: all, failed, returned")
+    for t in "all", "failed", "returned": bad({kind: t}, "delayed-retry-min is required when delayed-retry-type is " + t)
+    for n in 0, -1, "100", 0.1:
+        bad({least: n}, "is not a valid delayed retry minimum delay. Must be a positive integer")
+        bad({most: n}, "is not a valid delayed retry maximum delay. Must be a positive integer")
+    bad({kind: "all", least: 5000, most: 1000}, "delayed-retry-max (1000) must not be smaller than")
+    unpolicy("p")
+
+
+@test()
+def queue_types_that_are_not_said(_):
+    """What older nodes exported for a virtual host without a default queue type."""
+    kinds = lambda: {v["name"]: v["default_queue_type"] for v in listed_vhosts()}
+    def load(name, kind):
+        path = os.path.join(core.B.home, "d.json")
+        with open(path, "w") as f: json.dump({"vhosts": [{"name": name, "default_queue_type": kind, "metadata": {"default_queue_type": kind}}]}, f)
+        return core.B.tool("import_definitions", path)
+    for i, kind in enumerate(("undefined", "", None)):
+        code, out, err = load("v%d" % i, kind)
+        assert code == 0 and kinds()["v%d" % i] == "classic", (kind, out, err, kinds())
+    assert load("v9", "quorum")[0] == 0 and kinds()["v9"] == "quorum"
+    code, out, err = load("v8", "made-up")
+    assert code != 0 and "v8" not in kinds(), (code, out, err)
+    for v in "v0", "v1", "v2", "v9": tool("delete_vhost", v)
+
+
+def listed_vhosts():
+    out = tool("list_vhosts", "name", "default_queue_type", "--formatter", "json")
+    return json.loads(out[out.index("["):])
+
+
 if __name__ == "__main__": core.run(TESTS, "core_channels", "channel_tx_message_max = 3\n")

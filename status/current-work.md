@@ -223,7 +223,7 @@ The passwords that the program itself holds in memory are not disguised there, a
 Different or missing, each refused if it is configured or asked for:
 
 - `rabbitmqadmin` for download. The version of Erlang is shown as `none`, the threads of the program as its processes.
-- The memory of a quorum queue is not known and shows as `?`.
+- The memory of a queue is an estimate from the number and the sizes of its messages.
 
 ## Exchange types, events and sharding
 
