@@ -16,14 +16,14 @@ from io.buffer import (BufferView);
 from rabbit_common.rabbit_binary_generator import (WireWriter);
 from rabbit_common.rabbit_binary_parser import (FieldValue, TAG_ARRAY, TAG_BOOL, TAG_DOUBLE, TAG_LONG, TAG_LONGSTR, TAG_TABLE,
     TAG_VOID, TableEntry);
-from rabbit_common.rabbit_framing_amqp_0_9_1 import (AmqpMethod, BasicGet, BasicNack, BasicPublish, BasicReject, ConfirmSelect,
+from rabbit_common.rabbit_framing_amqp_0_9_1 import (BasicGet, BasicNack, BasicPublish, BasicReject, ConfirmSelect,
     PROP_COUNT, basicPropertyKind);
 from rabbit_common.rabbit_json import (jsonOf);
 from rabbit_common.rabbit_misc import (base64, base64Decode, sortedTexts);
 from rabbit_common.terms import (ListOf, MapOf, fieldNamed, isMap, isText, textAt, textOf);
 from rabbit_common.numbers import (parseInt);
 from rabbit.mc import (PROPERTIES, propertyList);
-from rabbit.rabbit_direct import (DirectClient, Performer, Saying);
+from rabbit.rabbit_direct import (DirectClient, Performer, SAID_ACK, SAID_CONFIRMS, SAID_GET_EMPTY, SAID_GET_OK, SAID_NACK, SAID_RETURN, Saying);
 from rabbitmq_management.rabbit_mgmt_util import (Call, Halt, CallStep, Worker, badPair, badRequest, badValue, halt, notAuthorised,
     notFound);
 from rabbitmq_management.rabbit_mgmt_wm_definitions import (boolIn);
@@ -112,14 +112,16 @@ class Requested implements Worker {
                 if (name == "") { c.created(self.isNew); return; }
                 let why = textAt(o, "explanation");
                 b.log("warning", self.prefix + why);
-                if (name == "not_found") { throw notFound(why); }
-                if (name == "access_refused" or name == "not_allowed") { throw notAuthorised("Access refused."); }
-                throw badRequest(why);
+                # (thrown out of here, it would leave the whole answer behind)
+                var h = badRequest(why);
+                if (name == "not_found") { h = notFound(why); }
+                if (name == "access_refused" or name == "not_allowed") { h = notAuthorised("Access refused."); }
+                c.fail(h);
             }
             None => {
                 let why = "Node " + self.node + " could not be contacted";
                 b.log("warning", self.prefix + why);
-                throw badRequest(why);
+                c.fail(badRequest(why));
             }
         }
     }
@@ -344,8 +346,12 @@ pub safe func publishApi(call: Call): void {
     if (not isText(key)) { throw badRequest("routing_key_not_string"); }
     if (key.text.byteLength() > LONGEST_KEY) { throw badRequest("routing_key_too_long"); }
     if (routingSize(props) > MOST_CC) { throw badRequest("cc_bcc_too_long"); }
-    let p = Publishing(c, BasicPublish(0, name, key.text, true, false), propertiesFrom(props),
-        payloadFrom(payload.text, fieldNamed(body, "payload_encoding")!));
+    # (each has a name: what one that throws was given would stay, and what came of the others)
+    let text = payload.text;
+    let encoding = fieldNamed(body, "payload_encoding")!;
+    let header = propertiesFrom(props);
+    let octets = payloadFrom(text, encoding);
+    let p = Publishing(c, BasicPublish(0, name, key.text, true, false), header, octets);
     let d = c.stage.directs;
     d.begin(c.who(), v, p, TALK_MS);
 }
@@ -374,24 +380,20 @@ class Publishing implements Performer {
     pub safe modifier func said(d: DirectClient, s: Saying): bool {
         let c = self.call;
         let to = d;
-        match s.method {
-            AmqpMethod.ConfirmSelectOk(m) => {
-                to.publish(self.method, self.props, self.body);
-                return false;
-            }
-            AmqpMethod.BasicReturn(m) => {
-                self.routed = false;
-                return false;
-            }
-            AmqpMethod.BasicAck(m) => {
-                let r = MapOf();
-                r.flag("routed", self.routed);
-                c.reply(r.value());
-            }
-            AmqpMethod.BasicNack(m) => { c.fail(badRequest("rejected Unable to publish message. Check queue limits.")); }
-            _ => { return false; }
+        if (s.id == SAID_CONFIRMS) {
+            to.publish(self.method, self.props, self.body);
+        } else if (s.id == SAID_RETURN) {
+            self.routed = false;
+        } else if (s.id == SAID_ACK) {
+            let r = MapOf();
+            r.flag("routed", self.routed);
+            c.reply(r.value());
+            return true;
+        } else if (s.id == SAID_NACK) {
+            c.fail(badRequest("rejected Unable to publish message. Check queue limits."));
+            return true;
         }
-        return true;
+        return false;
     }
     pub safe modifier func refused(code: int, text: string): void {
         let c = self.call;
@@ -475,28 +477,24 @@ class Getting implements Performer {
     pub safe modifier func said(d: DirectClient, s: Saying): bool {
         let c = self.call;
         let to = d;
-        match s.method {
-            AmqpMethod.BasicGetOk(m) => {
-                let one = MapOf();
-                one.number("payload_bytes", s.body.length());
-                one.flag("redelivered", m.redelivered);
-                one.text("exchange", m.exchange);
-                one.text("routing_key", m.routingKey);
-                one.number("message_count", m.messageCount);
-                one.add("properties", FieldValue.table(propertyList(s.props)));
-                self._payload(one, s.body);
-                self.out.add(one.value());
-                self.tags.push(m.deliveryTag);
-                self.size = self.size + s.body.length();
-                self.left = self.left - 1;
-                if (self.left > 0 and (self.room < 0 or self.size < self.room)) {
-                    self.start(d);
-                    return false;
-                }
+        if (s.id == SAID_GET_OK) {
+            let one = MapOf();
+            one.number("payload_bytes", s.body.length());
+            one.flag("redelivered", s.redelivered);
+            one.text("exchange", s.exchange);
+            one.text("routing_key", s.routingKey);
+            one.number("message_count", s.messageCount);
+            one.add("properties", FieldValue.table(propertyList(s.props)));
+            self._payload(one, s.body);
+            self.out.add(one.value());
+            self.tags.push(s.tag);
+            self.size = self.size + s.body.length();
+            self.left = self.left - 1;
+            if (self.left > 0 and (self.room < 0 or self.size < self.room)) {
+                self.start(d);
+                return false;
             }
-            AmqpMethod.BasicGetEmpty(m) => {}
-            _ => { return false; }
-        }
+        } else if (s.id != SAID_GET_EMPTY) { return false; }
         if (self.mode != "ack_requeue_false") {
             for (t in self.tags) {
                 if (self.mode == "ack_requeue_true") {

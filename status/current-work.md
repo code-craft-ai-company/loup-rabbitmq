@@ -517,6 +517,9 @@ most were not tried again with it.
 - A class that an enum's case holds, as a parameter or the result of any method of any interface: nothing that this enum holds is ever
   released again, anywhere in the program. `tools/check_payloads.py` finds such methods.
 - An enum itself as a parameter of a method of an interface: each value passed stays.
+- An enum with an object in it that is a field of a class, if any method of any interface takes that class: it stays when the object goes. Every
+  request to the management API that gets, publishes or declares lost 350 bytes and more by it. Pass what the enum says in plain fields, as
+  `Saying` in `source/rabbit/rabbit_direct.loup` does. `tools/check_payloads.py` finds such methods, too.
 - `x = changed(x, ...)`, where `x` is a list variable that takes another list's place: the old one stays. Change an object with a list
   in it (`FieldSet`, `NoteList`).
 - `option.unwrap_or(object.value()).items` with objects: what the option held stays. So does the text in `word(key).unwrap_or(other)`, and
@@ -571,7 +574,7 @@ most were not tried again with it.
 - `BufferView.of(bytes)` (73 bytes each time); `viewOf` in `rabbit_common/rabbit_binary_generator.loup` does without it.
 - `for (e in found(x)!.items)` and `let a = found(x)!.items;`: what `found` returned is never released. Name it first
   (`tools/check_unwrapped_fields.py`). This was why queue pages lost 3 KB for each quorum queue.
-- `io.fs.exists` and `isDir` (175 bytes each time): `isThere` and `isFolder` of `rabbit/paths.loup` in their place. `env(name)`
+- `io.fs.exists`, `isDir` and `isFile` (175 bytes each time): `isThere`, `isFolder` and `isPlainFile` of `rabbit/paths.loup` in their place. `env(name)`
   (24 bytes if there is no such variable, else 7): what is asked again at each start goes through `ProcessEnvironment`.
 - `IpAddr.parse` of a text that is no address (72 bytes): each failed attempt to reach a host by its name. `addressBytes` is asked first.
 - An object made inside a closure and put into a list of an object that the closure captured (268 bytes each time).
@@ -592,10 +595,10 @@ most were not tried again with it.
     go of. So a method is in a `HeldMethod` from the start; `tools/check_unheld_enums.py` finds others.
   - The list that a `for` goes through, if it is a field of an object and what is done for one of its entries throws.
   - The arguments that a queue or exchange was declared with, when a comparison with them throws: `argsInequivalence` returns the error.
-  - `tests/harness/refusals.py` measures what twenty kinds of refusals leave, each on a connection of its own.
+  - `tests/harness/refusals.py` measures what 120 kinds of requests leave, most of them refused: AMQP 0-9-1 and 1.0, STOMP, MQTT, streams
+    and the management API.
 
-Not looked for yet: what refusals leave in the stream protocol, the management API and most of AMQP 1.0. Lists of queues in the
-management API lose 70 to 730 bytes for each queue shown and request, by how much is shown of it; those of shovels, parameters and exchanges nothing. That a queue's method is in a `HeldMethod` costs about 5% more
+That a queue's method is in a `HeldMethod` costs about 5% more
 processor time for each message published over AMQP 0-9-1.
 
 One crashes:

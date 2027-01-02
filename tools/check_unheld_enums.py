@@ -13,7 +13,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent / "source"
 # Nothing is thrown there as long as the value is held.
-CALM = {"rabbit/rabbit_direct.loup", "amqp_client/amqp_connection.loup"}
+CALM = {"amqp_client/amqp_connection.loup"}
 
 
 def main():
