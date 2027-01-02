@@ -14,6 +14,25 @@ Clients cannot tell the difference: AMQP and the other client protocols, the man
 configuration files and exported definitions behave as in RabbitMQ 4.4.2. Loup nodes cluster only with each other, with
 their own node protocol and disk format. See [`specs/compatibility-target.md`](specs/compatibility-target.md).
 
+## Installing a release
+
+For Linux on x86-64; there is nothing else to install. [Releases](https://github.com/code-craft-ai-company/loup-rabbitmq/releases) have an
+archive and its checksum:
+
+```bash
+v=0.1.0
+curl -fLO https://github.com/code-craft-ai-company/loup-rabbitmq/releases/download/v$v/loup-rabbitmq-$v-linux-x86_64.tar.gz
+curl -fLO https://github.com/code-craft-ai-company/loup-rabbitmq/releases/download/v$v/SHA256SUMS
+sha256sum -c SHA256SUMS
+tar xzf loup-rabbitmq-$v-linux-x86_64.tar.gz
+cd loup-rabbitmq-$v-linux-x86_64
+./loup-rabbitmq --data ./data        # AMQP on port 5672; the user `guest` may log in from this machine
+./rabbitmqctl status                 # in another terminal
+```
+
+`--config FILE` takes a `rabbitmq.conf`. The management interface is a plugin, as in RabbitMQ: `./rabbitmq-plugins enable rabbitmq_management`,
+then http://localhost:15672. Keep the directory `www` beside the program.
+
 ## Building and testing
 
 Needs Loup's `main` of 2026-12-29 or later (`LOUP_HOME`, by default `~/.loup`), which still calls itself 1.36.2: that release has no
@@ -24,6 +43,7 @@ tools/fetch-upstream.sh   # RabbitMQ 4.4.2's sources into third_party/ (for the 
 tools/test.sh             # unit tests
 tools/test-native.sh      # the same natively compiled, and those too slow to interpret
 tools/build.sh            # build/loup-rabbitmq
+tools/release.sh          # builds it and packs the archive of a release into build/release/
 tools/build.sh --separate # the same while working on it: only what changed is compiled again, but the broker is slower
 build/loup-rabbitmq       # run it: [--config FILE] [--port N] [--data DIRECTORY]
 

@@ -25,6 +25,9 @@ own. A module ported from one of them names its origin and licence in its header
 - `source/systemd/`: systemd 0.6.1 for Erlang (https://github.com/hauleth/erlang-systemd), Copyright 2019 Łukasz Niemier, under the
   Apache License 2.0 (`LICENSE-APACHE2`).
 
+- `source/loup_pcre/unicode_categories.loup` and `unicode_properties.loup` are made from the Unicode Character Database, Copyright (c)
+  1991-present Unicode, Inc., under the Unicode License v3 (`source/loup_pcre/LICENSE-UNICODE`).
+
 The web pages of the management interface, `source/rabbitmq_management/www/`, are RabbitMQ's own, unchanged. With them come
 libraries of others, whose licences are in `source/rabbitmq_management/LICENSE*`: ExplorerCanvas (Apache 2.0), base64.js (BSD), EJS,
 Flot, Sammy and jQuery (MIT); and oidc-client-ts (https://github.com/authts/oidc-client-ts, Apache 2.0, `LICENSE-APACHE2`).
@@ -34,6 +37,9 @@ The pages of the examples, `source/rabbitmq_web_stomp_examples/www/`,
 of STOMP.js (https://github.com/stomp-js/stompjs, Apache 2.0, `source/rabbitmq_web_stomp_examples/LICENSE-APL2-StompJS`).
 So are those in `source/rabbitmq_web_mqtt_examples/www/`; `mqttws31.js` among them is a part of the Paho project
 (https://eclipse.org/paho/clients/js/), Copyright (c) 2013 IBM Corp., under the Eclipse Public License 1.0 and the Eclipse
-Distribution License 1.0.
+Distribution License 1.0 (`source/rabbitmq_web_mqtt_examples/LICENSE-EDL-Paho`).
+
+The executable of a release also contains the runtime and library code of Loup, Copyright (c) Code Craft AI LLC, which is linked into every
+compiled Loup program. That code stays under Loup's own license; it may be passed on as part of this program, and no license is needed to run it.
 
 This project is not affiliated with or endorsed by Broadcom. RabbitMQ is a trademark of Broadcom Inc.
