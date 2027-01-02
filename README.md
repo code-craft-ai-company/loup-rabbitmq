@@ -26,12 +26,19 @@ curl -fLO https://github.com/code-craft-ai-company/loup-rabbitmq/releases/downlo
 sha256sum -c SHA256SUMS
 tar xzf loup-rabbitmq-$v-linux-x86_64.tar.gz
 cd loup-rabbitmq-$v-linux-x86_64
+export RABBITMQ_ENABLED_PLUGINS_FILE=$PWD/enabled_plugins    # otherwise /etc/rabbitmq/enabled_plugins, as with RabbitMQ
 ./loup-rabbitmq --data ./data        # AMQP on port 5672; the user `guest` may log in from this machine
-./rabbitmqctl status                 # in another terminal
 ```
 
-`--config FILE` takes a `rabbitmq.conf`. The management interface is a plugin, as in RabbitMQ: `./rabbitmq-plugins enable rabbitmq_management`,
-then http://localhost:15672. Keep the directory `www` beside the program.
+In another terminal, in the same directory and with the same variable:
+
+```bash
+./rabbitmqctl status
+./rabbitmq-plugins enable rabbitmq_management    # http://localhost:15672
+```
+
+`--config FILE` takes a `rabbitmq.conf`. Keep the directory `www` beside the program, and do not open ports to others before you have given
+the node users of your own. This is a young port: see what it lacks in [`status/current-work.md`](status/current-work.md).
 
 ## Building and testing
 
